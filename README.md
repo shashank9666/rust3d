@@ -37,3 +37,7 @@ cargo test --locked -- --include-ignored
 ```
 
 The second command also needs a native wgpu adapter. It exercises actual depth-tested viewport pixels and an offscreen editor workflow from file drop to scene placement and save/reopen. Linux software Vulkan was verified; a native Windows window and physical GPU have not been tested.
+
+## Design references
+
+See [reference/](reference/README.md) for an offline guide to the Unreal Editor, asset imports, Sequencer, camera cuts, and rendering, with links to Epic's public documentation.

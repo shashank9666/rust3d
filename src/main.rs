@@ -21,3 +21,5 @@ fn main() -> eframe::Result {
         Box::new(move |cc| Ok(Box::new(editor::Editor::new(cc, root)?))),
     )
 }
+
+mod settings;

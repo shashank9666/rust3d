@@ -48,6 +48,12 @@ fn mesh(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4
 }
 
 @fragment
+fn mesh_unlit(in: Projected) -> @location(0) vec4<f32> {
+    let base = mix(in.color, vec3<f32>(0.18, 0.55, 1.0), in.selection * 0.28);
+    return vec4<f32>(base, 1.0);
+}
+
+@fragment
 fn grid(in: Projected) -> @location(0) vec4<f32> {
     return vec4<f32>(in.color, 1.0);
 }

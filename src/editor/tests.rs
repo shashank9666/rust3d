@@ -94,6 +94,65 @@ fn editor_import_place_save_reopen_and_draw() -> Result<()> {
     assert_eq!(restored.assets.len(), 5);
     assert_eq!(restored.actors.len(), 1);
     assert_eq!(restored.actors[0].asset, 4);
+    // Exercise a real keyboard shortcut and the on-screen Apply button.
+    let mut input = raw();
+    input.events.push(egui::Event::Key {
+        key: egui::Key::E,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND.plus(egui::Modifiers::ALT),
+    });
+    frame(&mut app, input);
+    assert!(app.preferences.is_some());
+    let current = app.settings.translation_step;
+    app.preferences.as_mut().unwrap().translation_step = 2.5;
+    assert_eq!(
+        app.settings.translation_step, current,
+        "draft must not apply early"
+    );
+    frame(&mut app, raw());
+    frame(&mut app, raw());
+    let pos = context
+        .data(|d| d.get_temp::<Rect>(egui::Id::new("test-preferences-apply")))
+        .context("missing Preferences Apply button")?
+        .center();
+    for pressed in [true, false] {
+        let mut input = raw();
+        input.events = vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        frame(&mut app, input);
+    }
+    assert!(
+        app.preferences.is_none() && app.status.0,
+        "settings failed to apply: {}",
+        app.status.1
+    );
+    assert_eq!(app.settings.translation_step, 2.5);
+    let saved_settings = EditorSettings::load(&dir.path().join("editor-preferences.json"))?;
+    assert_eq!(saved_settings, app.settings);
+    assert_eq!(
+        snapped(-3.9, Some(saved_settings.translation_step), -100. ..=100.),
+        -5.
+    );
+    assert_eq!(snapped(-3.9, None, -100. ..=100.), -3.9);
+
+    // Import Into Level places the valid files and reports failures without duplicating the original.
+    let count = app.project.actors.len();
+    app.import_paths(
+        vec![fixtures.join("missing.obj"), fixtures.join("quad.obj")],
+        true,
+    );
+    assert_eq!(app.project.actors.len(), count + 1);
+    assert_eq!(app.project.assets.len(), 6);
+    assert!(!app.status.0 && app.status.1.contains("Imported 1 file(s)"));
     let Some(file) = std::env::var_os("RUST_ENGINE_5_CAPTURE") else {
         return Ok(());
     };
@@ -102,7 +161,8 @@ fn editor_import_place_save_reopen_and_draw() -> Result<()> {
         .context("fixtures directory")?
         .join("demo/Studio sculpture.obj");
     assert!(app.import_file(demo));
-    app.remove_selected();
+    app.project.actors.clear();
+    app.selected_actor = None;
     app.place_selected();
     let shapes = frame(&mut app, raw());
     let jobs = context.tessellate(shapes, 1.);

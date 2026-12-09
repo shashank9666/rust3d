@@ -1,3 +1,4 @@
+use crate::settings::EditorSettings;
 use crate::{
     project::Project,
     viewport::{GpuMesh, Instance, OrbitCamera, Viewport},
@@ -27,6 +28,10 @@ pub struct Editor {
     assets_search: String,
     actors_search: String,
     import_path: String,
+    import_into_level: bool,
+    settings: EditorSettings,
+    preferences: Option<EditorSettings>,
+    preferences_error: Option<String>,
     show_import: bool,
     show_content: bool,
     dirty: bool,
@@ -205,6 +210,12 @@ impl Editor {
             .iter()
             .map(|asset| gpu.upload(&asset.mesh))
             .collect();
+        let mut settings_error = None;
+        let settings = EditorSettings::load(&project.root.join("editor-preferences.json"))
+            .unwrap_or_else(|err| {
+                settings_error = Some(format!("Editor preferences: {err:#}"));
+                EditorSettings::default()
+            });
         let mut editor = Self {
             project,
             gpu,
@@ -215,12 +226,19 @@ impl Editor {
             assets_search: String::new(),
             actors_search: String::new(),
             import_path: String::new(),
+            import_into_level: false,
+            settings,
+            preferences: None,
+            preferences_error: None,
             show_import: false,
             show_content: true,
             dirty: false,
             exit_prompt: false,
             status: (true, "Ready · Import a mesh to begin".to_owned()),
         };
+        if let Some(error) = settings_error {
+            editor.status = (false, error);
+        }
         if !editor.project.actors.is_empty() {
             editor.selected_actor = Some(0);
             editor.frame_selected();
@@ -297,6 +315,201 @@ impl Editor {
         }
     }
 
+    fn editor_menus(&mut self, ui: &mut egui::Ui) {
+        egui::menu::bar(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                ui.set_min_width(218.);
+                menu_section(ui, "SAVE");
+                if ui
+                    .add(egui::Button::new("Save Current Level").shortcut_text("Ctrl+S"))
+                    .clicked()
+                {
+                    self.save();
+                    ui.close_menu();
+                }
+                ui.separator();
+                menu_section(ui, "IMPORT");
+                if ui.button("Import Into Level…").clicked() {
+                    ui.close_menu();
+                    self.open_import(true);
+                }
+                ui.separator();
+                if ui.button("Exit").clicked() {
+                    ui.close_menu();
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.menu_button("Edit", |ui| {
+                ui.set_min_width(218.);
+                menu_section(ui, "EDIT");
+                if ui
+                    .add_enabled(
+                        self.selected_actor.is_some(),
+                        egui::Button::new("Duplicate").shortcut_text("Ctrl+D"),
+                    )
+                    .clicked()
+                {
+                    self.duplicate_selected();
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(
+                        self.selected_actor.is_some(),
+                        egui::Button::new("Delete").shortcut_text("Del"),
+                    )
+                    .clicked()
+                {
+                    self.remove_selected();
+                    ui.close_menu();
+                }
+                ui.separator();
+                menu_section(ui, "CONFIGURATION");
+                if ui
+                    .add(egui::Button::new("Editor Preferences…").shortcut_text("Ctrl+Alt+E"))
+                    .clicked()
+                {
+                    self.open_preferences();
+                    ui.close_menu();
+                }
+            });
+            ui.menu_button("Window", |ui| {
+                menu_section(ui, "LEVEL EDITOR");
+                ui.checkbox(&mut self.show_content, "Content Browser");
+            });
+        });
+    }
+
+    fn open_preferences(&mut self) {
+        self.preferences = Some(self.settings.clone());
+        self.preferences_error = None;
+    }
+
+    fn duplicate_selected(&mut self) {
+        let Some(actor) = self
+            .selected_actor
+            .and_then(|index| self.project.actors.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        match self.project.place(actor.asset) {
+            Ok(index) => {
+                let dup = &mut self.project.actors[index];
+                dup.position = actor.position;
+                dup.rotation = actor.rotation;
+                dup.scale = actor.scale;
+                dup.visible = actor.visible;
+                self.selected_actor = Some(index);
+                self.selected_asset = Some(actor.asset);
+                self.actors_search.clear();
+                self.dirty = true;
+                self.status = (true, format!("Duplicated {}", actor.name));
+            }
+            Err(err) => self.status = (false, format!("{err:#}")),
+        }
+    }
+
+    fn open_import(&mut self, into_level: bool) {
+        self.import_into_level = into_level;
+        #[cfg(target_os = "windows")]
+        {
+            let title = if into_level {
+                "Import Into Level"
+            } else {
+                "Import"
+            };
+            if let Some(paths) = rfd::FileDialog::new()
+                .set_title(title)
+                .add_filter("Supported 3D meshes", crate::import::EXTENSIONS)
+                .add_filter("GLB", &["glb"])
+                .add_filter("FBX", &["fbx"])
+                .add_filter("VRM", &["vrm"])
+                .add_filter("OBJ", &["obj"])
+                .pick_files()
+            {
+                self.import_paths(paths, into_level);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.show_import = true;
+        }
+    }
+
+    fn import_paths(&mut self, paths: Vec<PathBuf>, into_level: bool) {
+        let mut errors = vec![];
+        let mut succeeded = 0;
+        for path in paths {
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            if self.import_file(path) {
+                succeeded += 1;
+                if into_level {
+                    self.place_selected();
+                    if !self.status.0 {
+                        errors.push(format!("{name}: {}", self.status.1));
+                    }
+                }
+            } else {
+                errors.push(format!("{name}: {}", self.status.1));
+            }
+        }
+        if !errors.is_empty() {
+            self.status = (
+                false,
+                format!("Imported {succeeded} file(s). {}", errors.join("; ")),
+            );
+        }
+    }
+
+    fn preferences_dialog(&mut self, ctx: &egui::Context) {
+        let mut apply = false;
+        let mut cancel = false;
+        let Some(draft) = &mut self.preferences else {
+            return;
+        };
+        let modal = egui::Modal::new(egui::Id::new("editor_preferences")).show(ctx, |ui| {
+            ui.set_min_width(390.);
+            ui.heading("Editor Preferences");
+            ui.small("Level Editor  /  Viewports  /  Grid Snapping");
+            ui.separator();
+            draft.show(ui);
+            if let Some(error) = &self.preferences_error {
+                ui.colored_label(ERROR, error);
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                let button = ui.add(egui::Button::new("Apply").fill(BLUE));
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(egui::Id::new("test-preferences-apply"), button.rect)
+                });
+                apply = button.clicked();
+                cancel = ui.button("Cancel").clicked();
+                if ui.button("Reset Defaults").clicked() {
+                    *draft = EditorSettings::default();
+                }
+            });
+        });
+        if apply {
+            match draft.save(&self.project.root.join("editor-preferences.json")) {
+                Ok(()) => {
+                    self.settings = draft.clone();
+                    self.preferences = None;
+                    self.preferences_error = None;
+                    self.status = (true, "Editor preferences saved".into());
+                }
+                Err(err) => self.preferences_error = Some(format!("{err:#}")),
+            }
+        } else if cancel || modal.should_close() {
+            self.preferences = None;
+            self.preferences_error = None;
+        }
+    }
+
     fn toolbar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("toolbar")
             .frame(surface(TOOL, 6))
@@ -305,21 +518,21 @@ impl Editor {
                     glyph(ui, Icon::Mesh, 22., C::from_rgb(102, 173, 239));
                     ui.label(RichText::new("Rust Engine 5").strong().size(18.));
                     ui.separator();
-                    ui.label(RichText::new("Animation Workspace").color(DIM).size(13.));
+                    self.editor_menus(ui);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new("EDITOR  •  0.1").color(DIM).size(11.));
+                        ui.label(RichText::new("EDITOR  •  0.2").color(DIM).size(11.));
                     });
                 });
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if tool(ui, Icon::Save, "Save Scene", true)
+                    if tool(ui, Icon::Save, "Save All", true)
                         .on_hover_text("Ctrl+S")
                         .clicked()
                     {
                         self.save();
                     }
                     if tool(ui, Icon::Import, "Import", true).clicked() {
-                        self.show_import = true;
+                        self.open_import(false);
                     }
                     if tool(
                         ui,
@@ -409,18 +622,45 @@ impl Editor {
                         ui.separator();
                         ui.label(RichText::new("Transform").strong());
                         ui.small("Location");
-                        self.dirty |= xyz(ui, &mut actor.position, -100_000. ..=100_000., 0.05);
+                        self.dirty |= xyz(
+                            ui,
+                            &mut actor.position,
+                            -100_000. ..=100_000.,
+                            0.05,
+                            self.settings
+                                .translation_snap
+                                .then_some(self.settings.translation_step),
+                        );
                         ui.small("Rotation (degrees)");
-                        self.dirty |= xyz(ui, &mut actor.rotation, -360_000. ..=360_000., 0.25);
+                        self.dirty |= xyz(
+                            ui,
+                            &mut actor.rotation,
+                            -360_000. ..=360_000.,
+                            0.25,
+                            self.settings
+                                .rotation_snap
+                                .then_some(self.settings.rotation_step),
+                        );
                         ui.horizontal(|ui| {
                             ui.small("Uniform scale");
-                            self.dirty |= ui
-                                .add(
-                                    egui::DragValue::new(&mut actor.scale)
-                                        .range(0.001..=1000.)
-                                        .speed(0.01),
-                                )
-                                .changed();
+                            let response = ui.add(
+                                egui::DragValue::new(&mut actor.scale)
+                                    .range(0.001..=1000.)
+                                    .speed(
+                                        self.settings
+                                            .scale_snap
+                                            .then_some(self.settings.scale_step)
+                                            .map_or(0.01, |v| f64::from(v) / 3.),
+                                    ),
+                            );
+                            if response.changed() {
+                                actor.scale = snapped(
+                                    actor.scale,
+                                    self.settings.scale_snap.then_some(self.settings.scale_step),
+                                    0.001..=1000.,
+                                );
+                                self.dirty = true;
+                            }
                         });
                         ui.separator();
                         delete = ui.button("Remove from Scene").clicked();
@@ -451,7 +691,7 @@ impl Editor {
                     ui.label(RichText::new("Content Browser").strong());
                     ui.separator();
                     if tool(ui, Icon::Import, "Import", true).clicked() {
-                        self.show_import = true;
+                        self.open_import(false);
                     }
                     let add = tool(ui, Icon::Add, "Add to Scene", self.selected_asset.is_some());
                     #[cfg(test)]
@@ -554,7 +794,16 @@ impl Editor {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Perspective").strong());
                     ui.separator();
-                    ui.small("Lit");
+                    ui.menu_button(if self.gpu.unlit { "Unlit" } else { "Lit" }, |ui| {
+                        if ui.selectable_label(!self.gpu.unlit, "Lit").clicked() {
+                            self.gpu.unlit = false;
+                            ui.close_menu();
+                        }
+                        if ui.selectable_label(self.gpu.unlit, "Unlit").clicked() {
+                            self.gpu.unlit = true;
+                            ui.close_menu();
+                        }
+                    });
                     ui.separator();
                     ui.small("LMB Orbit  •  RMB Pan  •  Scroll Zoom");
                 });
@@ -637,18 +886,32 @@ impl Editor {
                     .filter_map(|file| file.path.clone())
                     .collect::<Vec<_>>()
             });
-            for path in dropped {
-                self.import_file(path);
+            if !dropped.is_empty() && self.preferences.is_none() {
+                self.import_paths(dropped, false);
             }
-            if !ctx.wants_keyboard_input() && !self.show_import {
+            if !ctx.wants_keyboard_input() && !self.show_import && self.preferences.is_none() {
                 if ctx.input(|i| i.key_pressed(egui::Key::F)) {
                     self.frame_selected();
                 }
                 if ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
                     self.remove_selected();
                 }
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::D)) {
+                    self.duplicate_selected();
+                }
+                if ctx.input_mut(|i| {
+                    i.consume_key(
+                        egui::Modifiers::COMMAND.plus(egui::Modifiers::ALT),
+                        egui::Key::E,
+                    )
+                }) {
+                    self.open_preferences();
+                }
             }
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
+            if self.preferences.is_none()
+                && !self.show_import
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
+            {
                 self.save();
             }
         }
@@ -680,6 +943,9 @@ impl Editor {
         if self.show_import {
             self.import_dialog(ctx);
         }
+        if self.preferences.is_some() && !self.exit_prompt {
+            self.preferences_dialog(ctx);
+        }
         if self.exit_prompt {
             self.close_dialog(ctx);
         }
@@ -688,7 +954,11 @@ impl Editor {
     fn import_dialog(&mut self, ctx: &egui::Context) {
         let res = egui::Modal::new(egui::Id::new("import_mesh")).show(ctx, |ui| {
             ui.set_min_width(340.);
-            ui.heading("Import Mesh");
+            ui.heading(if self.import_into_level {
+                "Import Into Level"
+            } else {
+                "Import Mesh"
+            });
             ui.label("Enter a local path or drop a GLB, FBX, VRM, or OBJ into the editor.");
             ui.add(
                 egui::TextEdit::singleline(&mut self.import_path)
@@ -708,6 +978,9 @@ impl Editor {
                 {
                     let path = PathBuf::from(self.import_path.trim().trim_matches('"'));
                     if self.import_file(path) {
+                        if self.import_into_level {
+                            self.place_selected();
+                        }
                         self.import_path.clear();
                         self.show_import = false;
                     }
@@ -761,25 +1034,37 @@ fn truncate(s: &str, n: usize) -> String {
     out
 }
 
+fn menu_section(ui: &mut egui::Ui, name: &str) {
+    ui.label(RichText::new(name).color(DIM).size(10.).strong());
+}
+
+fn snapped(value: f32, step: Option<f32>, range: std::ops::RangeInclusive<f32>) -> f32 {
+    step.map_or(value, |step| (value / step).round() * step)
+        .clamp(*range.start(), *range.end())
+}
+
 fn xyz(
     ui: &mut egui::Ui,
     values: &mut Vec3,
     range: std::ops::RangeInclusive<f32>,
     speed: f64,
+    step: Option<f32>,
 ) -> bool {
     ui.horizontal(|ui| {
         let mut changed = false;
         for (label, i) in [("X ", 0), ("Y ", 1), ("Z ", 2)] {
             let width = ((ui.available_width() - 6.) / (3 - i) as f32).max(55.);
-            changed |= ui
-                .add_sized(
-                    [width, 20.],
-                    egui::DragValue::new(&mut values[i])
-                        .prefix(label)
-                        .range(range.clone())
-                        .speed(speed),
-                )
-                .changed();
+            let response = ui.add_sized(
+                [width, 20.],
+                egui::DragValue::new(&mut values[i])
+                    .prefix(label)
+                    .range(range.clone())
+                    .speed(step.map_or(speed, |v| f64::from(v) / 3.)),
+            );
+            if response.changed() {
+                values[i] = snapped(values[i], step, range.clone());
+                changed = true;
+            }
         }
         changed
     })

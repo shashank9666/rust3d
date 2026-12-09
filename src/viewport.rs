@@ -141,6 +141,8 @@ impl Target {
 pub struct Viewport {
     state: egui_wgpu::RenderState,
     meshes: wgpu::RenderPipeline,
+    unlit_meshes: wgpu::RenderPipeline,
+    pub unlit: bool,
     grid: wgpu::RenderPipeline,
     grid_buffer: GpuMesh,
     camera: wgpu::Buffer,
@@ -251,6 +253,13 @@ impl Viewport {
                 "mesh",
                 true,
             ),
+            unlit_meshes: pipeline(
+                "viewport unlit mesh",
+                wgpu::PrimitiveTopology::TriangleList,
+                "mesh_unlit",
+                true,
+            ),
+            unlit: false,
             grid: pipeline(
                 "viewport grid",
                 wgpu::PrimitiveTopology::LineList,
@@ -349,7 +358,11 @@ impl Viewport {
             pass.set_bind_group(0, &self.camera_group, &[]);
             pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
 
-            pass.set_pipeline(&self.meshes);
+            pass.set_pipeline(if self.unlit {
+                &self.unlit_meshes
+            } else {
+                &self.meshes
+            });
             for (index, item) in instances.iter().enumerate() {
                 if item.mesh.count == 0 {
                     continue;
@@ -498,65 +511,75 @@ mod tests {
         };
         let red = viewport.upload(&mesh([1.0, 0.0, 0.0]));
         let green = viewport.upload(&mesh([0.0, 1.0, 0.0]));
-        let tex_id = viewport.draw(
-            [64, 64],
-            &camera,
-            &[
-                Instance {
-                    mesh: &red,
-                    transform: Mat4::from_translation(Vec3::Z),
-                    selected: false,
+        let draw_scene = |viewport: &mut Viewport| {
+            viewport.draw(
+                [64, 64],
+                &camera,
+                &[
+                    Instance {
+                        mesh: &red,
+                        transform: Mat4::from_translation(Vec3::Z),
+                        selected: false,
+                    },
+                    Instance {
+                        mesh: &green,
+                        transform: Mat4::IDENTITY,
+                        selected: false,
+                    },
+                ],
+            )
+        };
+        let sample = |viewport: &mut Viewport| -> [u8; 4] {
+            let tex_id = draw_scene(viewport);
+            assert!(state.renderer.read().texture(&tex_id).is_some());
+            let data = state.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("viewport test readback"),
+                size: 64 * 64 * 4,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = state.device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &viewport.target._color,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
                 },
-                Instance {
-                    mesh: &green,
-                    transform: Mat4::IDENTITY,
-                    selected: false,
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &data,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: Some(64),
+                    },
                 },
-            ],
-        );
-        assert!(state.renderer.read().texture(&tex_id).is_some());
-        let data = state.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("viewport test readback"),
-            size: 64 * 64 * 4,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = state.device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &viewport.target._color,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &data,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(256),
-                    rows_per_image: Some(64),
+                wgpu::Extent3d {
+                    width: 64,
+                    height: 64,
+                    depth_or_array_layers: 1,
                 },
-            },
-            wgpu::Extent3d {
-                width: 64,
-                height: 64,
-                depth_or_array_layers: 1,
-            },
-        );
-        state.queue.submit([encoder.finish()]);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let slice = data.slice(..);
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            tx.send(result).unwrap();
-        });
-        let _ = state.device.poll(wgpu::Maintain::Wait);
-        rx.recv().unwrap().unwrap();
-        let readback = slice.get_mapped_range();
-        let offset = (32 * 64 + 32) * 4;
-        let pixel = &readback[offset..offset + 4];
+            );
+            state.queue.submit([encoder.finish()]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let slice = data.slice(..);
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                tx.send(result).unwrap();
+            });
+            let _ = state.device.poll(wgpu::Maintain::Wait);
+            rx.recv().unwrap().unwrap();
+            let readback = slice.get_mapped_range();
+            let offset = (32 * 64 + 32) * 4;
+            readback[offset..offset + 4].try_into().unwrap()
+        };
+        let pixel = sample(&mut viewport);
         assert!(
             pixel[0] > 100 && pixel[1] < 20 && pixel[2] < 20,
             "expected red foreground; got {pixel:?}"
         );
+        viewport.unlit = true;
+        let unlit = sample(&mut viewport);
+        assert_eq!(unlit, [255, 0, 0, 255]);
+        assert!(unlit[0] > pixel[0], "Unlit should bypass the lighting term");
     }
 }

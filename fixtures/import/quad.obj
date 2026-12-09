@@ -1,0 +1,7 @@
+# Original flat test fixture. Negative indices are relative to the last vertex.
+o TestQuad
+v -1 0 -1
+v -1 0 1
+v 1 0 1
+v 1 0 -1
+f -4 -3 -2 -1

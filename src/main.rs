@@ -22,4 +22,5 @@ fn main() -> eframe::Result {
     )
 }
 
+mod sequence;
 mod settings;

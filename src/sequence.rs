@@ -1,0 +1,205 @@
+use crate::project::Actor;
+use anyhow::{bail, Result};
+use glam::Vec3;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub const LAST_FRAME: u32 = 239;
+pub const RATES: [u32; 4] = [24, 25, 30, 60];
+const MAX_KEYS: usize = 2048;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pose {
+    position: Vec3,
+    rotation: Vec3,
+    scale: f32,
+}
+
+impl Pose {
+    pub fn capture(actor: &Actor) -> Self {
+        Self {
+            position: actor.position,
+            rotation: actor.rotation,
+            scale: actor.scale,
+        }
+    }
+
+    pub fn apply(self, actor: &mut Actor) {
+        actor.position = self.position;
+        actor.rotation = self.rotation;
+        actor.scale = self.scale;
+    }
+
+    fn lerp(self, other: Self, t: f32) -> Self {
+        Self {
+            position: self.position.lerp(other.position, t),
+            rotation: self.rotation.lerp(other.rotation, t),
+            scale: self.scale + (other.scale - self.scale) * t,
+        }
+    }
+
+    fn valid(self) -> bool {
+        self.position.is_finite()
+            && self.position.abs().max_element() <= 100_000.
+            && self.rotation.is_finite()
+            && self.rotation.abs().max_element() <= 360_000.
+            && (0.001..=1000.).contains(&self.scale)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sequence {
+    pub fps: u32,
+    pub tracks: BTreeMap<usize, BTreeMap<u32, Pose>>,
+}
+
+impl Default for Sequence {
+    fn default() -> Self {
+        Self {
+            fps: 24,
+            tracks: BTreeMap::new(),
+        }
+    }
+}
+
+impl Sequence {
+    pub fn validate(&self, actors: usize) -> Result<()> {
+        if !RATES.contains(&self.fps)
+            || self.tracks.values().map(BTreeMap::len).sum::<usize>() > MAX_KEYS
+            || self.tracks.iter().any(|(&actor, keys)| {
+                actor >= actors
+                    || keys
+                        .iter()
+                        .any(|(&f, pose)| f > LAST_FRAME || !pose.valid())
+            })
+        {
+            bail!("invalid animation sequence");
+        }
+        Ok(())
+    }
+
+    pub fn key(&mut self, actor: usize, frame: u32, pose: Pose) -> Result<()> {
+        let replacing = self
+            .tracks
+            .get(&actor)
+            .is_some_and(|keys| keys.contains_key(&frame));
+        if !replacing && self.tracks.values().map(BTreeMap::len).sum::<usize>() >= MAX_KEYS {
+            bail!("This sequence supports up to {MAX_KEYS} keys");
+        }
+        if frame > LAST_FRAME || !pose.valid() {
+            bail!("Invalid keyframe");
+        }
+        self.tracks.entry(actor).or_default().insert(frame, pose);
+        Ok(())
+    }
+
+    pub fn sample(&self, actor: usize, frame: u32) -> Option<Pose> {
+        let keys = self.tracks.get(&actor)?;
+        match (keys.range(..=frame).next_back(), keys.range(frame..).next()) {
+            (Some((&lo, &a)), Some((&hi, &b))) if hi > lo => {
+                Some(a.lerp(b, (frame - lo) as f32 / (hi - lo) as f32))
+            }
+            (Some((_, &pose)), _) | (_, Some((_, &pose))) => Some(pose),
+            _ => None,
+        }
+    }
+
+    pub fn actor_removed(&mut self, removed: usize) {
+        self.tracks = std::mem::take(&mut self.tracks)
+            .into_iter()
+            .filter_map(|(index, keys)| match index.cmp(&removed) {
+                std::cmp::Ordering::Less => Some((index, keys)),
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some((index - 1, keys)),
+            })
+            .collect();
+    }
+}
+
+#[derive(Default)]
+pub struct Transport {
+    pub frame: f64,
+    pub playing: bool,
+    pub looping: bool,
+}
+
+impl Transport {
+    pub fn frame(&self) -> u32 {
+        self.frame.floor() as u32
+    }
+
+    pub fn seek(&mut self, frame: u32) {
+        self.frame = frame.min(LAST_FRAME) as f64;
+        self.playing = false;
+    }
+
+    pub fn tick(&mut self, seconds: f32, fps: u32) {
+        if !self.playing {
+            return;
+        }
+        self.frame += seconds.clamp(0., 0.25) as f64 * fps as f64;
+        let end = f64::from(LAST_FRAME + 1);
+        if self.frame >= end {
+            if self.looping {
+                self.frame %= end;
+            } else {
+                self.seek(LAST_FRAME);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn samples_updates_and_remaps_tracks() -> Result<()> {
+        let mut sequence = Sequence::default();
+        let start = Pose {
+            position: Vec3::ZERO,
+            rotation: Vec3::ZERO,
+            scale: 1.,
+        };
+        let end = Pose {
+            position: Vec3::X * 4.,
+            rotation: Vec3::Y * 90.,
+            scale: 3.,
+        };
+        sequence.key(0, 12, start)?;
+        sequence.key(2, 12, start)?;
+        sequence.key(2, 36, end)?;
+        assert_eq!(sequence.sample(2, 0), Some(start));
+        assert_eq!(sequence.sample(2, 24), Some(start.lerp(end, 0.5)));
+        assert_eq!(sequence.sample(2, 100), Some(end));
+        sequence.actor_removed(0);
+        assert!(sequence.sample(0, 12).is_none());
+        assert_eq!(sequence.sample(1, 36), Some(end));
+        assert!(sequence.validate(1).is_err());
+        sequence.key(1, 36, start)?;
+        assert_eq!(sequence.sample(1, 36), Some(start));
+        Ok(())
+    }
+
+    #[test]
+    fn stop_loop_and_step_on_whole_frames() {
+        let mut t = Transport {
+            frame: LAST_FRAME.into(),
+            playing: true,
+            looping: false,
+        };
+        t.tick(0.125, 24);
+        assert_eq!(t.frame(), LAST_FRAME);
+        assert!(!t.playing);
+        t.looping = true;
+        t.playing = true;
+        t.tick(0.125, 24);
+        assert_eq!(t.frame(), 2);
+        assert!(t.playing);
+        t.seek(24);
+        assert_eq!(t.frame(), 24);
+        assert!(!t.playing);
+    }
+}

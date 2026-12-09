@@ -1,4 +1,4 @@
-use crate::{import, mesh::Mesh};
+use crate::{import, mesh::Mesh, sequence::Sequence};
 use anyhow::{anyhow, bail, Context, Result};
 use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
@@ -42,6 +42,8 @@ struct Manifest {
     version: u32,
     assets: Vec<AssetRef>,
     actors: Vec<Actor>,
+    #[serde(default)]
+    sequence: Sequence,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -55,6 +57,7 @@ pub struct Project {
     pub root: PathBuf,
     pub assets: Vec<Asset>,
     pub actors: Vec<Actor>,
+    pub sequence: Sequence,
 }
 
 impl Project {
@@ -70,6 +73,7 @@ impl Project {
             root,
             assets: vec![],
             actors: vec![],
+            sequence: Sequence::default(),
         };
         let manifest = match fs::File::open(project.root.join("scene.re5.json")) {
             Ok(file) => file,
@@ -115,6 +119,8 @@ impl Project {
                 bail!("invalid actor in saved scene");
             }
         }
+        manifest.sequence.validate(manifest.actors.len())?;
+        project.sequence = manifest.sequence;
         project.actors = manifest.actors;
         Ok(project)
     }
@@ -214,6 +220,7 @@ impl Project {
                 })
                 .collect(),
             actors: self.actors.clone(),
+            sequence: self.sequence.clone(),
         };
         let mut file = tempfile::NamedTempFile::new_in(&self.root)?;
         serde_json::to_writer_pretty(file.as_file_mut(), &manifest)?;

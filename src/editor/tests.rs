@@ -153,6 +153,84 @@ fn editor_import_place_save_reopen_and_draw() -> Result<()> {
     assert_eq!(app.project.actors.len(), count + 1);
     assert_eq!(app.project.assets.len(), 6);
     assert!(!app.status.0 && app.status.1.contains("Imported 1 file(s)"));
+    app.toggle_sequencer();
+    frame(&mut app, raw());
+    frame(&mut app, raw());
+    let click = |p: Pos2, pressed| {
+        let mut input = raw();
+        input.events = vec![
+            egui::Event::PointerMoved(p),
+            egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        input
+    };
+    let widget = |name| {
+        context
+            .data(|d| d.get_temp::<Rect>(egui::Id::new(name)))
+            .unwrap()
+    };
+    let selected = app.selected_actor.unwrap();
+    for name in ["test-seq-add", "test-seq-key"] {
+        let p = widget(name).center();
+        frame(&mut app, click(p, true));
+        frame(&mut app, click(p, false));
+        frame(&mut app, raw());
+    }
+    assert!(app.project.sequence.tracks[&selected].contains_key(&0));
+    let ruler = widget("test-seq-ruler");
+    let ruler_point = |at| {
+        Pos2::new(
+            ruler.left()
+                + 5.
+                + (ruler.width() - 10.) * at as f32 / crate::sequence::LAST_FRAME as f32,
+            ruler.center().y,
+        )
+    };
+    let p = ruler_point(48);
+    frame(&mut app, click(p, true));
+    frame(&mut app, click(p, false));
+    assert_eq!(app.transport.frame(), 48);
+    let mut draft = app.project.actors[selected].clone();
+    draft.position.x = 4.;
+    app.pose_draft = Some((selected, 48, Pose::capture(&draft)));
+    let p = widget("test-seq-key").center();
+    frame(&mut app, click(p, true));
+    frame(&mut app, click(p, false));
+    assert!(app.pose_draft.is_none());
+    let p = ruler_point(24);
+    frame(&mut app, click(p, true));
+    frame(&mut app, click(p, false));
+    assert_eq!(app.transport.frame(), 24);
+    let mut pose = app.project.actors[selected].clone();
+    app.animated_pose(selected).unwrap().apply(&mut pose);
+    assert_eq!(pose.position.x, 2.);
+    assert_eq!(app.project.actors[selected].position.x, 0.);
+    let play = widget("test-seq-play").center();
+    frame(&mut app, click(play, true));
+    frame(&mut app, click(play, false));
+    assert!(app.transport.playing);
+    for _ in 0..8 {
+        frame(&mut app, raw());
+    }
+    assert!(app.transport.frame() > 24);
+    frame(&mut app, click(play, true));
+    frame(&mut app, click(play, false));
+    assert!(!app.transport.playing);
+    let p = ruler_point(24);
+    frame(&mut app, click(p, true));
+    frame(&mut app, click(p, false));
+    assert!(app.save());
+    let reopened = Project::open(dir.path())?;
+    assert_eq!(
+        reopened.sequence.sample(selected, 24),
+        app.animated_pose(selected)
+    );
+
     let Some(file) = std::env::var_os("RUST_ENGINE_5_CAPTURE") else {
         return Ok(());
     };
@@ -162,8 +240,14 @@ fn editor_import_place_save_reopen_and_draw() -> Result<()> {
         .join("demo/Studio sculpture.obj");
     assert!(app.import_file(demo));
     app.project.actors.clear();
+    app.project.sequence.tracks.clear();
     app.selected_actor = None;
     app.place_selected();
+    let actor = app.selected_actor.unwrap();
+    let mut pose = app.project.actors[actor].clone();
+    app.project.sequence.key(actor, 0, Pose::capture(&pose))?;
+    pose.rotation.y = 30.;
+    app.project.sequence.key(actor, 96, Pose::capture(&pose))?;
     let shapes = frame(&mut app, raw());
     let jobs = context.tessellate(shapes, 1.);
     let size = wgpu::Extent3d {

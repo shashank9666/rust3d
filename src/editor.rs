@@ -1,3 +1,5 @@
+mod sequencer;
+use crate::sequence::{Pose, Transport};
 use crate::settings::EditorSettings;
 use crate::{
     project::Project,
@@ -34,6 +36,10 @@ pub struct Editor {
     preferences_error: Option<String>,
     show_import: bool,
     show_content: bool,
+    show_sequencer: bool,
+    transport: Transport,
+    track_search: String,
+    pose_draft: Option<(usize, u32, Pose)>,
     dirty: bool,
     exit_prompt: bool,
     status: (bool, String),
@@ -232,6 +238,10 @@ impl Editor {
             preferences_error: None,
             show_import: false,
             show_content: true,
+            show_sequencer: false,
+            transport: Transport::default(),
+            track_search: String::new(),
+            pose_draft: None,
             dirty: false,
             exit_prompt: false,
             status: (true, "Ready · Import a mesh to begin".to_owned()),
@@ -290,7 +300,14 @@ impl Editor {
     }
 
     fn frame_selected(&mut self) {
-        if let Some(actor) = self.selected_actor.and_then(|i| self.project.actors.get(i)) {
+        if let Some((index, actor)) = self
+            .selected_actor
+            .and_then(|i| self.project.actors.get(i).map(|a| (i, a)))
+        {
+            let mut actor = actor.clone();
+            if let Some(pose) = self.animated_pose(index) {
+                pose.apply(&mut actor);
+            }
             let (center, radius) = self.project.assets[actor.asset].mesh.center_radius();
             self.camera.frame(
                 actor.transform().transform_point3(center),
@@ -374,6 +391,15 @@ impl Editor {
             });
             ui.menu_button("Window", |ui| {
                 menu_section(ui, "LEVEL EDITOR");
+                ui.menu_button("Cinematics", |ui| {
+                    if ui
+                        .selectable_label(self.show_sequencer, "Sequencer")
+                        .clicked()
+                    {
+                        self.toggle_sequencer();
+                        ui.close_menu();
+                    }
+                });
                 ui.checkbox(&mut self.show_content, "Content Browser");
             });
         });
@@ -520,7 +546,7 @@ impl Editor {
                     ui.separator();
                     self.editor_menus(ui);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new("EDITOR  •  0.2").color(DIM).size(11.));
+                        ui.label(RichText::new("EDITOR  •  0.3").color(DIM).size(11.));
                     });
                 });
                 ui.separator();
@@ -544,6 +570,9 @@ impl Editor {
                     .clicked()
                     {
                         self.frame_selected();
+                    }
+                    if tool(ui, Icon::Scene, "Sequencer", true).clicked() {
+                        self.toggle_sequencer();
                     }
                     ui.separator();
                     ui.label(
@@ -600,6 +629,9 @@ impl Editor {
                                 let row = ui
                                     .selectable_label(self.selected_actor == Some(i), &actor.name);
                                 if row.clicked() {
+                                    if self.selected_actor != Some(i) {
+                                        self.pose_draft = None;
+                                    }
                                     self.selected_actor = Some(i);
                                     self.selected_asset = Some(actor.asset);
                                 }
@@ -612,7 +644,13 @@ impl Editor {
                     ui.label(RichText::new("Select an object in the Outliner.").color(DIM));
                     return;
                 };
-                let actor = &mut self.project.actors[index];
+                let mut actor = self.project.actors[index].clone();
+                let animated = self.animated_pose(index);
+                if let Some(pose) = animated {
+                    pose.apply(&mut actor);
+                }
+                let initial_pose = Pose::capture(&actor);
+                let mut changed = false;
                 let mut delete = false;
                 egui::ScrollArea::vertical()
                     .id_salt("object_details")
@@ -621,8 +659,11 @@ impl Editor {
                         ui.add(egui::Label::new(&self.project.assets[actor.asset].name).truncate());
                         ui.separator();
                         ui.label(RichText::new("Transform").strong());
+                        if animated.is_some() {
+                            ui.small("Sequence preview · Key Transform to save edits");
+                        }
                         ui.small("Location");
-                        self.dirty |= xyz(
+                        changed |= xyz(
                             ui,
                             &mut actor.position,
                             -100_000. ..=100_000.,
@@ -632,7 +673,7 @@ impl Editor {
                                 .then_some(self.settings.translation_step),
                         );
                         ui.small("Rotation (degrees)");
-                        self.dirty |= xyz(
+                        changed |= xyz(
                             ui,
                             &mut actor.rotation,
                             -360_000. ..=360_000.,
@@ -659,7 +700,7 @@ impl Editor {
                                     self.settings.scale_snap.then_some(self.settings.scale_step),
                                     0.001..=1000.,
                                 );
-                                self.dirty = true;
+                                changed = true;
                             }
                         });
                         ui.separator();
@@ -667,6 +708,17 @@ impl Editor {
                     });
                 if delete {
                     self.remove_selected();
+                } else if changed {
+                    let pose = Pose::capture(&actor);
+                    if pose != initial_pose {
+                        self.transport.playing = false;
+                        if animated.is_some() {
+                            self.pose_draft = Some((index, self.transport.frame(), pose));
+                        } else {
+                            pose.apply(&mut self.project.actors[index]);
+                            self.dirty = true;
+                        }
+                    }
                 }
             });
     }
@@ -674,6 +726,8 @@ impl Editor {
     fn remove_selected(&mut self) {
         if let Some(i) = self.selected_actor.take() {
             let removed = self.project.actors.remove(i);
+            self.project.sequence.actor_removed(i);
+            self.pose_draft = None;
             self.dirty = true;
             self.status = (true, format!("Removed {} from the scene", removed.name));
         }
@@ -825,16 +879,26 @@ impl Editor {
                     (rect.width() * scale).round().max(1.) as u32,
                     (rect.height() * scale).round().max(1.) as u32,
                 ];
+                let meshes = &self.meshes;
                 let instances: Vec<_> = self
                     .project
                     .actors
                     .iter()
                     .enumerate()
                     .filter(|(_, a)| a.visible)
-                    .map(|(i, a)| Instance {
-                        mesh: &self.meshes[a.asset],
-                        transform: a.transform(),
-                        selected: self.selected_actor == Some(i),
+                    .map(|(i, a)| {
+                        let transform = if let Some(pose) = self.animated_pose(i) {
+                            let mut displayed = a.clone();
+                            pose.apply(&mut displayed);
+                            displayed.transform()
+                        } else {
+                            a.transform()
+                        };
+                        Instance {
+                            mesh: &meshes[a.asset],
+                            transform,
+                            selected: self.selected_actor == Some(i),
+                        }
                     })
                     .collect();
                 let image = self.gpu.draw(px, &self.camera, &instances);
@@ -938,6 +1002,20 @@ impl Editor {
         self.sidebars(ctx);
         if self.show_content {
             self.content(ctx);
+        }
+        if self.show_sequencer {
+            if self.transport.playing
+                && !self.exit_prompt
+                && !self.show_import
+                && self.preferences.is_none()
+            {
+                self.transport
+                    .tick(ctx.input(|i| i.stable_dt), self.project.sequence.fps);
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                    1. / f64::from(self.project.sequence.fps),
+                ));
+            }
+            self.sequencer(ctx);
         }
         self.viewport(ctx);
         if self.show_import {

@@ -1,7 +1,7 @@
 use super::*;
 #[path = "movie.rs"]
 mod movie;
-use crate::sequence::{Pose, LAST_FRAME, RATES};
+use crate::sequence::{Interpolation, Pose, LAST_FRAME, RATES};
 pub(super) use movie::MovieUi;
 #[path = "skeletal_sections.rs"]
 mod skeletal_sections;
@@ -437,6 +437,7 @@ impl Editor {
         }
         let mut pick = None;
         let mut scrub = None;
+        let mut timing_edit = None;
         let color = C::from_rgb(214, 59, 53);
         let playhead = x(self.transport.frame());
         ui.painter().line_segment(
@@ -541,7 +542,7 @@ impl Editor {
                             ],
                             Stroke::new(1_f32, color),
                         );
-                        for &f in keys.keys() {
+                        for (&f, key) in keys {
                             let center = Pos2::new(x(f), row.center().y);
                             let points = [
                                 egui::vec2(0., -4.),
@@ -554,29 +555,83 @@ impl Editor {
                                 if active && self.transport.frame() == f {
                                     C::WHITE
                                 } else {
-                                    DIM
+                                    match key.interpolation {
+                                        Interpolation::Linear => DIM,
+                                        Interpolation::Hold => C::from_rgb(223, 173, 79),
+                                        Interpolation::EaseInOut => C::from_rgb(92, 186, 235),
+                                    }
                                 },
                                 Stroke::NONE,
                             ));
                         }
                         let hit = ui.interact(right, ui.id().with("keys"), Sense::click());
+                        let nearest = |p: Pos2| {
+                            keys.keys()
+                                .copied()
+                                .filter(|&f| (x(f) - p.x).abs() <= 6.)
+                                .min_by(|&a, &b| (x(a) - p.x).abs().total_cmp(&(x(b) - p.x).abs()))
+                        };
                         if hit.clicked() {
                             if let Some(p) = hit.interact_pointer_pos() {
                                 pick = Some(actor);
-                                scrub = Some(
-                                    keys.keys()
-                                        .copied()
-                                        .filter(|&f| (x(f) - p.x).abs() <= 6.)
-                                        .min_by(|&a, &b| {
-                                            (x(a) - p.x).abs().total_cmp(&(x(b) - p.x).abs())
-                                        })
-                                        .unwrap_or_else(|| to_frame(p)),
-                                );
+                                scrub = Some(nearest(p).unwrap_or_else(|| to_frame(p)));
                             }
+                        }
+                        let target_id = hit.id.with("interpolation-target");
+                        if hit.secondary_clicked() {
+                            let target = hit.interact_pointer_pos().and_then(nearest);
+                            ui.ctx().data_mut(|d| d.insert_temp(target_id, target));
+                        }
+                        #[cfg(test)]
+                        if active && keys.contains_key(&0) {
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(
+                                    egui::Id::new("test-transform-key-zero"),
+                                    Pos2::new(x(0), row.center().y),
+                                )
+                            });
+                        }
+                        let target = ui
+                            .ctx()
+                            .data(|d| d.get_temp::<Option<u32>>(target_id))
+                            .flatten();
+                        if let Some((at, key)) =
+                            target.and_then(|at| keys.get(&at).map(|key| (at, key)))
+                        {
+                            hit.context_menu(|ui| {
+                                ui.strong(format!("Outgoing interpolation · {at:04}"));
+                                for (mode, label) in [
+                                    (Interpolation::Linear, "Linear"),
+                                    (Interpolation::Hold, "Hold"),
+                                    (Interpolation::EaseInOut, "Ease In/Out"),
+                                ] {
+                                    let item =
+                                        ui.selectable_label(key.interpolation == mode, label);
+                                    #[cfg(test)]
+                                    if mode == Interpolation::Hold {
+                                        ui.ctx().data_mut(|d| {
+                                            d.insert_temp(
+                                                egui::Id::new("test-transform-hold"),
+                                                item.rect,
+                                            )
+                                        });
+                                    }
+                                    if item.clicked() {
+                                        timing_edit = Some((actor, at, mode));
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
                         }
                     });
                 }
             });
+        if let Some((actor, at, mode)) = timing_edit {
+            if self.project.sequence.set_interpolation(actor, at, mode) {
+                self.pose_draft = None;
+                self.dirty = true;
+            }
+        }
         if let Some(actor) = pick {
             if self.selected_actor != Some(actor) {
                 self.pose_draft = None;

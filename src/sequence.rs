@@ -8,12 +8,38 @@ pub const LAST_FRAME: u32 = 239;
 pub const RATES: [u32; 4] = [24, 25, 30, 60];
 const MAX_KEYS: usize = 2048;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Interpolation {
+    #[default]
+    Linear,
+    Hold,
+    EaseInOut,
+}
+
+impl Interpolation {
+    fn is_linear(&self) -> bool {
+        *self == Self::Linear
+    }
+
+    fn weight(self, t: f32) -> f32 {
+        match self {
+            Self::Linear => t,
+            Self::Hold => 0.,
+            Self::EaseInOut => t * t * (3. - 2. * t),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pose {
     position: Vec3,
     rotation: Vec3,
     scale: f32,
+    /// Timing for the segment from this key to the next one.
+    #[serde(default, skip_serializing_if = "Interpolation::is_linear")]
+    pub interpolation: Interpolation,
 }
 
 impl Pose {
@@ -22,6 +48,7 @@ impl Pose {
             position: actor.position,
             rotation: actor.rotation,
             scale: actor.scale,
+            interpolation: Interpolation::Linear,
         }
     }
 
@@ -36,6 +63,7 @@ impl Pose {
             position: self.position.lerp(other.position, t),
             rotation: self.rotation.lerp(other.rotation, t),
             scale: self.scale + (other.scale - self.scale) * t,
+            interpolation: Interpolation::Linear,
         }
     }
 
@@ -98,8 +126,28 @@ impl Sequence {
         if frame > LAST_FRAME || !pose.valid() {
             bail!("Invalid keyframe");
         }
-        self.tracks.entry(actor).or_default().insert(frame, pose);
+        let keys = self.tracks.entry(actor).or_default();
+        let mut pose = pose;
+        pose.interpolation = keys
+            .get(&frame)
+            .map_or(Interpolation::Linear, |old| old.interpolation);
+        keys.insert(frame, pose);
         Ok(())
+    }
+
+    pub fn set_interpolation(&mut self, actor: usize, frame: u32, mode: Interpolation) -> bool {
+        let Some(key) = self
+            .tracks
+            .get_mut(&actor)
+            .and_then(|keys| keys.get_mut(&frame))
+        else {
+            return false;
+        };
+        if key.interpolation == mode {
+            return false;
+        }
+        key.interpolation = mode;
+        true
     }
 
     pub fn sample(&self, actor: usize, frame: u32) -> Option<Pose> {
@@ -117,7 +165,8 @@ impl Sequence {
             keys.range(frame.ceil() as u32..).next(),
         ) {
             (Some((&lo, &a)), Some((&hi, &b))) if hi > lo => {
-                Some(a.lerp(b, (frame - lo as f32) / (hi - lo) as f32))
+                let t = (frame - lo as f32) / (hi - lo) as f32;
+                Some(a.lerp(b, a.interpolation.weight(t)))
             }
             (Some((_, &pose)), _) | (_, Some((_, &pose))) => Some(pose),
             _ => None,
@@ -221,11 +270,13 @@ mod tests {
             position: Vec3::ZERO,
             rotation: Vec3::ZERO,
             scale: 1.,
+            interpolation: Interpolation::Linear,
         };
         let end = Pose {
             position: Vec3::X * 4.,
             rotation: Vec3::Y * 90.,
             scale: 3.,
+            interpolation: Interpolation::Linear,
         };
         sequence.key(0, 12, start)?;
         sequence.key(2, 12, start)?;
@@ -239,6 +290,29 @@ mod tests {
         assert!(sequence.validate(&[]).is_err());
         sequence.key(1, 36, start)?;
         assert_eq!(sequence.sample(1, 36), Some(start));
+        Ok(())
+    }
+
+    #[test]
+    fn transform_interpolation_round_trips_and_samples_between_frames() -> Result<()> {
+        let mut seq: Sequence = serde_json::from_str(
+            r#"{"fps":24,"tracks":{"0":{"0":{"position":[0,0,0],"rotation":[0,0,0],"scale":1},"8":{"position":[8,0,0],"rotation":[0,80,0],"scale":9}}}}"#,
+        )?;
+        assert_eq!(seq.sample_subframe(0, 2.5).unwrap().position.x, 2.5);
+        assert!(seq.set_interpolation(0, 0, Interpolation::Hold));
+        assert_eq!(seq.sample_subframe(0, 7.99).unwrap().position.x, 0.);
+        assert_eq!(seq.sample(0, 8).unwrap().position.x, 8.);
+        let pose = seq.sample_subframe(0, 2.5).unwrap();
+        seq.key(0, 0, pose)?;
+        assert_eq!(seq.tracks[&0][&0].interpolation, Interpolation::Hold);
+        assert!(seq.set_interpolation(0, 0, Interpolation::EaseInOut));
+        assert!(!seq.set_interpolation(0, 1, Interpolation::Hold));
+        let loaded: Sequence = serde_json::from_slice(&serde_json::to_vec(&seq)?)?;
+        let early = loaded.sample_subframe(0, 1.).unwrap();
+        assert_eq!(early.position.x, 0.34375);
+        assert_eq!(early.rotation.y, 3.4375);
+        assert_eq!(early.scale, 1.34375);
+        assert_eq!(loaded.sample(0, 8).unwrap().position.x, 8.);
         Ok(())
     }
 

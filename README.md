@@ -24,6 +24,10 @@ The editor separates its menu and level tab from the compact action strip and th
 - **File → Save Project** (Ctrl+S) writes `scene.re5.json` to the project folder. Source meshes are copied into its `Content/` folder. Launch with the same project directory to reopen. The editor prompts before closing over unsaved scene edits.
 - **Autosave** runs every minute while the project has unsaved changes. It writes a separate `scene.autosave.re5.json` recovery copy, without overwriting the manual save. When you next open a project with a newer recovery copy, choose **Recover Autosave** or **Open Last Save**. Recovery stays unsaved until you use **Save Project**. An explicit discard removes this editing session's recovery copy. Temporary poses are not autosaved until keyed.
 
+## Shape transform key timing
+
+Right-click a Transform key in **Sequencer** and choose **Linear**, **Hold**, or **Ease In/Out** for the segment leading to the next key. Hold stays still until the next key; Ease In/Out starts and ends the move gently. The choice is saved with the project and used in preview and movie export. Existing keys remain Linear until changed.
+
 ## Blend skeletal clips in Sequencer
 
 Select a rigged actor with embedded clips and open **Sequencer**. On its **Animation** row, use **+** to insert a clip at the playhead. Drag the clip to move it, or right-click to edit its start, exclusive end, speed and looping. Overlap two clips to crossfade joint transforms; the amber line marks the blend range. An Animation row overrides the legacy single-clip preview when it has sections; gaps use the bind pose. Keep world movement on the separate Transform track. This uses the [UE5 Animation Track](https://dev.epicgames.com/documentation/unreal-engine/cinematic-animation-track-in-unreal-engine) workflow as a reference; root alignment, foot locking and retargeting are not part of this pass.

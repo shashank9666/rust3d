@@ -358,6 +358,26 @@ fn editor_import_place_save_reopen_and_draw() -> Result<()> {
     app.animated_pose(selected).unwrap().apply(&mut pose);
     assert_eq!(pose.position.x, 2.);
     assert_eq!(app.project.actors[selected].position.x, 0.);
+    let key_zero = context
+        .data(|d| d.get_temp::<Pos2>(egui::Id::new("test-transform-key-zero")))
+        .context("missing transform key")?;
+    for pressed in [true, false] {
+        let mut input = click(key_zero, pressed);
+        if let egui::Event::PointerButton { button, .. } = &mut input.events[1] {
+            *button = egui::PointerButton::Secondary;
+        }
+        frame(&mut app, input);
+    }
+    frame(&mut app, raw());
+    let hold = widget("test-transform-hold").center();
+    frame(&mut app, click(hold, true));
+    frame(&mut app, click(hold, false));
+    let mut held = app.project.actors[selected].clone();
+    app.animated_pose(selected).unwrap().apply(&mut held);
+    assert_eq!(
+        held.position.x, 0.,
+        "Hold keeps the first key until the next key"
+    );
     let play = widget("test-seq-play").center();
     frame(&mut app, click(play, true));
     frame(&mut app, click(play, false));

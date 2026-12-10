@@ -556,15 +556,20 @@ impl Editor {
             }
             if ui.available_width() > 360. {
                 ui.separator();
+                let before_cm = (self.settings.translation_step * 10_000.).round() / 100.;
+                let mut cm = before_cm;
                 snap_menu(
                     ui,
                     Icon::Move,
                     "Translation",
                     &mut self.settings.translation_snap,
-                    &mut self.settings.translation_step,
-                    &[1., 5., 10., 50., 100.],
-                    "",
+                    &mut cm,
+                    &[1., 5., 10., 25., 50., 100., 500., 1000.],
+                    " cm",
                 );
+                if before_cm != cm {
+                    self.settings.translation_step = cm / 100.;
+                }
                 snap_menu(
                     ui,
                     Icon::Rotate,

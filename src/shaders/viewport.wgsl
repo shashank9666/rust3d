@@ -491,17 +491,19 @@ fn grid_fs(in: SkyVarying) -> GridPixel {
     let red = vec3<f32>(0.21, 0.055, 0.066);
     let green = vec3<f32>(0.046, 0.183, 0.084);
     let blue = vec3<f32>(0.047, 0.124, 0.26);
-    let first_color = select(red, blue, axis_normal == 0u);
-    let second_color = select(green, blue, axis_normal == 1u);
+    // Internal Y is vertical; the editor labels it Z, matching Unreal.
+    let first_color = select(red, green, axis_normal == 0u);
+    let second_color = select(blue, green, axis_normal == 1u);
     let axis_color = select(first_color, second_color, z_axis > x_axis);
-    let color = mix(grid_color, axis_color, axis);
+    let origin_marker = 1.0 - smoothstep(2.7, 4.0, length(plane / footprint));
+    let color = mix(mix(grid_color, axis_color, axis), vec3<f32>(0.35, 0.36, 0.39), origin_marker * 0.8);
     let distance = max(camera.ray_forward.w, 0.01);
     let perspective_fade = (1.0 - smoothstep(distance * 5.0, distance * 46.0, t))
         * smoothstep(0.002, 0.027, abs(along));
     let fade = select(perspective_fade, 1.0, orthographic);
     let world_clip = camera.view_projection * vec4<f32>(world, 1.0);
     let depth = world_clip.z / max(world_clip.w, 0.000001);
-    let opacity = max(coverage, axis) * fade;
+    let opacity = max(max(coverage, axis), origin_marker * 0.8) * fade;
     if t <= 0.0 || depth <= 0.0 || depth >= 1.0 || opacity < 0.001 {
         discard;
     }

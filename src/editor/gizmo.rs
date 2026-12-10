@@ -6,11 +6,14 @@ use std::f32::consts::TAU;
 
 const COLORS: [C; 3] = [
     C::from_rgb(238, 72, 68),
-    C::from_rgb(112, 210, 75),
-    C::from_rgb(63, 155, 255),
+    C::from_rgb(63, 155, 255), // internal up (Unreal Z)
+    C::from_rgb(112, 210, 75), // internal depth (Unreal Y)
 ];
 const AXES: [Vec3; 3] = [Vec3::X, Vec3::Y, Vec3::Z];
-const HANDLE: f32 = 65.;
+const HANDLE: f32 = 78.;
+const GRIP: f32 = 13.;
+const PIVOT_GRIP: f32 = 8.;
+pub(super) const AXIS_LABELS: [&str; 3] = ["X", "Z", "Y"];
 const RING_SEGMENTS: usize = 64;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -52,6 +55,7 @@ struct Guide {
     world: Vec3,
     radius: f32,
     rect: Rect,
+    orthographic: bool,
 }
 
 impl Guide {
@@ -71,13 +75,70 @@ impl Guide {
                 world,
                 radius,
                 rect,
+                orthographic: view.projection.is_orthographic(),
             },
         )
     }
 
     fn axis(&self, i: usize) -> Option<Pos2> {
-        let end = project(self.matrix, self.rect, self.world + AXES[i] * self.radius)?.0;
-        ((end - self.origin).length() > 13.).then_some(end)
+        if let Some((end, _)) = project(self.matrix, self.rect, self.world + AXES[i] * self.radius)
+        {
+            if (end - self.origin).length() >= 24.
+                || self.orthographic && (end - self.origin).length() > 14.
+            {
+                return Some(end);
+            }
+        }
+        if self.orthographic {
+            return None;
+        }
+        // Keep a usable screen-space depth grip when the positive axis points nearly
+        // at the eye. Place it away from the other visible axis shafts.
+        let others: Vec<_> = (0..3)
+            .filter(|&j| j != i)
+            .filter_map(|j| {
+                project(self.matrix, self.rect, self.world + AXES[j] * self.radius)
+                    .map(|(end, _)| end - self.origin)
+            })
+            .filter(|dir| dir.length_sq() > 13.0 * 13.0)
+            .map(|dir| dir.normalized())
+            .collect();
+        let separation = |dir: Vec2| {
+            others
+                .iter()
+                .map(|other| dir.dot(*other))
+                .fold(-1.0, f32::max)
+        };
+        let dir = (0..12)
+            .map(|n| {
+                let (s, c) = (TAU * n as f32 / 12.).sin_cos();
+                egui::vec2(c, s)
+            })
+            .min_by(|a, b| separation(*a).total_cmp(&separation(*b)))?;
+        Some(self.origin + dir * 42.)
+    }
+
+    fn scale_endpoint(&self, i: usize) -> Option<Pos2> {
+        Some(self.origin.lerp(self.axis(i)?, 0.76))
+    }
+
+    fn linear_pick(&self, pointer: Pos2, scale: bool) -> Option<(usize, Vec2)> {
+        (0..3)
+            .filter_map(|i| {
+                let end = if scale {
+                    self.scale_endpoint(i)?
+                } else {
+                    self.axis(i)?
+                };
+                let dir = (end - self.origin).normalized();
+                let start = self.origin + dir * (PIVOT_GRIP + 3.);
+                let d = segment_distance(pointer, start, end);
+                // Prefer the nearest shaft; let the actual tip win near its label.
+                let score = d - (1.0 - pointer.distance(end) / GRIP).max(0.) * 4.;
+                (d <= GRIP).then_some((score, i, dir))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, i, dir)| (i, dir))
     }
 
     fn ring(&self, i: usize) -> Vec<(Pos2, Pos2)> {
@@ -100,16 +161,8 @@ impl Guide {
     fn hit(&self, mode: Mode, pointer: Pos2) -> Option<Hit> {
         match mode {
             Mode::Select => None,
-            Mode::Move => (0..3)
-                .filter_map(|i| {
-                    let end = self.axis(i)?;
-                    let axis = end - self.origin;
-                    let start = self.origin + axis.normalized() * 8.;
-                    let d = segment_distance(pointer, start, end);
-                    (d <= 8.).then_some((d, Hit::Move(i)))
-                })
-                .min_by(|a, b| a.0.total_cmp(&b.0))
-                .map(|(_, hit)| hit),
+            Mode::Move if pointer.distance(self.origin) <= PIVOT_GRIP => Some(Hit::MovePlane),
+            Mode::Move => self.linear_pick(pointer, false).map(|(i, _)| Hit::Move(i)),
             Mode::Rotate => (0..3)
                 .filter_map(|i| {
                     self.ring(i)
@@ -117,14 +170,17 @@ impl Guide {
                         .filter_map(|(a, b)| {
                             let d = segment_distance(pointer, a, b);
                             let tangent = (b - a).normalized();
-                            (d <= 7. && (b - a).length() >= 1. && tangent.length_sq() > 0.)
+                            (d <= 11. && (b - a).length() >= 1. && tangent.length_sq() > 0.)
                                 .then_some((d, Hit::Rotate(i, tangent)))
                         })
                         .min_by(|a, b| a.0.total_cmp(&b.0))
                 })
                 .min_by(|a, b| a.0.total_cmp(&b.0))
                 .map(|(_, hit)| hit),
-            Mode::Scale => (pointer.distance(self.origin) <= 11.).then_some(Hit::Scale),
+            Mode::Scale if pointer.distance(self.origin) <= 11. => Some(Hit::Scale),
+            Mode::Scale => self
+                .linear_pick(pointer, true)
+                .map(|(i, dir)| Hit::ScaleGrip(i, dir)),
         }
     }
 }
@@ -150,15 +206,17 @@ fn segment_distance(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 #[derive(Clone, Copy)]
 enum Hit {
     Move(usize),
+    MovePlane,
     Rotate(usize, Vec2),
     Scale,
+    ScaleGrip(usize, Vec2),
 }
 
 impl Hit {
     fn axis(self) -> usize {
         match self {
-            Self::Move(i) | Self::Rotate(i, _) => i,
-            Self::Scale => 3,
+            Self::Move(i) | Self::Rotate(i, _) | Self::ScaleGrip(i, _) => i,
+            Self::MovePlane | Self::Scale => 3,
         }
     }
 }
@@ -168,7 +226,7 @@ struct Drag {
     initial: Actor,
     hit: Hit,
     pointer: Pos2,
-    move_start: f32,
+    move_start: Option<f32>,
     guide: Guide,
     camera: OrbitCamera,
     view: ViewConfig,
@@ -187,14 +245,46 @@ impl Drag {
             match self.hit {
                 Hit::Move(i) => {
                     let p = Editor::screen_ray(self.camera, self.view, self.guide.rect, pointer);
-                    let u = closest_axis(self.guide.world, AXES[i], p)?;
+                    let end = self.guide.axis(i)?;
+                    let projected = end - self.guide.origin;
+                    let fallback = delta.dot(projected.normalized()) * self.guide.radius
+                        / projected.length().max(32.);
+                    let amount = self
+                        .move_start
+                        .and_then(|start| {
+                            closest_axis(self.guide.world, AXES[i], p).map(|u| u - start)
+                        })
+                        .filter(|u| {
+                            u.signum() == fallback.signum() && u.abs() <= fallback.abs() * 3.0
+                        })
+                        .unwrap_or(fallback);
+                    if amount.abs() < 0.0001 {
+                        return Some(Pose::capture(&a));
+                    }
                     a.position[i] = snapped(
-                        a.position[i] + u - self.move_start,
+                        a.position[i] + amount,
                         settings
                             .translation_snap
                             .then_some(settings.translation_step),
                         -100_000. ..=100_000.,
                     );
+                }
+                Hit::MovePlane => {
+                    let right = self.guide.matrix.row(0).truncate().normalize_or_zero();
+                    let up = self.guide.matrix.row(1).truncate().normalize_or_zero();
+                    let displacement =
+                        (right * delta.x - up * delta.y) * (self.guide.radius / HANDLE);
+                    for i in 0..3 {
+                        if displacement[i].abs() > 0.0001 {
+                            a.position[i] = snapped(
+                                a.position[i] + displacement[i],
+                                settings
+                                    .translation_snap
+                                    .then_some(settings.translation_step),
+                                -100_000. ..=100_000.,
+                            );
+                        }
+                    }
                 }
                 Hit::Rotate(i, tangent) => {
                     let angle = snapped(
@@ -215,8 +305,12 @@ impl Drag {
                         }));
                     }
                 }
-                Hit::Scale => {
-                    let value = a.scale * ((delta.x - delta.y) / HANDLE).clamp(-16., 16.).exp();
+                Hit::Scale | Hit::ScaleGrip(_, _) => {
+                    let travel = match self.hit {
+                        Hit::ScaleGrip(_, direction) => delta.dot(direction),
+                        _ => delta.x - delta.y,
+                    };
+                    let value = a.scale * (travel / HANDLE).clamp(-16., 16.).exp();
                     a.scale = snapped(
                         value,
                         settings.scale_snap.then_some(settings.scale_step),
@@ -322,7 +416,13 @@ impl Editor {
             self.camera,
             self.free_view_config(),
             rect,
-            displayed.position,
+            if self.gizmo.drag.is_some() {
+                displayed.position
+            } else {
+                self.actor_visual_transform(i, &self.project.actors[i])
+                    .w_axis
+                    .truncate()
+            },
         )?;
         Some((i, a, guide))
     }
@@ -391,6 +491,8 @@ impl Editor {
         if self.gizmo.consumed_primary
             || (!res.hovered() && !res.is_pointer_button_down_on())
             || self.show_import
+            || self.model_export.is_some()
+            || ui.input(|i| i.modifiers.alt || i.pointer.secondary_down())
             || self.preferences.is_some()
             || self.exit_prompt
             || self.project_prompt.is_some()
@@ -412,14 +514,8 @@ impl Editor {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         if pressed && res.is_pointer_button_down_on() {
             let move_start = match hit {
-                Hit::Move(i) => {
-                    let Some(u) = closest_axis(guide.world, AXES[i], self.world_ray(rect, pointer))
-                    else {
-                        return;
-                    };
-                    u
-                }
-                _ => 0.,
+                Hit::Move(i) => closest_axis(guide.world, AXES[i], self.world_ray(rect, pointer)),
+                _ => None,
             };
             self.gizmo.consumed_primary = true;
             self.transport.playing = false;
@@ -461,16 +557,16 @@ impl Editor {
         match self.gizmo.mode {
             Mode::Select => {}
             Mode::Move => {
-                for (i, label) in ["X", "Y", "Z"].into_iter().enumerate() {
+                for (i, label) in AXIS_LABELS.into_iter().enumerate() {
                     let Some(end) = g.axis(i) else {
                         continue;
                     };
                     let d = (end - g.origin).normalized();
                     let n = egui::vec2(-d.y, d.x);
-                    painter.line_segment([g.origin, end], Stroke::new(4_f32, C::BLACK));
-                    painter.line_segment([g.origin, end], Stroke::new(2_f32, color(i)));
+                    painter.line_segment([g.origin, end], Stroke::new(6_f32, C::BLACK));
+                    painter.line_segment([g.origin, end], Stroke::new(3_f32, color(i)));
                     painter.add(egui::Shape::convex_polygon(
-                        vec![end, end - d * 10. + n * 4.8, end - d * 10. - n * 4.8],
+                        vec![end + d * 2., end - d * 13. + n * 6., end - d * 13. - n * 6.],
                         color(i),
                         Stroke::new(1_f32, C::BLACK),
                     ));
@@ -482,8 +578,9 @@ impl Editor {
                         color(i),
                     );
                 }
-                painter.circle_filled(g.origin, 4., C::BLACK);
-                painter.circle_filled(g.origin, 2.6, TEXT);
+                painter.circle_filled(g.origin, 7., C::BLACK);
+                painter.circle_stroke(g.origin, 5.5, Stroke::new(2_f32, color(3)));
+                painter.circle_filled(g.origin, 2.0, color(3));
             }
             Mode::Rotate => {
                 for path in [false, true] {
@@ -502,13 +599,12 @@ impl Editor {
             }
             Mode::Scale => {
                 for (i, _) in AXES.iter().enumerate() {
-                    if let Some(end) = g.axis(i) {
-                        let end = g.origin + (end - g.origin) * 0.64;
-                        painter.line_segment([g.origin, end], Stroke::new(2_f32, COLORS[i]));
+                    if let Some(end) = g.scale_endpoint(i) {
+                        painter.line_segment([g.origin, end], Stroke::new(3_f32, color(i)));
                         painter.rect_filled(
-                            Rect::from_center_size(end, Vec2::splat(7.)),
+                            Rect::from_center_size(end, Vec2::splat(10.)),
                             1.,
-                            COLORS[i],
+                            color(i),
                         );
                     }
                 }
@@ -590,6 +686,45 @@ mod tests {
             closest_axis(Vec3::ZERO, Vec3::Z, (origin, Vec3::NEG_Z)),
             None
         );
+    }
+
+    #[test]
+    fn perspective_depth_grip_and_pivot_remain_selectable_head_on() {
+        let camera = OrbitCamera {
+            target: Vec3::ZERO,
+            distance: 10.,
+            yaw: 0.,
+            pitch: 0.,
+        };
+        let view = ViewConfig::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 600.));
+        let guide = Guide::new(camera, view, rect, Vec3::ZERO).unwrap();
+        let tip = guide.axis(2).unwrap();
+        let direction = (tip - guide.origin).normalized();
+        assert!(tip.distance(guide.origin) >= 24.);
+        assert!(matches!(
+            guide.hit(Mode::Move, tip + direction * 10.),
+            Some(Hit::Move(2))
+        ));
+        assert!(matches!(
+            guide.hit(Mode::Move, guide.origin),
+            Some(Hit::MovePlane)
+        ));
+        let scale_tip = guide.scale_endpoint(2).unwrap();
+        assert!(matches!(
+            guide.hit(Mode::Scale, scale_tip),
+            Some(Hit::ScaleGrip(2, _))
+        ));
+        let top = ViewConfig {
+            projection: Projection::Top,
+            ..view
+        };
+        let top_guide = Guide::new(camera, top, rect, Vec3::ZERO).unwrap();
+        assert!(
+            top_guide.axis(1).is_none(),
+            "Orthographic view hides its normal axis"
+        );
+        assert_eq!(AXIS_LABELS, ["X", "Z", "Y"]);
     }
 
     #[test]
@@ -691,7 +826,8 @@ mod tests {
         }
         let handle = guide.axis(0).unwrap();
         let screen_axis = (handle - guide.origin).normalized();
-        let start_mouse = guide.origin + (handle - guide.origin) * 0.88;
+        let perpendicular = egui::vec2(-screen_axis.y, screen_axis.x);
+        let start_mouse = guide.origin + (handle - guide.origin) * 0.88 + perpendicular * 10.;
         let end_mouse = start_mouse + screen_axis * 45.;
         frame(&mut app, button(start_mouse, true));
         assert!(app.gizmo_active());

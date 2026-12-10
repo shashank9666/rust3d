@@ -35,7 +35,7 @@ impl Default for EditorSettings {
             translation_snap: true,
             rotation_snap: true,
             scale_snap: true,
-            translation_step: 10.0,
+            translation_step: 0.1,
             rotation_step: 10.0,
             scale_step: 1.0,
         }
@@ -105,6 +105,11 @@ impl EditorSettings {
         ui.separator();
         ui.small("Set independent increments for moving, rotating, and scaling actors.");
         let mut changed = false;
+        if ui.small_button("Reset Translation Grid to 10 cm").clicked() {
+            self.translation_step = 0.1;
+            self.translation_snap = true;
+            changed = true;
+        }
         egui::Grid::new("editor-transform-snap-settings")
             .num_columns(2)
             .spacing([16.0, 9.0])

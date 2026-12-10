@@ -1969,7 +1969,7 @@ impl Viewport {
             last_grade: None,
             materials,
             show_grid: true,
-            grid_step: 10.,
+            grid_step: 0.1,
             camera,
             camera_group,
             scene_buffer,

@@ -1062,7 +1062,7 @@ impl Editor {
                     });
                 }
                 ui.small("Location");
-                changed |= xyz(
+                changed |= gizmo_xyz(
                     ui,
                     &mut actor.position,
                     -100_000. ..=100_000.,
@@ -1072,7 +1072,7 @@ impl Editor {
                         .then_some(self.settings.translation_step),
                 );
                 ui.small("Rotation (degrees)");
-                changed |= xyz(
+                changed |= gizmo_xyz(
                     ui,
                     &mut actor.rotation,
                     -360_000. ..=360_000.,
@@ -2220,8 +2220,8 @@ impl Editor {
                     let vertical = axes_projection.row(1).truncate().normalize_or_zero();
                     for (axis, c, label) in [
                         (Vec3::X, C::LIGHT_RED, "X"),
-                        (Vec3::Y, C::LIGHT_GREEN, "Y"),
-                        (Vec3::Z, C::LIGHT_BLUE, "Z"),
+                        (Vec3::Y, C::LIGHT_BLUE, "Z"),
+                        (Vec3::Z, C::LIGHT_GREEN, "Y"),
                     ] {
                         let projected = egui::vec2(horizontal.dot(axis), -vertical.dot(axis));
                         if projected.length_sq() < 0.025 {
@@ -2576,6 +2576,22 @@ fn menu_section(ui: &mut egui::Ui, name: &str) {
 fn snapped(value: f32, step: Option<f32>, range: std::ops::RangeInclusive<f32>) -> f32 {
     step.map_or(value, |step| (value / step).round() * step)
         .clamp(*range.start(), *range.end())
+}
+
+fn gizmo_xyz(
+    ui: &mut egui::Ui,
+    value: &mut Vec3,
+    range: std::ops::RangeInclusive<f32>,
+    speed: f64,
+    step: Option<f32>,
+) -> bool {
+    let mut display = Vec3::new(value.x, value.z, value.y);
+    if xyz(ui, &mut display, range, speed, step) {
+        *value = Vec3::new(display.x, display.z, display.y);
+        true
+    } else {
+        false
+    }
 }
 
 fn xyz(

@@ -103,6 +103,10 @@ This version supports one fixed-resolution heightfield with height and tint edit
 
 Open **Performance > Visibility & Anti-Aliasing**. The optional draw-distance limit skips objects and terrain sections fully behind a view-relative distance plane. It does not alter the projection's Far View Plane or MP4 export. Free View FOV also stays independent of Cine Camera lens settings. **Temporal AA (stationary)** combines four jittered frames once the view stops moving. Changing the camera, scene or grade resets the history to avoid trails. It does not yet provide motion-vector reprojection during camera or object motion. **Occlusion Culling (stationary)** asynchronously reduces opaque GPU depth into tiles and skips fully hidden bounds only while the view and all draw inputs remain unchanged. Moving the view or scene immediately invalidates the tiles. It is disabled in Temporal AA, gated Cine Camera views, and MP4 capture.
 
+## Transform gizmos and world grid
+
+Grab the thicker axis shafts or tips to move along one world axis; the center circle moves in the viewport plane. Nearly head-on perspective axes get a short depth grip. Rotation rings have a larger hit region, and every scale grip still scales uniformly. The gizmo, actor Details, orientation triad, and grid show Unreal-style axes (X red, Y green, Z blue and up), without changing project, renderer, or model-export coordinates. The world grid marks its origin, separate from the selected actor pivot. New projects use **10 cm** grid snapping; old project preferences are preserved, and **Translation snapping** in the viewport toolbar lets you pick **10 cm** manually.
+
 ## Modeling, model export, and simulation
 
 - **Modeling Mode** (Shift+5) offers a tool rail for primitive creation, transforms, topology, normals and UVs. Choose a tool and click **Apply to Copy** to create a new GLB asset and use it on the selected actor without editing its original or other instances. Built-in assets are protected. Planar UV tools edit the base UV stream only.

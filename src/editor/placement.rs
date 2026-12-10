@@ -16,7 +16,6 @@ impl Editor {
                 | CameraRigRail
                 | CineCameraRigRail
                 | LocalFogVolume
-                | VolumetricCloud
                 | PostProcessVolume
                 | BlockingVolume
         )
@@ -81,6 +80,7 @@ impl Editor {
             LevelSequenceActor => SceneActorKind::LevelSequence,
             ExponentialHeightFog => SceneActorKind::HeightFog,
             SkyAtmosphere => SceneActorKind::SkyAtmosphere,
+            VolumetricCloud => SceneActorKind::VolumetricCloud,
             BoundsVolume => SceneActorKind::Volume,
             ParticleEmitter => SceneActorKind::ParticleEmitter,
             _ => return false,
@@ -183,30 +183,11 @@ impl Editor {
             return None;
         };
         let transform = self.actor_visual_transform(index, actor);
-        let eye = transform.w_axis.truncate();
-        let forward = transform.transform_vector3(-Vec3::Z).normalize_or_zero();
-        if forward == Vec3::ZERO {
-            return None;
-        }
-        let back = -forward;
-        let yaw = if back.x.hypot(back.z) < 0.0001 {
-            let right = transform.transform_vector3(Vec3::X);
-            (-right.z).atan2(right.x)
-        } else {
-            back.x.atan2(back.z)
-        };
-        let pitch = back.y.clamp(-0.99999, 0.99999).asin();
-        let (s, c) = pitch.sin_cos();
-        let back = Vec3::new(yaw.sin() * c, s, yaw.cos() * c);
-        Some((
-            OrbitCamera {
-                target: eye - back * 8.,
-                distance: 8.,
-                yaw,
-                pitch,
-            },
-            settings.fov_deg,
-        ))
+        let view = settings.orbit_view(index, transform, |target| {
+            let actor = self.project.actors.get(target)?;
+            Some(self.actor_visual_transform(target, actor))
+        })?;
+        Some((view, settings.fov_deg))
     }
 
     fn marker_projection(
@@ -231,6 +212,9 @@ impl Editor {
     }
 
     pub(super) fn select_scene_marker(&mut self, rect: Rect, at: Pos2) -> bool {
+        if !self.show_actor_icons {
+            return false;
+        }
         let picked = self
             .project
             .actors
@@ -255,10 +239,16 @@ impl Editor {
     }
 
     pub(super) fn paint_scene_markers(&self, ui: &egui::Ui, rect: Rect) {
-        if self.active_scene_camera().is_some() {
+        if self.active_scene_camera().is_some()
+            || (!self.show_actor_icons && !self.show_actor_guides)
+        {
             return;
         }
         let painter = ui.painter_at(rect);
+        let config = self.free_view_config();
+        let view = self
+            .camera
+            .matrix_for(rect.width().max(1.) / rect.height().max(1.), config);
         for (i, actor) in self
             .project
             .actors
@@ -266,43 +256,45 @@ impl Editor {
             .enumerate()
             .filter(|(_, a)| a.visible)
         {
-            let Some(scene) = &actor.scene else {
-                continue;
-            };
+            let Some(scene) = &actor.scene else { continue };
             let matrix = self.actor_visual_transform(i, actor);
-            let Some((p, _)) = Self::marker_projection(
-                rect,
-                self.camera,
-                self.free_view_config(),
-                matrix.w_axis.truncate(),
-            ) else {
+            let selected = self.selected_actor == Some(i);
+            let color = if selected {
+                C::from_rgb(255, 176, 63)
+            } else {
+                TEXT
+            };
+            if self.show_actor_guides && selected {
+                let camera = if actor.is_camera() {
+                    self.scene_camera_at(i)
+                } else {
+                    None
+                };
+                for (a, b) in guide_segments(*scene, matrix, camera) {
+                    if let Some([p, q]) = clipped_guide_line(rect, view, a, b) {
+                        painter.line_segment(
+                            [p, q],
+                            Stroke::new(1.25_f32, color.gamma_multiply(0.76)),
+                        );
+                    }
+                }
+            }
+            if !self.show_actor_icons {
+                continue;
+            }
+            let Some((p, _)) =
+                Self::marker_projection(rect, self.camera, config, matrix.w_axis.truncate())
+            else {
                 continue;
             };
             if !rect.expand(14.).contains(p) {
                 continue;
             }
-            let selected = self.selected_actor == Some(i);
-            let color = if selected {
-                C::from_rgb(255, 167, 58)
-            } else {
-                TEXT
-            };
-            let icon = match scene {
-                SceneActor::Camera(_) | SceneActor::CineCamera(_) => Icon::Camera,
-                SceneActor::DirectionalLight(_)
-                | SceneActor::PointLight(_)
-                | SceneActor::SpotLight(_)
-                | SceneActor::RectLight(_)
-                | SceneActor::SkyLight(_) => Icon::Light,
-                SceneActor::LevelSequence => Icon::Slate,
-                SceneActor::Volume(_) => Icon::Mesh,
-                _ => Icon::Scene,
-            };
-            painter.circle_filled(p, 10., C::from_black_alpha(170));
+            painter.circle_filled(p, 10., C::from_black_alpha(140));
             paint_glyph(
                 &painter,
                 Rect::from_center_size(p, Vec2::splat(14.)),
-                icon,
+                scene_icon(scene.kind()),
                 color,
             );
             if selected {
@@ -313,40 +305,6 @@ impl Editor {
                     egui::FontId::proportional(11.),
                     color,
                 );
-            }
-            if let SceneActor::Volume(bounds) = scene {
-                for axis in 0..3 {
-                    for corner in 0..8 {
-                        if corner & (1 << axis) != 0 {
-                            continue;
-                        }
-                        let project = |n| {
-                            let mut local = bounds.size * -0.5;
-                            for j in 0..3 {
-                                if n & (1 << j) != 0 {
-                                    local[j] = -local[j];
-                                }
-                            }
-                            Self::marker_projection(
-                                rect,
-                                self.camera,
-                                self.free_view_config(),
-                                matrix.transform_point3(local),
-                            )
-                            .map(|p| p.0)
-                        };
-                        if let (Some(a), Some(b)) = (project(corner), project(corner | (1 << axis)))
-                        {
-                            painter.line_segment(
-                                [a, b],
-                                Stroke::new(
-                                    1_f32,
-                                    color.gamma_multiply(if selected { 1. } else { 0.48 }),
-                                ),
-                            );
-                        }
-                    }
-                }
             }
         }
     }
@@ -466,6 +424,46 @@ impl Editor {
                             0.5,
                         );
                     });
+                if kind == SceneActorKind::CineCamera {
+                    let mut tracking = camera.look_at.unwrap_or_default();
+                    egui::CollapsingHeader::new("Look-at Tracking Settings")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui.checkbox(&mut tracking.enabled, "Enable Look-at Tracking");
+                            let label = tracking.target
+                                .and_then(|i| self.project.actors.get(i))
+                                .map_or_else(|| "None".into(), |actor| actor.name.clone());
+                            ui.horizontal(|ui| {
+                                ui.label("Actor to Track");
+                                egui::ComboBox::from_id_salt(("look_at_actor", index))
+                                    .selected_text(label)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut tracking.target, None, "None");
+                                        for (i, actor) in self.project.actors.iter().enumerate() {
+                                            if i != index {
+                                                ui.selectable_value(
+                                                    &mut tracking.target,
+                                                    Some(i),
+                                                    format!("{} ({})", actor.name, i + 1),
+                                                );
+                                            }
+                                        }
+                                    });
+                            });
+                            ui.small("Relative Offset (target-local, metres)");
+                            // Keep the same display axes as Transform Details.
+                            number(ui, "X", &mut tracking.offset.x, -10_000. ..=10_000., 0.05);
+                            number(ui, "Y", &mut tracking.offset.z, -10_000. ..=10_000., 0.05);
+                            number(ui, "Z", &mut tracking.offset.y, -10_000. ..=10_000., 0.05);
+                            if tracking.enabled && tracking.target.and_then(|i| self.project.actors.get(i)).is_none() {
+                                ui.small("Choose an actor. Until then, the camera uses its authored rotation.");
+                            }
+                        });
+                    if tracking != camera.look_at.unwrap_or_default() {
+                        camera.look_at = Some(tracking);
+                        changed = true;
+                    }
+                }
                 let active = self.pilot_camera == Some(index);
                 if ui
                     .button(if active {
@@ -528,7 +526,35 @@ impl Editor {
             SceneActor::VolumetricCloud(cloud) => {
                 changed |= number(ui, "Coverage", &mut cloud.coverage, 0. ..=1., 0.01);
                 changed |= number(ui, "Opacity", &mut cloud.opacity, 0. ..=1., 0.01);
-                ui.small("Procedural cloud layer; no volumetric shadow maps.");
+                changed |= number(
+                    ui,
+                    "Layer Bottom Altitude (m)",
+                    &mut cloud.altitude,
+                    5. ..=5000.,
+                    1.,
+                );
+                changed |= number(
+                    ui,
+                    "Layer Height (m)",
+                    &mut cloud.thickness,
+                    5. ..=1000.,
+                    1.,
+                );
+                changed |= number(
+                    ui,
+                    "Wind Speed (m/s)",
+                    &mut cloud.wind_speed,
+                    0. ..=150.,
+                    0.25,
+                );
+                changed |= number(
+                    ui,
+                    "Wind Heading",
+                    &mut cloud.wind_heading_deg,
+                    -360. ..=360.,
+                    1.,
+                );
+                ui.small("Native ray-marched cloud layer. Animate with Realtime Viewport or Sequencer time.");
             }
             SceneActor::Volume(volume) => {
                 ui.small("Editor bounds only. Does not affect physics or rendering.");
@@ -560,6 +586,185 @@ impl Editor {
         }
         changed
     }
+}
+
+fn clipped_guide_line(rect: Rect, matrix: Mat4, a: Vec3, b: Vec3) -> Option<[Pos2; 2]> {
+    let mut a = matrix * a.extend(1.);
+    let mut b = matrix * b.extend(1.);
+    // Clip in homogeneous space, including segments that enter the screen from behind the camera.
+    for plane in [
+        glam::Vec4::X + glam::Vec4::W,
+        glam::Vec4::W - glam::Vec4::X,
+        glam::Vec4::Y + glam::Vec4::W,
+        glam::Vec4::W - glam::Vec4::Y,
+        glam::Vec4::Z,
+        glam::Vec4::W - glam::Vec4::Z,
+    ] {
+        let (da, db) = (a.dot(plane), b.dot(plane));
+        if da < 0. && db < 0. {
+            return None;
+        }
+        if da < 0. {
+            a = a.lerp(b, da / (da - db));
+        } else if db < 0. {
+            b = a.lerp(b, da / (da - db));
+        }
+    }
+    let pos = |p: glam::Vec4| {
+        let v = p.truncate() / p.w;
+        rect.center() + egui::vec2(v.x * rect.width(), -v.y * rect.height()) * 0.5
+    };
+    (a.is_finite() && b.is_finite() && a.w > 0.00001 && b.w > 0.00001).then(|| [pos(a), pos(b)])
+}
+
+fn guide_segments(
+    scene: SceneActor,
+    matrix: Mat4,
+    camera: Option<(OrbitCamera, f32)>,
+) -> Vec<(Vec3, Vec3)> {
+    let mut lines = Vec::new();
+    let origin = matrix.w_axis.truncate();
+    let right = matrix.transform_vector3(Vec3::X).normalize_or_zero();
+    let up = matrix.transform_vector3(Vec3::Y).normalize_or_zero();
+    let forward = matrix.transform_vector3(-Vec3::Z).normalize_or_zero();
+    let ring = |lines: &mut Vec<_>, center: Vec3, a: Vec3, b: Vec3| {
+        let at = |i: usize| {
+            let (s, c) = (i as f32 * std::f32::consts::TAU / 32.).sin_cos();
+            center + a * c + b * s
+        };
+        lines.extend((0..32).map(|i| (at(i), at(i + 1))));
+    };
+    let arrow = |lines: &mut Vec<_>, length: f32| {
+        let tip = origin + forward * length;
+        lines.push((origin, tip));
+        for side in [right, -right, up, -up] {
+            lines.push((tip, tip - forward * length * 0.22 + side * length * 0.13));
+        }
+    };
+    let corners = [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)];
+    match scene {
+        SceneActor::DirectionalLight(_) => arrow(&mut lines, 5.),
+        SceneActor::PointLight(light) => {
+            for (a, b) in [(right, up), (right, forward), (up, forward)] {
+                ring(&mut lines, origin, a * light.range, b * light.range);
+            }
+        }
+        SceneActor::SpotLight(light) => {
+            let angle = light.cone_deg.to_radians();
+            let inner = (angle.cos() + (1. - angle.cos()) * 0.24).acos();
+            for angle in [angle, inner] {
+                let center = origin + forward * angle.cos() * light.range;
+                let r = angle.sin() * light.range;
+                ring(&mut lines, center, right * r, up * r);
+                lines.extend([right, -right, up, -up].map(|axis| (origin, center + axis * r)));
+            }
+        }
+        SceneActor::RectLight(light) => {
+            let face = corners.map(|(x, y)| {
+                matrix.transform_point3(Vec3::new(
+                    x * light.width * 0.5,
+                    y * light.height * 0.5,
+                    0.,
+                ))
+            });
+            for i in 0..4 {
+                lines.push((face[i], face[(i + 1) % 4]));
+            }
+            arrow(&mut lines, (light.range * 0.25).clamp(0.5, 12.));
+        }
+        SceneActor::Camera(_) | SceneActor::CineCamera(_) => {
+            if let Some((camera, fov_deg)) = camera {
+                let aspect = scene
+                    .cine_lens()
+                    .and_then(crate::project::CineLens::gate_aspect)
+                    .unwrap_or(16. / 9.);
+                let config = ViewConfig {
+                    fov_deg,
+                    ..Default::default()
+                };
+                let (eye, aimed) = camera.ray_for(aspect, glam::Vec2::ZERO, config);
+                let plane = |depth: f32| {
+                    corners.map(|(x, y)| {
+                        let (_, ray) = camera.ray_for(aspect, glam::Vec2::new(x, y), config);
+                        eye + ray * (depth / ray.dot(aimed).max(1e-3))
+                    })
+                };
+                let near = plane(0.25);
+                let far = plane(5.);
+                for i in 0..4 {
+                    lines.push((near[i], near[(i + 1) % 4]));
+                    lines.push((far[i], far[(i + 1) % 4]));
+                    lines.push((near[i], far[i]));
+                }
+            }
+        }
+        SceneActor::Volume(bounds) => {
+            let corner = |key| {
+                matrix.transform_point3(Vec3::new(
+                    if key & 1 == 0 {
+                        -bounds.size.x * 0.5
+                    } else {
+                        bounds.size.x * 0.5
+                    },
+                    if key & 2 == 0 {
+                        -bounds.size.y * 0.5
+                    } else {
+                        bounds.size.y * 0.5
+                    },
+                    if key & 4 == 0 {
+                        -bounds.size.z * 0.5
+                    } else {
+                        bounds.size.z * 0.5
+                    },
+                ))
+            };
+            for a in 0..8 {
+                for axis in [1, 2, 4] {
+                    if a & axis == 0 {
+                        lines.push((corner(a), corner(a | axis)));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    lines
+}
+
+#[test]
+fn selected_actor_guides_follow_editable_dimensions() {
+    let make = |kind: SceneActorKind| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut project = crate::project::Project::open(dir.path()).unwrap();
+        let i = project.place_scene_actor(kind, Vec3::ZERO).unwrap();
+        project.actors[i].scene.unwrap()
+    };
+    let SceneActor::PointLight(light) = make(SceneActorKind::PointLight) else {
+        unreachable!()
+    };
+    let point = guide_segments(SceneActor::PointLight(light), Mat4::IDENTITY, None);
+    assert_eq!(point.len(), 96);
+    assert!(point
+        .iter()
+        .all(|(a, b)| (a.length() - light.range).abs() < 0.001
+            && (b.length() - light.range).abs() < 0.001));
+    let volume = guide_segments(
+        make(SceneActorKind::Volume),
+        Mat4::from_translation(Vec3::X * 8.),
+        None,
+    );
+    assert_eq!(volume.len(), 12);
+    assert!(volume.iter().all(|(a, b)| a.x >= 5. && b.x >= 5.));
+    let cam = OrbitCamera::default();
+    assert_eq!(
+        guide_segments(
+            make(SceneActorKind::CineCamera),
+            Mat4::IDENTITY,
+            Some((cam, 45.))
+        )
+        .len(),
+        12
+    );
 }
 
 fn number(

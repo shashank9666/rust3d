@@ -144,6 +144,15 @@ impl Editor {
         self.camera_menu.flight_fov_offset = 0.;
     }
 
+    pub(super) fn set_project_display(
+        &mut self,
+        exposure_ev: f32,
+        grade: crate::viewport::DisplayGrade,
+    ) {
+        self.camera_menu.exposure_ev = exposure_ev;
+        self.camera_menu.display_grade = grade;
+    }
+
     pub(super) fn display_grade(&self) -> crate::viewport::DisplayGrade {
         self.camera_menu.display_grade
     }

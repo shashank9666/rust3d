@@ -10,6 +10,7 @@ mod gizmo;
 mod media_plate;
 mod modes;
 mod placement;
+mod project_settings;
 mod sequencer;
 mod set_dressing;
 mod terrain_mode;
@@ -37,6 +38,14 @@ const ERROR: C = C::from_rgb(240, 122, 122);
 
 #[derive(Clone, Copy)]
 struct MeshDrag(usize);
+
+struct PosedMesh {
+    original: u64,
+    rig: std::sync::Arc<crate::rig::Rig>,
+    playback: crate::rig::Playback,
+    seconds: (u32, u32),
+    mesh: GpuMesh,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ContentKind {
@@ -193,6 +202,10 @@ pub struct Editor {
     meshes: Vec<GpuMesh>,
     camera: OrbitCamera,
     camera_inset: Option<Viewport>,
+    posed_meshes: std::collections::HashMap<usize, PosedMesh>,
+    show_actor_icons: bool,
+    show_actor_guides: bool,
+    free_cloud_time: f32,
     physics_preview: PhysicsPreview,
     model_export: Option<ModelExportDialog>,
     selected_asset: Option<usize>,
@@ -207,6 +220,7 @@ pub struct Editor {
     settings: EditorSettings,
     preferences: Option<EditorSettings>,
     preferences_error: Option<String>,
+    project_settings: project_settings::ProjectSettingsUi,
     show_import: bool,
     show_content: bool,
     drawer_open: bool,
@@ -270,6 +284,17 @@ enum Icon {
     Hidden,
     Camera,
     Light,
+    Sun,
+    Bulb,
+    Spotlight,
+    AreaLight,
+    SkyLight,
+    Cloud,
+    Fog,
+    Atmosphere,
+    Volume,
+    Particle,
+    CineCamera,
     Rotate,
     Scale,
     Move,
@@ -284,6 +309,26 @@ enum Icon {
     Focus,
     Performance,
     Add,
+}
+
+fn scene_icon(kind: crate::project::SceneActorKind) -> Icon {
+    use crate::project::SceneActorKind as K;
+    match kind {
+        K::Camera => Icon::Camera,
+        K::CineCamera => Icon::CineCamera,
+        K::DirectionalLight => Icon::Sun,
+        K::PointLight => Icon::Bulb,
+        K::SpotLight => Icon::Spotlight,
+        K::RectLight => Icon::AreaLight,
+        K::SkyLight => Icon::SkyLight,
+        K::HeightFog => Icon::Fog,
+        K::SkyAtmosphere => Icon::Atmosphere,
+        K::VolumetricCloud => Icon::Cloud,
+        K::Volume => Icon::Volume,
+        K::ParticleEmitter => Icon::Particle,
+        K::LevelSequence => Icon::Slate,
+        K::Empty => Icon::Scene,
+    }
 }
 
 fn glyph(ui: &mut egui::Ui, icon: Icon, size: f32, color: C) {
@@ -339,9 +384,141 @@ fn paint_glyph(p: &egui::Painter, rect: Rect, icon: Icon, color: C) {
                 Stroke::NONE,
             ));
         }
-        Icon::Light => {
-            p.circle_stroke(rect.center(), rect.width() * 0.34, pen);
-            p.circle_filled(pt(0.42, 0.42), rect.width() * 0.16, color);
+        Icon::Light | Icon::Sun => {
+            p.circle_stroke(rect.center(), rect.width() * 0.22, pen);
+            if matches!(icon, Icon::Sun) {
+                for step in 0..8 {
+                    let a = step as f32 * std::f32::consts::TAU / 8.;
+                    path(&[
+                        (0.5 + 0.31 * a.cos(), 0.5 + 0.31 * a.sin()),
+                        (0.5 + 0.46 * a.cos(), 0.5 + 0.46 * a.sin()),
+                    ]);
+                }
+            } else {
+                p.circle_filled(rect.center(), rect.width() * 0.13, color);
+            }
+        }
+        Icon::Bulb => {
+            path(&[
+                (0.39, 0.67),
+                (0.35, 0.57),
+                (0.23, 0.43),
+                (0.20, 0.29),
+                (0.30, 0.15),
+                (0.51, 0.10),
+                (0.70, 0.16),
+                (0.80, 0.30),
+                (0.76, 0.45),
+                (0.64, 0.57),
+                (0.61, 0.67),
+                (0.39, 0.67),
+            ]);
+            path(&[(0.40, 0.77), (0.60, 0.77)]);
+            path(&[(0.45, 0.88), (0.55, 0.88)]);
+        }
+        Icon::Spotlight => {
+            path(&[
+                (0.10, 0.27),
+                (0.29, 0.09),
+                (0.64, 0.39),
+                (0.43, 0.60),
+                (0.10, 0.27),
+            ]);
+            path(&[
+                (0.63, 0.39),
+                (0.92, 0.37),
+                (0.85, 0.88),
+                (0.39, 0.88),
+                (0.43, 0.61),
+            ]);
+        }
+        Icon::AreaLight => {
+            p.rect_stroke(
+                Rect::from_min_max(pt(0.20, 0.27), pt(0.80, 0.72)),
+                1,
+                pen,
+                StrokeKind::Inside,
+            );
+            for x in [0.26, 0.50, 0.74] {
+                path(&[(x, 0.10), (x, 0.18)]);
+                path(&[(x, 0.80), (x, 0.91)]);
+            }
+            path(&[(0.04, 0.50), (0.12, 0.50)]);
+            path(&[(0.88, 0.50), (0.96, 0.50)]);
+        }
+        Icon::SkyLight | Icon::Atmosphere => {
+            path(&[
+                (0.06, 0.66),
+                (0.15, 0.44),
+                (0.31, 0.27),
+                (0.50, 0.21),
+                (0.69, 0.27),
+                (0.85, 0.44),
+                (0.94, 0.66),
+            ]);
+            path(&[(0.08, 0.68), (0.92, 0.68)]);
+            if matches!(icon, Icon::SkyLight) {
+                for x in [0.28, 0.50, 0.72] {
+                    path(&[(x, 0.75), (x, 0.93)]);
+                }
+            } else {
+                path(&[(0.12, 0.80), (0.88, 0.80)]);
+                path(&[(0.24, 0.91), (0.76, 0.91)]);
+            }
+        }
+        Icon::Cloud | Icon::Fog => {
+            path(&[
+                (0.16, 0.63),
+                (0.10, 0.54),
+                (0.15, 0.42),
+                (0.31, 0.38),
+                (0.37, 0.24),
+                (0.50, 0.19),
+                (0.65, 0.25),
+                (0.72, 0.38),
+                (0.86, 0.42),
+                (0.91, 0.54),
+                (0.86, 0.63),
+                (0.16, 0.63),
+            ]);
+            if matches!(icon, Icon::Fog) {
+                path(&[(0.08, 0.76), (0.86, 0.76)]);
+                path(&[(0.22, 0.89), (0.95, 0.89)]);
+            }
+        }
+        Icon::Volume => {
+            path(&[
+                (0.25, 0.32),
+                (0.52, 0.13),
+                (0.89, 0.13),
+                (0.89, 0.61),
+                (0.64, 0.83),
+                (0.18, 0.83),
+                (0.18, 0.33),
+                (0.64, 0.33),
+                (0.89, 0.13),
+            ]);
+            path(&[(0.64, 0.33), (0.64, 0.83)]);
+        }
+        Icon::Particle => {
+            for (x, y, r) in [
+                (0.28, 0.27, 0.13),
+                (0.67, 0.20, 0.08),
+                (0.64, 0.62, 0.18),
+                (0.22, 0.79, 0.07),
+            ] {
+                p.circle_filled(pt(x, y), rect.width() * r, color);
+            }
+        }
+        Icon::CineCamera => {
+            p.circle_stroke(pt(0.28, 0.29), rect.width() * 0.14, pen);
+            p.circle_stroke(pt(0.57, 0.23), rect.width() * 0.17, pen);
+            p.rect_filled(
+                Rect::from_min_max(pt(0.13, 0.45), pt(0.67, 0.82)),
+                1.,
+                color,
+            );
+            path(&[(0.67, 0.58), (0.92, 0.44), (0.92, 0.86), (0.67, 0.72)]);
         }
         Icon::Rotate => {
             path(&[
@@ -553,11 +730,16 @@ impl Editor {
             settings,
             preferences: None,
             preferences_error: None,
+            project_settings: Default::default(),
             show_import: false,
             show_content: false,
             drawer_open: false,
             chrome: Default::default(),
             camera_inset: None,
+            posed_meshes: Default::default(),
+            show_actor_icons: true,
+            show_actor_guides: true,
+            free_cloud_time: 0.,
             physics_preview: Default::default(),
             model_export: None,
             modes: Default::default(),
@@ -590,6 +772,9 @@ impl Editor {
         editor.restore_baked_lighting();
         if let Some(error) = settings_error {
             editor.status = (false, error);
+        }
+        if let Err(error) = editor.load_project_settings() {
+            editor.status = (false, format!("{error:#}"));
         }
         if !editor.project.outdoor && !editor.project.actors.is_empty() {
             editor.selected_actor = Some(0);
@@ -807,6 +992,13 @@ impl Editor {
                     self.open_preferences();
                     ui.close_menu();
                 }
+                if ui
+                    .add(egui::Button::new("Project Settings...").shortcut_text("Ctrl+Alt+P"))
+                    .clicked()
+                {
+                    self.open_project_settings();
+                    ui.close_menu();
+                }
             });
             ui.menu_button("Window", |ui| {
                 menu_section(ui, "LEVEL EDITOR");
@@ -1005,6 +1197,63 @@ impl Editor {
         }
     }
 
+    fn refresh_rig_poses(&mut self, selected: Option<usize>) {
+        let frame = self.transport.frame();
+        let fps = self.project.sequence.fps;
+        let mut active = [usize::MAX; crate::rig::ACTIVE_RIGS];
+        let entries = self
+            .project
+            .actors
+            .iter()
+            .enumerate()
+            .filter_map(|(i, actor)| {
+                if !actor.visible || actor.scene.is_some() {
+                    return None;
+                }
+                let playback = actor.playback?;
+                let rig = self.project.assets.get(actor.asset)?.mesh.rig.as_ref()?;
+                let base = self
+                    .asset_modes
+                    .mesh_for(&self.project, selected, i)
+                    .or_else(|| self.meshes.get(actor.asset))?;
+                Some((i, playback, rig, base))
+            })
+            .take(crate::rig::ACTIVE_RIGS);
+        for (slot, (i, playback, rig, base)) in entries.enumerate() {
+            active[slot] = i;
+            let key = self.gpu.rig_mesh_key(base);
+            let sample_frame = if frame < playback.start_frame {
+                0
+            } else {
+                frame
+            };
+            let seconds = (sample_frame, fps);
+            if self.posed_meshes.get(&i).is_some_and(|old| {
+                old.original == key
+                    && std::sync::Arc::ptr_eq(&old.rig, rig)
+                    && old.playback == playback
+                    && old.seconds == seconds
+            }) {
+                continue;
+            }
+            if let Some(vertices) = rig.pose(Some(playback), sample_frame as f32, fps) {
+                self.posed_meshes.insert(
+                    i,
+                    PosedMesh {
+                        original: key,
+                        rig: rig.clone(),
+                        playback,
+                        seconds,
+                        mesh: self.gpu.upload_variant(base, &vertices, "posed character"),
+                    },
+                );
+            } else {
+                self.posed_meshes.remove(&i);
+            }
+        }
+        self.posed_meshes.retain(|i, _| active.contains(i));
+    }
+
     fn actor_details(&mut self, ui: &mut egui::Ui) {
         let Some(index) = self.selected_actor else {
             ui.add_space(26.);
@@ -1121,6 +1370,27 @@ impl Editor {
                 if actor.scene.is_none() && self.project.assets[actor.asset].builtin.is_none() {
                     self.physics_controls(ui, &mut actor);
                 }
+                if let Some(rig) = self.project.assets[actor.asset].mesh.rig.as_ref() {
+                    ui.separator();
+                    ui.strong("Skeletal Animation");
+                    ui.small(format!("{} joint slots · {} embedded clips", rig.joint_count(), rig.clips.len()));
+                    let label = actor.playback.and_then(|p| rig.clips.get(p.clip)).map_or("Bind Pose", |c| c.name.as_str());
+                    egui::ComboBox::from_id_salt(("rig-clip", index)).selected_text(label).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut actor.playback, None, "Bind Pose");
+                        for (i, clip) in rig.clips.iter().enumerate() {
+                            let target = Some(crate::rig::Playback { clip: i, ..actor.playback.unwrap_or_else(|| crate::rig::Playback::new(i)) });
+                            ui.selectable_value(&mut actor.playback, target, format!("{} ({:.2}s)", clip.name, clip.duration));
+                        }
+                    });
+                    if let Some(playback) = &mut actor.playback {
+                        ui.checkbox(&mut playback.repeat, "Loop clip");
+                        ui.add(egui::DragValue::new(&mut playback.speed).range(0.05..=4.).speed(0.02).prefix("Speed ").suffix("×"));
+                        ui.add(egui::DragValue::new(&mut playback.start_frame).range(0..=crate::sequence::LAST_FRAME).prefix("Start frame "));
+                        if ui.button("Start at Playhead").clicked() { playback.start_frame = self.transport.frame(); }
+                    } else if rig.clips.is_empty() {
+                        ui.weak("No clip embedded. External retargeting is not supported yet.");
+                    }
+                }
                 if let Some(scene) = actor.scene.as_mut() {
                     scene_changed = self.scene_actor_properties(ui, index, scene);
                 }
@@ -1142,6 +1412,10 @@ impl Editor {
             if actor.physics.is_some_and(|s| s.enabled) {
                 self.project.actors[index].mobility = crate::project::Mobility::Movable;
             }
+            self.dirty = true;
+        }
+        if actor.playback != self.project.actors[index].playback {
+            self.project.actors[index].playback = actor.playback;
             self.dirty = true;
         }
         if scene_changed && actor.scene.is_some_and(|s| s.valid()) {
@@ -1277,6 +1551,9 @@ impl Editor {
             });
             self.project.sequence.actor_removed(i);
             self.project.blueprint.actor_removed(i);
+            for actor in &mut self.project.actors {
+                actor.remap_look_at_after_removal(i);
+            }
             self.pose_draft = None;
             self.dirty = true;
             self.status = (true, format!("Removed {} from the scene", removed.name));
@@ -1493,7 +1770,7 @@ impl Editor {
             ui.vertical_centered(|ui| {
                 ui.add_space(19.);
                 ui.label(RichText::new("Drop a model here, or choose Import").size(16.));
-                ui.small("GLB · FBX · VRM · OBJ static meshes");
+                ui.small("Rigged GLB / VRM or static GLB / FBX / VRM / OBJ");
             });
             return;
         }
@@ -2040,6 +2317,7 @@ impl Editor {
                 let px = performance.scaled(px);
                 self.prepare_asset_modes(self.modes.active == modes::EditorMode::Fracture);
                 let (view_camera, config) = self.displayed_view();
+                self.refresh_rig_poses(self.selected_actor);
                 let effects: Vec<_> = self
                     .project
                     .actors
@@ -2054,6 +2332,14 @@ impl Editor {
                     .collect();
                 self.gpu.particle_time =
                     self.transport.frame() as f32 / self.project.sequence.fps.max(1) as f32;
+                if performance.realtime && !self.show_sequencer && !piloting {
+                    self.free_cloud_time += ctx.input(|i| i.stable_dt).clamp(0., 0.1);
+                }
+                self.gpu.cloud_time = if self.show_sequencer || piloting {
+                    self.gpu.particle_time
+                } else {
+                    self.free_cloud_time
+                };
                 self.gpu.set_scene_effects(effects.iter().copied());
                 let shadow = self.active_baked_shadow();
                 self.gpu.set_baked_shadow(shadow.clone());
@@ -2096,6 +2382,7 @@ impl Editor {
                 self.gpu.grid_step = self.settings.translation_step;
                 let meshes = &self.meshes;
                 let variants = &self.asset_modes;
+                let posed = &self.posed_meshes;
                 let instances: Vec<_> = self
                     .project
                     .actors
@@ -2105,8 +2392,12 @@ impl Editor {
                     .map(|(i, a)| {
                         let transform = self.actor_visual_transform(i, a);
                         Instance {
-                            mesh: variants
-                                .mesh_for(&self.project, self.selected_actor, i)
+                            mesh: posed
+                                .get(&i)
+                                .map(|posed| &posed.mesh)
+                                .or_else(|| {
+                                    variants.mesh_for(&self.project, self.selected_actor, i)
+                                })
                                 .unwrap_or(&meshes[a.asset]),
                             transform,
                             selected: !piloting && !cinematic && self.selected_actor == Some(i),
@@ -2124,6 +2415,9 @@ impl Editor {
                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
                     C::WHITE,
                 );
+                if !cinematic && !piloting {
+                    self.paint_scene_markers(ui, rect);
+                }
                 if let Some((name, (camera, fov), lens_settings)) = inset {
                     let preview = self
                         .camera_inset
@@ -2139,6 +2433,7 @@ impl Editor {
                         .and_then(crate::project::CineLens::gate_aspect);
                     preview.show_grid = false;
                     preview.particle_time = self.gpu.particle_time;
+                    preview.cloud_time = preview.particle_time;
                     preview.set_scene_effects(effects.iter().copied());
                     preview.set_baked_shadow(shadow);
                     let clean: Vec<_> = instances
@@ -2237,7 +2532,6 @@ impl Editor {
                             c,
                         );
                     }
-                    self.paint_scene_markers(ui, rect);
                     if !paint_tool {
                         self.paint_gizmo(ui, rect);
                     }
@@ -2282,8 +2576,26 @@ impl Editor {
                     .contains(&layer.id)
                 });
         if !self.exit_prompt && self.project_prompt.is_none() && !self.movie.is_open() {
+            if !self.show_import
+                && self.preferences.is_none()
+                && ctx.input_mut(|i| {
+                    i.consume_key(
+                        egui::Modifiers::COMMAND.plus(egui::Modifiers::ALT),
+                        egui::Key::P,
+                    )
+                })
+            {
+                self.open_project_settings();
+            }
+            if self.project_settings.open
+                && !ctx.wants_keyboard_input()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.project_settings.open = false;
+            }
             if !ctx.wants_keyboard_input()
                 && !over_dedicated_editor
+                && !self.project_settings.open
                 && !self.blueprint_ui.is_open()
                 && !self.show_import
                 && self.preferences.is_none()
@@ -2301,6 +2613,7 @@ impl Editor {
                     }
                 }
                 self.camera_menu_shortcuts(ctx);
+                self.view_mode_shortcuts(ctx);
                 self.terrain_shortcuts(ctx);
                 if !ctx.input(|i| i.pointer.secondary_down()) {
                     self.transform_shortcuts(ctx);
@@ -2330,6 +2643,7 @@ impl Editor {
                 }
             }
             if self.preferences.is_none()
+                && !self.project_settings.open
                 && !self.show_import
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
             {
@@ -2390,6 +2704,13 @@ impl Editor {
         }
         if self.preferences.is_some() && !self.exit_prompt {
             self.preferences_dialog(ctx);
+        }
+        if self.preferences.is_none()
+            && !self.exit_prompt
+            && self.project_prompt.is_none()
+            && !self.show_import
+        {
+            self.project_settings_window(ctx);
         }
         if self.exit_prompt {
             self.close_dialog(ctx);

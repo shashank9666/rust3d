@@ -39,7 +39,7 @@ Use the cube-plus menu next to the mode selector. Type to search or hover a cate
 - **Media Plate** imports an upright still-image plate from PNG/JPEG with the original aspect ratio and embedded image. No video playback.
 - **Visual Effects** supplies Exponential Height Fog and Sky Atmosphere preview controls. **Volumes** supplies a visible editable Bounds Volume, not a gameplay collision volume.
 
-Gameplay triggers, camera rigs, volumetric cloud actors, and unsupported Unreal-only effects are shown disabled rather than silently creating placeholder actors.
+Gameplay triggers, camera rigs, and unsupported Unreal-only effects are shown disabled rather than silently creating placeholder actors.
 
 ## Organized imports and large scenes
 
@@ -57,7 +57,7 @@ Self-contained glTF binary assets also retain emissive factor and color texture,
 
 New Landscape projects start with editable DirectionalLight, ExponentialHeightFog, SkyAtmosphere, SkyLight and VolumetricCloud actors under the Outliner's Lighting folder. On older outdoor projects, **+ Lighting** adds missing actors without replacing existing settings. In the sun's Details panel, choose Daylight or Sunset or edit its rotation manually. **Atmosphere Sun Light** links that directional light to the sky and cloud color. Distant terrain blends into the same atmospheric colors as the sky, not a screen-space blur.
 
-This is a native approximation using a procedural cloud layer, not Unreal's volumetric transport or shadow renderer. SkySphere, HLOD and World Partition placeholders are not duplicated. The five starter actors follow Epic's [Open World Default Map](https://dev.epicgames.com/documentation/unreal-engine/world-partition-in-unreal-engine) and [environment lighting overview](https://dev.epicgames.com/documentation/unreal-engine/environmental-light-with-fog-clouds-sky-and-atmosphere-in-unreal-engine). The native procedural terrain retains its own dimensions and shape.
+The native cloud renderer integrates a procedural density field through a world-space layer, with softer distant haze. Add **Volumetric Cloud** or use **+ Lighting**, then edit coverage, opacity, layer altitude and height, and wind speed and heading in Details. Realtime free view advances with editor time; Sequencer, piloted cameras and MP4 evaluate at the timeline time. A bare landscape still uses a default sky and terrain-edge blend. This does not implement Unreal's multiple scattering or volumetric shadow renderer. See [Epic's Volumetric Cloud component reference](https://dev.epicgames.com/documentation/unreal-engine/volumetric-cloud-component-properties-in-unreal-engine?lang=en-US). SkySphere, HLOD and World Partition placeholders are not duplicated. The five starter actors follow Epic's [Open World Default Map](https://dev.epicgames.com/documentation/unreal-engine/world-partition-in-unreal-engine) and [environment lighting overview](https://dev.epicgames.com/documentation/unreal-engine/environmental-light-with-fog-clouds-sky-and-atmosphere-in-unreal-engine). The native procedural terrain retains its own dimensions and shape.
 
 ## Imported material shading
 
@@ -116,7 +116,7 @@ Grab the thicker axis shafts or tips to move along one world axis; the center ci
 
 ## Motion blur in MP4 exports
 
-In **Sequencer > Export MP4**, set **Temporal Samples** to 2, 4 or 8 and choose a **Shutter** angle. Start with **4 samples at 180°**; more samples improve smoothness but take longer. Off (one sample) or a zero-degree shutter retains sharp frames. Subframes sample camera and actor keyframes and Blueprint-driven motion, resolve depth of field separately, and accumulate on the GPU in linear HDR before applying the display grade. The exposure interval is clipped at Camera Cuts and sequence ends so adjacent shots never mix. This is an export effect, not a real-time viewport effect.
+In **Sequencer > Export MP4**, motion blur defaults to **4 samples at 180°**. Set **Temporal Samples** to Off, 2, 4 or 8 and choose a **Shutter** angle. Start with **4 samples at 180°**; more samples improve smoothness but take longer. Off (one sample) or a zero-degree shutter retains sharp frames. Subframes sample camera and actor keyframes and Blueprint-driven motion, resolve depth of field separately, and accumulate on the GPU in linear HDR before applying the display grade. The exposure interval is clipped at Camera Cuts and sequence ends so adjacent shots never mix. This is an export effect, not a real-time viewport effect.
 
 ## HDR and color grading
 
@@ -125,6 +125,26 @@ The viewport composites sky, lighting and translucency into a linear 16-bit floa
 ## Cine Camera Actor
 
 Select a Cine Camera to see a live bottom-right inset, or select **Pilot Camera** to view through it. The **Current Camera Settings** groups include filmback presets, editable sensor dimensions, focal range, focal length, squeeze factor, aperture and manual focus distance. Focal length and sensor height set vertical FOV; sensor width and squeeze set the optional frame gate. The same gate applies to piloted view, the animation preview and MP4 Camera Cuts without changing output dimensions. Legacy scene cameras keep their existing framing. Enable **Depth of Field** under Focus Settings to use focus distance, aperture and focal length in the camera inset, piloted view and MP4. This is bounded screen-space blur based on opaque depth; translucent edges can be approximate. See [Epic's Cine Camera Actor documentation](https://dev.epicgames.com/documentation/en-us/unreal-engine/cinematic-cameras-in-unreal-engine).
+
+In Cine Camera Details, open **Look-at Tracking Settings**, enable tracking, and choose **Actor to Track**. Use **Relative Offset** to aim above or beside the actor's pivot in its local space. Tracking follows evaluated target positions while you scrub, pilot, or render a Camera Cut, including MP4 motion-blur subframes. An unset, deleted, or coincident target falls back to authored camera rotation. This version tracks instantly and doesn't keyframe the binding or change focus distance.
+
+## Skeletal Animation (embedded clips)
+
+Import a rigged GLB or VRM, place it, and select the actor. Under **Details > Skeletal Animation**, choose a clip, set its start frame, speed and loop behavior, then scrub or play **Sequencer**. Bind pose is available when a model has no embedded clip. The same joint poses are evaluated in the viewport, Animation Editor preview and MP4 export (including shutter subframes). Clip selection saves in the project. Compatible VRM humanoids without embedded clips can use the built-in **Idle** and **Walk In Place** previews; animate the actor transform separately for travel. These procedural previews do not perform foot locking, FBX retargeting or facial animation.
+
+This first pass handles native glTF joint skinning with four weights per vertex. The CPU poses at most eight visible characters at once and retains GPU materials and UVs. Very large or unsupported rigs import as static with a warning. VRM expressions, spring bones, Mixamo/FBX retargeting, clip blending and skinned-model export are not implemented. Try the original `fixtures/import/two-joint-arm.glb` fixture, which contains the **Arm Test** clip.
+
+## Viewport View Modes
+
+The View Mode menu supports **Wireframe, Unlit, Lit, Detail Lighting, Lighting Only, Reflections**, and **Light Complexity**. Alt+2 through Alt+7 switch to supported modes; the menu accepts `viewmode <name>`. In this renderer Reflections is a sky-only material preview, and Light Complexity counts direct-light contributions, not shader time. Material buffer views inspect actual base color, roughness, metallic, specular reflectance, normal, AO, depth, opacity, and shading classification. Landscape Normal and Actor Colors are also available. Unsupported Unreal render and gameplay diagnostics are disabled rather than approximated with unrelated data. See the [Epic Viewport Modes reference](https://dev.epicgames.com/documentation/unreal-engine/viewport-modes-in-unreal-engine).
+
+## Actor Icons and Guides
+
+**Viewport > Show** toggles actor icons and selected-actor guides separately. Cameras show a lens-driven framing frustum; directional lights show their direction; point and spot lights show their configured influence; rect lights show their source plane; bounds volumes show a transformed wire box. These are editor overlays and do not render into MP4. The design uses original glyphs with [Unreal-style sprite and frustum behavior](https://dev.epicgames.com/documentation/unreal-engine/viewport-show-flags-in-unreal-engine).
+
+## Project Settings
+
+Open **Edit > Project Settings** (**Ctrl+Alt+P**) for searchable native project defaults. **Apply** writes `project-settings.re5.json` beside the scene manifest and updates the editor. Closing without applying discards the draft. Import/export supports Rust Engine 5 JSON only, not Unreal INI files. General sets realtime preview; Rendering sets viewport AA, occlusion, screen percentage and FOV plus exposure and grading; Streaming sets the viewport draw-distance limit, not asset streaming. Mobile and unsupported categories are marked unavailable. Existing viewport toolbar controls remain session overrides.
 
 ## Viewport camera
 

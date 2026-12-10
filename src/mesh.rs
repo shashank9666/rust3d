@@ -15,6 +15,7 @@ pub struct Mesh {
     pub primitives: Vec<Primitive>,
     pub materials: Vec<Material>,
     pub warnings: Vec<String>,
+    pub rig: Option<std::sync::Arc<crate::rig::Rig>>,
 }
 
 #[repr(C)]

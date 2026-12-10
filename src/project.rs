@@ -56,6 +56,7 @@ impl SceneActorKind {
             focus_distance: 10.,
             lens: None,
             depth_of_field: false,
+            look_at: None,
         };
         let light = LightSettings {
             intensity: 4.,
@@ -100,10 +101,7 @@ impl SceneActorKind {
                 color: [0.41, 0.60, 0.83],
                 strength: 1.,
             }),
-            K::VolumetricCloud => SceneActor::VolumetricCloud(CloudSettings {
-                coverage: 0.56,
-                opacity: 0.9,
-            }),
+            K::VolumetricCloud => SceneActor::VolumetricCloud(CloudSettings::default()),
             K::LevelSequence => SceneActor::LevelSequence,
             K::ParticleEmitter => SceneActor::ParticleEmitter(crate::particles::Emitter::default()),
             K::Volume => SceneActor::Volume(VolumeSettings {
@@ -124,6 +122,35 @@ pub struct CameraSettings {
     pub lens: Option<CineLens>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub depth_of_field: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look_at: Option<LookAtTracking>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LookAtTracking {
+    pub enabled: bool,
+    pub target: Option<usize>,
+    /// Target-local offset, in project units (metres).
+    pub offset: Vec3,
+}
+
+impl LookAtTracking {
+    pub(crate) fn point(
+        self,
+        camera: usize,
+        transform: impl FnOnce(usize) -> Option<Mat4>,
+    ) -> Option<Vec3> {
+        let target = self.target.filter(|&i| self.enabled && i != camera)?;
+        let point = transform(target)?.transform_point3(self.offset);
+        point.is_finite().then_some(point)
+    }
+
+    fn actor_removed(&mut self, index: usize) {
+        self.target = self
+            .target
+            .and_then(|target| (target != index).then(|| target - usize::from(target > index)));
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -177,6 +204,42 @@ impl CineLens {
 }
 
 impl CameraSettings {
+    /// Shared by editor previews and each movie subframe. No previous-frame state.
+    pub(crate) fn orbit_view(
+        self,
+        index: usize,
+        transform: Mat4,
+        target_transform: impl FnOnce(usize) -> Option<Mat4>,
+    ) -> Option<crate::viewport::OrbitCamera> {
+        let eye = transform.w_axis.truncate();
+        let target = self
+            .look_at
+            .and_then(|track| track.point(index, target_transform));
+        let forward = target
+            .map(|point| point - eye)
+            .filter(|delta| delta.length_squared() > 1e-8)
+            .and_then(Vec3::try_normalize)
+            .or_else(|| transform.transform_vector3(-Vec3::Z).try_normalize())?;
+        let back = -forward;
+        let horizontal = back.x.hypot(back.z);
+        let yaw = if horizontal < 1e-4 {
+            let right = transform.transform_vector3(Vec3::X);
+            (-right.z).atan2(right.x)
+        } else {
+            back.x.atan2(back.z)
+        };
+        let limit = std::f32::consts::FRAC_PI_2 - 1e-5;
+        let pitch = back.y.atan2(horizontal).clamp(-limit, limit);
+        let (s, c) = pitch.sin_cos();
+        let back = Vec3::new(yaw.sin() * c, s, yaw.cos() * c);
+        Some(crate::viewport::OrbitCamera {
+            target: eye - back * 8.,
+            distance: 8.,
+            yaw,
+            pitch,
+        })
+    }
+
     pub(crate) fn focus_blur(self) -> Option<crate::viewport::FocusBlur> {
         if !self.depth_of_field {
             return None;
@@ -191,6 +254,72 @@ impl CameraSettings {
             normalized_radius,
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn look_at_roundtrips_and_handles_reindexing_and_degenerate_targets() -> Result<()> {
+    use crate::viewport::ViewConfig;
+
+    let dir = tempfile::tempdir()?;
+    let mut project = Project::open(dir.path())?;
+    let earlier = project.place_scene_actor(SceneActorKind::Empty, Vec3::ZERO)?;
+    let camera = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::ZERO)?;
+    let target = project.place_scene_actor(SceneActorKind::Empty, Vec3::new(5., 1., -6.))?;
+    let Some(SceneActor::CineCamera(settings)) = &mut project.actors[camera].scene else {
+        unreachable!()
+    };
+    settings.look_at = Some(LookAtTracking {
+        enabled: true,
+        target: Some(target),
+        offset: Vec3::Y,
+    });
+    let settings = *settings;
+    project.save()?;
+    let reopened = Project::open(dir.path())?;
+    assert_eq!(
+        reopened.actors[camera].scene,
+        Some(SceneActor::CineCamera(settings))
+    );
+    let center = |view: crate::viewport::OrbitCamera| {
+        view.ray_for(1., glam::Vec2::ZERO, ViewConfig::default()).1
+    };
+    let eye = Mat4::IDENTITY;
+    let target_tf = Mat4::from_rotation_translation(
+        Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+        project.actors[target].position,
+    );
+    let tracked = settings
+        .orbit_view(camera, eye, |i| (i == target).then_some(target_tf))
+        .unwrap();
+    assert!(center(tracked).abs_diff_eq(Vec3::new(4., 1., -6.).normalize(), 1e-5));
+    let vertical = settings
+        .orbit_view(camera, eye, |_| Some(Mat4::IDENTITY))
+        .unwrap();
+    assert!(center(vertical).dot(Vec3::Y) > 0.99999);
+    let coincident = Mat4::from_translation(-Vec3::Y);
+    let fallback = settings
+        .orbit_view(camera, eye, |_| Some(coincident))
+        .unwrap();
+    assert!(center(fallback).abs_diff_eq(-Vec3::Z, 1e-6));
+    let old_camera = &mut project.actors[camera];
+    old_camera.remap_look_at_after_removal(earlier);
+    let Some(SceneActor::CineCamera(remapped)) = old_camera.scene else {
+        unreachable!()
+    };
+    assert_eq!(remapped.look_at.unwrap().target, Some(target - 1));
+    old_camera.remap_look_at_after_removal(target - 1);
+    let Some(SceneActor::CineCamera(cleared)) = old_camera.scene else {
+        unreachable!()
+    };
+    assert_eq!(cleared.look_at.unwrap().target, None);
+    assert!(center(
+        cleared
+            .orbit_view(camera - 1, eye, |_| panic!("removed target"))
+            .unwrap()
+    )
+    .abs_diff_eq(-Vec3::Z, 1e-6));
+    Ok(())
 }
 
 impl SceneActor {
@@ -225,10 +354,27 @@ pub struct LightSettings {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct CloudSettings {
     pub coverage: f32,
     pub opacity: f32,
+    pub altitude: f32,
+    pub thickness: f32,
+    pub wind_speed: f32,
+    pub wind_heading_deg: f32,
+}
+
+impl Default for CloudSettings {
+    fn default() -> Self {
+        Self {
+            coverage: 0.56,
+            opacity: 0.9,
+            altitude: 110.,
+            thickness: 55.,
+            wind_speed: 9.,
+            wind_heading_deg: 32.,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -317,6 +463,9 @@ impl SceneActor {
                     && (0.7..=64.).contains(&c.aperture)
                     && (0.01..=100_000.).contains(&c.focus_distance)
                     && c.lens.is_none_or(CineLens::valid)
+                    && c.look_at.is_none_or(|track| {
+                        track.offset.is_finite() && track.offset.abs().max_element() <= 10_000.
+                    })
             }
             Self::DirectionalLight(l)
             | Self::PointLight(l)
@@ -337,7 +486,12 @@ impl SceneActor {
             }
             Self::SkyAtmosphere(s) => color(s.color) && (0.0..=4.).contains(&s.strength),
             Self::VolumetricCloud(c) => {
-                (0.0..=1.).contains(&c.coverage) && (0.0..=1.).contains(&c.opacity)
+                (0.0..=1.).contains(&c.coverage)
+                    && (0.0..=1.).contains(&c.opacity)
+                    && (5. ..=5000.).contains(&c.altitude)
+                    && (5. ..=1000.).contains(&c.thickness)
+                    && (0. ..=150.).contains(&c.wind_speed)
+                    && (-360. ..=360.).contains(&c.wind_heading_deg)
             }
             Self::ParticleEmitter(e) => e.valid(),
             Self::Volume(v) => {
@@ -379,10 +533,20 @@ pub struct Actor {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physics: Option<crate::physics::PhysicsSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback: Option<crate::rig::Playback>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<SceneActor>,
 }
 
 impl Actor {
+    pub(crate) fn remap_look_at_after_removal(&mut self, index: usize) {
+        if let Some(SceneActor::Camera(camera) | SceneActor::CineCamera(camera)) = &mut self.scene {
+            if let Some(tracking) = &mut camera.look_at {
+                tracking.actor_removed(index);
+            }
+        }
+    }
+
     pub fn is_camera(&self) -> bool {
         matches!(
             self.scene,
@@ -479,6 +643,14 @@ struct AssetRef {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     material_overrides: std::collections::BTreeMap<usize, crate::mesh::MaterialParams>,
 }
+
+const OUTDOOR_ACTORS: [(SceneActorKind, &str); 5] = [
+    (SceneActorKind::DirectionalLight, "DirectionalLight"),
+    (SceneActorKind::HeightFog, "ExponentialHeightFog"),
+    (SceneActorKind::SkyAtmosphere, "SkyAtmosphere"),
+    (SceneActorKind::SkyLight, "SkyLight"),
+    (SceneActorKind::VolumetricCloud, "VolumetricCloud"),
+];
 
 pub struct Project {
     pub root: PathBuf,
@@ -618,25 +790,39 @@ impl Project {
         Ok(project)
     }
 
+    fn has_outdoor_role(&self, kind: SceneActorKind) -> bool {
+        self.actors.iter().any(|actor| {
+            actor.scene.is_some_and(|scene| match scene {
+                SceneActor::DirectionalLight(light) if kind == SceneActorKind::DirectionalLight => {
+                    light.atmosphere_sun
+                }
+                _ => scene.kind() == kind,
+            })
+        })
+    }
+
+    pub(crate) fn needs_outdoor_lighting(&self) -> bool {
+        self.outdoor
+            && OUTDOOR_ACTORS
+                .into_iter()
+                .any(|(kind, _)| !self.has_outdoor_role(kind))
+    }
+
     pub(crate) fn add_outdoor_lighting(&mut self) -> Result<()> {
-        use SceneActorKind::*;
-        for (kind, label) in [
-            (DirectionalLight, "DirectionalLight"),
-            (HeightFog, "ExponentialHeightFog"),
-            (SkyAtmosphere, "SkyAtmosphere"),
-            (SkyLight, "SkyLight"),
-            (VolumetricCloud, "VolumetricCloud"),
-        ] {
-            if self
-                .actors
-                .iter()
-                .any(|actor| actor.scene.is_some_and(|s| s.kind() == kind))
-            {
+        for (kind, label) in OUTDOOR_ACTORS {
+            if self.has_outdoor_role(kind) {
                 continue;
             }
+            let name = if kind == SceneActorKind::DirectionalLight
+                && self.actors.iter().any(|a| a.name == label)
+            {
+                "AtmosphereSun"
+            } else {
+                label
+            };
             let index = self.place_scene_actor(kind, Vec3::ZERO)?;
             let actor = &mut self.actors[index];
-            actor.name = label.to_owned();
+            actor.name = name.to_owned();
             match actor.scene.as_mut() {
                 Some(SceneActor::DirectionalLight(sun)) => {
                     sun.atmosphere_sun = true;
@@ -908,7 +1094,12 @@ impl Project {
                 && actor.scene.map_or(true, SceneActor::valid)
                 && actor
                     .physics
-                    .is_none_or(|s| actor.scene.is_none() && s.valid()),
+                    .is_none_or(|s| actor.scene.is_none() && s.valid())
+                && actor.playback.is_none_or(|p| asset
+                    .mesh
+                    .rig
+                    .as_ref()
+                    .is_some_and(|r| p.valid(r))),
             "invalid settings or asset for scene actor"
         );
         Ok(())
@@ -997,6 +1188,7 @@ impl Project {
             mobility: Mobility::Static,
             material_tint: None,
             physics: None,
+            playback: None,
             scene,
         });
         Ok(self.actors.len() - 1)
@@ -1112,6 +1304,7 @@ impl Project {
         )
     }
 
+    #[cfg(test)]
     pub fn brush_terrain_with(
         &mut self,
         actor: usize,
@@ -1119,6 +1312,20 @@ impl Project {
         settings: landscape::BrushSettings,
         tool: landscape::Brush,
     ) -> Result<bool> {
+        self.brush_terrain_path(actor, &[hit], settings, tool)
+    }
+
+    pub(crate) fn brush_terrain_path(
+        &mut self,
+        actor: usize,
+        hits: &[Vec3],
+        settings: landscape::BrushSettings,
+        tool: landscape::Brush,
+    ) -> Result<bool> {
+        ensure!(
+            (1..=8).contains(&hits.len()) && hits.iter().all(|p| p.is_finite()),
+            "invalid brush stroke"
+        );
         let asset = self.terrain_asset().context("create a landscape first")?;
         ensure!(
             self.actors
@@ -1127,11 +1334,14 @@ impl Project {
             "select a visible landscape"
         );
         let terrain = self.terrain.as_mut().context("create a landscape first")?;
-        if !terrain.dab_with(hit, settings, tool)? {
-            return Ok(false);
+        let mut changed = false;
+        for &hit in hits {
+            changed |= terrain.dab_with(hit, settings, tool)?;
         }
-        self.assets[asset].mesh = terrain.mesh();
-        Ok(true)
+        if changed {
+            self.assets[asset].mesh = terrain.mesh();
+        }
+        Ok(changed)
     }
 
     pub fn terrain_edits(&self) -> Option<landscape::TerrainRecord> {

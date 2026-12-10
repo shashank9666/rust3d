@@ -591,6 +591,7 @@ impl Editor {
                 .context("Derived mesh was not selected")?;
             let actor = &mut self.project.actors[index];
             actor.asset = new_asset;
+            actor.playback = None;
             actor.position += delta;
             self.selected_actor = Some(index);
             self.dirty = true;
@@ -726,6 +727,7 @@ impl Editor {
         };
         if let Some(index) = replace {
             self.project.actors[index].asset = asset;
+            self.project.actors[index].playback = None;
             self.status = (true, format!("Rebuilt {}", self.project.actors[index].name));
         } else {
             let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.));

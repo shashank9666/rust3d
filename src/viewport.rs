@@ -1130,6 +1130,58 @@ struct PreviewLight {
     shape: [f32; 4],
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ViewMode {
+    #[default]
+    Lit = 0,
+    Unlit = 1,
+    Wireframe = 2,
+    DetailLighting = 3,
+    LightingOnly = 4,
+    Reflections = 5,
+    LightComplexity = 6,
+    BaseColor = 7,
+    Roughness = 8,
+    Metallic = 9,
+    Specular = 10,
+    WorldNormal = 11,
+    AmbientOcclusion = 12,
+    SceneDepth = 13,
+    Opacity = 14,
+    ShadingModel = 15,
+    LandscapeNormal = 16,
+    ActorColors = 17,
+}
+impl ViewMode {
+    pub fn label(self) -> &'static str {
+        use ViewMode::*;
+        match self {
+            Lit => "Lit",
+            Unlit => "Unlit",
+            Wireframe => "Wireframe",
+            DetailLighting => "Detail Lighting",
+            LightingOnly => "Lighting Only",
+            Reflections => "Reflections",
+            LightComplexity => "Light Complexity",
+            BaseColor => "Base Color",
+            Roughness => "Roughness",
+            Metallic => "Metallic",
+            Specular => "Specular",
+            WorldNormal => "World Normal",
+            AmbientOcclusion => "Ambient Occlusion",
+            SceneDepth => "Scene Depth",
+            Opacity => "Opacity",
+            ShadingModel => "Shading Model",
+            LandscapeNormal => "Landscape Normal",
+            ActorColors => "Actor Colors",
+        }
+    }
+    fn diagnostic(self) -> bool {
+        self == Self::Wireframe || self as u8 >= Self::LightComplexity as u8
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Pod, Zeroable)]
 struct SceneEffects {
@@ -1140,6 +1192,10 @@ struct SceneEffects {
     atmosphere: [f32; 4],
     sun: [f32; 4],
     clouds: [f32; 4],
+    // X/Z wind in m/s, deterministic evaluation time, authored-layer flag.
+    cloud_motion: [f32; 4],
+    // View mode, outdoors flag, authored atmosphere present, reserved.
+    display: [f32; 4],
     lights: [PreviewLight; MAX_PREVIEW_LIGHTS],
 }
 
@@ -1163,6 +1219,7 @@ impl SceneEffects {
                 SceneActor::RectLight(light) => (4.0, light),
                 SceneActor::SkyLight(light) => {
                     result.control[1] = 1.;
+                    result.sky_ambient[3] = 1.;
                     for (channel, color) in result.sky_ambient.iter_mut().zip(light.color) {
                         *channel = (*channel + color * light.intensity).clamp(0.0, 64.0);
                     }
@@ -1188,19 +1245,19 @@ impl SceneEffects {
                         atmosphere.strength.max(0.0),
                     ];
                     atmosphere_seen = true;
+                    result.display[2] = 1.;
                     continue;
                 }
-                SceneActor::VolumetricCloud(c) if result.clouds[3] == 0.0 => {
-                    result.clouds = [c.coverage, c.opacity, 0., 1.];
+                SceneActor::VolumetricCloud(c) if result.cloud_motion[3] == 0.0 => {
+                    result.clouds = [c.coverage, c.opacity, c.altitude, c.thickness];
+                    let (sin, cos) = c.wind_heading_deg.to_radians().sin_cos();
+                    result.cloud_motion = [c.wind_speed * cos, c.wind_speed * sin, 0., 1.];
                     continue;
                 }
                 _ => continue,
             };
             result.control[1] = 1.0;
             let index = result.control[0] as usize;
-            if index >= MAX_PREVIEW_LIGHTS {
-                continue;
-            }
             let direction = transform.transform_vector3(-Vec3::Z).normalize_or_zero();
             let direction = if direction == Vec3::ZERO {
                 -Vec3::Z
@@ -1212,6 +1269,10 @@ impl SceneEffects {
             let use_sun = kind == 1.0 && settings.atmosphere_sun && result.sun[3] == 0.0;
             if use_sun {
                 result.sun = (-direction).extend(1.).to_array();
+            }
+            // The sky is independent of the direct-light draw budget.
+            if index >= MAX_PREVIEW_LIGHTS {
+                continue;
             }
             result.control[0] += 1.0;
             result.lights[index] = PreviewLight {
@@ -1453,6 +1514,7 @@ pub struct Viewport {
     blended_unlit: wgpu::RenderPipeline,
     materials: MaterialResources,
     pub unlit: bool,
+    pub view_mode: ViewMode,
     pub realtime: bool,
     pub material_quality: u8,
     pub outdoor: bool,
@@ -1492,6 +1554,7 @@ pub struct Viewport {
     baked_shadow: Option<std::sync::Arc<crate::light_bake::Shadow>>,
     scene_effects: SceneEffects,
     pub(crate) particle_time: f32,
+    pub(crate) cloud_time: f32,
     emitters: Vec<(crate::particles::Emitter, Mat4)>,
     particle_inputs: Vec<(crate::particles::Emitter, Mat4)>,
     particle_view: Option<(f32, Vec3)>,
@@ -1941,6 +2004,7 @@ impl Viewport {
                 false,
             ),
             unlit: false,
+            view_mode: ViewMode::default(),
             realtime: false,
             material_quality: 0,
             outdoor: false,
@@ -1979,6 +2043,7 @@ impl Viewport {
             baked_shadow: None,
             scene_effects: SceneEffects::zeroed(),
             particle_time: 0.,
+            cloud_time: 0.,
             emitters: Vec::new(),
             particle_inputs: Vec::new(),
             particle_view: None,
@@ -2018,6 +2083,10 @@ impl Viewport {
         gpu
     }
 
+    pub(crate) fn rig_mesh_key(&self, original: &GpuMesh) -> u64 {
+        original.id
+    }
+
     /// Upload only changed vertices, retaining texture maps, material slots and UVs.
     /// Asset mode variants preserve vertex count and ordering.
     pub(crate) fn upload_variant(
@@ -2030,6 +2099,18 @@ impl Viewport {
         let mut variant = upload_vertices(&self.state.device, vertices, name);
         variant.surface = original.surface;
         variant.textured = original.textured.clone();
+        if let Some(textured) = &mut variant.textured {
+            for (center, prim) in textured.blend_centers.iter_mut().zip(&textured.primitives) {
+                if center.is_some() {
+                    let bounds = vertices
+                        .get(prim.first as usize..(prim.first + prim.count) as usize)
+                        .and_then(DrawBounds::new);
+                    if let Some(bounds) = bounds {
+                        *center = Some((bounds.min + bounds.max) * 0.5);
+                    }
+                }
+            }
+        }
         variant
     }
 
@@ -2147,6 +2228,19 @@ impl Viewport {
         self.target.size
     }
 
+    pub fn active_view_mode(&self) -> ViewMode {
+        if self.unlit {
+            ViewMode::Unlit
+        } else {
+            self.view_mode
+        }
+    }
+
+    pub fn set_view_mode(&mut self, mode: ViewMode) {
+        self.unlit = mode == ViewMode::Unlit;
+        self.view_mode = if self.unlit { ViewMode::Lit } else { mode };
+    }
+
     pub fn view_config(&self) -> ViewConfig {
         ViewConfig {
             projection: self.projection,
@@ -2196,7 +2290,29 @@ impl Viewport {
         debug_assert!(temporal.is_none_or(|(i, count)| count >= 2 && i < count));
         let size = self.drawable_size(size);
         let config = self.view_config();
+        let mode = self.active_view_mode();
+        let grade = if mode.diagnostic() {
+            DisplayGrade::default()
+        } else {
+            self.display_grade
+        };
+        self.scene_effects.display[0] = mode as u8 as f32;
+        self.scene_effects.display[1] = f32::from(self.outdoor);
         self.prepare_particles(camera.basis(config).eye);
+        let moving_clouds = if self.scene_effects.cloud_motion[3] > 0. {
+            self.scene_effects.clouds[0] > 0.
+                && self.scene_effects.clouds[1] > 0.
+                && (self.scene_effects.cloud_motion[0] != 0.
+                    || self.scene_effects.cloud_motion[1] != 0.)
+        } else {
+            self.outdoor && self.scene_effects.atmosphere[3] <= 0.
+        };
+        self.scene_effects.cloud_motion[2] =
+            if moving_clouds && !config.projection.is_orthographic() {
+                self.cloud_time.max(0.)
+            } else {
+                0.
+            };
         let combined;
         let instances = if self.particle_meshes.is_empty() {
             instances
@@ -2230,31 +2346,38 @@ impl Viewport {
             self.material_quality,
             self.sensor_aspect,
         );
-        let unchanged = size == self.target.size
+        let static_view = size == self.target.size
             && self.last_view == Some(view)
-            && self.last_grade == Some(self.display_grade)
+            && self.last_grade == Some(grade)
             && self.last_focus_blur == self.focus_blur
-            && self.last_scene_effects == Some(self.scene_effects)
             && self
                 .last_instances
                 .iter()
                 .copied()
                 .eq(instances.iter().map(instance_key))
             && self.draw_distance == self.last_draw_distance;
+        let unchanged = static_view && self.last_scene_effects == Some(self.scene_effects);
+        let depth_unchanged = static_view
+            && self.last_scene_effects.is_some_and(|mut previous| {
+                // Cloud advection affects color but cannot change opaque depth.
+                previous.cloud_motion[2] = self.scene_effects.cloud_motion[2];
+                previous == self.scene_effects
+            });
         let taa = self.temporal_aa && self.texture.is_some() && temporal.is_none();
         let use_occlusion = self.occlusion_enabled
             && !taa
             && temporal.is_none()
             && self.sensor_aspect.is_none()
+            && mode != ViewMode::Wireframe
             && self.texture.is_some();
         if use_occlusion {
             self.occlusion
                 .get_or_insert_with(|| Occlusion::new(device))
-                .poll(device, unchanged);
+                .poll(device, depth_unchanged);
         } else {
             self.occlusion = None;
         }
-        let reduce_depth = unchanged
+        let reduce_depth = depth_unchanged
             && self
                 .occlusion
                 .as_ref()
@@ -2369,7 +2492,7 @@ impl Viewport {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("viewport passes"),
         });
-        let live_projection = (!self.unlit)
+        let live_projection = (!self.unlit && !mode.diagnostic())
             .then(|| {
                 let slot = self
                     .scene_effects
@@ -2420,10 +2543,6 @@ impl Viewport {
             });
             pass.set_viewport(gate[0], gate[1], gate[2], gate[3], 0., 1.);
             pass.set_bind_group(0, &self.camera_group, &[]);
-            if !ortho && (self.outdoor || self.scene_effects.atmosphere[3] > 0.0) {
-                pass.set_pipeline(&self.sky);
-                pass.draw(0..3, 0..1);
-            }
             pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
             let mut transparent = Vec::new();
 
@@ -2489,6 +2608,16 @@ impl Viewport {
                     }
                 }
             }
+            // Shade only background pixels after opaque geometry has written depth.
+            if !ortho
+                && !mode.diagnostic()
+                && (self.outdoor
+                    || self.scene_effects.atmosphere[3] > 0.0
+                    || self.scene_effects.cloud_motion[3] > 0.)
+            {
+                pass.set_pipeline(&self.sky);
+                pass.draw(0..3, 0..1);
+            }
             if self.show_grid {
                 pass.set_pipeline(&self.grid);
                 pass.draw(0..3, 0..1);
@@ -2510,8 +2639,7 @@ impl Viewport {
                 }
             }
         }
-        let grade = self.display_grade;
-        let focus = self.focus_blur.filter(|_| !ortho);
+        let focus = self.focus_blur.filter(|_| !ortho && !mode.diagnostic());
         let display_values = [
             [
                 f32::from(grade.filmic),
@@ -2594,7 +2722,7 @@ impl Viewport {
         if let Some(encoder) = encoder {
             queue.submit([encoder.finish()]);
         }
-        self.last_grade = Some(self.display_grade);
+        self.last_grade = Some(grade);
         self.last_focus_blur = self.focus_blur;
         self.last_view = (taa || temporal.is_none()).then_some(view);
         self.last_draw_distance = self.draw_distance;
@@ -2989,6 +3117,271 @@ mod tests {
             changed(&draw(&mut viewport, &no_mr)) > 100,
             "metallic/roughness map did not affect lighting"
         );
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn native_skinning_changes_rendered_character_pixels() {
+        let state = gpu_fixture();
+        let mut view = Viewport::new(&state);
+        view.show_grid = false;
+        let camera = OrbitCamera {
+            target: Vec3::new(0., 0.78, 0.),
+            distance: 3.1,
+            yaw: 0.,
+            pitch: 0.,
+        };
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/import/two-joint-arm.glb");
+        let mesh = crate::import::load(&file).unwrap();
+        let rig = mesh.rig.as_ref().unwrap();
+        let base = view.upload(&mesh);
+        let play = crate::rig::Playback::new(0);
+        let pose = |view: &mut Viewport, frame| {
+            let animated = view.upload_variant(
+                &base,
+                &rig.pose(Some(play), frame, 24).unwrap(),
+                "sampled arm",
+            );
+            view.draw(
+                [64, 64],
+                &camera,
+                &[Instance {
+                    mesh: &animated,
+                    transform: Mat4::IDENTITY,
+                    selected: false,
+                }],
+            );
+            read64(&state, view)
+        };
+        let first = pose(&mut view, 0.);
+        let later = pose(&mut view, 24.);
+        assert!(
+            first
+                .chunks_exact(4)
+                .zip(later.chunks_exact(4))
+                .filter(|(a, b)| a != b)
+                .count()
+                > 80
+        );
+        assert_eq!(first, pose(&mut view, 0.));
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn cloud_wind_and_flat_terrain_horizon_match_sky() {
+        use crate::project::{CloudSettings, SceneActor};
+        let state = gpu_fixture();
+        let mut viewport = Viewport::new(&state);
+        viewport.outdoor = true;
+        viewport.show_grid = false;
+        let camera = OrbitCamera {
+            target: Vec3::new(0., 8., -15.),
+            distance: 20.,
+            yaw: 0.,
+            pitch: 0.,
+        };
+        let mut settings = CloudSettings {
+            coverage: 0.72,
+            wind_speed: 24.,
+            ..CloudSettings::default()
+        };
+        let cloud = SceneActor::VolumetricCloud(settings);
+        viewport.set_scene_effects([(&cloud, Mat4::IDENTITY)]);
+        viewport.draw([64, 64], &camera, &[]);
+        let first = read64(&state, &viewport);
+        viewport.cloud_time = 4.;
+        viewport.draw([64, 64], &camera, &[]);
+        let moved = read64(&state, &viewport);
+        assert!(
+            first
+                .chunks_exact(4)
+                .zip(moved.chunks_exact(4))
+                .filter(|(a, b)| a[0].abs_diff(b[0]) > 12)
+                .count()
+                > 60
+        );
+        viewport.cloud_time = 0.;
+        viewport.draw([64, 64], &camera, &[]);
+        assert_eq!(
+            first,
+            read64(&state, &viewport),
+            "seeking back must reproduce the same clouds"
+        );
+
+        settings.wind_speed = 0.;
+        let cloud = SceneActor::VolumetricCloud(settings);
+        viewport.set_scene_effects([(&cloud, Mat4::IDENTITY)]);
+        viewport.cloud_time = 7.;
+        viewport.draw([64, 64], &camera, &[]);
+        assert_eq!(
+            first,
+            read64(&state, &viewport),
+            "zero wind must freeze the layer"
+        );
+
+        viewport.set_scene_effects([]);
+        viewport.fov_deg = 13.7;
+        viewport.draw([64, 64], &camera, &[]);
+        let sky = read64(&state, &viewport);
+        let terrain =
+            crate::landscape::Terrain::new(crate::landscape::TerrainRecord::flat()).unwrap();
+        let mesh = viewport.upload_landscape(&terrain.mesh(), false);
+        viewport.draw(
+            [64, 64],
+            &camera,
+            &[Instance {
+                mesh: &mesh,
+                transform: Mat4::IDENTITY,
+                selected: true,
+            }],
+        );
+        let land = read64(&state, &viewport);
+        let mut rim = 0;
+        let mut near = 0;
+        for y in 0..64 {
+            let ndc_y = 1. - (y as f32 + 0.5) / 32.;
+            let (eye, d) = camera.ray_for(1., glam::Vec2::new(0., ndc_y), viewport.view_config());
+            if d.y >= 0. {
+                continue;
+            }
+            let z = (eye - d * (eye.y / d.y)).z.abs();
+            let k = (y * 64 + 32) * 4;
+            let diff = (0..3)
+                .map(|c| land[k + c].abs_diff(sky[k + c]))
+                .max()
+                .unwrap();
+            if (139. ..148.).contains(&z) {
+                rim += 1;
+                assert!(
+                    diff <= 9,
+                    "flat terrain rim differs from sky by {diff} at {z}"
+                );
+            }
+            if z < 95. && diff > 15 {
+                near += 1;
+            }
+        }
+        assert!(
+            rim > 0 && near > 0,
+            "test must see both the horizon and foreground (rim {rim}, near {near})"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn local_fill_does_not_replace_outdoor_sky_or_ambient() {
+        use crate::project::{Project, SceneActor, SceneActorKind};
+        let state = gpu_fixture();
+        let mut viewport = Viewport::new(&state);
+        viewport.outdoor = true;
+        viewport.show_grid = false;
+        let camera = OrbitCamera::outdoor();
+        let terrain = viewport.upload_landscape(&crate::landscape::terrain(), false);
+        let mesh = crate::import::load(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("fixtures/import/material-panels.glb")
+                .as_path(),
+        )
+        .unwrap();
+        let material = viewport.upload(&mesh);
+        let actors = [
+            Instance {
+                mesh: &terrain,
+                transform: Mat4::IDENTITY,
+                selected: false,
+            },
+            Instance {
+                mesh: &material,
+                transform: Mat4::from_translation(camera.target)
+                    * Mat4::from_scale(Vec3::splat(6.)),
+                selected: false,
+            },
+        ];
+        viewport.draw([64, 64], &camera, &actors);
+        let baseline = read64(&state, &viewport);
+        let dir = tempfile::tempdir().unwrap();
+        let mut project = Project::open(dir.path()).unwrap();
+        let light = project
+            .place_scene_actor(SceneActorKind::PointLight, Vec3::ZERO)
+            .unwrap();
+        let point = project.actors[light].scene.unwrap();
+        viewport.set_scene_effects([(&point, Mat4::from_translation(Vec3::splat(10_000.)))]);
+        viewport.draw([64, 64], &camera, &actors);
+        assert_eq!(
+            baseline,
+            read64(&state, &viewport),
+            "an out-of-range point light must not change bare landscape illumination"
+        );
+        let sun = project
+            .place_scene_actor(SceneActorKind::DirectionalLight, Vec3::ZERO)
+            .unwrap();
+        let SceneActor::DirectionalLight(mut light) = project.actors[sun].scene.unwrap() else {
+            unreachable!()
+        };
+        light.atmosphere_sun = true;
+        let sun = SceneActor::DirectionalLight(light);
+        viewport.set_scene_effects(
+            (0..MAX_PREVIEW_LIGHTS)
+                .map(|_| (&point, Mat4::IDENTITY))
+                .chain([(&sun, Mat4::IDENTITY)]),
+        );
+        assert_eq!(
+            viewport.scene_effects.control[0] as usize,
+            MAX_PREVIEW_LIGHTS
+        );
+        assert_eq!(
+            viewport.scene_effects.sun[3], 1.,
+            "the direct light limit must not erase the sky sun"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn viewport_diagnostics_use_mesh_and_material_data() {
+        let state = gpu_fixture();
+        let mut viewport = Viewport::new(&state);
+        viewport.show_grid = false;
+        let source = crate::import::load(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("fixtures/import/material-panels.glb")
+                .as_path(),
+        )
+        .unwrap();
+        let mesh = viewport.upload(&source);
+        let camera = OrbitCamera {
+            target: Vec3::new(0., 0., 0.),
+            yaw: 0.,
+            pitch: 0.,
+            distance: 4.5,
+        };
+        let actors = [Instance {
+            mesh: &mesh,
+            transform: Mat4::IDENTITY,
+            selected: false,
+        }];
+        let render = |v: &mut Viewport, mode| {
+            v.set_view_mode(mode);
+            v.draw([64, 64], &camera, &actors);
+            read64(&state, v)
+        };
+        let lit = render(&mut viewport, ViewMode::Lit);
+        let unlit = render(&mut viewport, ViewMode::Unlit);
+        let wire = render(&mut viewport, ViewMode::Wireframe);
+        let normals = render(&mut viewport, ViewMode::WorldNormal);
+        let roughness = render(&mut viewport, ViewMode::Roughness);
+        assert_ne!(lit, unlit);
+        assert_ne!(wire, unlit);
+        assert_ne!(normals, roughness);
+        assert!(
+            wire.chunks_exact(4).filter(|p| p[2] > 165).count() > 3,
+            "wireframe must draw triangle edges"
+        );
+        assert!(
+            normals.chunks_exact(4).any(|p| p[2] > 228),
+            "front-facing normals should show blue"
+        );
+        assert_eq!(lit, render(&mut viewport, ViewMode::Lit));
     }
 
     #[test]

@@ -513,6 +513,89 @@ pub(crate) fn snapshot(
 
 /// Verify the compact workspace using the same Editor::draw callback and real wgpu viewport.
 #[test]
+#[ignore = "native wgpu adapter required; RE5_VIEW_MODES_CAPTURE optionally saves a PNG"]
+fn viewport_view_modes_menu_switches_render_state() -> Result<()> {
+    use crate::viewport::ViewMode;
+    let state = offscreen_gpu()?;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let dir = tempfile::tempdir()?;
+    let project =
+        Project::create_with_starter(dir.path(), "View Modes", crate::project::Starter::Outdoor)?;
+    let mut editor = Editor::from_project(Viewport::new(&state), project)?;
+    let size = [1300, 810];
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(size[0] as f32, size[1] as f32));
+    let mut textures = egui::TexturesDelta::default();
+    let mut draw = |editor: &mut Editor, events, modifiers| {
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                events,
+                modifiers,
+                ..Default::default()
+            },
+            |ctx| editor.draw(ctx),
+        );
+        textures.append(out.textures_delta);
+        out.shapes
+    };
+    draw(&mut editor, vec![], egui::Modifiers::NONE);
+    let click_event = |pos, pressed| {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    };
+    let location = |id| {
+        ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(id)))
+            .unwrap()
+            .center()
+    };
+    let menu = location("test-view-modes-menu");
+    for pressed in [true, false] {
+        draw(
+            &mut editor,
+            click_event(menu, pressed),
+            egui::Modifiers::NONE,
+        );
+    }
+    for _ in 0..10 {
+        draw(&mut editor, vec![], egui::Modifiers::NONE);
+    }
+    let shapes = draw(&mut editor, vec![], egui::Modifiers::NONE);
+    let wire = location("test-view-mode-wireframe");
+    for pressed in [true, false] {
+        draw(
+            &mut editor,
+            click_event(wire, pressed),
+            egui::Modifiers::NONE,
+        );
+    }
+    assert_eq!(editor.gpu.active_view_mode(), ViewMode::Wireframe);
+    draw(
+        &mut editor,
+        vec![egui::Event::Key {
+            key: egui::Key::Num4,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::ALT,
+        }],
+        egui::Modifiers::ALT,
+    );
+    assert_eq!(editor.gpu.active_view_mode(), ViewMode::Lit);
+    if let Some(path) = std::env::var_os("RE5_VIEW_MODES_CAPTURE") {
+        snapshot(&state, &ctx, shapes, textures, size, path)?;
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "native wgpu adapter required; set RE5_WORKSPACE_CAPTURE for a PNG"]
 fn workspace_chrome_controls_and_layout() -> Result<()> {
     let state = offscreen_gpu()?;
@@ -631,6 +714,100 @@ fn workspace_chrome_controls_and_layout() -> Result<()> {
         let shapes = frame(&mut app, size, None);
         snapshot(&state, &context, shapes, textures, size, path)?;
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "native wgpu adapter required; RE5_SETTINGS_CAPTURE optionally saves a PNG"]
+fn project_settings_shortcut_and_apply_update_and_reopen() -> Result<()> {
+    let gpu = offscreen_gpu()?;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let folder = tempfile::tempdir()?;
+    let project =
+        Project::create_with_starter(folder.path(), "Settings", crate::project::Starter::Outdoor)?;
+    let root = project.root.clone();
+    let mut editor = Editor::from_project(Viewport::new(&gpu), project)?;
+    let size = [1600, 900];
+    let textures = std::cell::RefCell::new(egui::TexturesDelta::default());
+    let draw = |editor: &mut Editor, events| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                egui::vec2(size[0] as f32, size[1] as f32),
+            )),
+            events,
+            ..Default::default()
+        };
+        if let Some(egui::Event::Key { modifiers, .. }) = input.events.first() {
+            input.modifiers = *modifiers;
+        }
+        let out = ctx.run(input, |ctx| editor.draw(ctx));
+        textures.borrow_mut().append(out.textures_delta);
+        out.shapes
+    };
+    draw(&mut editor, vec![]);
+    draw(
+        &mut editor,
+        vec![egui::Event::Key {
+            key: egui::Key::P,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers {
+                ctrl: true,
+                alt: true,
+                command: true,
+                ..Default::default()
+            },
+        }],
+    );
+    assert!(editor.project_settings.open);
+    for _ in 0..18 {
+        draw(&mut editor, vec![]);
+    }
+    let shapes = draw(&mut editor, vec![]);
+    if let Some(path) = std::env::var_os("RE5_SETTINGS_CAPTURE") {
+        snapshot(
+            &gpu,
+            &ctx,
+            shapes,
+            std::mem::take(&mut *textures.borrow_mut()),
+            size,
+            path,
+        )?;
+    }
+    let click = |editor: &mut Editor, name| {
+        draw(editor, vec![]);
+        let pos = ctx
+            .data(|d| d.get_temp::<Rect>(egui::Id::new(name)))
+            .expect("visible setting")
+            .center();
+        for pressed in [true, false] {
+            draw(
+                editor,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    };
+    editor.project_settings.search = "Filmic".into();
+    click(&mut editor, "ps-test-filmic");
+    assert!(
+        !editor.display_grade().filmic,
+        "draft must not apply before confirmation"
+    );
+    click(&mut editor, "ps-test-apply");
+    assert!(editor.display_grade().filmic);
+    let reopened = Editor::from_project(Viewport::new(&gpu), Project::open(&root)?)?;
+    assert!(reopened.display_grade().filmic);
     Ok(())
 }
 
@@ -1110,6 +1287,51 @@ fn placed_cameras_pilot_and_scene_actor_properties_round_trip() -> Result<()> {
             SceneActorKind::LevelSequence
         ]
     );
+    if let Some(path) = std::env::var_os("RE5_ACTOR_GUIDES_CAPTURE") {
+        let mut project = Project::create(dir.path(), "Actor Guides")?;
+        let asset = project.import(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/two-joint-arm.glb"),
+        )?;
+        let animated = project.place(asset)?;
+        project.actors[animated].playback = Some(crate::rig::Playback::new(0));
+        for (kind, location) in [
+            (SceneActorKind::DirectionalLight, Vec3::new(-3.4, 3.3, -2.)),
+            (SceneActorKind::PointLight, Vec3::new(2.5, 2.1, -1.5)),
+            (SceneActorKind::SpotLight, Vec3::new(-1.5, 3.1, 0.5)),
+            (SceneActorKind::RectLight, Vec3::new(2.1, 3.8, -2.)),
+            (SceneActorKind::Volume, Vec3::new(3.2, 0.5, 1.)),
+        ] {
+            project.place_scene_actor(kind, location)?;
+        }
+        let camera =
+            project.place_scene_actor(SceneActorKind::CineCamera, Vec3::new(-2., 1.7, 3.6))?;
+        project.actors[camera].rotation = Vec3::new(-10., -18., 0.);
+        let mut demo = Editor::from_project(Viewport::new(&state), project)?;
+        demo.camera = OrbitCamera {
+            target: Vec3::new(0., 1.3, 1.),
+            distance: 10.,
+            yaw: 0.55,
+            pitch: 0.34,
+        };
+        demo.selected_actor = Some(camera);
+        demo.transport.seek(24);
+        let c = egui::Context::default();
+        theme(&c);
+        let mut textures = egui::TexturesDelta::default();
+        let mut shapes = Vec::new();
+        for _ in 0..5 {
+            let out = c.run(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ctx| demo.draw(ctx),
+            );
+            textures.append(out.textures_delta);
+            shapes = out.shapes;
+        }
+        snapshot(&state, &c, shapes, textures, [1200, 780], path)?;
+    }
     Ok(())
 }
 

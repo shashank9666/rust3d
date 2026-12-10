@@ -10,6 +10,7 @@ mod modeling;
 mod particles;
 mod physics;
 mod project;
+mod rig;
 mod sequence;
 mod settings;
 mod viewport;

@@ -199,6 +199,14 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
         .map(|node| (node, Mat4::IDENTITY, 0))
         .collect();
     let mut visited = 0;
+    let mut rig = match crate::rig::Rig::read(&asset, binary) {
+        Ok(value) => value,
+        Err(err) => {
+            out.warnings
+                .push(format!("Imported as static geometry: {err:#}"));
+            None
+        }
+    };
     let mut images = ImageCache::default();
     let mut material_indices = HashMap::new();
     while let Some((node, parent, depth)) = stack.pop() {
@@ -326,6 +334,50 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
             let normal_uv = selected_uv(descriptor.normal_texture.as_ref());
             let emissive_uv = selected_uv(descriptor.emissive_texture.as_ref());
             let occlusion_uv = selected_uv(descriptor.occlusion_texture.as_ref());
+            let skin_index = node.skin().map(|skin| skin.index());
+            let skin_attrs = if let (Some(binding), Some(skin)) = (&rig, skin_index) {
+                let palette = binding.palette_size(skin);
+                let decoded = reader.read_joints(0).zip(reader.read_weights(0)).and_then(
+                    |(joints, weights)| {
+                        let joints = joints.into_u16();
+                        let weights = weights.into_f32();
+                        if joints.len() != positions.len()
+                            || weights.len() != positions.len()
+                            || positions.len() > crate::rig::MAX_VERTICES
+                            || reader.read_joints(1).is_some()
+                        {
+                            return None;
+                        }
+                        joints
+                            .zip(weights)
+                            .map(|(joints, mut weights)| {
+                                if weights.iter().any(|w| !(0. ..=1.).contains(w))
+                                    || joints
+                                        .iter()
+                                        .zip(weights)
+                                        .any(|(&j, w)| w > 0. && usize::from(j) >= palette)
+                                {
+                                    return None;
+                                }
+                                let sum: f32 = weights.iter().sum();
+                                if sum <= 1e-7 {
+                                    return None;
+                                }
+                                weights.iter_mut().for_each(|w| *w /= sum);
+                                Some((joints, weights))
+                            })
+                            .collect::<Option<Vec<_>>>()
+                    },
+                );
+                if decoded.is_none() {
+                    out.warnings.push("Imported as static geometry: skin attributes exceed supported bounds or use more than four influences.".into());
+                    rig = None;
+                }
+                decoded
+            } else {
+                None
+            };
+            let mut influences = Vec::new();
             let first = out.vertices.len();
             let mut triangle = |mut ids: [u32; 3]| -> Result<()> {
                 if determinant < 0. {
@@ -345,6 +397,24 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
                     if let Some(colors) = &vertex_colors {
                         for (vertex, index) in out.vertices[offset..].iter_mut().zip(ids) {
                             vertex.color = colors.get(index).copied().unwrap_or([1.; 3]);
+                        }
+                    }
+                    if let Some(skin) = &skin_attrs {
+                        if offset + 3 <= crate::rig::MAX_VERTICES {
+                            for (vertex, i) in out.vertices[offset..].iter().zip(ids) {
+                                let (joints, weights) = skin[i];
+                                influences.push(crate::rig::Influence {
+                                    position: positions[i],
+                                    normal: normals.get(i).copied().unwrap_or_else(|| {
+                                        world
+                                            .transpose()
+                                            .transform_vector3(Vec3::from_array(vertex.normal))
+                                            .normalize_or_zero()
+                                    }),
+                                    joints,
+                                    weights,
+                                });
+                            }
                         }
                     }
                     out.uvs.extend(ids.map(|i| TexCoords {
@@ -384,6 +454,20 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
                 _ => unreachable!(),
             }
             let count = out.vertices.len() - first;
+            if rig.is_some() && out.vertices.len() > crate::rig::MAX_VERTICES {
+                out.warnings.push(
+                    "Imported as static geometry: rig exceeds 450,000 expanded vertices.".into(),
+                );
+                rig = None;
+            } else if let (Some(rig), Some(skin)) = (&mut rig, skin_index) {
+                if !influences.is_empty() {
+                    rig.spans.push(crate::rig::Span {
+                        first,
+                        skin,
+                        vertices: influences,
+                    });
+                }
+            }
             if count > 0 {
                 out.primitives.push(Primitive {
                     first: first as u32,
@@ -391,6 +475,19 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
                     material,
                 });
             }
+        }
+    }
+    if let Some(mut rig) = rig.filter(|value| !value.spans.is_empty()) {
+        if asset
+            .extensions_used()
+            .any(|e| matches!(e, "VRM" | "VRMC_vrm"))
+        {
+            rig.add_vrm_preview_clips(&container.json);
+        }
+        rig.source = out.vertices.clone();
+        if let Some(rest) = rig.pose(None, 0., 24) {
+            out.vertices = rest;
+            out.rig = Some(Arc::new(rig));
         }
     }
     Ok(())

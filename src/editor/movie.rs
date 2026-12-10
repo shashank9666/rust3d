@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use eframe::egui;
-use glam::{Mat4, Vec3};
+use glam::Mat4;
 use std::{
     io::Read,
     path::{Path, PathBuf},
@@ -97,7 +97,10 @@ impl Default for MovieUi {
             size: 1,
             first: 0,
             last: LAST_FRAME,
-            shutter: Shutter::default(),
+            shutter: Shutter {
+                angle: 180.,
+                samples: 4,
+            },
             error: None,
             job: None,
         }
@@ -165,6 +168,7 @@ impl Options {
 struct MovieScene {
     actors: Vec<Actor>,
     meshes: Vec<Option<GpuMesh>>,
+    rigs: Vec<Option<Arc<crate::rig::Rig>>>,
     sequence: Sequence,
     blueprint: crate::blueprint::Blueprint,
     camera: OrbitCamera,
@@ -209,27 +213,13 @@ impl MovieScene {
         else {
             return (self.camera, self.view);
         };
-        let transform = transforms[index];
-        let Some(forward) = transform.transform_vector3(-Vec3::Z).try_normalize() else {
+        let Some(camera) = settings.orbit_view(index, transforms[index], |target| {
+            transforms.get(target).copied()
+        }) else {
             return (self.camera, self.view);
         };
-        let back = -forward;
-        let yaw = if back.x.hypot(back.z) < 0.0001 {
-            let right = transform.transform_vector3(Vec3::X);
-            (-right.z).atan2(right.x)
-        } else {
-            back.x.atan2(back.z)
-        };
-        let pitch = back.y.clamp(-0.99999, 0.99999).asin();
-        let (s, c) = pitch.sin_cos();
-        let back = Vec3::new(yaw.sin() * c, s, yaw.cos() * c);
         (
-            OrbitCamera {
-                target: transform.w_axis.truncate() - back * 8.,
-                distance: 8.,
-                yaw,
-                pitch,
-            },
+            camera,
             ViewConfig {
                 fov_deg: settings.fov_deg,
                 projection: Projection::Perspective,
@@ -279,6 +269,7 @@ impl MovieScene {
             .cut_at(frame)
             .and_then(|i| self.actors.get(i)?.scene.as_ref()?.cine_focus_blur());
         viewport.particle_time = time;
+        viewport.cloud_time = time;
         viewport.set_scene_effects(self.actors.iter().zip(&transforms).filter_map(
             |(actor, &transform)| {
                 actor
@@ -288,13 +279,31 @@ impl MovieScene {
                     .map(|scene| (scene, transform))
             },
         ));
+        let posed: Vec<_> = self
+            .rigs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, rig)| {
+                let rig = rig.as_ref()?;
+                let mesh = self.meshes[i].as_ref()?;
+                let data = rig.pose(self.actors[i].playback, subframe, self.sequence.fps)?;
+                Some((
+                    i,
+                    viewport.upload_variant(mesh, &data, "movie character pose"),
+                ))
+            })
+            .collect();
         let instances: Vec<_> = self
             .meshes
             .iter()
             .zip(&transforms)
-            .filter_map(|(mesh, &transform)| {
+            .enumerate()
+            .filter_map(|(i, (mesh, &transform))| {
                 mesh.as_ref().map(|mesh| Instance {
-                    mesh,
+                    mesh: posed
+                        .iter()
+                        .find(|(k, _)| *k == i)
+                        .map_or(mesh, |(_, mesh)| mesh),
                     transform,
                     selected: false,
                 })
@@ -511,8 +520,31 @@ impl Editor {
         validate_destination(&opts.path)?;
         self.prepare_asset_modes(false);
         let physics = super::physics_inputs(&self.project.actors, |_, a| self.meshes.get(a.asset));
+        let mut rigs_remaining = crate::rig::ACTIVE_RIGS;
+        let rigs = self
+            .project
+            .actors
+            .iter()
+            .map(|actor| {
+                if rigs_remaining == 0 || !actor.visible || actor.scene.is_some() {
+                    return None;
+                }
+                actor.playback?;
+                let rig = self
+                    .project
+                    .assets
+                    .get(actor.asset)?
+                    .mesh
+                    .rig
+                    .as_ref()?
+                    .clone();
+                rigs_remaining -= 1;
+                Some(rig)
+            })
+            .collect();
         let scene = MovieScene {
             actors: self.project.actors.clone(),
+            rigs,
             meshes: self
                 .project
                 .actors
@@ -729,6 +761,59 @@ mod tests {
         editor::{tests::offscreen_gpu, theme},
         project::{Project, SceneActorKind, Starter},
     };
+    use glam::Vec3;
+
+    #[test]
+    #[ignore = "native wgpu adapter and FFmpeg required"]
+    fn skeletal_clip_is_evaluated_by_mp4_export_worker() -> Result<()> {
+        let gpu = offscreen_gpu()?;
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::open(dir.path())?;
+        let source =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/two-joint-arm.glb");
+        let asset = project.import(&source)?;
+        let actor = project.place(asset)?;
+        project.actors[actor].playback = Some(crate::rig::Playback {
+            speed: 4.,
+            ..crate::rig::Playback::new(0)
+        });
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        app.camera = OrbitCamera {
+            target: Vec3::new(0., 0.8, 0.),
+            distance: 3.,
+            yaw: 0.,
+            pitch: 0.,
+        };
+        let opts = Options::new(dir.path(), "skeletal.mp4", [320, 180], 0, 6)?;
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        app.start_movie(opts.clone(), &ctx)?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(45);
+        while app.movie.job.is_some() && std::time::Instant::now() < deadline {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| app.draw(ctx));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(app.movie.job.is_none() && app.status.0, "{}", app.status.1);
+        let ffmpeg = std::env::var_os("RE5_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
+        let decoded = Command::new(ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&opts.path)
+            .args(["-f", "framemd5", "-"])
+            .output()?;
+        assert!(decoded.status.success());
+        let text = String::from_utf8(decoded.stdout)?;
+        let mut hashes = text
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.rsplit(',').next().map(str::trim));
+        let first = hashes.next().context("missing exported first frame")?;
+        assert_ne!(
+            hashes.last(),
+            Some(first),
+            "fixed camera and actor: movement must be skinning"
+        );
+        Ok(())
+    }
 
     #[test]
     fn export_options_validate_range_output_type_and_dimensions() -> Result<()> {
@@ -817,6 +902,21 @@ mod tests {
             project.place_scene_actor(SceneActorKind::CineCamera, Vec3::new(0., 22., 35.))?;
         project.actors[wide].rotation.x = -28.;
         project.actors[close].rotation.x = 50.;
+        let aim = project.place_scene_actor(SceneActorKind::Empty, Vec3::new(0., 1., -10.))?;
+        project
+            .sequence
+            .key(aim, 0, crate::sequence::Pose::capture(&project.actors[aim]))?;
+        project.actors[aim].position.x = 10.;
+        project
+            .sequence
+            .key(aim, 2, crate::sequence::Pose::capture(&project.actors[aim]))?;
+        if let Some(SceneActor::CineCamera(settings)) = &mut project.actors[wide].scene {
+            settings.look_at = Some(crate::project::LookAtTracking {
+                enabled: true,
+                target: Some(aim),
+                offset: Vec3::Y,
+            });
+        }
         project.sequence.set_cut(0, wide, &project.actors)?;
         project.sequence.set_cut(3, close, &project.actors)?;
         let graph = &mut project.blueprint;
@@ -828,6 +928,19 @@ mod tests {
         });
         let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
         app.toggle_sequencer();
+        let aim_direction = |app: &Editor| {
+            let (camera, _) = app.scene_camera_at(wide).unwrap();
+            let (eye, ray) = camera.ray_for(1., glam::Vec2::ZERO, ViewConfig::default());
+            let point = app
+                .actor_visual_transform(aim, &app.project.actors[aim])
+                .transform_point3(Vec3::Y);
+            assert!(ray.abs_diff_eq((point - eye).normalize(), 1e-5));
+            ray
+        };
+        app.transport.seek(0);
+        let first = aim_direction(&app);
+        app.transport.seek(2);
+        assert!(!first.abs_diff_eq(aim_direction(&app), 0.01));
         app.transport.seek(9);
         let output = std::env::var_os("RE5_TEST_EXPORT_MP4")
             .map(PathBuf::from)
@@ -947,7 +1060,7 @@ mod tests {
         assert_eq!(hashes.len(), 6);
         assert_ne!(
             hashes[0], hashes[2],
-            "Blueprint-driven camera should move within the first shot"
+            "Tracked, Blueprint-driven camera should move within the first shot"
         );
         assert_ne!(hashes[2], hashes[3], "cut should change the rendered image");
         Ok(())

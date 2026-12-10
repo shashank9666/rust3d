@@ -478,6 +478,7 @@ mod tests {
         };
         Mesh {
             name: "Corner".into(),
+            rig: None,
             vertices: positions
                 .map(|position| Vertex {
                     position,

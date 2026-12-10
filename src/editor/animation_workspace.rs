@@ -112,6 +112,7 @@ impl Editor {
             .enumerate()
             .map(|(i, actor)| self.actor_visual_transform(i, actor))
             .collect();
+        self.refresh_rig_poses(None);
         let project = &self.project;
         let meshes = &self.meshes;
         let modes = &self.asset_modes;
@@ -128,8 +129,11 @@ impl Editor {
             .enumerate()
             .filter(|(_, (actor, _))| actor.visible && actor.scene.is_none())
             .map(|(i, (actor, &transform))| Instance {
-                mesh: modes
-                    .mesh_for(project, None, i)
+                mesh: self
+                    .posed_meshes
+                    .get(&i)
+                    .map(|posed| &posed.mesh)
+                    .or_else(|| modes.mesh_for(project, None, i))
                     .unwrap_or(&meshes[actor.asset]),
                 transform,
                 selected: false,
@@ -154,6 +158,7 @@ impl Editor {
         preview.focus_blur =
             shot.and_then(|i| project.actors.get(i)?.scene.as_ref()?.cine_focus_blur());
         preview.particle_time = self.transport.frame() as f32 / project.sequence.fps.max(1) as f32;
+        preview.cloud_time = preview.particle_time;
         preview.set_scene_effects(effects);
         preview.set_baked_shadow(shadow);
         let dpr = ui.ctx().pixels_per_point();

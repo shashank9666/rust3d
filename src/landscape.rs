@@ -366,7 +366,7 @@ impl Terrain {
                 }
                 let k = index(x, z);
                 rainfall[k] = rain;
-                water[k] = rain * 0.27;
+                water[k] = rain * 0.92;
                 cells.push(k);
             }
         }
@@ -386,7 +386,7 @@ impl Terrain {
             ]
             .into_iter()
             .map(|(x, z)| index(x, z))
-            .filter(|&next| rainfall[next] > 0. && y - self.grid[next].position[1] > 0.015)
+            .filter(|&next| rainfall[next] > 0. && y - self.grid[next].position[1] > 0.006)
             .min_by(|&a, &b| {
                 self.grid[a].position[1]
                     .total_cmp(&self.grid[b].position[1])
@@ -394,7 +394,7 @@ impl Terrain {
             });
             if let Some(next) = target {
                 let incline = (y - self.grid[next].position[1]) / STEP;
-                let capacity = water[k] * incline.min(2.0) * 0.73;
+                let capacity = water[k] * incline.min(2.0) * 1.35;
                 let carried = sediment[k];
                 let exchange = if carried < capacity {
                     -(capacity - carried).min(rainfall[k] * 0.65)
@@ -700,18 +700,24 @@ impl Terrain {
                                 .map(|(u, v)| {
                                     let w = settings.weight(Vec2::new(coord(u), coord(v)) - center);
                                     let dh = self.grid_y(u, v) - y;
-                                    dh.signum() * (dh.abs() - 0.40 * STEP).max(0.) * w.min(amount)
+                                    dh.signum() * (dh.abs() - 0.065 * STEP).max(0.) * w.min(amount)
                                         / amount
                                 })
                                 .sum::<f32>();
-                            write_y(y + 0.22 * slide);
+                            write_y(y + 0.235 * slide);
                         } else {
-                            let avg = neighbors
-                                .into_iter()
-                                .map(|(i, j)| self.grid_y(i, j))
-                                .sum::<f32>()
-                                / 4.;
-                            write_y(avg);
+                            // Isotropic 5x5 Gaussian instead of a cross-shaped stencil.
+                            // Sample a stable snapshot so each stroke is scan-order independent.
+                            let weights = [1., 4., 6., 4., 1.];
+                            let mut weighted = 0.;
+                            for (j, wz) in weights.into_iter().enumerate() {
+                                for (i, wx) in weights.into_iter().enumerate() {
+                                    let sx = x.saturating_add(i).saturating_sub(2).min(N);
+                                    let sz = z.saturating_add(j).saturating_sub(2).min(N);
+                                    weighted += self.grid_y(sx, sz) * wx * wz;
+                                }
+                            }
+                            write_y(weighted / 256.);
                         }
                     }
                     Brush::Ramp { .. } => write_y(start.y + (end.y - start.y) * t),
@@ -939,6 +945,29 @@ mod tests {
             .dab_with(Vec3::new(-11.4, 0., 0.), profile, Brush::Erase)
             .unwrap());
         assert!(sample(&reopened, -11.4, 0.).abs() < 0.02);
+    }
+
+    #[test]
+    fn default_erosion_strength_changes_a_gently_sculpted_hill() {
+        let profile = BrushSettings::default();
+        let center = Vec3::ZERO;
+        for brush in [Brush::Erosion, Brush::Hydro] {
+            let mut terrain = Terrain::new(TerrainRecord::flat()).unwrap();
+            assert!(
+                !terrain.dab_with(center, profile, brush).unwrap(),
+                "a level surface should not erode"
+            );
+            for _ in 0..4 {
+                terrain.dab_with(center, profile, Brush::Raise).unwrap();
+            }
+            let before = terrain.record.clone();
+            let mut changed = false;
+            for _ in 0..5 {
+                changed |= terrain.dab_with(center, profile, brush).unwrap();
+            }
+            assert!(changed, "{brush:?} should work at default UI strength");
+            assert_ne!(before.edits, terrain.record.edits);
+        }
     }
 
     #[test]

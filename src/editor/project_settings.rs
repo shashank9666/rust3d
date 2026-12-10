@@ -1,0 +1,782 @@
+//! Project-wide rendering defaults and the native Project Settings workspace.
+use super::*;
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::File,
+    io::{Read, Write},
+    path::Path,
+};
+
+const FILE: &str = "project-settings.re5.json";
+const LIMIT: u64 = 32 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Defaults {
+    realtime: bool,
+    temporal_aa: bool,
+    occlusion: bool,
+    screen_percent: Option<u16>,
+    draw_distance: Option<f32>,
+    fov: f32,
+    exposure: f32,
+    filmic: bool,
+    contrast: f32,
+    saturation: f32,
+}
+
+impl Default for Defaults {
+    fn default() -> Self {
+        Self {
+            realtime: true,
+            temporal_aa: false,
+            occlusion: false,
+            screen_percent: None,
+            draw_distance: None,
+            fov: ViewConfig::default().fov_deg,
+            exposure: 0.,
+            filmic: false,
+            contrast: 1.,
+            saturation: 1.,
+        }
+    }
+}
+
+impl Defaults {
+    fn validate(self) -> Result<()> {
+        ensure!(
+            !(self.temporal_aa && self.occlusion),
+            "Stationary AA and occlusion cannot run together"
+        );
+        ensure!(
+            self.screen_percent.is_none_or(|v| (25..=200).contains(&v)),
+            "Invalid screen percentage"
+        );
+        ensure!(
+            self.draw_distance
+                .is_none_or(|v| (1. ..=100_000.).contains(&v)),
+            "Invalid draw distance"
+        );
+        ensure!((5. ..=170.).contains(&self.fov), "Invalid field of view");
+        ensure!(
+            (-8. ..=8.).contains(&self.exposure)
+                && (0.6..=1.6).contains(&self.contrast)
+                && (0. ..=1.5).contains(&self.saturation),
+            "Invalid exposure or color grade"
+        );
+        Ok(())
+    }
+
+    fn read(file: File) -> Result<Self> {
+        ensure!(
+            file.metadata()?.is_file(),
+            "Settings must be a regular file"
+        );
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64 <= LIMIT, "Settings file exceeds 32 KiB");
+        let values: Self =
+            serde_json::from_slice(&bytes).context("Invalid Rust Engine 5 settings JSON")?;
+        values.validate()?;
+        Ok(values)
+    }
+
+    fn write(self, path: &Path, replace: bool) -> Result<()> {
+        self.validate()?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut stage = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer_pretty(stage.as_file_mut(), &self)?;
+        stage.write_all(b"\n")?;
+        stage.as_file().sync_all()?;
+        if replace {
+            stage.persist(path)?;
+        } else {
+            stage
+                .persist_noclobber(path)
+                .context("Export did not overwrite the existing file")?;
+        }
+        Ok(())
+    }
+
+    fn merge(&mut self, other: Self, page: PageKind) {
+        match page {
+            PageKind::General => self.realtime = other.realtime,
+            PageKind::Rendering => {
+                let (realtime, draw_distance) = (self.realtime, self.draw_distance);
+                *self = Self {
+                    realtime,
+                    draw_distance,
+                    ..other
+                };
+            }
+            PageKind::Streaming => self.draw_distance = other.draw_distance,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PageKind {
+    General,
+    #[default]
+    Rendering,
+    Streaming,
+}
+impl PageKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::General => "General Settings",
+            Self::Rendering => "Rendering",
+            Self::Streaming => "Streaming",
+        }
+    }
+}
+const PAGES: &[(&str, Option<PageKind>)] = &[
+    ("General Settings", Some(PageKind::General)),
+    ("Interchange", None),
+    ("Landscape", None),
+    ("Level Sequence", None),
+    ("Mass", None),
+    ("MaterialX Settings", None),
+    ("Mesh Budget", None),
+    ("Mesh Stats", None),
+    ("Navigation Mesh", None),
+    ("Navigation System", None),
+    ("Network", None),
+    ("Object Mixer Editor Settings", None),
+    ("Physics", None),
+    ("Property Binding Settings", None),
+    ("Rendering", Some(PageKind::Rendering)),
+    ("Rendering Overrides (Local)", None),
+    ("Slate Settings", None),
+    ("StateTree", None),
+    ("Streaming", Some(PageKind::Streaming)),
+    ("Texture Encoding", None),
+    ("User Interface", None),
+    ("Virtual Texture Pool", None),
+    ("VisualLogger", None),
+    ("World Partition", None),
+];
+
+#[derive(Default)]
+pub(super) struct ProjectSettingsUi {
+    saved: Defaults,
+    draft: Defaults,
+    pub(super) open: bool,
+    page: PageKind,
+    pub(super) search: String,
+    filter: &'static str,
+    show_keys: bool,
+    message: String,
+}
+impl Editor {
+    pub(super) fn load_project_settings(&mut self) -> Result<()> {
+        match File::open(self.project.root.join(FILE)) {
+            Ok(file) => {
+                let values = Defaults::read(file).context("Project Settings")?;
+                self.project_settings.saved = values;
+                self.apply_project_defaults(values);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).context("Open Project Settings"),
+        }
+        Ok(())
+    }
+
+    fn apply_project_defaults(&mut self, values: Defaults) {
+        let performance = &mut self.chrome.performance;
+        performance.realtime = values.realtime;
+        performance.temporal_aa = values.temporal_aa;
+        performance.occlusion_enabled = values.occlusion;
+        performance.override_percent = values.screen_percent;
+        performance.draw_distance = values.draw_distance;
+        self.set_free_view_fov(values.fov);
+        self.set_project_display(
+            values.exposure,
+            crate::viewport::DisplayGrade {
+                filmic: values.filmic,
+                contrast: values.contrast,
+                saturation: values.saturation,
+            },
+        );
+    }
+
+    pub(super) fn open_project_settings(&mut self) {
+        let settings = &mut self.project_settings;
+        if !settings.open {
+            settings.open = true;
+            settings.draft = settings.saved;
+            settings.filter = "All";
+            settings.search.clear();
+            settings.message.clear();
+        }
+    }
+
+    pub(super) fn project_settings_window(&mut self, ctx: &egui::Context) {
+        if !self.project_settings.open {
+            return;
+        }
+        let screen = ctx.screen_rect();
+        let state = &mut self.project_settings;
+        let mut open = true;
+        let mut action = None;
+        let mut apply = false;
+        let mut cancel = false;
+        egui::Window::new("Project Settings")
+            .id(egui::Id::new("re5_project_settings"))
+            .open(&mut open)
+            .title_bar(true)
+            .collapsible(false)
+            .order(egui::Order::Foreground)
+            .default_size(egui::vec2((screen.width() * 0.70).clamp(540., 1320.), (screen.height() * 0.68).max(330.)))
+            .default_pos(screen.min + egui::vec2(screen.width() * 0.18, screen.height() * 0.15))
+            .min_size(egui::vec2(screen.width().min(530.) - 12., screen.height().min(340.) - 16.))
+            .constrain_to(screen.shrink(5.))
+            .frame(surface(TOOL, 4))
+            .show(ctx, |ui| {
+                let h = (ui.available_height() - 38.).max(200.);
+                let w = ui.available_width();
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.;
+                    ui.allocate_ui(egui::vec2(27., h), |ui| {
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(26., h), Sense::hover());
+                        ui.painter().rect_filled(rect, 1., BG);
+                        let galley = ui.painter().layout_no_wrap("Settings".into(), egui::FontId::proportional(14.), TEXT);
+                        ui.painter().add(egui::Shape::Text(egui::epaint::TextShape::new(
+                            rect.left_top() + egui::vec2(5., 70.), galley, TEXT
+                        ).with_angle(-std::f32::consts::FRAC_PI_2)));
+                        let tile = Rect::from_min_size(rect.left_top() + egui::vec2(3., 82.), egui::vec2(20., 21.));
+                        ui.painter().rect_filled(tile, 2., BLUE);
+                        ui.painter().rect_stroke(tile.shrink(3.), 1., Stroke::new(1_f32, TEXT), StrokeKind::Inside);
+                        ui.painter().hline(tile.left()+3. ..=tile.right()-3., tile.center().y, Stroke::new(1_f32, TEXT));
+                    });
+                    let nav = (w * 0.205).clamp(114., 255.);
+                    ui.allocate_ui_with_layout(egui::vec2(nav + 10., h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        egui::Frame::new().fill(BG).inner_margin(5).show(ui, |ui| {
+                        ui.set_min_width(nav);
+                        ui.set_max_width(nav);
+                        egui::ScrollArea::vertical().id_salt("ps-navigation").max_height(h - 10.).auto_shrink([false; 2]).show(ui, |ui| {
+                            ui.small(RichText::new("ENGINE").color(DIM).strong());
+                            for &(label, page) in PAGES {
+                                let active = page == Some(state.page);
+                                let button = egui::Button::new(RichText::new(label).size(14.))
+                                    .truncate().min_size(egui::vec2(ui.available_width(), 25.))
+                                    .fill(if active { BLUE } else { C::TRANSPARENT });
+                                let r = ui.add_enabled(page.is_some(), button);
+                                if page.is_none() { r.clone().on_disabled_hover_text("Not configurable in Rust Engine 5."); }
+                                if r.clicked() {
+                                    if let Some(page) = page {
+                                        state.page = page;
+                                        state.filter = "All";
+                                        state.search.clear();
+                                    }
+                                }
+                            }
+                        });
+                        });
+                    });
+                    ui.allocate_ui_with_layout(egui::vec2((w - nav - 50.).max(240.), h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.toggle_value(&mut state.show_keys, "CVar").on_hover_text("Show native settings keys. Unreal console variables are not supported.");
+                            let wide = ui.available_width() > 490.;
+                            let controls = if wide { 228. } else { 132. };
+                            ui.add(egui::TextEdit::singleline(&mut state.search)
+                                .hint_text(format!("Search in {}...", state.page.label()))
+                                .desired_width((ui.available_width() - controls).max(65.)));
+                            ui.menu_button("⚙", |ui| {
+                                if ui.button("Reset this page").clicked() {
+                                    state.draft.merge(Defaults::default(), state.page);
+                                    ui.close_menu();
+                                }
+                                if ui.button("Reset all").clicked() {
+                                    state.draft = Defaults::default();
+                                    ui.close_menu();
+                                }
+                            });
+                            if ui.button(if wide { "Import All..." } else { "Import" }).on_hover_text("Import all project defaults").clicked() {
+                                action = Some((true, None));
+                            }
+                            if ui.button(if wide { "Export All..." } else { "Export" }).on_hover_text("Export all project defaults").clicked() {
+                                action = Some((false, None));
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            for filter in ["General", "Audio", "LOD", "Misc", "Physics", "Rendering", "Streaming", "All"] {
+                                let active = state.filter == filter;
+                                let b = egui::Button::new(RichText::new(filter).size(11.))
+                                    .min_size(egui::vec2(48., 20.))
+                                    .fill(if active { BLUE } else { C::from_rgb(48,48,48) });
+                                if ui.add(b).clicked() { state.filter = filter; }
+                            }
+                        });
+                        egui::Frame::new().fill(BG).inner_margin(6).show(ui, |ui| {
+                            egui::ScrollArea::vertical().id_salt(("ps-page", state.page.label())).auto_shrink([false; 2])
+                                .max_height((h - 66.).max(120.)).show(ui, |ui| {
+                                ui.heading(RichText::new(format!("Engine - {}", state.page.label())).size(26.));
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(format!("{} settings.", state.page.label())).color(DIM));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.button("Export...").clicked() { action = Some((false, Some(state.page))); }
+                                        if ui.button("Import...").clicked() { action = Some((true, Some(state.page))); }
+                                    });
+                                });
+                                ui.add_space(8.);
+                                ui.label(RichText::new(format!("Project defaults are saved in {FILE}.")).color(TEXT));
+                                ui.add_space(7.);
+                                ui.spacing_mut().item_spacing.y = 1.;
+                                draw_page(ui, state);
+                            });
+                        });
+                    });
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let b = ui.add_enabled(state.draft != state.saved, egui::Button::new("Apply").fill(BLUE));
+                    record(ui, "ps-test-apply", &b);
+                    apply = b.clicked();
+                    cancel = ui.button("Close").clicked();
+                    if !state.message.is_empty() { ui.label(&state.message); }
+                });
+            });
+        if let Some((import, page)) = action {
+            let dialog = rfd::FileDialog::new()
+                .add_filter("Rust Engine 5 Project Settings", &["json"])
+                .set_directory(&self.project.root)
+                .set_file_name("rust-engine-5-settings.json");
+            if let Some(path) = if import {
+                dialog.pick_file()
+            } else {
+                dialog.save_file()
+            } {
+                let result = if import {
+                    File::open(&path)
+                        .map_err(anyhow::Error::from)
+                        .and_then(Defaults::read)
+                        .map(|values| {
+                            if let Some(page) = page {
+                                state.draft.merge(values, page);
+                            } else {
+                                state.draft = values;
+                            }
+                        })
+                } else {
+                    // Section exports use the same validated schema; non-page values use defaults.
+                    let mut values = state.draft;
+                    if let Some(page) = page {
+                        values = Defaults::default();
+                        values.merge(state.draft, page);
+                    }
+                    values.write(&path, false)
+                };
+                state.message = match result {
+                    Ok(()) if import => "Imported into draft. Apply to save.".into(),
+                    Ok(()) => "Settings exported.".into(),
+                    Err(e) => format!("{e:#}"),
+                };
+            }
+        }
+        if apply {
+            let values = state.draft;
+            match values.write(&self.project.root.join(FILE), true) {
+                Ok(()) => {
+                    state.saved = values;
+                    state.message = "Project settings saved.".into();
+                    self.apply_project_defaults(values);
+                }
+                Err(e) => state.message = format!("{e:#}"),
+            }
+        }
+        if !open || cancel {
+            self.project_settings.open = false;
+        }
+    }
+}
+
+fn visible(query: &str, label: &str) -> bool {
+    query.is_empty() || label.to_ascii_lowercase().contains(query)
+}
+
+fn section(ui: &mut egui::Ui, name: &str, body: impl FnOnce(&mut egui::Ui)) {
+    let id = ui.make_persistent_id(("settings-section", name));
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(true);
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 25.), Sense::click());
+    let fill = if r.hovered() {
+        C::from_gray(56)
+    } else {
+        C::from_gray(46)
+    };
+    if r.clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
+    ui.painter().rect_filled(rect, 0., fill);
+    let point = rect.left_center() + egui::vec2(9., 0.);
+    let [a, b, c] = if open {
+        [
+            egui::vec2(-4., -2.),
+            egui::vec2(4., -2.),
+            egui::vec2(0., 3.),
+        ]
+    } else {
+        [
+            egui::vec2(-2., -4.),
+            egui::vec2(-2., 4.),
+            egui::vec2(3., 0.),
+        ]
+    };
+    ui.painter().add(egui::Shape::convex_polygon(
+        vec![point + a, point + b, point + c],
+        DIM,
+        Stroke::NONE,
+    ));
+    ui.painter().text(
+        rect.left_center() + egui::vec2(22., 0.),
+        egui::Align2::LEFT_CENTER,
+        name,
+        egui::FontId::proportional(12.),
+        TEXT,
+    );
+    if open {
+        body(ui);
+    }
+}
+
+fn row(ui: &mut egui::Ui, label: &str, key: &str, keys: bool, widget: impl FnOnce(&mut egui::Ui)) {
+    let outer_width = ui.available_width();
+    egui::Frame::new()
+        .fill(C::from_rgb(37, 37, 37))
+        .stroke(Stroke::new(1_f32, C::from_rgb(28, 28, 28)))
+        .inner_margin(egui::Margin::symmetric(7, 2))
+        .show(ui, |ui| {
+            let width = (outer_width - 16.).max(180.);
+            ui.set_width(width);
+            ui.set_min_height(23.);
+            ui.horizontal(|ui| {
+                let name_width = width * 0.42;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(name_width, 23.),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_width(name_width);
+                        ui.add_space(9.);
+                        ui.add(egui::Label::new(RichText::new(label).size(12.)).truncate())
+                            .on_hover_text(label);
+                    },
+                );
+                ui.separator();
+                let value_width = (ui.available_width() - 32.).max(55.);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(value_width, 23.),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_width(value_width);
+                        ui.add_space(4.);
+                        widget(ui);
+                    },
+                );
+                let r = ui.small_button(">_").on_hover_text(if key.is_empty() {
+                    "Unavailable in the native renderer"
+                } else {
+                    key
+                });
+                if keys && r.clicked() && !key.is_empty() {
+                    ui.ctx().copy_text(key.to_owned());
+                }
+            });
+        });
+}
+
+fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
+    let query = state.search.trim().to_ascii_lowercase();
+    let filter = state.filter;
+    let keys = state.show_keys;
+    let mut shown = false;
+    let v = &mut state.draft;
+
+    macro_rules! group {
+        ($name:literal, $tag:literal, [$($label:literal),+], $body:expr) => {
+            if (filter.is_empty() || filter == "All" || filter == $tag)
+                && (visible(&query, $name) $(|| visible(&query, $label))+)
+            {
+                shown = true;
+                section(ui, $name, $body);
+            }
+        };
+    }
+    macro_rules! field {
+        ($ui:expr, $group:literal, $name:literal, $key:literal, $body:expr) => {
+            if visible(&query, $group) || visible(&query, $name) {
+                row($ui, $name, $key, keys, $body);
+            }
+        };
+    }
+    match state.page {
+        PageKind::General => {
+            group!("Viewport", "General", ["Realtime Viewport"], |ui| {
+                field!(ui, "Viewport", "Realtime Viewport", "realtime", |ui| {
+                    ui.checkbox(&mut v.realtime, "");
+                });
+            });
+        }
+        PageKind::Streaming => {
+            group!("Visibility", "Streaming", ["Draw Distance Limit"], |ui| {
+                field!(
+                    ui,
+                    "Visibility",
+                    "Draw Distance Limit",
+                    "draw_distance",
+                    |ui| {
+                        let mut enabled = v.draw_distance.is_some();
+                        if ui.checkbox(&mut enabled, "").changed() {
+                            v.draw_distance = enabled.then_some(150.);
+                        }
+                        if let Some(distance) = &mut v.draw_distance {
+                            ui.add(
+                                egui::DragValue::new(distance)
+                                    .range(1. ..=100_000.)
+                                    .speed(1.)
+                                    .suffix(" m"),
+                            );
+                        }
+                    }
+                );
+                ui.small("Viewport only. Does not change movie export or stream assets.");
+            });
+        }
+        PageKind::Rendering => {
+            const MOBILE: &[(&str, Option<&str>)] = &[
+                ("Mobile Shading", Some("Desktop renderer only")),
+                ("Extended GBuffer", None),
+                ("Anti-Aliasing Method", Some("Not available on mobile")),
+                ("Float Precision Mode", Some("Not available on mobile")),
+                ("Allow Dithered LOD Transition", None),
+                ("Support movable light CSM shader culling", None),
+                (
+                    "Local Light Setting (When using Forward Shading)",
+                    Some("Not available on mobile"),
+                ),
+                ("Clustered reflections (When using Forward Shading)", None),
+                ("Ambient Occlusion (When using Forward Shading)", None),
+                (
+                    "Screen Space Reflections (When using Forward Shading)",
+                    None,
+                ),
+                ("Mobile DBuffer Decals", None),
+                ("Mobile Alpha Output", None),
+            ];
+            if (filter.is_empty() || filter == "All" || filter == "Rendering")
+                && (visible(&query, "Mobile")
+                    || MOBILE.iter().any(|(label, _)| visible(&query, label)))
+            {
+                shown = true;
+                section(ui, "Mobile", |ui| {
+                    for &(label, text) in MOBILE {
+                        if visible(&query, "Mobile") || visible(&query, label) {
+                            row(ui, label, "", keys, |ui| {
+                                if let Some(text) = text {
+                                    ui.add_enabled(false, egui::Button::new(text));
+                                } else {
+                                    ui.add_enabled(false, egui::Checkbox::new(&mut false, ""));
+                                }
+                            });
+                        }
+                    }
+                });
+            }
+            group!(
+                "Materials",
+                "Rendering",
+                ["Native HDR Surface Shading"],
+                |ui: &mut egui::Ui| {
+                    field!(
+                        ui,
+                        "Materials",
+                        "Native HDR Surface Shading",
+                        "",
+                        |ui: &mut egui::Ui| {
+                            ui.label(RichText::new("Linear HDR (native)").color(DIM));
+                        }
+                    );
+                }
+            );
+            group!(
+                "Default Viewport",
+                "Rendering",
+                [
+                    "Anti-Aliasing Method",
+                    "Occlusion Culling",
+                    "Screen Percentage",
+                    "Field of View"
+                ],
+                |ui| {
+                    field!(
+                        ui,
+                        "Default Viewport",
+                        "Anti-Aliasing Method",
+                        "temporal_aa",
+                        |ui: &mut egui::Ui| {
+                            let mut aa = v.temporal_aa;
+                            egui::ComboBox::from_id_salt("ps-aa")
+                                .selected_text(if aa {
+                                    "Temporal AA (stationary)"
+                                } else {
+                                    "None"
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut aa, false, "None");
+                                    ui.selectable_value(&mut aa, true, "Temporal AA (stationary)");
+                                });
+                            if aa != v.temporal_aa && aa {
+                                v.occlusion = false;
+                            }
+                            v.temporal_aa = aa;
+                        }
+                    );
+                    field!(
+                        ui,
+                        "Default Viewport",
+                        "Occlusion Culling",
+                        "occlusion",
+                        |ui: &mut egui::Ui| {
+                            ui.add_enabled(
+                                !v.temporal_aa,
+                                egui::Checkbox::new(&mut v.occlusion, "Stationary"),
+                            );
+                        }
+                    );
+                    field!(
+                        ui,
+                        "Default Viewport",
+                        "Screen Percentage",
+                        "screen_percent",
+                        |ui: &mut egui::Ui| {
+                            let mut enabled = v.screen_percent.is_some();
+                            if ui.checkbox(&mut enabled, "").changed() {
+                                v.screen_percent = enabled.then_some(100);
+                            }
+                            if let Some(percent) = &mut v.screen_percent {
+                                ui.add(egui::DragValue::new(percent).range(25..=200).suffix("%"));
+                            }
+                        }
+                    );
+                    field!(
+                        ui,
+                        "Default Viewport",
+                        "Field of View",
+                        "fov",
+                        |ui: &mut egui::Ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut v.fov)
+                                    .range(5. ..=170.)
+                                    .speed(0.5)
+                                    .suffix("°"),
+                            );
+                        }
+                    );
+                }
+            );
+            group!(
+                "Default Postprocessing",
+                "Rendering",
+                [
+                    "Filmic Tonemapping",
+                    "Exposure Compensation",
+                    "Contrast",
+                    "Saturation"
+                ],
+                |ui: &mut egui::Ui| {
+                    field!(
+                        ui,
+                        "Default Postprocessing",
+                        "Filmic Tonemapping",
+                        "filmic",
+                        |ui: &mut egui::Ui| {
+                            let r = ui.checkbox(&mut v.filmic, "");
+                            record(ui, "ps-test-filmic", &r);
+                        }
+                    );
+                    field!(
+                        ui,
+                        "Default Postprocessing",
+                        "Exposure Compensation",
+                        "exposure",
+                        |ui: &mut egui::Ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut v.exposure)
+                                    .range(-8. ..=8.)
+                                    .speed(0.05)
+                                    .suffix(" EV"),
+                            );
+                        }
+                    );
+                    field!(
+                        ui,
+                        "Default Postprocessing",
+                        "Contrast",
+                        "contrast",
+                        |ui: &mut egui::Ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut v.contrast)
+                                    .range(0.6..=1.6)
+                                    .speed(0.01),
+                            );
+                        }
+                    );
+                    field!(
+                        ui,
+                        "Default Postprocessing",
+                        "Saturation",
+                        "saturation",
+                        |ui: &mut egui::Ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut v.saturation)
+                                    .range(0. ..=1.5)
+                                    .speed(0.01),
+                            );
+                        }
+                    );
+                }
+            );
+        }
+    }
+    if !shown {
+        ui.small("No settings match this search and category.");
+    }
+}
+
+#[test]
+fn settings_file_validation_and_section_merge_do_not_clobber_other_defaults() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join(FILE);
+    let values = Defaults {
+        filmic: true,
+        draw_distance: Some(250.),
+        ..Defaults::default()
+    };
+    values.write(&path, false)?;
+    assert_eq!(Defaults::read(File::open(&path)?)?, values);
+    assert!(Defaults::default().write(&path, false).is_err());
+    let mut state = Defaults {
+        draw_distance: Some(99.),
+        realtime: false,
+        ..Defaults::default()
+    };
+    state.merge(values, PageKind::Rendering);
+    assert!(state.filmic);
+    assert_eq!(state.draw_distance, Some(99.));
+    assert!(!state.realtime);
+    state.temporal_aa = true;
+    state.occlusion = true;
+    assert!(state.write(&path, true).is_err());
+    assert_eq!(Defaults::read(File::open(&path)?)?, values);
+    Ok(())
+}
+
+fn record(_ui: &egui::Ui, _id: &'static str, _r: &egui::Response) {
+    #[cfg(test)]
+    _ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::new(_id), _r.rect));
+}

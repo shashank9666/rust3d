@@ -6,6 +6,51 @@ const TAB: C = C::from_rgb(37, 37, 37);
 const COLUMN: C = C::from_rgb(46, 46, 46);
 const ACCENT: C = C::from_rgb(38, 175, 233);
 
+fn parse_view_mode(input: &str) -> Option<crate::viewport::ViewMode> {
+    use crate::viewport::ViewMode as V;
+    let mut tokens = input.split_whitespace();
+    if !tokens.next()?.eq_ignore_ascii_case("viewmode") {
+        return None;
+    }
+    let mode = tokens.next()?.to_ascii_lowercase();
+    if tokens.next().is_some() {
+        return None;
+    }
+    Some(match mode.as_str() {
+        "lit" => V::Lit,
+        "unlit" => V::Unlit,
+        "wireframe" => V::Wireframe,
+        "lit_detaillighting" | "detaillighting" => V::DetailLighting,
+        "lightingonly" => V::LightingOnly,
+        "reflectionoverride" | "reflections" => V::Reflections,
+        "lightcomplexity" => V::LightComplexity,
+        "basecolor" => V::BaseColor,
+        "roughness" => V::Roughness,
+        "metallic" => V::Metallic,
+        "specular" => V::Specular,
+        "worldnormal" => V::WorldNormal,
+        "ambientocclusion" => V::AmbientOcclusion,
+        "scenedepth" => V::SceneDepth,
+        "opacity" => V::Opacity,
+        "shadingmodel" => V::ShadingModel,
+        "landscapenormal" => V::LandscapeNormal,
+        "actorcolors" => V::ActorColors,
+        _ => return None,
+    })
+}
+
+#[test]
+fn viewmode_console_only_accepts_native_modes() {
+    use crate::viewport::ViewMode as V;
+    assert_eq!(parse_view_mode("  viewmode WIREframe "), Some(V::Wireframe));
+    assert_eq!(
+        parse_view_mode("viewmode lit_detaillighting"),
+        Some(V::DetailLighting)
+    );
+    assert!(parse_view_mode("viewmode lit extra").is_none());
+    assert!(parse_view_mode("viewmode collisionpawn").is_none());
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PreviewQuality {
     Low,
@@ -121,6 +166,7 @@ impl Performance {
 #[derive(Default)]
 pub(super) struct Workspace {
     pub(super) performance: Performance,
+    view_command: String,
     pub(super) world: bool,
     collapsed: bool,
     lighting_collapsed: bool,
@@ -403,6 +449,137 @@ impl Editor {
             });
     }
 
+    pub(super) fn view_mode_shortcuts(&mut self, ctx: &egui::Context) {
+        use crate::viewport::ViewMode as V;
+        for (key, mode) in [
+            (egui::Key::Num2, V::Wireframe),
+            (egui::Key::Num3, V::Unlit),
+            (egui::Key::Num4, V::Lit),
+            (egui::Key::Num5, V::DetailLighting),
+            (egui::Key::Num6, V::LightingOnly),
+            (egui::Key::Num7, V::LightComplexity),
+        ] {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, key)) {
+                self.gpu.set_view_mode(mode);
+                break;
+            }
+        }
+    }
+
+    fn view_mode_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        mode: crate::viewport::ViewMode,
+        shortcut: &str,
+    ) {
+        let response = ui.add(
+            egui::Button::new(mode.label())
+                .selected(self.gpu.active_view_mode() == mode)
+                .shortcut_text(shortcut),
+        );
+        if response.clicked() {
+            self.gpu.set_view_mode(mode);
+            ui.close_menu();
+        }
+        if shortcut == "Alt+2" {
+            record(ui, "test-view-mode-wireframe", &response);
+        }
+        if mode == crate::viewport::ViewMode::Reflections {
+            response.on_hover_text(
+                "Analytic sky reflection only. No reflection captures or scene reflections.",
+            );
+        } else if mode == crate::viewport::ViewMode::LightComplexity {
+            response.on_hover_text("Counts native direct lights reaching each surface, independent of shadows; not a GPU profiler.");
+        } else if mode == crate::viewport::ViewMode::SceneDepth {
+            response.on_hover_text(
+                "Logarithmic view-space depth. Near is white; 256 metres and beyond are black.",
+            );
+        }
+    }
+
+    fn view_modes_menu(&mut self, ui: &mut egui::Ui) {
+        use crate::viewport::ViewMode as V;
+        ui.set_min_width(219.);
+        menu_section(ui, "VIEW MODE");
+        for (mode, key) in [
+            (V::Lit, "Alt+4"),
+            (V::Unlit, "Alt+3"),
+            (V::Wireframe, "Alt+2"),
+            (V::DetailLighting, "Alt+5"),
+            (V::LightingOnly, "Alt+6"),
+            (V::Reflections, ""),
+        ] {
+            self.view_mode_row(ui, mode, key);
+        }
+        ui.separator();
+        ui.menu_button("Optimization Viewmodes", |ui| {
+            self.view_mode_row(ui, V::LightComplexity, "Alt+7");
+            for label in [
+                "Shader Complexity",
+                "Shader Complexity & Quads",
+                "Lightmap Density",
+                "Stationary Light Overlap",
+                "LOD Coloration",
+                "HLOD Coloration",
+            ] {
+                ui.add_enabled(false, egui::Button::new(label))
+                    .on_disabled_hover_text("Not implemented in the native renderer.");
+            }
+        });
+        ui.menu_button("Buffer Visualization", |ui| {
+            for mode in [
+                V::BaseColor,
+                V::Roughness,
+                V::Metallic,
+                V::Specular,
+                V::WorldNormal,
+                V::AmbientOcclusion,
+                V::SceneDepth,
+                V::Opacity,
+                V::ShadingModel,
+            ] {
+                self.view_mode_row(ui, mode, "");
+            }
+            ui.add_enabled(false, egui::Button::new("Subsurface Color"));
+        });
+        ui.menu_button("Landscape Visualization", |ui| {
+            self.view_mode_row(ui, V::LandscapeNormal, "");
+            ui.add_enabled(false, egui::Button::new("LOD"));
+            ui.add_enabled(false, egui::Button::new("Layer Density"));
+        });
+        ui.menu_button("Actor Coloration", |ui| {
+            self.view_mode_row(ui, V::ActorColors, "");
+        });
+        for label in [
+            "Brush Wireframe",
+            "Player Collision",
+            "Visibility Collision",
+            "Nanite Visualization",
+            "Lumen Visualization",
+        ] {
+            ui.add_enabled(false, egui::Button::new(label))
+                .on_disabled_hover_text("Not supported by Rust Engine 5.");
+        }
+        ui.separator();
+        let cmd = ui.add(
+            egui::TextEdit::singleline(&mut self.chrome.view_command)
+                .hint_text("viewmode <name>")
+                .desired_width(196.),
+        );
+        if (cmd.has_focus() || cmd.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            let input = std::mem::take(&mut self.chrome.view_command);
+            if let Some(mode) = parse_view_mode(&input) {
+                self.gpu.set_view_mode(mode);
+                ui.close_menu();
+            } else {
+                self.status = (
+                    false,
+                    "Unknown view mode. Choose a supported mode in the dropdown.".into(),
+                );
+            }
+        }
+    }
+
     fn performance_menu(&mut self, ui: &mut egui::Ui) {
         let initial_fov = self.free_view_config().fov_deg;
         let mut fov = initial_fov;
@@ -600,26 +777,20 @@ impl Editor {
                         self.settings.show_grid = Some(grid);
                         ui.close_menu();
                     }
+                    ui.separator();
+                    ui.checkbox(&mut self.show_actor_icons, "Actor Icons");
+                    ui.checkbox(&mut self.show_actor_guides, "Selected Actor Guides");
                 });
                 #[cfg(test)]
                 record(ui, "test-viewport-show", &_show.response);
-                pict_menu(
+                let view_mode = pict_menu(
                     ui,
                     Icon::Light,
-                    if self.gpu.unlit { "Unlit" } else { "Lit" },
+                    self.gpu.active_view_mode().label(),
                     TEXT,
-                    |ui| {
-                        for (unlit, label) in [(false, "Lit"), (true, "Unlit")] {
-                            if ui
-                                .selectable_label(self.gpu.unlit == unlit, label)
-                                .clicked()
-                            {
-                                self.gpu.unlit = unlit;
-                                ui.close_menu();
-                            }
-                        }
-                    },
+                    |ui| self.view_modes_menu(ui),
                 );
+                record(ui, "test-view-modes-menu", &view_mode.response);
                 let r = pict_menu(ui, Icon::Move, &self.camera_speed_label(), TEXT, |ui| {
                     self.camera_speed_popup(ui)
                 })
@@ -665,7 +836,7 @@ impl Editor {
                 });
 
                 strip(ui, TAB, 31., |ui| {
-                    if self.project.outdoor && !self.project.actors.iter().any(|a| a.scene.is_some_and(|s| matches!(s, crate::project::SceneActor::SkyAtmosphere(_)))) {
+                    if self.project.needs_outdoor_lighting() {
                         if ui.small_button("+ Lighting").on_hover_text("Add the missing outdoor lighting actors without replacing existing actors.").clicked() {
                             let previous = self.project.actors.len();
                             let result = self.project.add_outdoor_lighting();
@@ -793,14 +964,7 @@ impl Editor {
                                             }
 
                                             if lighting { ui.add_space(14.); }
-                                            let row_icon = match a.scene.map(|s| s.kind()) {
-                                                Some(crate::project::SceneActorKind::Camera | crate::project::SceneActorKind::CineCamera) => Icon::Camera,
-                                                Some(crate::project::SceneActorKind::DirectionalLight | crate::project::SceneActorKind::PointLight
-                                                    | crate::project::SceneActorKind::SpotLight | crate::project::SceneActorKind::RectLight | crate::project::SceneActorKind::SkyLight) => Icon::Light,
-                                                Some(crate::project::SceneActorKind::LevelSequence) => Icon::Slate,
-                                                Some(_) => Icon::Scene,
-                                                None => Icon::Mesh,
-                                            };
+                                            let row_icon = a.scene.map_or(Icon::Mesh, |s| scene_icon(s.kind()));
                                             glyph(ui, row_icon, 13., DIM);
 
                                             let width = (label_col - if lighting { 69. } else { 55. }).max(25.);
@@ -828,6 +992,8 @@ impl Editor {
                                                             )
                                                         {
                                                             "Landscape"
+                                                        } else if self.project.assets[a.asset].mesh.rig.is_some() {
+                                                            "Skeletal Mesh"
                                                         } else {
                                                             "Static Mesh"
                                                         },

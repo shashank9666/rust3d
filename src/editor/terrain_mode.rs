@@ -533,7 +533,7 @@ impl Editor {
         if on_sculpt && tool == Sculpt::Ramp {
             if clicked {
                 if let Some(start) = self.terrain_mode.ramp_start.take() {
-                    self.terrain_stamp(actor, hit, Brush::Ramp { start, end: hit });
+                    self.terrain_stamps(actor, &[hit], Brush::Ramp { start, end: hit });
                 } else {
                     self.terrain_mode.ramp_start = Some(hit);
                     self.status = (true, "Ramp start set; click the end".into());
@@ -595,13 +595,30 @@ impl Editor {
                         _ => None,
                     }
                 };
-                state.last_stamp = Some((now, hit));
+                let previous_hit = state.last_stamp.replace((now, hit)).map(|(_, point)| point);
+                let radius = state.brush.radius;
                 let mut brush_hit = hit;
                 if matches!(brush, Some(Brush::Flatten)) {
                     brush_hit.y = *state.flatten_height.get_or_insert(hit.y);
                 }
                 if let Some(brush) = brush {
-                    self.terrain_stamp(actor, brush_hit, brush);
+                    let mut points = [brush_hit; 8];
+                    let mut count = 1;
+                    if let Some(previous) = previous_hit {
+                        let distance =
+                            glam::Vec2::new(previous.x - hit.x, previous.z - hit.z).length();
+                        if distance <= radius * 3. {
+                            let spacing = (radius * 0.24).max(0.5);
+                            count = ((distance / spacing).ceil() as usize).clamp(1, points.len());
+                            for (i, point) in points[..count].iter_mut().enumerate() {
+                                *point = previous.lerp(brush_hit, (i + 1) as f32 / count as f32);
+                                if matches!(brush, Brush::Flatten) {
+                                    point.y = brush_hit.y;
+                                }
+                            }
+                        }
+                    }
+                    self.terrain_stamps(actor, &points[..count], brush);
                 }
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(62));
@@ -609,18 +626,33 @@ impl Editor {
         Some((actor, hit))
     }
 
-    fn terrain_stamp(&mut self, actor: usize, hit: Vec3, brush: Brush) {
+    fn terrain_stamps(&mut self, actor: usize, hits: &[Vec3], brush: Brush) {
         let settings = self.terrain_mode.brush;
         let snapshot = if self.terrain_mode.stroke_recorded {
             None
         } else {
             self.project.terrain_edits()
         };
-        match self.project.brush_terrain_with(actor, hit, settings, brush) {
+        match self
+            .project
+            .brush_terrain_path(actor, hits, settings, brush)
+        {
             Ok(true) => {
                 self.record_terrain_change(snapshot);
                 self.terrain_mode.stroke_recorded = true;
                 self.refresh_terrain(actor);
+                if matches!(brush, Brush::Erosion | Brush::Hydro) {
+                    self.status = (true, "Terrain erosion applied".into());
+                }
+            }
+            Ok(false)
+                if !self.terrain_mode.stroke_recorded
+                    && matches!(brush, Brush::Erosion | Brush::Hydro) =>
+            {
+                self.status = (
+                    true,
+                    "No downhill change here. Sculpt a hill or brush across a slope.".into(),
+                );
             }
             Ok(false) => {}
             Err(err) => self.status = (false, format!("{err:#}")),

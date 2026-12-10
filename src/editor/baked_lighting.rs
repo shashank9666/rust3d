@@ -90,6 +90,7 @@ impl Editor {
                     || actor.mobility != Mobility::Static
                     || actor.scene.is_some()
                     || actor.physics.is_some_and(|s| s.enabled)
+                    || actor.playback.is_some()
                     || animated(index)
                 {
                     return None;

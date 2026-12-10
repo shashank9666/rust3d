@@ -1,6 +1,6 @@
 # Main editor UI acceptance target
 
-Target: the UE 5.8.4 ReferenceLevel screenshot supplied with the request to use a stronger model. Scope is the animation workspace, not a clone of Epic branding, default landscape, third-party integrations, gameplay toolbars, or the excluded renderer features. Keep original icons and assets.
+Target: the UE 5.8.4 ReferenceLevel screenshot supplied with the request to use a stronger model. The scope is the animation workspace, using original icons and assets. Third-party integrations, gameplay toolbars, and excluded renderer features are out of scope.
 
 ## Compare the window, not the scene
 

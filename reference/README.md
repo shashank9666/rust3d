@@ -1,6 +1,6 @@
 # Offline Unreal Engine 5 reference
 
-This is a focused, original summary of Epic's public documentation for **Rust3D**, our animation editor. You can read the summaries without internet access; the links point to the upstream documentation for diagrams and current details. We do not include Unreal source code, copied documentation pages, or Epic assets.
+This is a focused, original summary of Epic's public documentation for **Rust3D**, our animation editor. You can read the summaries without internet access; the links point to the upstream documentation for diagrams and current details.
 
 ## 1. Editor navigation and staging
 

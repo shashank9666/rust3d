@@ -1,8 +1,8 @@
 # Rust3D
 
-Formerly Rust Engine 5. Existing scene, autosave, and project-settings formats are unchanged. The default Windows executable from a release build is `target\release\rust3d.exe`.
+Existing scene, autosave, and project-settings formats are unchanged. The default Windows executable from a release build is `target\release\rust3d.exe`.
 
-An animation-first native Rust editor. It combines a GPU viewport, a Content Browser, an Outliner, and a Sequencer for camera cuts and movie export. It is not Unreal Engine, is not affiliated with Epic Games, and does not include gameplay systems.
+An animation-first native Rust editor. It combines a GPU viewport, a Content Browser, an Outliner, and a Sequencer for camera cuts and movie export.
 
 ## Run the editor
 
@@ -14,7 +14,7 @@ cargo run --locked --release
 
 With no arguments, the editor shows a splash, then opens the **Project Browser**. From **Home** or **My Projects**, choose **New Project** to open the modal. Drag its title bar to reposition it; **Create** stays inside the app window. Starter templates are in the middle, their preview and defaults are on the right, and name/location are along the bottom. **Landscape** is selected by default. Pick **Blank** for an empty viewport. Enter a name and an existing location, then click **Create**. This saves and opens the selected template in a new folder. To reopen, select a recent project or specify a project folder or its `scene.re5.json`. Recent projects persist per user. You can still pass an existing project path or a workspace directory as the optional command-line argument to skip the Project Browser.
 
-From the editor, **File → New Project…** and **File → Open Project…** return to the Project Browser. The editor asks before leaving a project with unsaved changes. The browser follows the project name/location, Create, Recent Projects and Browse workflow in Epic’s [Creating a New Project](https://dev.epicgames.com/documentation/unreal-engine/creating-a-new-project-in-unreal-engine?lang=en-US) and [Opening an Existing Project](https://dev.epicgames.com/documentation/unreal-engine/opening-an-existing-unreal-engine-project?lang=en-US) guides. It uses original Rust3D artwork, not Unreal’s branding.
+From the editor, **File → New Project…** and **File → Open Project…** return to the Project Browser. The editor asks before leaving a project with unsaved changes.
 
 The editor separates its menu and level tab from the compact action strip and the viewport toolbar. The File, Edit and Window menus cover import into the level, duplicate/delete, preferences and Content Browser visibility. Windows Import uses a native multi-file picker filtered to GLB, FBX, VRM and OBJ. The path dialog remains available on other platforms; drag-and-drop works independently of the picker. Drop **fixtures/demo/Studio sculpture.obj** directly over the viewport to import it and place it in the scene. Drop a model outside the viewport, or use **Import**, to add it to the Content Browser without creating an actor. To place an existing mesh, drag its tile into the viewport or use **Add to Scene**. Double-click an imported mesh tile to inspect it in the Static Mesh Editor. The Materials and Textures filters show the dependencies that were imported with a mesh.
 
@@ -153,7 +153,7 @@ This is a direct-shadow cache, not bounced lighting or a saved lightmap. See the
 
 The starter opens to an elevated native 3D view of original rolling checker terrain under a procedural daylight sky. Orbit, pan, or zoom to inspect it. A tiled stage is available for the earlier ground-level composition; it is not the focus of the default shot. Landscape and Tiled Platform are scene actors you can select, hide, move, or remove. Projects save the starter recipe and actor state, so the view can reopen without external assets. Existing projects are unchanged. Resize the divider between **Outliner** and **Details** to change their split.
 
-Epic’s [Open World default map](https://dev.epicgames.com/documentation/en-us/unreal-engine/world-partition-in-unreal-engine#usingtheopenworlddefaultmap) was the workflow and appearance reference. This uses original meshes and shaders, not Epic's map, terrain materials, or renderer. It is a compact set for animation, not World Partition streaming or volumetric cloud simulation.
+The starter landscape uses original meshes and shaders. Terrain streaming and volumetric cloud simulation are not supported.
 
 ## Edit Modes
 

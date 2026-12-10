@@ -1,6 +1,6 @@
 # Animation editor: tutorial parity
 
-Coverage is for Rust3D, not a claim of renderer or gameplay parity with Unreal. Keep later tutorial batches in this checklist.
+This checklist tracks Rust3D editor features against the tutorial workflows. Add future tutorial batches here.
 
 ## Viewport and modeling
 

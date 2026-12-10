@@ -2,7 +2,7 @@
 FBXHeaderExtension:  {
     FBXHeaderVersion: 1003
     FBXVersion: 7400
-    Creator: "Rust Engine 5"
+    Creator: "Rust3D"
 }
 GlobalSettings:  {
     Version: 1000

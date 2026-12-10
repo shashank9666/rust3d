@@ -71,7 +71,7 @@ fn organized_import_opens_type_folders_and_survives_reopen() -> anyhow::Result<(
 use anyhow::{Context, Result};
 
 #[test]
-#[ignore = "native wgpu adapter required; optionally set RUST_ENGINE_5_CAPTURE to a PNG path"]
+#[ignore = "native wgpu adapter required; optionally set RUST3D_CAPTURE to a PNG path"]
 fn editor_import_place_save_reopen_and_draw() -> Result<()> {
     const W: u32 = 1360;
     const H: u32 = 850;
@@ -410,7 +410,7 @@ fn editor_import_place_save_reopen_and_draw() -> Result<()> {
         app.animated_pose(selected)
     );
 
-    let Some(file) = std::env::var_os("RUST_ENGINE_5_CAPTURE") else {
+    let Some(file) = std::env::var_os("RUST3D_CAPTURE") else {
         return Ok(());
     };
     let demo = fixtures

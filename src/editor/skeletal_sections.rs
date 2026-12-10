@@ -1,0 +1,350 @@
+use super::*;
+use crate::rig::{Playback, Section};
+
+fn slide_section(mut section: Section, delta: i32) -> Section {
+    let len = section.end - section.start();
+    section.playback.start_frame =
+        (section.start() as i32 + delta).clamp(0, (LAST_FRAME + 1 - len) as i32) as u32;
+    section.end = section.start() + len;
+    section
+}
+
+impl Editor {
+    fn set_skeletal_section(&mut self, actor: usize, edit: Option<usize>, value: Option<Section>) {
+        let item = &self.project.actors[actor];
+        let mut sections = item.animation_sections.clone();
+        if let Some(index) = edit {
+            sections.remove(index);
+        }
+        if let Some(section) = value {
+            sections.push(section);
+        }
+        sections.sort_by_key(|s| s.start());
+        let rig = self.project.assets[item.asset].mesh.rig.as_ref().unwrap();
+        if !rig.valid_sections(&sections) {
+            self.status = (false, "Clip not changed: use distinct starts, increasing ends and at most two overlapping clips.".into());
+            return;
+        }
+        if sections != item.animation_sections {
+            self.project.actors[actor].animation_sections = sections;
+            self.transport.playing = false;
+            self.dirty = true;
+            self.status = (true, "Updated skeletal animation track".into());
+        }
+    }
+
+    pub(super) fn skeletal_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        time: Rect,
+        x: impl Fn(u32) -> f32,
+        actor: usize,
+    ) {
+        let item = &self.project.actors[actor];
+        let rig = self.project.assets[item.asset]
+            .mesh
+            .rig
+            .as_ref()
+            .unwrap()
+            .clone();
+        let sections = item.animation_sections.clone();
+        let frame = self.transport.frame();
+        let rate = self.project.sequence.fps;
+        let (row, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.), Sense::hover());
+        let left = Rect::from_min_max(row.min, Pos2::new(time.left(), row.bottom()));
+        let right = Rect::from_min_max(Pos2::new(time.left(), row.top()), row.max);
+        ui.painter().rect_filled(
+            left,
+            0.,
+            if self.selected_actor == Some(actor) {
+                C::from_rgb(18, 66, 111)
+            } else {
+                TOOL
+            },
+        );
+        ui.painter().rect_filled(right, 0., BG);
+
+        let mut add = None;
+        let picker = ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(left.shrink2(egui::vec2(3., 2.)))
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            |ui| {
+                ui.menu_button("+", |ui| {
+                    ui.strong("Add Animation at Playhead");
+                    for (clip, info) in rig.clips.iter().enumerate() {
+                        let entry = ui.button(&info.name);
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(egui::Id::new(("test-clip-picker", clip)), entry.rect)
+                        });
+                        if entry.clicked() {
+                            let mut playback = Playback::new(clip);
+                            playback.start_frame = frame;
+                            let length = (info.duration * rate as f32).ceil().max(1.) as u32;
+                            add = Some(Section {
+                                playback,
+                                end: frame.saturating_add(length).min(LAST_FRAME + 1),
+                            });
+                            ui.close_menu();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Add an embedded animation at the playhead")
+            },
+        );
+        #[cfg(test)]
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::new("test-clip-add"), picker.inner.rect));
+        let label =
+            Rect::from_min_max(left.min, Pos2::new(picker.inner.rect.left(), left.bottom()));
+        ui.painter()
+            .with_clip_rect(label.intersect(ui.clip_rect()))
+            .text(
+                label.left_center() + egui::vec2(7., 0.),
+                egui::Align2::LEFT_CENTER,
+                format!("{}  /  Animation", truncate(&item.name, 16)),
+                egui::FontId::proportional(11.),
+                TEXT,
+            );
+        if ui
+            .interact(label, ui.id().with("animation-binding"), Sense::click())
+            .clicked()
+        {
+            self.select_actor(actor);
+        }
+        let end_x = |end| {
+            if end == LAST_FRAME + 1 {
+                right.right()
+            } else {
+                x(end)
+            }
+        };
+        let px_per_frame = ((x(LAST_FRAME) - x(0)) / LAST_FRAME as f32).max(0.001);
+        let mut edit = None;
+        let mut seek = None;
+        for (i, section) in sections.iter().copied().enumerate() {
+            let clip = &rig.clips[section.playback.clip];
+            let top = row.top() + 2. + (i % 2) as f32 * 18.;
+            let rect = |s: Section| {
+                Rect::from_min_max(
+                    Pos2::new(x(s.start()), top),
+                    Pos2::new(end_x(s.end).max(x(s.start()) + 1.), top + 17.),
+                )
+                .intersect(right)
+            };
+            let id = ui.id().with(("animation-section", i));
+            let hit = ui
+                .interact(rect(section), id, Sense::click_and_drag())
+                .on_hover_text(format!(
+                    "{}  [{} – {})\nDrag to move. Right-click to trim or change playback.",
+                    clip.name,
+                    section.start(),
+                    section.end
+                ));
+            #[cfg(test)]
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new(("test-clip-body", i)), hit.rect));
+            if hit.clicked() {
+                seek = Some(section.start());
+            }
+            if hit.drag_started_by(egui::PointerButton::Primary) {
+                if let Some(origin) = ui.input(|input| input.pointer.press_origin()) {
+                    ui.ctx().data_mut(|d| d.insert_temp(id, origin.x));
+                    self.transport.playing = false;
+                }
+            }
+            let mut drawn = section;
+            if hit.dragged_by(egui::PointerButton::Primary)
+                || hit.drag_stopped_by(egui::PointerButton::Primary)
+            {
+                let origin = ui.ctx().data(|d| d.get_temp::<f32>(id));
+                if let (Some(origin), Some(pointer)) =
+                    (origin, ui.input(|i| i.pointer.interact_pos()))
+                {
+                    drawn = slide_section(
+                        section,
+                        ((pointer.x - origin) / px_per_frame).round() as i32,
+                    );
+                    if hit.drag_stopped_by(egui::PointerButton::Primary) && drawn != section {
+                        edit = Some((i, Some(drawn)));
+                    }
+                }
+                if hit.drag_stopped() {
+                    ui.ctx().data_mut(|d| d.remove::<f32>(id));
+                }
+            }
+            hit.context_menu(|ui| {
+                ui.strong(&clip.name);
+                let mut change = section;
+                ui.add(
+                    egui::DragValue::new(&mut change.playback.start_frame)
+                        .range(0..=LAST_FRAME)
+                        .prefix("Start "),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut change.end)
+                        .range(1..=LAST_FRAME + 1)
+                        .prefix("End (exclusive) "),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut change.playback.speed)
+                        .range(0.05..=4.)
+                        .speed(0.02)
+                        .prefix("Speed ")
+                        .suffix("×"),
+                );
+                ui.checkbox(&mut change.playback.repeat, "Loop inside section");
+                if frame > section.start() && ui.button("Set end to playhead").clicked() {
+                    change.end = frame;
+                    ui.close_menu();
+                }
+                if change != section {
+                    edit = Some((i, Some(change)));
+                }
+                if ui.button("Remove Section").clicked() {
+                    edit = Some((i, None));
+                    ui.close_menu();
+                }
+            });
+            let display = rect(drawn);
+            let fill = if frame >= section.start() && frame < section.end {
+                C::from_rgb(43, 117, 150)
+            } else {
+                C::from_rgb(46, 84, 106)
+            };
+            ui.painter().rect_filled(display, 2., fill);
+            ui.painter()
+                .with_clip_rect(display.intersect(ui.clip_rect()))
+                .text(
+                    display.left_center() + egui::vec2(4., 0.),
+                    egui::Align2::LEFT_CENTER,
+                    &clip.name,
+                    egui::FontId::proportional(10.),
+                    TEXT,
+                );
+        }
+        for pair in sections.windows(2) {
+            if pair[1].start() < pair[0].end {
+                let l = x(pair[1].start());
+                let r = end_x(pair[0].end);
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(l, row.bottom() - 2.),
+                        Pos2::new(r, row.bottom() - 2.),
+                    ],
+                    Stroke::new(2_f32, C::from_rgb(224, 176, 82)),
+                );
+            }
+        }
+        ui.painter().line_segment(
+            [
+                Pos2::new(x(frame), row.top()),
+                Pos2::new(x(frame), row.bottom()),
+            ],
+            Stroke::new(1_f32, C::from_rgb(214, 59, 53)),
+        );
+        if let Some(section) = add {
+            self.set_skeletal_section(actor, None, Some(section));
+        }
+        if let Some((i, section)) = edit {
+            self.set_skeletal_section(actor, Some(i), section);
+        }
+        if let Some(at) = seek {
+            self.select_actor(actor);
+            self.seek_sequence(at);
+        }
+    }
+}
+
+#[test]
+#[ignore = "native wgpu adapter required"]
+fn sequencer_adds_and_drags_skeletal_sections() -> anyhow::Result<()> {
+    let state = crate::editor::tests::offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let mut app = Editor::from_project(Viewport::new(&state), Project::open(dir.path())?)?;
+    let source =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/two-joint-arm.glb");
+    assert!(app.import_file(source, false));
+    app.place_selected();
+    let index = app.selected_actor.unwrap();
+    app.toggle_sequencer();
+    let ctx = egui::Context::default();
+    crate::editor::theme(&ctx);
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1360., 850.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx),
+        );
+    };
+    let widget = |id| {
+        ctx.data(|d| d.get_temp::<Rect>(id))
+            .expect("visible timeline control")
+    };
+    let pointer = |pos, pressed| {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    };
+    let click = |app: &mut Editor, pos| {
+        draw(app, pointer(pos, true));
+        draw(app, pointer(pos, false));
+        draw(app, vec![]);
+    };
+    let add = |app: &mut Editor| {
+        click(app, widget(egui::Id::new("test-clip-add")).center());
+        click(
+            app,
+            widget(egui::Id::new(("test-clip-picker", 0_usize))).center(),
+        );
+    };
+    for _ in 0..3 {
+        draw(&mut app, vec![]);
+    }
+    add(&mut app);
+    let end = app.project.actors[index].animation_sections[0].end;
+    assert!(end >= 8);
+    let start = end / 2;
+    let ruler = widget(egui::Id::new("test-seq-ruler"));
+    let step = (ruler.width() - 10.) / LAST_FRAME as f32;
+    click(
+        &mut app,
+        Pos2::new(ruler.left() + 5. + start as f32 * step, ruler.center().y),
+    );
+    assert_eq!(app.transport.frame(), start);
+    add(&mut app);
+    assert_eq!(app.project.actors[index].animation_sections.len(), 2);
+    assert_eq!(
+        app.project.actors[index].animation_sections[1].start(),
+        start
+    );
+    let clip = widget(egui::Id::new(("test-clip-body", 1_usize))).center();
+    let delta = 7;
+    let destination = clip + egui::vec2(step * delta as f32, 0.);
+    draw(&mut app, pointer(clip, true));
+    draw(&mut app, vec![egui::Event::PointerMoved(destination)]);
+    draw(&mut app, pointer(destination, false));
+    assert_eq!(
+        app.project.actors[index].animation_sections[1].start(),
+        start + delta,
+        "drag to a new frame"
+    );
+    assert!(app.save());
+    assert_eq!(
+        Project::open(dir.path())?.actors[index].animation_sections,
+        app.project.actors[index].animation_sections
+    );
+    Ok(())
+}

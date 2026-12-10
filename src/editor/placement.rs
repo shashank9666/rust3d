@@ -230,7 +230,7 @@ impl Editor {
             })
             .min_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)));
         if let Some((i, _, _)) = picked {
-            self.select_actor(i);
+            self.select_actor_in_viewport(i);
             self.selected_asset = None;
             true
         } else {

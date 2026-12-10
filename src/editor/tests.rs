@@ -183,7 +183,7 @@ fn editor_import_place_save_reopen_and_draw() -> Result<()> {
         physical_key: None,
         pressed: true,
         repeat: false,
-        modifiers: egui::Modifiers::CTRL,
+        modifiers: egui::Modifiers::CTRL.plus(egui::Modifiers::COMMAND),
     });
     frame(&mut app, shortcut);
     frame(&mut app, raw());
@@ -197,11 +197,34 @@ fn editor_import_place_save_reopen_and_draw() -> Result<()> {
         "Dock in Layout must dock the browser"
     );
     assert!(widget("test-viewport-rect").height() < full_viewport.height());
+    let docked_viewport = widget("test-viewport-rect");
     let drawer = widget("test-toggle-drawer").center();
     frame(&mut app, click(drawer, true));
     frame(&mut app, click(drawer, false));
     frame(&mut app, raw());
+    assert!(app.show_content && app.drawer_open);
+    assert_eq!(widget("test-viewport-rect"), docked_viewport);
+    assert_ne!(
+        app.content_path, app.drawer_view.2,
+        "browsers must keep separate folders"
+    );
+    let mut esc = raw();
+    esc.events.push(egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    frame(&mut app, esc);
+    assert!(app.show_content && !app.drawer_open);
+    frame(&mut app, raw());
+    let close = widget("test-close-browser").center();
+    frame(&mut app, click(close, true));
+    frame(&mut app, click(close, false));
+    frame(&mut app, raw());
     assert!(!app.show_content && !app.drawer_open);
+    assert_eq!(widget("test-viewport-rect"), full_viewport);
 
     app.chrome.performance.realtime = false;
     frame(&mut app, raw());

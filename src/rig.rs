@@ -58,6 +58,92 @@ fn imported_clip_poses_skin_and_survives_project_reopen() -> Result<()> {
 }
 
 #[test]
+fn overlapping_sections_seek_and_roundtrip() -> Result<()> {
+    use crate::project::{Project, SceneActorKind};
+    let dir = tempfile::tempdir()?;
+    let mut project = Project::create(dir.path(), "Animation sections")?;
+    let file =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/two-joint-arm.glb");
+    let asset = project.import(&file)?;
+    let actor = project.place(asset)?;
+    let rig = project.assets[asset].mesh.rig.as_ref().unwrap().clone();
+    let wide = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::ZERO)?;
+    let close = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::Y)?;
+    project.sequence.set_cut(0, wide, &project.actors)?;
+    project.sequence.set_cut(96, close, &project.actors)?;
+    let sections = [
+        Section {
+            playback: Playback::new(0),
+            end: 84,
+        },
+        Section {
+            playback: Playback {
+                start_frame: 72,
+                speed: 0.5,
+                ..Playback::new(0)
+            },
+            end: 240,
+        },
+    ];
+    assert!(rig.valid_sections(&sections));
+    let mut invalid = sections.to_vec();
+    invalid.insert(
+        1,
+        Section {
+            playback: Playback {
+                start_frame: 64,
+                ..Playback::new(0)
+            },
+            end: 90,
+        },
+    );
+    assert!(
+        !rig.valid_sections(&invalid),
+        "a third overlapping section must be rejected"
+    );
+    assert!(!rig.valid_sections(&[Section {
+        end: 241,
+        ..sections[0]
+    }]));
+    let evaluate = |at| rig.sample(None, &sections, at, 24);
+    assert!(evaluate(71.).blend.is_none());
+    assert_eq!(evaluate(72.).blend.unwrap().1, 0.);
+    assert_eq!(evaluate(78.).blend.unwrap().1, 0.5);
+    assert!(evaluate(83.5).blend.unwrap().1 > 0.99);
+    assert!(evaluate(84.).blend.is_none());
+    let mix = evaluate(78.);
+    let single = |moment| Sample {
+        primary: moment,
+        blend: None,
+    };
+    let a = rig.skin_sample(single(mix.primary)).unwrap();
+    let b = rig.skin_sample(single(mix.blend.map(|(p, _)| p))).unwrap();
+    let middle = rig.skin_sample(mix).unwrap();
+    assert!(a
+        .iter()
+        .zip(&b)
+        .zip(&middle)
+        .any(|((a, b), c)| a.position != c.position && b.position != c.position));
+    project.actors[actor].animation_sections = sections.to_vec();
+    project.save()?;
+    let reopened = Project::open(&project.root)?;
+    let loaded = reopened.assets[asset].mesh.rig.as_ref().unwrap();
+    assert_eq!(reopened.sequence.cut_at(95), Some(wide));
+    assert_eq!(reopened.sequence.cut_at(96), Some(close));
+    for frame in [96., 71., 83.5, 72., 239., 84., 78., 0., 95.] {
+        let sample = loaded.sample(None, &reopened.actors[actor].animation_sections, frame, 24);
+        assert_eq!(sample, evaluate(frame));
+        assert!(loaded
+            .skin_sample(sample)
+            .unwrap()
+            .iter()
+            .zip(rig.skin_sample(evaluate(frame)).unwrap())
+            .all(|(a, b)| a.position == b.position));
+    }
+    Ok(())
+}
+
+#[test]
 fn optional_local_vrm_smoke() -> Result<()> {
     let Some(path) = std::env::var_os("RE5_TEST_VRM") else {
         return Ok(());
@@ -73,6 +159,32 @@ fn optional_local_vrm_smoke() -> Result<()> {
         .position(|c| c.name == "Walk In Place (VRM preview)")
         .context("VRM humanoid walk preview not available")?;
     let play = Playback::new(index);
+    let idle = rig
+        .clips
+        .iter()
+        .position(|c| c.name == "Idle (VRM preview)")
+        .context("VRM humanoid idle preview not available")?;
+    let sections = [
+        Section {
+            playback: play,
+            end: 84,
+        },
+        Section {
+            playback: Playback {
+                start_frame: 72,
+                ..Playback::new(idle)
+            },
+            end: 240,
+        },
+    ];
+    assert!(rig.valid_sections(&sections));
+    let middle = rig.sample(None, &sections, 78., 24);
+    assert_eq!(middle.blend.unwrap().1, 0.5);
+    assert!(rig
+        .skin_sample(middle)
+        .context("blended VRM pose")?
+        .iter()
+        .all(|v| Vec3::from_array(v.position).is_finite()));
     let a = rig.pose(Some(play), 0., 24).context("pose start")?;
     let b = rig.pose(Some(play), 7.5, 24).context("pose subframe")?;
     assert!(
@@ -116,6 +228,34 @@ impl Playback {
             && self.start_frame <= crate::sequence::LAST_FRAME
             && (0.05..=4.).contains(&self.speed)
     }
+}
+
+pub const MAX_SECTIONS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Section {
+    pub playback: Playback,
+    /// Exclusive sequence frame; 240 includes the last visible frame (239).
+    pub end: u32,
+}
+
+impl Section {
+    pub fn start(self) -> u32 {
+        self.playback.start_frame
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Moment {
+    clip: usize,
+    time: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Sample {
+    primary: Option<Moment>,
+    blend: Option<(Moment, f32)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -561,20 +701,72 @@ impl Rig {
         self.skins[skin].joints.len()
     }
 
-    pub fn pose(&self, playback: Option<Playback>, frame: f32, fps: u32) -> Option<Vec<Vertex>> {
-        if self.source.is_empty() {
+    pub(crate) fn valid_sections(&self, sections: &[Section]) -> bool {
+        sections.len() <= MAX_SECTIONS
+            && sections.iter().all(|s| {
+                s.playback.valid(self)
+                    && s.start() < s.end
+                    && s.end <= crate::sequence::LAST_FRAME + 1
+            })
+            && sections
+                .windows(2)
+                .all(|p| p[0].start() < p[1].start() && p[0].end < p[1].end)
+            && sections.windows(3).all(|p| p[0].end <= p[2].start())
+    }
+
+    fn moment(&self, play: Playback, frame: f32, fps: u32) -> Option<Moment> {
+        if !play.valid(self) || !frame.is_finite() || frame < play.start_frame as f32 {
             return None;
         }
-        let mut local = self.local.clone();
-        if let Some(play) = playback.filter(|p| p.valid(self) && frame >= p.start_frame as f32) {
-            let clip = &self.clips[play.clip];
-            let elapsed = (frame - play.start_frame as f32) * play.speed / fps.max(1) as f32;
-            let time = if play.repeat && clip.duration > 1e-6 {
-                elapsed.rem_euclid(clip.duration)
-            } else {
-                elapsed.min(clip.duration)
+        let duration = self.clips[play.clip].duration;
+        let elapsed = (frame - play.start_frame as f32) * play.speed / fps.max(1) as f32;
+        let time = if play.repeat && duration > 1e-6 {
+            elapsed.rem_euclid(duration)
+        } else {
+            elapsed.min(duration)
+        };
+        Some(Moment {
+            clip: play.clip,
+            time,
+        })
+    }
+
+    pub(crate) fn sample(
+        &self,
+        playback: Option<Playback>,
+        sections: &[Section],
+        frame: f32,
+        fps: u32,
+    ) -> Sample {
+        if sections.is_empty() {
+            return Sample {
+                primary: playback.and_then(|p| self.moment(p, frame, fps)),
+                blend: None,
             };
-            for c in &clip.channels {
+        }
+        let mut active = sections
+            .iter()
+            .filter(|s| frame >= s.start() as f32 && frame < s.end as f32);
+        let Some(a) = active.next() else {
+            return Sample::default();
+        };
+        let primary = self.moment(a.playback, frame, fps);
+        let blend = active.next().and_then(|b| {
+            let next = self.moment(b.playback, frame, fps)?;
+            let u = ((frame - b.start() as f32) / (a.end - b.start()) as f32).clamp(0., 1.);
+            Some((next, u * u * (3. - 2. * u)))
+        });
+        Sample { primary, blend }
+    }
+
+    pub fn pose(&self, playback: Option<Playback>, frame: f32, fps: u32) -> Option<Vec<Vertex>> {
+        self.skin_sample(self.sample(playback, &[], frame, fps))
+    }
+
+    fn sample_local(&self, moment: Option<Moment>) -> Vec<Pose> {
+        let mut local = self.local.clone();
+        if let Some(Moment { clip, time }) = moment {
+            for c in &self.clips[clip].channels {
                 let value = c.sample(time);
                 let node = &mut local[c.node];
                 match c.kind {
@@ -587,6 +779,23 @@ impl Rig {
                         }
                     }
                     _ => {}
+                }
+            }
+        }
+        local
+    }
+
+    pub(crate) fn skin_sample(&self, sample: Sample) -> Option<Vec<Vertex>> {
+        if self.source.is_empty() {
+            return None;
+        }
+        let mut local = self.sample_local(sample.primary);
+        if let Some((next, weight)) = sample.blend.filter(|(_, w)| *w > 0.) {
+            for (a, b) in local.iter_mut().zip(self.sample_local(Some(next))) {
+                if a.matrix.is_none() {
+                    a.location = a.location.lerp(b.location, weight);
+                    a.rotation = a.rotation.slerp(b.rotation, weight).normalize();
+                    a.scale = a.scale.lerp(b.scale, weight);
                 }
             }
         }

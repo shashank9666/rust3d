@@ -266,6 +266,14 @@ fn tab(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
     )
 }
 
+fn matches_actor_search(actor: &crate::project::Actor, filter: &str) -> bool {
+    actor.name.to_lowercase().contains(filter)
+        || actor.scene.is_some_and(|scene| {
+            scene.kind().label().to_lowercase().contains(filter)
+                || (scene.environment_member() && "lighting".contains(filter))
+        })
+}
+
 impl Editor {
     pub(super) fn additional_menus(&mut self, ui: &mut egui::Ui) {
         ui.menu_button("Tools", |ui| {
@@ -817,7 +825,26 @@ impl Editor {
         }
     }
 
+    // Reveal only on an explicit viewport pick; regular Outliner browsing keeps its filter.
+    pub(super) fn select_actor_in_viewport(&mut self, i: usize) {
+        self.select_actor(i);
+        self.reveal_outliner = Some(i);
+    }
+
     pub(super) fn sidebars(&mut self, ctx: &egui::Context) {
+        let reveal = self
+            .reveal_outliner
+            .take()
+            .filter(|&i| self.selected_actor == Some(i));
+        if let Some(actor) = reveal.and_then(|i| self.project.actors.get(i)) {
+            self.chrome.collapsed = false;
+            self.chrome.lighting_collapsed &= !actor
+                .scene
+                .is_some_and(crate::project::SceneActor::environment_member);
+            if !matches_actor_search(actor, &self.actors_search.trim().to_lowercase()) {
+                self.actors_search.clear();
+            }
+        }
         egui::SidePanel::right("scene_inspector")
             .default_width((ctx.screen_rect().width() * 0.275).clamp(235., 560.))
             .width_range(210. ..=600.)
@@ -886,6 +913,7 @@ impl Editor {
                                         .min_size(egui::vec2(16., 17.))
                                         .frame(false),
                                 );
+                                record(ui, "test-outliner-world-fold", &fold);
                                 triangle(ui, fold.rect.center(), self.chrome.collapsed, DIM);
                                 if fold.clicked() {
                                     self.chrome.collapsed = !self.chrome.collapsed;
@@ -903,11 +931,7 @@ impl Editor {
 
                                 let mut select = None;
                                 let is_environment = |a: &crate::project::Actor| a.scene.is_some_and(crate::project::SceneActor::environment_member);
-                                let matches_filter = |a: &crate::project::Actor| {
-                                    a.name.to_lowercase().contains(&filter)
-                                        || a.scene.is_some_and(|s| s.kind().label().to_lowercase().contains(&filter))
-                                        || (is_environment(a) && "lighting".contains(&filter))
-                                };
+                                let matches_filter = |a: &crate::project::Actor| matches_actor_search(a, &filter);
                                 if self.project.actors.iter().filter(|a| is_environment(a)).any(matches_filter) {
                                     let fold = ui.horizontal(|ui| {
                                         ui.add_space(9.);
@@ -939,7 +963,7 @@ impl Editor {
                                     } else {
                                         C::from_gray(24)
                                     };
-                                    egui::Frame::new().fill(fill).show(ui, |ui| {
+                                    let row = egui::Frame::new().fill(fill).show(ui, |ui| {
                                         ui.set_min_width(ui.available_width());
                                         ui.horizontal(|ui| {
                                             let eye = ui
@@ -980,8 +1004,13 @@ impl Editor {
                                             if r.clicked() {
                                                 select = Some(i);
                                             }
+                                            #[cfg(test)]
+                                            ui.ctx().data_mut(|d| {
+                                                d.insert_temp(egui::Id::new(("test-outliner-actor", i)), r.rect)
+                                            });
                                             r.on_hover_text(&a.name);
-                                            ui.add(
+                                            let kind = ui.add_sized(
+                                                [ui.available_width().max(0.), 19.],
                                                 egui::Label::new(
                                                     RichText::new(
                                                         if let Some(scene) = a.scene {
@@ -1000,10 +1029,20 @@ impl Editor {
                                                     )
                                                     .color(DIM),
                                                 )
-                                                .truncate(),
+                                                .halign(egui::Align::LEFT)
+                                                .truncate()
+                                                .sense(Sense::click()),
                                             );
+                                            #[cfg(test)]
+                                            ui.ctx().data_mut(|d| {
+                                                d.insert_temp(egui::Id::new(("test-outliner-type", i)), kind.rect)
+                                            });
+                                            if kind.clicked() { select = Some(i); }
                                         });
                                     });
+                                    if reveal == Some(i) {
+                                        row.response.scroll_to_me(Some(egui::Align::Center));
+                                    }
                                 }
                                 if let Some(i) = select {
                                     self.select_actor(i);
@@ -1013,10 +1052,13 @@ impl Editor {
                 });
                 let n = self.project.actors.len();
                 strip(ui, COLUMN, 25., |ui| {
-                    ui.label(format!(
-                        "{n} actor{} ({n} loaded)",
-                        if n == 1 { "" } else { "s" }
-                    ));
+                    let total = format!("{n} actor{}", if n == 1 { "" } else { "s" });
+                    let detail = if self.selected_actor.is_some() {
+                        "1 selected".to_owned()
+                    } else {
+                        format!("{n} loaded")
+                    };
+                    ui.label(format!("{total} ({detail})"));
                 });
                 let (divider, drag) =
                     ui.allocate_exact_size(egui::vec2(ui.available_width(), 5.), Sense::drag());

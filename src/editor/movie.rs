@@ -286,7 +286,14 @@ impl MovieScene {
             .filter_map(|(i, rig)| {
                 let rig = rig.as_ref()?;
                 let mesh = self.meshes[i].as_ref()?;
-                let data = rig.pose(self.actors[i].playback, subframe, self.sequence.fps)?;
+                let actor = &self.actors[i];
+                let sample = rig.sample(
+                    actor.playback,
+                    &actor.animation_sections,
+                    subframe,
+                    self.sequence.fps,
+                );
+                let data = rig.skin_sample(sample)?;
                 Some((
                     i,
                     viewport.upload_variant(mesh, &data, "movie character pose"),
@@ -526,10 +533,13 @@ impl Editor {
             .actors
             .iter()
             .map(|actor| {
-                if rigs_remaining == 0 || !actor.visible || actor.scene.is_some() {
+                if rigs_remaining == 0
+                    || !actor.visible
+                    || actor.scene.is_some()
+                    || !actor.has_skeletal_animation()
+                {
                     return None;
                 }
-                actor.playback?;
                 let rig = self
                     .project
                     .assets
@@ -773,10 +783,23 @@ mod tests {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/two-joint-arm.glb");
         let asset = project.import(&source)?;
         let actor = project.place(asset)?;
-        project.actors[actor].playback = Some(crate::rig::Playback {
-            speed: 4.,
-            ..crate::rig::Playback::new(0)
-        });
+        project.actors[actor].animation_sections = vec![
+            crate::rig::Section {
+                playback: crate::rig::Playback {
+                    speed: 4.,
+                    ..crate::rig::Playback::new(0)
+                },
+                end: 5,
+            },
+            crate::rig::Section {
+                playback: crate::rig::Playback {
+                    start_frame: 2,
+                    speed: 0.3,
+                    ..crate::rig::Playback::new(0)
+                },
+                end: 8,
+            },
+        ];
         let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
         app.camera = OrbitCamera {
             target: Vec3::new(0., 0.8, 0.),

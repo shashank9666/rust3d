@@ -367,7 +367,7 @@ impl Editor {
             })
             .min_by(|a, b| a.1.total_cmp(&b.1));
         if let Some((i, _)) = nearest {
-            self.select_actor(i);
+            self.select_actor_in_viewport(i);
         } else {
             self.selected_actor = None;
             self.pose_draft = None;
@@ -807,6 +807,12 @@ mod tests {
             frame(&mut app, button(empty, pressed));
         }
         assert!(app.selected_actor.is_none());
+        app.chrome.world = true;
+        let world_fold = widget(egui::Id::new("test-outliner-world-fold")).center();
+        for pressed in [true, false] {
+            frame(&mut app, button(world_fold, pressed));
+        }
+        app.actors_search = "no actor fits this filter".into();
         for pressed in [true, false] {
             frame(&mut app, button(rect.center(), pressed));
         }
@@ -814,6 +820,23 @@ mod tests {
             app.selected_actor,
             Some(index),
             "click over rendered mesh should pick it"
+        );
+        frame(&mut app, vec![]);
+        assert!(!app.chrome.world);
+        assert!(app.actors_search.is_empty());
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<usize>(egui::Id::new("test-details-actor"))),
+            Some(index),
+        );
+        let type_cell = widget(egui::Id::new(("test-outliner-type", index))).center();
+        app.selected_actor = None;
+        for pressed in [true, false] {
+            frame(&mut app, button(type_cell, pressed));
+        }
+        assert_eq!(
+            app.selected_actor,
+            Some(index),
+            "Type column must select the row"
         );
 
         frame(&mut app, key(egui::Key::W));

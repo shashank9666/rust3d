@@ -3,6 +3,8 @@ use super::*;
 mod movie;
 use crate::sequence::{Pose, LAST_FRAME, RATES};
 pub(super) use movie::MovieUi;
+#[path = "skeletal_sections.rs"]
+mod skeletal_sections;
 
 impl Editor {
     pub(super) fn animated_pose(&self, index: usize) -> Option<Pose> {
@@ -462,8 +464,29 @@ impl Editor {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 self.camera_cut_row(ui, time, x);
-                if self.project.sequence.tracks.is_empty() {
+                let skeletal: Vec<_> = self
+                    .project
+                    .actors
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, actor)| {
+                        (selected == Some(*i) || !actor.animation_sections.is_empty())
+                            && actor.name.to_lowercase().contains(&search)
+                            && self.project.assets[actor.asset]
+                                .mesh
+                                .rig
+                                .as_ref()
+                                .is_some_and(|rig| !rig.clips.is_empty())
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                if self.project.sequence.tracks.is_empty() && skeletal.is_empty() {
                     ui.weak("Select an actor and click Add to animate its transform.");
+                }
+                for actor in skeletal {
+                    ui.push_id(("skeletal", actor), |ui| {
+                        self.skeletal_row(ui, time, x, actor)
+                    });
                 }
                 for (&actor, keys) in &self.project.sequence.tracks {
                     let name = &self.project.actors[actor].name;

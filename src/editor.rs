@@ -42,8 +42,7 @@ struct MeshDrag(usize);
 struct PosedMesh {
     original: u64,
     rig: std::sync::Arc<crate::rig::Rig>,
-    playback: crate::rig::Playback,
-    seconds: (u32, u32),
+    sample: crate::rig::Sample,
     mesh: GpuMesh,
 }
 
@@ -224,6 +223,8 @@ pub struct Editor {
     show_import: bool,
     show_content: bool,
     drawer_open: bool,
+    drawer_view: (String, ContentKind, ContentPath),
+    reveal_outliner: Option<usize>,
     chrome: workspace::Workspace,
     modes: modes::Modes,
     add_menu: add_menu::AddMenu,
@@ -734,6 +735,8 @@ impl Editor {
             show_import: false,
             show_content: false,
             drawer_open: false,
+            drawer_view: Default::default(),
+            reveal_outliner: None,
             chrome: Default::default(),
             camera_inset: None,
             posed_meshes: Default::default(),
@@ -1210,40 +1213,34 @@ impl Editor {
                 if !actor.visible || actor.scene.is_some() {
                     return None;
                 }
-                let playback = actor.playback?;
+                if !actor.has_skeletal_animation() {
+                    return None;
+                }
                 let rig = self.project.assets.get(actor.asset)?.mesh.rig.as_ref()?;
+                let sample =
+                    rig.sample(actor.playback, &actor.animation_sections, frame as f32, fps);
                 let base = self
                     .asset_modes
                     .mesh_for(&self.project, selected, i)
                     .or_else(|| self.meshes.get(actor.asset))?;
-                Some((i, playback, rig, base))
+                Some((i, sample, rig, base))
             })
             .take(crate::rig::ACTIVE_RIGS);
-        for (slot, (i, playback, rig, base)) in entries.enumerate() {
+        for (slot, (i, sample, rig, base)) in entries.enumerate() {
             active[slot] = i;
             let key = self.gpu.rig_mesh_key(base);
-            let sample_frame = if frame < playback.start_frame {
-                0
-            } else {
-                frame
-            };
-            let seconds = (sample_frame, fps);
             if self.posed_meshes.get(&i).is_some_and(|old| {
-                old.original == key
-                    && std::sync::Arc::ptr_eq(&old.rig, rig)
-                    && old.playback == playback
-                    && old.seconds == seconds
+                old.original == key && std::sync::Arc::ptr_eq(&old.rig, rig) && old.sample == sample
             }) {
                 continue;
             }
-            if let Some(vertices) = rig.pose(Some(playback), sample_frame as f32, fps) {
+            if let Some(vertices) = rig.skin_sample(sample) {
                 self.posed_meshes.insert(
                     i,
                     PosedMesh {
                         original: key,
                         rig: rig.clone(),
-                        playback,
-                        seconds,
+                        sample,
                         mesh: self.gpu.upload_variant(base, &vertices, "posed character"),
                     },
                 );
@@ -1267,6 +1264,9 @@ impl Editor {
             });
             return;
         };
+        #[cfg(test)]
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::new("test-details-actor"), index));
         let mut actor = self.project.actors[index].clone();
         let animated = self.animated_pose(index);
         if let Some(pose) = self.gizmo_pose(index).or(animated) {
@@ -1373,6 +1373,9 @@ impl Editor {
                 if let Some(rig) = self.project.assets[actor.asset].mesh.rig.as_ref() {
                     ui.separator();
                     ui.strong("Skeletal Animation");
+                    if !actor.animation_sections.is_empty() {
+                        ui.small("Sequencer sections override the single-clip preview below.");
+                    }
                     ui.small(format!("{} joint slots · {} embedded clips", rig.joint_count(), rig.clips.len()));
                     let label = actor.playback.and_then(|p| rig.clips.get(p.clip)).map_or("Bind Pose", |c| c.name.as_str());
                     egui::ComboBox::from_id_salt(("rig-clip", index)).selected_text(label).show_ui(ui, |ui| {
@@ -1561,12 +1564,7 @@ impl Editor {
     }
 
     fn toggle_drawer(&mut self) {
-        if self.show_content {
-            self.show_content = false;
-            self.drawer_open = false;
-        } else {
-            self.drawer_open = !self.drawer_open;
-        }
+        self.drawer_open = !self.drawer_open;
     }
 
     fn content(&mut self, ctx: &egui::Context) {
@@ -1581,7 +1579,7 @@ impl Editor {
     fn drawer_rect(ctx: &egui::Context, edge: f32) -> Rect {
         let screen = ctx.screen_rect();
         let height = (screen.height() * 0.33).clamp(168., 315.);
-        let width = (screen.width() - 18.).max(500.);
+        let width = (screen.width() - 18.).max(1.);
         Rect::from_min_size(
             egui::pos2(screen.left() + 9., edge - height),
             Vec2::new(width, height),
@@ -1591,6 +1589,11 @@ impl Editor {
     fn content_drawer(&mut self, ctx: &egui::Context, edge: f32) {
         let bounds = Self::drawer_rect(ctx, edge);
         let (width, height) = (bounds.width(), bounds.height());
+        // A docked browser keeps its folder and filters while the drawer browses elsewhere.
+        let separate = self.show_content;
+        if separate {
+            self.swap_drawer_view();
+        }
         let area = egui::Area::new(egui::Id::new("content_drawer_overlay"))
             .order(egui::Order::Foreground)
             .fade_in(false)
@@ -1604,6 +1607,9 @@ impl Editor {
                     self.content_ui(ui, true);
                 });
             });
+        if separate {
+            self.swap_drawer_view();
+        }
         let outside = ctx.input(|i| {
             i.pointer.any_pressed()
                 && i.pointer
@@ -1614,6 +1620,12 @@ impl Editor {
             self.drawer_open = false;
             ctx.request_repaint();
         }
+    }
+
+    fn swap_drawer_view(&mut self) {
+        std::mem::swap(&mut self.assets_search, &mut self.drawer_view.0);
+        std::mem::swap(&mut self.content_kind, &mut self.drawer_view.1);
+        std::mem::swap(&mut self.content_path, &mut self.drawer_view.2);
     }
 
     fn navigate_content(&mut self, path: ContentPath) {
@@ -1718,8 +1730,18 @@ impl Editor {
                             }
                         }
                     }
-                    if drawer {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !drawer {
+                            let close = ui.small_button("×").on_hover_text("Close Content Browser");
+                            #[cfg(test)]
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(egui::Id::new("test-close-browser"), close.rect)
+                            });
+                            if close.clicked() {
+                                self.show_content = false;
+                                ui.ctx().request_repaint();
+                            }
+                        } else if !self.show_content {
                             let dock = tool(ui, Icon::Scene, "Dock in Layout", true);
                             #[cfg(test)]
                             ui.ctx().data_mut(|d| {
@@ -1730,8 +1752,8 @@ impl Editor {
                                 self.show_content = true;
                                 ui.ctx().request_repaint();
                             }
-                        });
-                    }
+                        }
+                    });
                 });
                 ui.add(
                     egui::TextEdit::singleline(&mut self.assets_search)
@@ -2559,6 +2581,21 @@ impl Editor {
 
     pub(crate) fn draw(&mut self, ctx: &egui::Context) {
         self.release_animation_preview();
+        let drawer_shortcuts = self.preferences.is_none()
+            && !self.project_settings.open
+            && !self.blueprint_ui.is_open()
+            && !self.movie.is_open()
+            && !self.show_import
+            && !self.exit_prompt
+            && self.project_prompt.is_none()
+            && self.model_export.is_none()
+            && self.media_plate_request.is_none();
+        if drawer_shortcuts
+            && self.drawer_open
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.drawer_open = false;
+        }
         if self.dirty && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.exit_prompt = true;
@@ -2650,19 +2687,13 @@ impl Editor {
                 self.save();
             }
         }
-        if self.preferences.is_none()
-            && !self.show_import
+        if drawer_shortcuts
             && !self.exit_prompt
-            && self.project_prompt.is_none()
+            && !self.project_settings.open
+            && !over_dedicated_editor
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Space))
         {
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Space)) {
-                self.toggle_drawer();
-            }
-            if self.drawer_open
-                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-            {
-                self.drawer_open = false;
-            }
+            self.toggle_drawer();
         }
         self.toolbar(ctx);
         let status = self.status_bar(ctx);

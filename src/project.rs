@@ -534,6 +534,8 @@ pub struct Actor {
     pub physics: Option<crate::physics::PhysicsSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playback: Option<crate::rig::Playback>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub animation_sections: Vec<crate::rig::Section>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<SceneActor>,
 }
@@ -545,6 +547,10 @@ impl Actor {
                 tracking.actor_removed(index);
             }
         }
+    }
+
+    pub(crate) fn has_skeletal_animation(&self) -> bool {
+        self.playback.is_some() || !self.animation_sections.is_empty()
     }
 
     pub fn is_camera(&self) -> bool {
@@ -1099,7 +1105,13 @@ impl Project {
                     .mesh
                     .rig
                     .as_ref()
-                    .is_some_and(|r| p.valid(r))),
+                    .is_some_and(|r| p.valid(r)))
+                && (actor.animation_sections.is_empty()
+                    || asset
+                        .mesh
+                        .rig
+                        .as_ref()
+                        .is_some_and(|r| r.valid_sections(&actor.animation_sections))),
             "invalid settings or asset for scene actor"
         );
         Ok(())
@@ -1189,6 +1201,7 @@ impl Project {
             material_tint: None,
             physics: None,
             playback: None,
+            animation_sections: Vec::new(),
             scene,
         });
         Ok(self.actors.len() - 1)

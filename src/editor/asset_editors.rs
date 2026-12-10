@@ -553,6 +553,23 @@ fn material_inspector(ui: &mut egui::Ui, material: &Material, state: &mut AssetE
             material.normal_texture.is_some(),
             egui::Slider::new(&mut draft.value.normal_scale, -16. ..=16.).text("Normal Strength"),
         );
+        ui.add_enabled_ui(material.textures().next().is_some(), |ui| {
+            ui.horizontal(|ui| {
+                ui.label("UV Tiling");
+                for (axis, value) in ["U", "V"].into_iter().zip(&mut draft.value.uv_tiling) {
+                    ui.add(
+                        egui::DragValue::new(value)
+                            .range(0.01..=64.)
+                            .speed(0.05)
+                            .max_decimals(3)
+                            .prefix(format!("{axis}: ")),
+                    )
+                    .on_hover_text(
+                        "Scales all texture maps together; the imported wrap mode is preserved.",
+                    );
+                }
+            });
+        });
         let r = ui.checkbox(&mut draft.value.unlit, "Unlit Shading");
         test_rect(ui, "test-material-unlit", &r);
         if before != draft.value {
@@ -853,7 +870,9 @@ mod tests {
             )?;
         }
         click(&mut app, egui::Id::new("test-material-unlit"));
+        app.asset_editors.draft.as_mut().unwrap().value.uv_tiling = [3., 2.];
         ready(&mut app);
+        assert_eq!(app.project.assets[0].mesh.materials[0].uv_tiling, [1., 1.]);
         assert_eq!(
             app.project.assets[0].mesh.materials[0].unlit, original.unlit,
             "draft must not alter the scene"
@@ -869,6 +888,7 @@ mod tests {
         assert!(!app.dirty, "{}", app.status.1);
         let reopen = Project::open(&app.project.root)?;
         assert_ne!(reopen.assets[0].mesh.materials[0].unlit, original.unlit);
+        assert_eq!(reopen.assets[0].mesh.materials[0].uv_tiling, [3., 2.]);
         assert_eq!(std::fs::read(&source)?, source_bytes);
         assert_eq!(reopen.actors.len(), 1);
         Ok(())

@@ -178,7 +178,7 @@ impl Editor {
     pub(super) fn scene_camera_at(&self, index: usize) -> Option<(OrbitCamera, f32)> {
         let actor = self.project.actors.get(index)?;
         let (SceneActor::Camera(settings) | SceneActor::CineCamera(settings)) =
-            actor.scene.as_ref()?
+            actor.scene_at(self.transport.frame as f32)?
         else {
             return None;
         };
@@ -188,6 +188,124 @@ impl Editor {
             Some(self.actor_visual_transform(target, actor))
         })?;
         Some((view, settings.fov_deg))
+    }
+
+    pub(super) fn pick_cine_focus(&mut self, camera_index: usize, viewport: Rect, cursor: Pos2) {
+        let Some(distance) = self.focus_depth_at(camera_index, viewport, cursor) else {
+            self.status = (
+                false,
+                "Click a visible opaque surface inside the camera frame, or press Esc".into(),
+            );
+            return;
+        };
+        if let Some(SceneActor::CineCamera(settings)) =
+            self.project.actors[camera_index].scene.as_mut()
+        {
+            let distance = distance.clamp(0.01, 10_000.);
+            settings.depth_of_field = true;
+            let keys = &mut self.project.actors[camera_index].lens_keys.focus;
+            self.status = if keys.is_empty() {
+                if let Some(SceneActor::CineCamera(settings)) =
+                    self.project.actors[camera_index].scene.as_mut()
+                {
+                    settings.focus_distance = distance;
+                }
+                (true, format!("Manual focus set to {distance:.2} m"))
+            } else {
+                keys.insert(self.transport.frame(), distance);
+                (
+                    true,
+                    format!(
+                        "Focus key added at frame {:04}: {distance:.2} m",
+                        self.transport.frame()
+                    ),
+                )
+            };
+            self.focus_pick_camera = None;
+            self.dirty = true;
+        }
+    }
+
+    fn focus_depth_at(&self, index: usize, viewport: Rect, cursor: Pos2) -> Option<f32> {
+        let Some(SceneActor::CineCamera(settings)) = self.project.actors.get(index)?.scene else {
+            return None;
+        };
+        let (camera, fov_deg) = self.scene_camera_at(index)?;
+        let config = ViewConfig {
+            projection: crate::viewport::Projection::Perspective,
+            fov_deg,
+            ..self.free_view_config()
+        };
+        let gate = settings
+            .lens
+            .and_then(crate::project::CineLens::gate_aspect)
+            .map_or(viewport, |a| {
+                let h = viewport.height().min(viewport.width() / a);
+                Rect::from_center_size(viewport.center(), Vec2::new(h * a, h))
+            });
+        if !gate.contains(cursor) {
+            return None;
+        }
+        let (eye, ray) = Self::screen_ray(camera, config, gate, cursor);
+        let (_, forward) = Self::screen_ray(camera, config, gate, gate.center());
+        let projection = camera.matrix_for(gate.aspect_ratio(), config);
+        let mut nearest = f32::INFINITY;
+        for (i, actor) in self
+            .project
+            .actors
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.visible && a.scene.is_none())
+        {
+            let mesh = &self.project.assets[actor.asset].mesh;
+            let posed = mesh
+                .rig
+                .as_ref()
+                .filter(|_| actor.has_skeletal_animation())
+                .and_then(|rig| {
+                    rig.skin_sample(actor.rig_sample(
+                        rig,
+                        self.transport.frame() as f32,
+                        self.project.sequence.fps,
+                    ))
+                });
+            let vertices = posed.as_deref().unwrap_or(&mesh.vertices);
+            let inv = self.actor_visual_transform(i, actor).inverse();
+            let origin = inv.transform_point3(eye);
+            let direction = inv.transform_vector3(ray);
+            let mut scan = |span: &[crate::mesh::Vertex]| {
+                for tri in span.chunks_exact(3) {
+                    let points = [tri[0], tri[1], tri[2]].map(|v| Vec3::from_array(v.position));
+                    if let Some(t) = super::gizmo::triangle_hit(origin, direction, points)
+                        .filter(|&t| t < nearest)
+                    {
+                        let clip = projection * (eye + t * ray).extend(1.);
+                        if clip.w > 0. && (0. ..=clip.w).contains(&clip.z) {
+                            nearest = t;
+                        }
+                    }
+                }
+            };
+            if mesh.primitives.is_empty() {
+                scan(vertices);
+            } else {
+                for p in &mesh.primitives {
+                    if mesh
+                        .materials
+                        .get(p.material)
+                        .is_some_and(|m| m.alpha_blend)
+                    {
+                        continue;
+                    }
+                    if let Some(span) =
+                        vertices.get(p.first as usize..p.first.saturating_add(p.count) as usize)
+                    {
+                        scan(span);
+                    }
+                }
+            }
+        }
+        nearest.is_finite().then(|| nearest * ray.dot(forward))
     }
 
     fn marker_projection(
@@ -415,6 +533,15 @@ impl Editor {
                             changed |= ui
                                 .checkbox(&mut camera.depth_of_field, "Enable Depth of Field")
                                 .changed();
+                            if ui.button("Pick Focus in Viewport").on_hover_text(
+                                "Pilot this camera and click geometry to set manual focus distance. Esc cancels."
+                            ).clicked() {
+                                self.transport.playing = false;
+                                self.follow_camera_cuts = false;
+                                self.pilot_camera = Some(index);
+                                self.focus_pick_camera = Some(index);
+                                self.status = (true, "Pick focus: click your subject in the camera view, or press Esc".into());
+                            }
                         }
                         changed |= number(
                             ui,

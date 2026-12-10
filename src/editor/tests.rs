@@ -866,6 +866,204 @@ fn project_settings_shortcut_and_apply_update_and_reopen() -> Result<()> {
 }
 
 #[test]
+#[ignore = "native wgpu adapter required"]
+fn cine_focus_click_picks_nearest_visible_surface_and_persists() -> Result<()> {
+    use crate::project::{SceneActor, SceneActorKind};
+    let gpu = offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let mut project = Project::open(dir.path())?;
+    let asset = project.import(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/quad.obj"),
+    )?;
+    for (z, visible) in [(2., false), (-2., true), (0., true)] {
+        let actor = project.place(asset)?;
+        project.actors[actor].position.z = z;
+        project.actors[actor].rotation.x = 90.;
+        project.actors[actor].visible = visible;
+    }
+    let camera = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::Z * 5.)?;
+    project.actors[camera].rotation = Vec3::ZERO;
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    app.selected_actor = Some(camera);
+    app.pilot_camera = Some(camera);
+    app.focus_pick_camera = Some(camera);
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1400., 800.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx),
+        );
+    };
+    for _ in 0..3 {
+        draw(&mut app, vec![]);
+    }
+    let viewport = ctx
+        .data(|d| d.get_temp::<Rect>(egui::Id::new("test-viewport-rect")))
+        .context("missing viewport")?;
+    let pos = viewport.center() + egui::vec2(30., 0.);
+    for pressed in [true, false] {
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    assert_eq!(app.focus_pick_camera, None);
+    assert_eq!(app.selected_actor, Some(camera));
+    assert!(app.dirty);
+    let Some(SceneActor::CineCamera(lens)) = app.project.actors[camera].scene else {
+        panic!("camera missing")
+    };
+    assert!(lens.depth_of_field);
+    assert!(
+        (lens.focus_distance - 5.).abs() < 1e-4,
+        "{}",
+        lens.focus_distance
+    );
+    app.project.save()?;
+    let reopened = Project::open(&app.project.root)?;
+    let Some(SceneActor::CineCamera(saved)) = reopened.actors[camera].scene else {
+        panic!("saved camera missing")
+    };
+    assert_eq!(saved.focus_distance, lens.focus_distance);
+    assert!(saved.depth_of_field);
+    Ok(())
+}
+
+#[test]
+#[ignore = "native wgpu adapter required"]
+fn freeze_pose_creates_a_separate_static_asset_that_survives_reopen() -> Result<()> {
+    let gpu = offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let mut project = Project::open(dir.path())?;
+    let source =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/two-joint-arm.glb");
+    let original_asset = project.import(&source)?;
+    let actor = project.place(original_asset)?;
+    let play = crate::rig::Playback::new(0);
+    project.actors[actor].playback = Some(play);
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    let frame = 24;
+    let frozen = app.freeze_actor_pose(actor, frame)?;
+    assert_ne!(frozen, original_asset);
+    assert_eq!(app.project.actors.len(), 1);
+    assert_eq!(app.project.actors[actor].asset, original_asset);
+    assert_eq!(app.project.actors[actor].playback.unwrap().clip, play.clip);
+    let source_mesh = &app.project.assets[original_asset].mesh;
+    let rig = source_mesh.rig.as_ref().context("missing original rig")?;
+    let expected = rig
+        .pose(Some(play), frame as f32, app.project.sequence.fps)
+        .context("missing animated pose")?;
+    let baked = &app.project.assets[frozen].mesh;
+    assert!(baked.rig.is_none());
+    assert_eq!(baked.materials.len(), source_mesh.materials.len());
+    assert_eq!(baked.vertices.len(), expected.len());
+    assert!(expected
+        .iter()
+        .zip(&baked.vertices)
+        .all(|(a, b)| Vec3::from_array(a.position).distance(Vec3::from_array(b.position)) < 1e-5));
+    assert!(source_mesh
+        .vertices
+        .iter()
+        .zip(&baked.vertices)
+        .any(|(a, b)| Vec3::from_array(a.position).distance(Vec3::from_array(b.position)) > 0.1));
+    let placed = app.project.place(frozen)?;
+    app.project.save()?;
+    let reopened = Project::open(&app.project.root)?;
+    assert_eq!(reopened.actors[placed].asset, frozen);
+    assert!(reopened.assets[frozen].mesh.rig.is_none());
+    assert!(reopened.assets[original_asset].mesh.rig.is_some());
+    Ok(())
+}
+
+#[test]
+#[ignore = "native wgpu adapter required"]
+fn ctrl_l_aims_only_the_atmosphere_sun_and_saves_rotation() -> Result<()> {
+    let gpu = offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let project =
+        Project::create_with_starter(dir.path(), "Aim Sun", crate::project::Starter::Outdoor)?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    let sun = app.project.actors.iter().position(|a|
+        matches!(a.scene, Some(crate::project::SceneActor::DirectionalLight(light)) if light.atmosphere_sun))
+        .context("missing sun")?;
+    let other = app
+        .project
+        .place_scene_actor(crate::project::SceneActorKind::DirectionalLight, Vec3::ZERO)?;
+    app.selected_actor = Some(other);
+    let previous = app.project.actors[sun].rotation;
+    let other_rotation = app.project.actors[other].rotation;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let draw = |app: &mut Editor, modifiers, events| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1400., 800.))),
+                modifiers,
+                events,
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx),
+        );
+    };
+    for _ in 0..3 {
+        draw(&mut app, egui::Modifiers::NONE, vec![]);
+    }
+    let center = ctx
+        .data(|d| d.get_temp::<Rect>(egui::Id::new("test-viewport-rect")))
+        .context("missing viewport")?
+        .center();
+    draw(
+        &mut app,
+        egui::Modifiers::NONE,
+        vec![egui::Event::PointerMoved(center)],
+    );
+    let mods = egui::Modifiers::CTRL;
+    draw(
+        &mut app,
+        mods,
+        vec![egui::Event::Key {
+            key: egui::Key::L,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: mods,
+        }],
+    );
+    draw(
+        &mut app,
+        mods,
+        vec![egui::Event::PointerMoved(center + egui::vec2(35., 22.))],
+    );
+    let aimed = app.project.actors[sun].rotation;
+    assert!(aimed.distance(previous) > 1.);
+    assert_eq!(app.project.actors[other].rotation, other_rotation);
+    assert!(app.dirty);
+    draw(
+        &mut app,
+        egui::Modifiers::NONE,
+        vec![egui::Event::PointerMoved(center)],
+    );
+    assert_eq!(app.project.actors[sun].rotation, aimed);
+    app.project.save()?;
+    let reopened = Project::open(&app.project.root)?;
+    assert_eq!(reopened.actors[sun].rotation, aimed);
+    Ok(())
+}
+
+#[test]
 #[ignore = "native wgpu adapter required; optional RE5_LANDSCAPE_CAPTURE renders a PNG"]
 fn outdoor_workspace_starts_with_the_starter_view() -> Result<()> {
     let state = offscreen_gpu()?;

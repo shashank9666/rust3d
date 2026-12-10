@@ -34,6 +34,50 @@ Targets interpolate in model space and hold after the last key. They affect
 the viewport and MP4 renderer. The arm preserves its length and clamps to
 its reach; this is not a full-body rig or a world-space pin.
 
+## Key camera lenses
+
+Select a Cine Camera and open **Sequencer → Lens**. Set independent keys
+for focal length, focus distance, or aperture at the playhead. Click a
+marker on its timeline row to jump back and edit it. Values interpolate
+linearly; movie export also samples between frames for shutter blur.
+Enable **Depth of Field** to see focus and aperture changes. With a focus
+track authored, the viewport focus picker writes a focus key at the playhead.
+
+## Pick focus from a camera
+
+In a Cine Camera's **Details → Focus Settings**, choose **Pick Focus in
+Viewport**. The main viewport pilots that camera. Click a subject inside the
+camera frame to set manual focus and enable Depth of Field; **Esc** cancels.
+Save Project to keep the setting. The picker uses mesh geometry, skips
+alpha-blended surfaces, and does not check holes in alpha-mask textures.
+
+## Freeze a character pose for set dressing
+
+Scrub to a pose, select the rigged actor, and choose **Sequencer → Pose →
+Freeze Pose as Static Mesh**. This creates a separate project GLB at that
+frame, including skeletal clips, keyed mouth shapes, and the hand target
+when present. The original rig and actor are untouched. Drag the new asset
+from the Content Drawer to place copies. This freezes local mesh geometry,
+not actor placement or transform keys. Save Project to persist the new asset.
+
+## Frame finishing
+
+Open **Edit → Project Settings → Rendering → Default Postprocessing** to
+save vignette and film grain strengths for the project, or preview them in
+the viewport's **Exposure** controls. Both default to zero. The effect stays
+inside the camera frame and MP4 uses the same output pass. Grain changes
+with the sequence frame and stays stable while paused.
+
+## Aim the sun
+
+Hover the free viewport, hold **Ctrl+L**, and move the mouse to rotate the first
+visible Directional Light marked **Atmosphere Sun Light**. Release the keys to
+resume navigation. The sky and live shadows follow the light; **Save Project**
+keeps the new rotation. A sun with Transform keys should be edited in Sequencer.
+
+See the [tutorial parity checklist](reference/tutorial-parity.md) for viewport,
+modeling, and lighting coverage.
+
 ## Key an avatar's mouth shapes
 
 Select a rigged VRM avatar and choose **Sequencer → Mouth → A / I / U / E / O** at the playhead. Add **Rest** to close the mouth; markers on the Mouth Shapes row are clickable. The editor blends between keys in the viewport and MP4 export. This supports authored vowel presets on skinned meshes in VRM 0.x and VRM 1.0. It does not analyze the audio or create keys automatically.

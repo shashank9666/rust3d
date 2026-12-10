@@ -540,17 +540,40 @@ pub struct Actor {
     pub mouth_keys: crate::mouth::Keys,
     #[serde(default, skip_serializing_if = "crate::pose_ik::HandKeys::is_empty")]
     pub left_hand_keys: crate::pose_ik::HandKeys,
+    #[serde(default, skip_serializing_if = "crate::sequence::LensKeys::is_empty")]
+    pub lens_keys: crate::sequence::LensKeys,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<SceneActor>,
 }
 
 impl Actor {
+    pub(crate) fn scene_at(&self, frame: f32) -> Option<SceneActor> {
+        self.scene.map(|scene| match scene {
+            SceneActor::CineCamera(settings) => {
+                SceneActor::CineCamera(self.lens_keys.evaluate(settings, frame))
+            }
+            other => other,
+        })
+    }
+
     pub(crate) fn remap_look_at_after_removal(&mut self, index: usize) {
         if let Some(SceneActor::Camera(camera) | SceneActor::CineCamera(camera)) = &mut self.scene {
             if let Some(tracking) = &mut camera.look_at {
                 tracking.actor_removed(index);
             }
         }
+    }
+
+    pub(crate) fn rig_sample(
+        &self,
+        rig: &crate::rig::Rig,
+        frame: f32,
+        fps: u32,
+    ) -> crate::rig::Sample {
+        let mut sample = rig.sample(self.playback, &self.animation_sections, frame, fps);
+        sample.mouth = crate::mouth::sample(&self.mouth_keys, frame);
+        sample.left_hand = crate::pose_ik::sample_hand(&self.left_hand_keys, frame);
+        sample
     }
 
     pub(crate) fn has_skeletal_animation(&self) -> bool {
@@ -1105,6 +1128,9 @@ impl Project {
         ensure!(
             (asset.builtin == Some(Builtin::SceneProxy)) == actor.scene.is_some()
                 && actor.scene.map_or(true, SceneActor::valid)
+                && (actor.lens_keys.is_empty()
+                    || (matches!(actor.scene, Some(SceneActor::CineCamera(_)))
+                        && actor.lens_keys.valid()))
                 && actor
                     .physics
                     .is_none_or(|s| actor.scene.is_none() && s.valid())
@@ -1229,6 +1255,7 @@ impl Project {
             animation_sections: Vec::new(),
             mouth_keys: Default::default(),
             left_hand_keys: Default::default(),
+            lens_keys: Default::default(),
             scene,
         });
         Ok(self.actors.len() - 1)

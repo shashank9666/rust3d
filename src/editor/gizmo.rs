@@ -631,7 +631,7 @@ impl Editor {
 
 // Retain world-length parameterization after transforming the normalized ray
 // into an actor's local mesh space; do not normalize its transformed direction.
-fn triangle_hit(origin: Vec3, direction: Vec3, [a, b, c]: [Vec3; 3]) -> Option<f32> {
+pub(super) fn triangle_hit(origin: Vec3, direction: Vec3, [a, b, c]: [Vec3; 3]) -> Option<f32> {
     let e1 = b - a;
     let e2 = c - a;
     let p = direction.cross(e2);

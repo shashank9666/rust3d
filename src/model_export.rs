@@ -320,7 +320,11 @@ impl Glb {
                         .rposition(|(_, present, _)| *present)
                         .unwrap_or(0);
                     for &(name, _, accessor) in &maps[..=last] {
-                        attrs[name] = json!(self.attr(count, uvs.iter().map(accessor), false)?);
+                        attrs[name] = json!(self.attr(
+                            count,
+                            uvs.iter().map(|uv| mat.tile_uv(accessor(uv))),
+                            false
+                        )?);
                     }
                 }
                 if let Some(&index) = materials.get(&id) {
@@ -391,7 +395,8 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let original =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/material-panels.glb");
-        let mesh = crate::import::load(&original)?;
+        let mut mesh = crate::import::load(&original)?;
+        mesh.materials[0].uv_tiling = [3., 2.];
         let target = temp.path().join("mesh.glb");
         write(&target, &mesh)?;
         let bytes = std::fs::read(&target)?;
@@ -401,6 +406,18 @@ mod tests {
         assert_eq!(result.vertices.len(), mesh.vertices.len());
         assert_eq!(result.materials.len(), mesh.materials.len());
         assert_eq!(result.materials[0].base_color, mesh.materials[0].base_color);
+        assert_eq!(result.materials[0].uv_tiling, [1., 1.]);
+        for section in &mesh.primitives {
+            let first = section.first as usize;
+            let end = first + section.count as usize;
+            let mat = &mesh.materials[section.material];
+            for (authored, exported) in mesh.uvs[first..end].iter().zip(&result.uvs[first..end]) {
+                assert_eq!(exported.base, mat.tile_uv(authored.base));
+                if mat.normal_texture.is_some() {
+                    assert_eq!(exported.normal, mat.tile_uv(authored.normal));
+                }
+            }
+        }
         assert_eq!(
             result.materials[0].normal_texture.is_some(),
             mesh.materials[0].normal_texture.is_some()

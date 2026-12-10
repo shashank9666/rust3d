@@ -70,6 +70,7 @@ pub struct Material {
     pub metal_rough_texture: Option<TextureMap>,
     pub normal_texture: Option<TextureMap>,
     pub normal_scale: f32,
+    pub uv_tiling: [f32; 2],
     pub alpha_cutoff: Option<f32>,
     pub alpha_blend: bool,
     pub emissive: [f32; 3],
@@ -88,7 +89,20 @@ pub(crate) struct MaterialParams {
     pub metallic: f32,
     pub roughness: f32,
     pub normal_scale: f32,
+    #[serde(
+        default = "identity_tiling",
+        skip_serializing_if = "is_identity_tiling"
+    )]
+    pub uv_tiling: [f32; 2],
     pub unlit: bool,
+}
+
+pub(crate) fn identity_tiling() -> [f32; 2] {
+    [1., 1.]
+}
+
+fn is_identity_tiling(value: &[f32; 2]) -> bool {
+    *value == identity_tiling()
 }
 
 impl MaterialParams {
@@ -98,6 +112,7 @@ impl MaterialParams {
             metallic: material.metallic,
             roughness: material.roughness,
             normal_scale: material.normal_scale,
+            uv_tiling: material.uv_tiling,
             unlit: material.unlit,
         }
     }
@@ -108,6 +123,7 @@ impl MaterialParams {
             .chain([self.metallic, self.roughness])
             .all(|v| (0. ..=1.).contains(&v))
             && (-16. ..=16.).contains(&self.normal_scale)
+            && self.uv_tiling.iter().all(|v| (0.01..=64.).contains(v))
     }
 
     pub fn apply(self, material: &mut Material) {
@@ -115,11 +131,16 @@ impl MaterialParams {
         material.metallic = self.metallic;
         material.roughness = self.roughness;
         material.normal_scale = self.normal_scale;
+        material.uv_tiling = self.uv_tiling;
         material.unlit = self.unlit;
     }
 }
 
 impl Material {
+    pub fn tile_uv(&self, uv: [f32; 2]) -> [f32; 2] {
+        [uv[0] * self.uv_tiling[0], uv[1] * self.uv_tiling[1]]
+    }
+
     pub fn textures(&self) -> impl Iterator<Item = &'_ TextureMap> {
         [
             self.base_color_texture.as_ref(),
@@ -131,6 +152,19 @@ impl Material {
         .into_iter()
         .flatten()
     }
+}
+
+#[test]
+fn material_params_legacy_project_defaults_to_identity_tiling() {
+    let json =
+        r#"{"base_rgb":[1,1,1],"metallic":0.0,"roughness":0.6,"normal_scale":1.0,"unlit":false}"#;
+    let mut material: MaterialParams = serde_json::from_str(json).unwrap();
+    assert_eq!(material.uv_tiling, [1., 1.]);
+    assert!(material.valid());
+    material.uv_tiling[0] = 0.;
+    assert!(!material.valid());
+    material.uv_tiling[0] = f32::NAN;
+    assert!(!material.valid());
 }
 
 impl Mesh {

@@ -318,6 +318,116 @@ impl Editor {
         }
     }
 
+    fn lens_keys_menu(&mut self, ui: &mut egui::Ui, index: usize, frame: u32) {
+        use crate::project::SceneActor;
+        let actor = &mut self.project.actors[index];
+        let Some(SceneActor::CineCamera(settings)) = actor.scene_at(frame as f32) else {
+            ui.weak("Select a Cine Camera.");
+            return;
+        };
+        let lens = settings.lens.unwrap_or_default();
+        let focal = lens
+            .focal_length(settings.fov_deg)
+            .clamp(lens.min_focal_mm, lens.max_focal_mm);
+        let keys = &mut actor.lens_keys;
+        ui.strong(format!("Lens Keys at {frame:04}"));
+        ui.weak(
+            "Drag a value or add a key. Enable Depth of Field to see focus and aperture changes.",
+        );
+        let mut changed = false;
+        for (label, initial, limits, keys) in [
+            (
+                "Focal Length (mm)",
+                focal,
+                lens.min_focal_mm..=lens.max_focal_mm,
+                &mut keys.focal,
+            ),
+            (
+                "Focus Distance (m)",
+                settings.focus_distance,
+                0.01..=10_000.,
+                &mut keys.focus,
+            ),
+            (
+                "Aperture (f-stop)",
+                settings.aperture,
+                0.7..=64.,
+                &mut keys.aperture,
+            ),
+        ] {
+            let mut value = keys.get(&frame).copied().unwrap_or(initial);
+            ui.push_id(label, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    let edited = ui
+                        .add(
+                            egui::DragValue::new(&mut value)
+                                .speed(0.05)
+                                .range(limits.clone())
+                                .max_decimals(3),
+                        )
+                        .changed();
+                    let keyed = keys.contains_key(&frame);
+                    let add = ui
+                        .button(if keyed { "Update Key" } else { "Add Key" })
+                        .clicked();
+                    if ui.add_enabled(keyed, egui::Button::new("Delete")).clicked() {
+                        keys.remove(&frame);
+                        changed = true;
+                    } else if (edited || add) && limits.contains(&value) {
+                        changed |= keys.insert(frame, value) != Some(value);
+                    }
+                });
+            });
+        }
+        if changed {
+            self.transport.playing = false;
+            self.dirty = true;
+        }
+    }
+
+    pub(super) fn freeze_actor_pose(&mut self, index: usize, frame: u32) -> anyhow::Result<usize> {
+        use anyhow::Context;
+        let actor = self
+            .project
+            .actors
+            .get(index)
+            .context("Select a rigged actor")?;
+        let source = &self.project.assets[actor.asset].mesh;
+        let rig = source.rig.as_ref().context("Selected mesh has no skin")?;
+        let sample = actor.rig_sample(rig, frame as f32, self.project.sequence.fps);
+        let vertices = rig
+            .skin_sample(sample)
+            .context("Could not evaluate the current pose")?;
+        let name: String = actor
+            .name
+            .chars()
+            .take(40)
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let name = format!("Pose-{frame:04}-{name}");
+        let mesh = crate::mesh::Mesh {
+            name: name.clone(),
+            vertices,
+            uvs: source.uvs.clone(),
+            primitives: source.primitives.clone(),
+            materials: source.materials.clone(),
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(format!("{name}.glb"));
+        crate::model_export::write(&path, &mesh)?;
+        anyhow::ensure!(self.import_file(path, true), "{}", self.status.1);
+        self.transport.playing = false;
+        self.selected_asset.context("Static pose was not selected")
+    }
+
     fn hand_target_menu(&mut self, ui: &mut egui::Ui, actor: usize, frame: u32) {
         let item = &self.project.actors[actor];
         let Some(rig) = self.project.assets[item.asset]
@@ -542,12 +652,31 @@ impl Editor {
             #[cfg(test)]
             ui.ctx()
                 .data_mut(|d| d.insert_temp(egui::Id::new("test-seq-camera"), camera.rect));
+            ui.menu_button("Lens", |ui| {
+                if let Some(index) = selected {
+                    self.lens_keys_menu(ui, index, frame);
+                } else {
+                    ui.weak("Select a Cine Camera.");
+                }
+            });
             ui.menu_button("Audio", |ui| self.dialogue_menu(ui, frame));
             ui.menu_button("Pose", |ui| {
                 if let Some(actor) = selected {
+                    let rigged = self.project.assets[self.project.actors[actor].asset].mesh.rig.is_some();
+                    let freeze = ui.add_enabled(rigged, egui::Button::new("Freeze Pose as Static Mesh"))
+                        .on_hover_text("Create a separate GLB asset in the Content Drawer at this frame. The actor is not changed.");
+                    if freeze.clicked() {
+                        self.status = match self.freeze_actor_pose(actor, frame) {
+                            Ok(_) => (true, format!("Static pose at frame {frame:04} added to Content")),
+                            Err(err) => (false, format!("Could not freeze pose: {err:#}")),
+                        };
+                        ui.close_menu();
+                        return;
+                    }
+                    ui.separator();
                     self.hand_target_menu(ui, actor, frame);
                 } else {
-                    ui.weak("Select a VRM actor.");
+                    ui.weak("Select a rigged actor.");
                 }
             });
             ui.menu_button("Mouth", |ui| {
@@ -829,6 +958,69 @@ impl Editor {
                                     })
                                     .unwrap_or_else(|| to_frame(pos)),
                             );
+                        }
+                    }
+                }
+                if let Some(index) = selected {
+                    let item = &self.project.actors[index];
+                    if !item.lens_keys.is_empty() && item.name.to_lowercase().contains(&search) {
+                        for (label, keys) in [
+                            ("Focal Length", &item.lens_keys.focal),
+                            ("Focus Distance", &item.lens_keys.focus),
+                            ("Aperture", &item.lens_keys.aperture),
+                        ] {
+                            if keys.is_empty() {
+                                continue;
+                            }
+                            let (row, _) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 22.),
+                                Sense::hover(),
+                            );
+                            ui.painter().rect_filled(row, 0., BG);
+                            ui.painter().text(
+                                row.left_center() + egui::vec2(6., 0.),
+                                egui::Align2::LEFT_CENTER,
+                                label,
+                                egui::FontId::proportional(12.),
+                                TEXT,
+                            );
+                            let strip =
+                                Rect::from_min_max(Pos2::new(time.left(), row.top()), row.max);
+                            let hit = ui.interact(
+                                strip,
+                                ui.id().with(("lens-row", index, label)),
+                                Sense::click(),
+                            );
+                            let play = x(frame);
+                            ui.painter().line_segment(
+                                [Pos2::new(play, row.top()), Pos2::new(play, row.bottom())],
+                                Stroke::new(1_f32, color),
+                            );
+                            for &at in keys.keys() {
+                                if (strip.left()..=strip.right()).contains(&x(at)) {
+                                    ui.painter().circle_filled(
+                                        Pos2::new(x(at), row.center().y),
+                                        4.,
+                                        if at == frame {
+                                            C::WHITE
+                                        } else {
+                                            C::from_rgb(232, 185, 116)
+                                        },
+                                    );
+                                }
+                            }
+                            if let Some(pos) = hit.interact_pointer_pos().filter(|_| hit.clicked())
+                            {
+                                scrub = Some(
+                                    keys.keys()
+                                        .copied()
+                                        .filter(|&f| (x(f) - pos.x).abs() <= 6.)
+                                        .min_by(|&a, &b| {
+                                            (x(a) - pos.x).abs().total_cmp(&(x(b) - pos.x).abs())
+                                        })
+                                        .unwrap_or_else(|| to_frame(pos)),
+                                );
+                            }
                         }
                     }
                 }

@@ -155,8 +155,14 @@ impl Editor {
         preview.far_clip = config.far_clip;
         preview.exposure_ev = exposure;
         preview.display_grade = grade;
-        preview.focus_blur =
-            shot.and_then(|i| project.actors.get(i)?.scene.as_ref()?.cine_focus_blur());
+        preview.finish_frame = self.transport.frame();
+        preview.focus_blur = shot.and_then(|i| {
+            project
+                .actors
+                .get(i)?
+                .scene_at(self.transport.frame as f32)?
+                .cine_focus_blur()
+        });
         preview.particle_time = self.transport.frame() as f32 / project.sequence.fps.max(1) as f32;
         preview.cloud_time = preview.particle_time;
         preview.set_scene_effects(effects);

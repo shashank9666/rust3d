@@ -412,9 +412,24 @@ impl MaterialResources {
         {
             return None;
         }
+        let mut uvs = std::borrow::Cow::Borrowed(mesh.uvs.as_slice());
+        for p in &mesh.primitives {
+            let material = mesh.materials.get(p.material)?;
+            if material.uv_tiling == crate::mesh::identity_tiling() {
+                continue;
+            }
+            let end = p.first.checked_add(p.count)?;
+            for uv in uvs.to_mut().get_mut(p.first as usize..end as usize)? {
+                uv.base = material.tile_uv(uv.base);
+                uv.metal_rough = material.tile_uv(uv.metal_rough);
+                uv.normal = material.tile_uv(uv.normal);
+                uv.emissive = material.tile_uv(uv.emissive);
+                uv.occlusion = material.tile_uv(uv.occlusion);
+            }
+        }
         let uv = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("mesh UVs"),
-            contents: bytemuck::cast_slice(&mesh.uvs),
+            contents: bytemuck::cast_slice(uvs.as_ref()),
             usage: wgpu::BufferUsages::VERTEX,
         });
         let mut textures = std::collections::HashMap::new();
@@ -669,6 +684,8 @@ pub struct DisplayGrade {
     pub filmic: bool,
     pub contrast: f32,
     pub saturation: f32,
+    pub vignette: f32,
+    pub film_grain: f32,
 }
 
 impl Default for DisplayGrade {
@@ -677,6 +694,8 @@ impl Default for DisplayGrade {
             filmic: false,
             contrast: 1.,
             saturation: 1.,
+            vignette: 0.,
+            film_grain: 0.,
         }
     }
 }
@@ -690,7 +709,7 @@ pub(crate) struct FocusBlur {
 
 const DISPLAY_SHADER: &str = r#"
 @group(0) @binding(0) var scene: texture_2d<f32>;
-struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32> };
+struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec4<f32> };
 @group(0) @binding(1) var<uniform> display: Display;
 @group(0) @binding(2) var scene_depth: texture_depth_2d;
 
@@ -733,7 +752,14 @@ fn scene_with_focus(pixel: vec2<i32>) -> vec3<f32> {
     return color_sum / weight_sum;
 }
 
-fn apply_grade(source: vec3<f32>) -> vec4<f32> {
+fn pixel_noise(pixel: vec2<u32>, frame: u32) -> f32 {
+    var n = (pixel.x * 1836311903u) ^ (pixel.y * 2971215073u) ^ (frame * 1597334677u);
+    n = (n ^ (n >> 16u)) * 2246822519u;
+    n = (n ^ (n >> 13u)) * 3266489917u;
+    return f32((n ^ (n >> 16u)) & 65535u) / 65535.0 - 0.5;
+}
+
+fn apply_grade(source: vec3<f32>, pixel: vec2<f32>) -> vec4<f32> {
     let grade = display.grade;
     var rgb = source;
     if grade.y != 1.0 {
@@ -748,13 +774,25 @@ fn apply_grade(source: vec3<f32>) -> vec4<f32> {
         let rolled = min(peak, 0.5) + 0.5 * shoulder / (shoulder + 0.5);
         rgb *= rolled / max(peak, 0.00001);
     }
+    let local = (pixel - display.gate.xy) / max(display.gate.zw, vec2<f32>(1.0));
+    if all(local >= vec2<f32>(0.0)) && all(local < vec2<f32>(1.0)) {
+        if display.finish.x > 0.0 {
+            let radius = length(local * 2.0 - 1.0);
+            rgb *= 1.0 - display.finish.x * smoothstep(0.35, 1.4142, radius);
+        }
+        if display.finish.y > 0.0 {
+            let light = dot(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
+            let amplitude = sqrt(light * (1.0 - light)) * display.finish.y * 0.22;
+            rgb = max(rgb + vec3<f32>(amplitude * pixel_noise(vec2<u32>(pixel), u32(display.finish.z))), vec3<f32>(0.0));
+        }
+    }
     // The sRGB attachment converts the linear result exactly once.
     return vec4<f32>(rgb, 1.0);
 }
 
 @fragment
 fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
-    return apply_grade(scene_with_focus(vec2<i32>(p.xy)));
+    return apply_grade(scene_with_focus(vec2<i32>(p.xy)), p.xy);
 }
 
 @fragment
@@ -765,7 +803,7 @@ fn accumulate(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
 @fragment
 fn resolve_motion(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let accumulated = textureLoad(scene, vec2<i32>(p.xy), 0);
-    return apply_grade(accumulated.rgb / max(accumulated.a, 0.00001));
+    return apply_grade(accumulated.rgb / max(accumulated.a, 0.00001), p.xy);
 }
 "#;
 
@@ -1541,6 +1579,8 @@ pub struct Viewport {
     resolve_motion_pipeline: wgpu::RenderPipeline,
     temporal_target: Option<TemporalTarget>,
     last_grade: Option<DisplayGrade>,
+    pub(crate) finish_frame: u32,
+    last_finish_frame: u32,
     sky: wgpu::RenderPipeline,
     grid: wgpu::RenderPipeline,
     pub show_grid: bool,
@@ -1838,7 +1878,7 @@ impl Viewport {
         };
         let grade_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("display grade"),
-            size: 48,
+            size: 64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1861,7 +1901,7 @@ impl Viewport {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(48),
+                        min_binding_size: wgpu::BufferSize::new(64),
                     },
                     count: None,
                 },
@@ -2031,6 +2071,8 @@ impl Viewport {
             resolve_motion_pipeline,
             temporal_target: None,
             last_grade: None,
+            finish_frame: 0,
+            last_finish_frame: 0,
             materials,
             show_grid: true,
             grid_step: 0.1,
@@ -2349,6 +2391,7 @@ impl Viewport {
         let static_view = size == self.target.size
             && self.last_view == Some(view)
             && self.last_grade == Some(grade)
+            && (grade.film_grain == 0. || self.last_finish_frame == self.finish_frame)
             && self.last_focus_blur == self.focus_blur
             && self
                 .last_instances
@@ -2654,6 +2697,12 @@ impl Viewport {
                 focus.map_or(0., |f| f.normalized_radius),
             ],
             gate,
+            [
+                grade.vignette,
+                grade.film_grain,
+                self.finish_frame as f32,
+                0.,
+            ],
         ];
         queue.write_buffer(&self.grade_buffer, 0, bytemuck::cast_slice(&display_values));
         if let Some((i, _)) = temporal {
@@ -2723,6 +2772,7 @@ impl Viewport {
             queue.submit([encoder.finish()]);
         }
         self.last_grade = Some(grade);
+        self.last_finish_frame = self.finish_frame;
         self.last_focus_blur = self.focus_blur;
         self.last_view = (taa || temporal.is_none()).then_some(view);
         self.last_draw_distance = self.draw_distance;
@@ -3095,6 +3145,45 @@ mod tests {
                 count(channel)
             );
         }
+
+        let mut patterned = mesh.clone();
+        let map = patterned.materials[0].base_color_texture.as_mut().unwrap();
+        map.image = std::sync::Arc::new(ImportedImage {
+            name: "Tiling test checker".into(),
+            width: 2,
+            height: 2,
+            rgba: vec![
+                255, 255, 255, 255, 10, 10, 10, 255, 10, 10, 10, 255, 255, 255, 255, 255,
+            ],
+        });
+        map.wrap_u = Wrap::Repeat;
+        map.wrap_v = Wrap::Repeat;
+        map.min_linear = false;
+        map.mag_linear = false;
+        let one = draw(&mut viewport, &patterned);
+        patterned.materials[0].uv_tiling = [3., 2.];
+        let tiled = draw(&mut viewport, &patterned);
+        assert!(
+            one.chunks_exact(4)
+                .zip(tiled.chunks_exact(4))
+                .filter(|(a, b)| a[0].abs_diff(b[0]) > 30)
+                .count()
+                > 30,
+            "editor texture tiling did not reach the renderer"
+        );
+        let mut capture = Viewport::new_capture(&state);
+        capture.unlit = true;
+        let captured_mesh = capture.upload(&patterned);
+        capture.render(
+            [64, 64],
+            &camera,
+            &[Instance {
+                mesh: &captured_mesh,
+                transform: Mat4::IDENTITY,
+                selected: false,
+            }],
+        );
+        assert_eq!(tiled, read64(&state, &capture));
 
         viewport.unlit = false;
         let shaded = draw(&mut viewport, &mesh);
@@ -3927,6 +4016,36 @@ mod tests {
         let mono = sample(&mut v, 2.);
         assert_eq!(mono[0], mono[1]);
         assert_eq!(mono[1], mono[2]);
+
+        v.display_grade = DisplayGrade::default();
+        let render_finish = |v: &mut Viewport| {
+            v.exposure_ev = -1.;
+            v.render(
+                [64, 64],
+                &camera,
+                &[Instance {
+                    mesh: &mesh,
+                    transform: Mat4::IDENTITY,
+                    selected: false,
+                }],
+            );
+            read64(&state, v)
+        };
+        let clean = render_finish(&mut v);
+        v.display_grade.vignette = 0.85;
+        let vignetted = render_finish(&mut v);
+        let center = (32 * 64 + 32) * 4;
+        let corner = (4 * 64 + 4) * 4;
+        assert_eq!(vignetted[center], clean[center]);
+        assert!(vignetted[corner] + 30 < clean[corner]);
+        v.display_grade.film_grain = 1.;
+        let grain = render_finish(&mut v);
+        assert_ne!(grain, vignetted);
+        assert_eq!(render_finish(&mut v), grain);
+        v.finish_frame += 1;
+        assert_ne!(render_finish(&mut v), grain);
+        v.finish_frame -= 1;
+        assert_eq!(render_finish(&mut v), grain);
     }
 
     #[test]

@@ -24,6 +24,10 @@ struct Defaults {
     filmic: bool,
     contrast: f32,
     saturation: f32,
+    #[serde(default)]
+    vignette: f32,
+    #[serde(default)]
+    film_grain: f32,
 }
 
 impl Default for Defaults {
@@ -39,6 +43,8 @@ impl Default for Defaults {
             filmic: false,
             contrast: 1.,
             saturation: 1.,
+            vignette: 0.,
+            film_grain: 0.,
         }
     }
 }
@@ -62,7 +68,9 @@ impl Defaults {
         ensure!(
             (-8. ..=8.).contains(&self.exposure)
                 && (0.6..=1.6).contains(&self.contrast)
-                && (0. ..=1.5).contains(&self.saturation),
+                && (0. ..=1.5).contains(&self.saturation)
+                && (0. ..=1.).contains(&self.vignette)
+                && (0. ..=1.).contains(&self.film_grain),
             "Invalid exposure or color grade"
         );
         Ok(())
@@ -200,6 +208,8 @@ impl Editor {
                 filmic: values.filmic,
                 contrast: values.contrast,
                 saturation: values.saturation,
+                vignette: values.vignette,
+                film_grain: values.film_grain,
             },
         );
     }
@@ -685,7 +695,9 @@ fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
                     "Filmic Tonemapping",
                     "Exposure Compensation",
                     "Contrast",
-                    "Saturation"
+                    "Saturation",
+                    "Vignette",
+                    "Film Grain"
                 ],
                 |ui: &mut egui::Ui| {
                     field!(
@@ -738,6 +750,32 @@ fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
                             );
                         }
                     );
+                    field!(
+                        ui,
+                        "Default Postprocessing",
+                        "Vignette",
+                        "vignette",
+                        |ui: &mut egui::Ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut v.vignette)
+                                    .range(0. ..=1.)
+                                    .speed(0.01),
+                            );
+                        }
+                    );
+                    field!(
+                        ui,
+                        "Default Postprocessing",
+                        "Film Grain",
+                        "film_grain",
+                        |ui: &mut egui::Ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut v.film_grain)
+                                    .range(0. ..=1.)
+                                    .speed(0.01),
+                            );
+                        }
+                    );
                 }
             );
         }
@@ -753,6 +791,8 @@ fn settings_file_validation_and_section_merge_do_not_clobber_other_defaults() ->
     let path = root.path().join(FILE);
     let values = Defaults {
         filmic: true,
+        vignette: 0.5,
+        film_grain: 0.2,
         draw_distance: Some(250.),
         ..Defaults::default()
     };
@@ -766,6 +806,12 @@ fn settings_file_validation_and_section_merge_do_not_clobber_other_defaults() ->
     };
     state.merge(values, PageKind::Rendering);
     assert!(state.filmic);
+    assert_eq!((state.vignette, state.film_grain), (0.5, 0.2));
+    let mut legacy = serde_json::to_value(values)?;
+    legacy.as_object_mut().unwrap().remove("vignette");
+    legacy.as_object_mut().unwrap().remove("film_grain");
+    let legacy: Defaults = serde_json::from_value(legacy)?;
+    assert_eq!((legacy.vignette, legacy.film_grain), (0., 0.));
     assert_eq!(state.draw_distance, Some(99.));
     assert!(!state.realtime);
     state.temporal_aa = true;

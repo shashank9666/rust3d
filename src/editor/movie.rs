@@ -205,12 +205,13 @@ impl MovieScene {
         }
     }
 
-    fn view_at(&self, frame: u32, transforms: &[Mat4]) -> (OrbitCamera, ViewConfig) {
+    fn view_at(&self, frame: u32, subframe: f32, transforms: &[Mat4]) -> (OrbitCamera, ViewConfig) {
         let Some(index) = self.sequence.cut_at(frame) else {
             return (self.camera, self.view);
         };
         let actor = &self.actors[index];
-        let Some(SceneActor::Camera(settings) | SceneActor::CineCamera(settings)) = actor.scene
+        let Some(SceneActor::Camera(settings) | SceneActor::CineCamera(settings)) =
+            actor.scene_at(subframe)
         else {
             return (self.camera, self.view);
         };
@@ -250,12 +251,12 @@ impl MovieScene {
                     .unwrap_or_else(|| self.transform(index, subframe, adjustments.get(&index)))
             })
             .collect();
-        let (camera, config) = self.view_at(frame, &transforms);
+        let (camera, config) = self.view_at(frame, subframe, &transforms);
         viewport.fov_deg = config.fov_deg;
         viewport.sensor_aspect = self
             .sequence
             .cut_at(frame)
-            .and_then(|i| self.actors.get(i)?.scene.as_ref()?.cine_lens())
+            .and_then(|i| self.actors.get(i)?.scene_at(subframe)?.cine_lens())
             .and_then(crate::project::CineLens::gate_aspect);
         viewport.projection = config.projection;
         viewport.near_clip = config.near_clip;
@@ -265,10 +266,11 @@ impl MovieScene {
         viewport.outdoor = self.outdoor;
         viewport.exposure_ev = self.exposure_ev;
         viewport.display_grade = self.display_grade;
+        viewport.finish_frame = frame;
         viewport.focus_blur = self
             .sequence
             .cut_at(frame)
-            .and_then(|i| self.actors.get(i)?.scene.as_ref()?.cine_focus_blur());
+            .and_then(|i| self.actors.get(i)?.scene_at(subframe)?.cine_focus_blur());
         viewport.particle_time = time;
         viewport.cloud_time = time;
         viewport.set_scene_effects(self.actors.iter().zip(&transforms).filter_map(
@@ -288,14 +290,7 @@ impl MovieScene {
                 let rig = rig.as_ref()?;
                 let mesh = self.meshes[i].as_ref()?;
                 let actor = &self.actors[i];
-                let mut sample = rig.sample(
-                    actor.playback,
-                    &actor.animation_sections,
-                    subframe,
-                    self.sequence.fps,
-                );
-                sample.mouth = crate::mouth::sample(&actor.mouth_keys, subframe);
-                sample.left_hand = crate::pose_ik::sample_hand(&actor.left_hand_keys, subframe);
+                let sample = actor.rig_sample(rig, subframe, self.sequence.fps);
                 let data = rig.skin_sample(sample)?;
                 Some((
                     i,
@@ -807,6 +802,57 @@ mod tests {
         project::{Project, SceneActorKind, Starter},
     };
     use glam::Vec3;
+
+    #[test]
+    #[ignore = "native wgpu adapter required"]
+    fn keyed_camera_lens_reopens_and_evaluates_at_movie_subframes() -> Result<()> {
+        let gpu = offscreen_gpu()?;
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::open(dir.path())?;
+        let camera = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::Z * 5.)?;
+        let actor = &mut project.actors[camera];
+        let Some(SceneActor::CineCamera(lens)) = actor.scene.as_mut() else {
+            unreachable!()
+        };
+        lens.depth_of_field = true;
+        actor.lens_keys.focal = [(0, 20.), (10, 40.)].into();
+        actor.lens_keys.focus = [(0, 2.), (5, 3.), (10, 8.)].into();
+        actor.lens_keys.aperture = [(0, 2.), (10, 6.)].into();
+        project.sequence.set_cut(0, camera, &project.actors)?;
+        project.save()?;
+        let saved = Project::open(&project.root)?;
+        let mut editor = Editor::from_project(Viewport::new(&gpu), saved)?;
+        editor.transport.seek(5);
+        let (_, fov) = editor.scene_camera_at(camera).context("missing camera")?;
+        let scene = MovieScene {
+            actors: editor.project.actors.clone(),
+            meshes: vec![None; editor.project.actors.len()],
+            rigs: vec![None; editor.project.actors.len()],
+            sequence: editor.project.sequence.clone(),
+            blueprint: Default::default(),
+            camera: OrbitCamera::default(),
+            view: ViewConfig::default(),
+            exposure_ev: 0.,
+            display_grade: Default::default(),
+            outdoor: false,
+            unlit: false,
+            baked_shadow: None,
+            physics: vec![],
+            dialogue: None,
+        };
+        let mut viewport = Viewport::new_capture(&gpu);
+        scene.render(&mut viewport, [64, 64], 5, 5.0, None);
+        assert!((viewport.fov_deg - fov).abs() < 1e-5);
+        assert_eq!(viewport.focus_blur.unwrap().focal_distance, 3.);
+        scene.render(&mut viewport, [64, 64], 5, 5.5, None);
+        assert!(viewport.fov_deg < fov);
+        let blur = viewport.focus_blur.unwrap();
+        assert!((blur.focal_distance - 3.5).abs() < 1e-5);
+        let height = crate::project::CineLens::default().sensor_height_mm / 1000.;
+        let expected_radius = 0.031_f32.powi(2) / (2. * 4.2 * (3.5 - 0.031) * height);
+        assert!((blur.normalized_radius - expected_radius).abs() < 1e-6);
+        Ok(())
+    }
 
     #[test]
     #[ignore = "native wgpu adapter and FFmpeg required"]

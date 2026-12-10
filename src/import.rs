@@ -667,6 +667,7 @@ fn read_material(
         metal_rough_texture,
         normal_texture,
         normal_scale,
+        uv_tiling: crate::mesh::identity_tiling(),
         alpha_cutoff,
         alpha_blend: material.alpha_mode() == AlphaMode::Blend,
         emissive: material.emissive_factor(),

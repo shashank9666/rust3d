@@ -8,6 +8,68 @@ pub const LAST_FRAME: u32 = 239;
 pub const RATES: [u32; 4] = [24, 25, 30, 60];
 const MAX_KEYS: usize = 2048;
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LensKeys {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub focal: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub focus: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub aperture: BTreeMap<u32, f32>,
+}
+impl LensKeys {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.focal.is_empty() && self.focus.is_empty() && self.aperture.is_empty()
+    }
+    pub(crate) fn valid(&self) -> bool {
+        [
+            (&self.focal, 1. ..=2000.),
+            (&self.focus, 0.01..=10_000.),
+            (&self.aperture, 0.7..=64.),
+        ]
+        .into_iter()
+        .all(|(keys, bounds)| {
+            keys.iter()
+                .all(|(&frame, value)| frame <= LAST_FRAME && bounds.contains(value))
+        })
+    }
+    fn sample(keys: &BTreeMap<u32, f32>, frame: f32) -> Option<f32> {
+        if !frame.is_finite() {
+            return None;
+        }
+        let t = frame.clamp(0., LAST_FRAME as f32);
+        match (
+            keys.range(..=t.floor() as u32).next_back(),
+            keys.range(t.ceil() as u32..).next(),
+        ) {
+            (Some((&a, &v)), Some((&b, &w))) if a < b => {
+                Some(v + (w - v) * (t - a as f32) / (b - a) as f32)
+            }
+            (Some((_, &v)), _) | (_, Some((_, &v))) => Some(v),
+            _ => None,
+        }
+    }
+    pub(crate) fn evaluate(
+        &self,
+        mut settings: crate::project::CameraSettings,
+        frame: f32,
+    ) -> crate::project::CameraSettings {
+        if let Some(focal) = Self::sample(&self.focal, frame) {
+            let lens = settings.lens.unwrap_or_default();
+            settings.fov_deg = lens.vertical_fov(focal);
+            settings.lens = Some(lens);
+        }
+        if let Some(focus) = Self::sample(&self.focus, frame) {
+            settings.focus_distance = focus;
+        }
+        if let Some(aperture) = Self::sample(&self.aperture, frame) {
+            settings.aperture = aperture;
+        }
+        settings
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Interpolation {

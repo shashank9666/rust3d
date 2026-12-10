@@ -231,6 +231,7 @@ pub struct Editor {
     stock_shape_assets: std::collections::HashMap<add_menu::AddItem, usize>,
     media_plate_request: Option<media_plate::Request>,
     pilot_camera: Option<usize>,
+    focus_pick_camera: Option<usize>,
     camera_menu: camera_menu::CameraMenu,
     asset_modes: asset_modes::AssetModes,
     asset_editors: asset_editors::AssetEditors,
@@ -751,6 +752,7 @@ impl Editor {
             stock_shape_assets: Default::default(),
             media_plate_request: None,
             pilot_camera: None,
+            focus_pick_camera: None,
             camera_menu: Default::default(),
             asset_modes: Default::default(),
             asset_editors: Default::default(),
@@ -1219,10 +1221,7 @@ impl Editor {
                     return None;
                 }
                 let rig = self.project.assets.get(actor.asset)?.mesh.rig.as_ref()?;
-                let mut sample =
-                    rig.sample(actor.playback, &actor.animation_sections, frame as f32, fps);
-                sample.mouth = crate::mouth::sample(&actor.mouth_keys, frame as f32);
-                sample.left_hand = crate::pose_ik::sample_hand(&actor.left_hand_keys, frame as f32);
+                let sample = actor.rig_sample(rig, frame as f32, fps);
                 let base = self
                     .asset_modes
                     .mesh_for(&self.project, selected, i)
@@ -1549,6 +1548,7 @@ impl Editor {
     fn remove_selected(&mut self) {
         if let Some(i) = self.selected_actor.take() {
             let removed = self.project.actors.remove(i);
+            self.focus_pick_camera = None;
             self.pilot_camera = self.pilot_camera.and_then(|p| {
                 if p == i {
                     None
@@ -2067,6 +2067,49 @@ impl Editor {
         Self::screen_ray(camera, config, rect, position)
     }
 
+    fn aim_atmosphere_sun(&mut self, ctx: &egui::Context) -> Option<&'static str> {
+        use crate::project::SceneActor;
+        let motion = ctx.input(|i| {
+            (i.focused
+                && i.modifiers.ctrl
+                && !i.modifiers.shift
+                && !i.modifiers.alt
+                && i.key_down(egui::Key::L))
+            .then(|| i.pointer.motion().unwrap_or_else(|| i.pointer.delta()))
+        })?;
+        if ctx.wants_keyboard_input() {
+            return None;
+        }
+        let Some((index, actor)) = self.project.actors.iter_mut().enumerate().find(|(_, actor)| {
+            actor.visible
+                && matches!(actor.scene, Some(SceneActor::DirectionalLight(light)) if light.atmosphere_sun)
+        }) else {
+            return Some("Add a visible Directional Light with Atmosphere Sun Light enabled");
+        };
+        if self
+            .project
+            .sequence
+            .tracks
+            .get(&index)
+            .is_some_and(|keys| !keys.is_empty())
+        {
+            return Some("Sun has Transform keys. Edit its rotation in Sequencer.");
+        }
+        if motion != egui::Vec2::ZERO && motion.is_finite() {
+            let ray = actor.transform().transform_vector3(Vec3::Z).normalize();
+            let azimuth = ray.x.atan2(ray.z) + motion.x.clamp(-200., 200.) * 0.006;
+            let elevation = (ray.y.clamp(-1., 1.).asin() - motion.y.clamp(-200., 200.) * 0.006)
+                .clamp(-89.9_f32.to_radians(), 89.9_f32.to_radians());
+            let orientation =
+                glam::Quat::from_rotation_y(azimuth) * glam::Quat::from_rotation_x(-elevation);
+            let (x, y, z) = orientation.to_euler(glam::EulerRot::XYZ);
+            actor.rotation = Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees());
+            self.dirty = true;
+            ctx.request_repaint();
+        }
+        Some("Aim Sun  |  Move mouse to change azimuth and elevation")
+    }
+
     fn navigate_viewport(
         &mut self,
         ctx: &egui::Context,
@@ -2277,12 +2320,61 @@ impl Editor {
                     || self.preferences.is_some()
                     || self.exit_prompt
                     || self.project_prompt.is_some();
-                if !paint_tool && !piloting && !cinematic {
+                let sun_aim = if !paint_tool
+                    && !piloting
+                    && !cinematic
+                    && !modal_blocks_view
+                    && !drop_highlight
+                    && !self.gizmo_active()
+                    && res.contains_pointer()
+                    && !ctx.input(|i| {
+                        i.pointer.any_down()
+                            || i.pointer
+                                .hover_pos()
+                                .is_some_and(|p| drawer_rect.is_some_and(|r| r.contains(p)))
+                    }) {
+                    self.aim_atmosphere_sun(ctx)
+                } else {
+                    None
+                };
+                if let Some(hint) = sun_aim {
+                    // Draw after the viewport image via a fixed tooltip-layer painter.
+                    ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Tooltip,
+                        egui::Id::new("sun-aim-indicator"),
+                    ))
+                    .text(
+                        rect.left_top() + egui::vec2(12., 12.),
+                        egui::Align2::LEFT_TOP,
+                        hint,
+                        egui::FontId::proportional(13.),
+                        egui::Color32::from_rgb(255, 221, 125),
+                    );
+                }
+                if !paint_tool && !piloting && !cinematic && sun_aim.is_none() {
                     self.update_gizmo(ui, rect, &res, drawer_rect);
                 }
                 let pointer = ctx
                     .input(|i| i.pointer.hover_pos())
                     .filter(|p| rect.contains(*p) && !drawer_rect.is_some_and(|r| r.contains(*p)));
+                if self.focus_pick_camera.is_some()
+                    && self.focus_pick_camera != self.active_camera_index()
+                {
+                    self.focus_pick_camera = None;
+                }
+                if let Some(camera) = self
+                    .focus_pick_camera
+                    .filter(|_| !modal_blocks_view && !drop_highlight)
+                {
+                    if res.contains_pointer() && pointer.is_some() {
+                        ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                    }
+                    if res.clicked_by(egui::PointerButton::Primary) {
+                        if let Some(at) = pointer {
+                            self.pick_cine_focus(camera, rect, at);
+                        }
+                    }
+                }
                 let terrain_pointer = if terrain_tool && !modal_blocks_view && !drop_highlight {
                     pointer
                 } else {
@@ -2298,7 +2390,7 @@ impl Editor {
                         self.foliage_click(rect, p);
                     }
                 }
-                if !self.gizmo_active() && !piloting {
+                if !self.gizmo_active() && !piloting && sun_aim.is_none() {
                     if !modal_blocks_view && !drop_highlight {
                         self.navigate_viewport(ctx, rect, &res, paint_tool);
                     }
@@ -2386,7 +2478,9 @@ impl Editor {
                     })
                     .and_then(|index| {
                         let actor = self.project.actors.get(index)?;
-                        let crate::project::SceneActor::CineCamera(settings) = actor.scene? else {
+                        let crate::project::SceneActor::CineCamera(settings) =
+                            actor.scene_at(self.transport.frame as f32)?
+                        else {
                             return None;
                         };
                         Some((actor.name.clone(), self.scene_camera_at(index)?, settings))
@@ -2397,9 +2491,12 @@ impl Editor {
                 self.gpu.far_clip = config.far_clip;
                 self.gpu.exposure_ev = self.viewport_exposure_ev();
                 self.gpu.display_grade = self.display_grade();
-                self.gpu.focus_blur = self
-                    .active_camera_index()
-                    .and_then(|i| self.project.actors[i].scene.as_ref()?.cine_focus_blur());
+                self.gpu.finish_frame = self.transport.frame();
+                self.gpu.focus_blur = self.active_camera_index().and_then(|i| {
+                    self.project.actors[i]
+                        .scene_at(self.transport.frame as f32)?
+                        .cine_focus_blur()
+                });
                 self.gpu.show_grid = !piloting
                     && !cinematic
                     && self.settings.show_grid.unwrap_or(
@@ -2453,6 +2550,7 @@ impl Editor {
                     preview.fov_deg = fov;
                     preview.exposure_ev = self.gpu.exposure_ev;
                     preview.display_grade = self.gpu.display_grade;
+                    preview.finish_frame = self.gpu.finish_frame;
                     preview.focus_blur = lens_settings.focus_blur();
                     preview.sensor_aspect = lens_settings
                         .lens
@@ -2643,6 +2741,12 @@ impl Editor {
             {
                 if !self.gizmo_active() {
                     self.mode_shortcuts(ctx);
+                }
+                if self.focus_pick_camera.is_some()
+                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                {
+                    self.focus_pick_camera = None;
+                    self.status = (true, "Focus picker cancelled".into());
                 }
                 if (self.follow_camera_cuts || self.pilot_camera.is_some())
                     && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))

@@ -468,6 +468,7 @@ mod tests {
             metal_rough_texture: None,
             normal_texture: None,
             normal_scale: 1.,
+            uv_tiling: crate::mesh::identity_tiling(),
             alpha_cutoff: None,
             alpha_blend: false,
             emissive: [0.; 3],

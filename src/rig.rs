@@ -4,6 +4,64 @@ use anyhow::{ensure, Context, Result};
 use glam::{Mat4, Quat, Vec3, Vec4};
 use gltf::animation::{util::ReadOutputs, Interpolation, Property};
 
+#[cfg(test)]
+pub(crate) fn test_hand_avatar(path: &std::path::Path) -> Result<()> {
+    use serde_json::json;
+    let mut glb =
+        gltf::binary::Glb::from_slice(include_bytes!("../fixtures/import/two-joint-arm.glb"))?;
+    let mut v: serde_json::Value = serde_json::from_slice(&glb.json)?;
+    v["nodes"][2]["children"] = json!([3]);
+    v["nodes"].as_array_mut().unwrap().push(json!({
+        "name":"Hand", "translation":[0,0.75,0]
+    }));
+    v["skins"][0]["joints"] = json!([1, 2, 3]);
+    let data = glb.bin.as_mut().unwrap().to_mut();
+    let offset = data.len();
+    data.extend_from_within(312..440);
+    for n in Mat4::from_translation(-1.5 * Vec3::Y).to_cols_array() {
+        data.extend(n.to_le_bytes());
+    }
+    v["buffers"][0]["byteLength"] = json!(data.len());
+    v["bufferViews"][5]["byteOffset"] = json!(offset);
+    v["bufferViews"][5]["byteLength"] = json!(192);
+    v["accessors"][5]["count"] = json!(3);
+    v["extensionsUsed"] = json!(["VRMC_vrm"]);
+    v["extensions"] = json!({"VRMC_vrm":{"specVersion":"1.0","humanoid":{"humanBones":{
+        "leftUpperArm":{"node":1},"leftLowerArm":{"node":2},"leftHand":{"node":3}
+    }}}});
+    glb.json = serde_json::to_vec(&v)?.into();
+    std::fs::write(path, glb.to_vec()?)?;
+    Ok(())
+}
+
+#[test]
+fn left_hand_rotation_reaches_target_without_stretching_the_rig() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("hand.vrm");
+    test_hand_avatar(&source)?;
+    let mesh = crate::import::load(&source)?;
+    let rig = mesh.rig.context("missing fixture rig")?;
+    let [upper, lower, hand] = rig.left_arm.context("no semantic arm")?;
+    let mut local = rig.local.clone();
+    let globals = rig.global_poses(&local);
+    let target = Vec3::new(0.65, 1.1, 0.15);
+    rig.apply_left_hand(&mut local, &globals, target)
+        .context("hand solve")?;
+    let result = rig.global_poses(&local);
+    let pos = |ms: &[Mat4], i: usize| ms[i].w_axis.truncate();
+    assert!(pos(&result, hand).distance(target) < 1e-5);
+    assert_eq!(pos(&globals, upper), pos(&result, upper));
+    for (a, b) in [(upper, lower), (lower, hand)] {
+        assert!(
+            (pos(&result, a).distance(pos(&result, b))
+                - pos(&globals, a).distance(pos(&globals, b)))
+            .abs()
+                < 1e-5
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn imported_clip_poses_skin_and_survives_project_reopen() -> Result<()> {
     use crate::project::Project;
@@ -114,7 +172,7 @@ fn overlapping_sections_seek_and_roundtrip() -> Result<()> {
     let mix = evaluate(78.);
     let single = |moment| Sample {
         primary: moment,
-        blend: None,
+        ..Sample::default()
     };
     let a = rig.skin_sample(single(mix.primary)).unwrap();
     let b = rig.skin_sample(single(mix.blend.map(|(p, _)| p))).unwrap();
@@ -153,6 +211,43 @@ fn optional_local_vrm_smoke() -> Result<()> {
         .rig
         .as_ref()
         .with_context(|| format!("VRM imported without a rig: {:?}", mesh.warnings))?;
+    let neutral = rig
+        .skin_sample(Sample::default())
+        .context("neutral avatar")?;
+    let base = Sample::default();
+    let wrist = rig
+        .left_hand_position(base)
+        .context("VRoid left-hand chain")?;
+    let pose = rig
+        .skin_sample(Sample {
+            left_hand: Some(wrist + Vec3::new(0., 0.1, 0.16)),
+            ..base
+        })
+        .context("posed VRoid")?;
+    assert!(pose
+        .iter()
+        .zip(&neutral)
+        .any(|(a, b)| Vec3::from_array(a.position).distance(Vec3::from_array(b.position)) > 0.01));
+    for shape in crate::mouth::Shape::VOWELS {
+        assert!(
+            rig.supports_mouth(shape),
+            "missing avatar mouth preset {shape:?}"
+        );
+        let mut sample = Sample::default();
+        sample.mouth[shape.slot().unwrap()] = 1.;
+        let mouth = rig.skin_sample(sample).context("mouth pose")?;
+        assert!(
+            mouth
+                .iter()
+                .zip(&neutral)
+                .any(
+                    |(a, b)| (Vec3::from_array(a.position) - Vec3::from_array(b.position))
+                        .length_squared()
+                        > 1e-10
+                ),
+            "unchanged mouth: {shape:?}"
+        );
+    }
     let index = rig
         .clips
         .iter()
@@ -256,6 +351,8 @@ struct Moment {
 pub(crate) struct Sample {
     primary: Option<Moment>,
     blend: Option<(Moment, f32)>,
+    pub(crate) mouth: [f32; 5],
+    pub(crate) left_hand: Option<Vec3>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -336,6 +433,7 @@ pub struct Span {
     pub first: usize,
     pub skin: usize,
     pub vertices: Vec<Influence>,
+    pub mouth: [Vec<[Vec3; 2]>; 5],
 }
 
 #[derive(Debug)]
@@ -347,6 +445,30 @@ pub struct Rig {
     pub clips: Vec<Clip>,
     pub spans: Vec<Span>,
     pub source: Vec<Vertex>,
+    pub binary_mouth: [bool; 5],
+    left_arm: Option<[usize; 3]>,
+}
+
+fn similarity_rotation(m: Mat4) -> Option<Quat> {
+    let x = m.x_axis.truncate();
+    let y = m.y_axis.truncate();
+    let z = m.z_axis.truncate();
+    let length = x.length();
+    if !m.is_finite() || length <= 1e-8 {
+        return None;
+    }
+    let (x, y, z) = (x / length, y / length, z / length);
+    let approx = |v: f32, expected: f32| (v - expected).abs() <= 1e-4;
+    if !approx(y.length_squared(), 1.)
+        || !approx(z.length_squared(), 1.)
+        || !approx(x.dot(y), 0.)
+        || !approx(x.dot(z), 0.)
+        || !approx(y.dot(z), 0.)
+        || !approx(x.cross(y).dot(z), 1.)
+    {
+        return None;
+    }
+    Some(Quat::from_mat3(&glam::Mat3::from_cols(x, y, z)).normalize())
 }
 
 impl Rig {
@@ -528,6 +650,8 @@ impl Rig {
             clips,
             spans: Vec::new(),
             source: Vec::new(),
+            binary_mouth: [false; 5],
+            left_arm: None,
         }))
     }
 
@@ -567,6 +691,27 @@ impl Rig {
             }
         }
         let bone = |name| bindings.get(name).copied();
+        if let (Some(upper), Some(lower), Some(hand)) =
+            (bone("leftUpperArm"), bone("leftLowerArm"), bone("leftHand"))
+        {
+            if self.parents[lower] == Some(upper)
+                && self.parents[hand] == Some(lower)
+                && self.local[upper].matrix.is_none()
+                && self.local[lower].matrix.is_none()
+                && self.skins.iter().any(|skin| skin.joints.contains(&hand))
+            {
+                let global = self.global_poses(&self.local);
+                let a = global[upper].w_axis.truncate();
+                let b = global[lower].w_axis.truncate();
+                let c = global[hand].w_axis.truncate();
+                if similarity_rotation(global[upper]).is_some()
+                    && similarity_rotation(global[lower]).is_some()
+                    && crate::pose_ik::solve(a, b, c, c, None).is_some()
+                {
+                    self.left_arm = Some([upper, lower, hand]);
+                }
+            }
+        }
         let (Some(hips), Some(left), Some(right)) =
             (bone("hips"), bone("leftUpperLeg"), bone("rightUpperLeg"))
         else {
@@ -741,7 +886,7 @@ impl Rig {
         if sections.is_empty() {
             return Sample {
                 primary: playback.and_then(|p| self.moment(p, frame, fps)),
-                blend: None,
+                ..Sample::default()
             };
         }
         let mut active = sections
@@ -756,7 +901,11 @@ impl Rig {
             let u = ((frame - b.start() as f32) / (a.end - b.start()) as f32).clamp(0., 1.);
             Some((next, u * u * (3. - 2. * u)))
         });
-        Sample { primary, blend }
+        Sample {
+            primary,
+            blend,
+            ..Sample::default()
+        }
     }
 
     pub fn pose(&self, playback: Option<Playback>, frame: f32, fps: u32) -> Option<Vec<Vertex>> {
@@ -785,10 +934,17 @@ impl Rig {
         local
     }
 
-    pub(crate) fn skin_sample(&self, sample: Sample) -> Option<Vec<Vertex>> {
-        if self.source.is_empty() {
-            return None;
+    pub fn supports_mouth(&self, shape: crate::mouth::Shape) -> bool {
+        match shape.slot() {
+            Some(slot) => self.spans.iter().any(|s| !s.mouth[slot].is_empty()),
+            None => self
+                .spans
+                .iter()
+                .any(|s| s.mouth.iter().any(|d| !d.is_empty())),
         }
+    }
+
+    fn blended_pose(&self, sample: Sample) -> Vec<Pose> {
         let mut local = self.sample_local(sample.primary);
         if let Some((next, weight)) = sample.blend.filter(|(_, w)| *w > 0.) {
             for (a, b) in local.iter_mut().zip(self.sample_local(Some(next))) {
@@ -799,6 +955,10 @@ impl Rig {
                 }
             }
         }
+        local
+    }
+
+    fn global_poses(&self, local: &[Pose]) -> Vec<Mat4> {
         let mut global = vec![Mat4::IDENTITY; local.len()];
         for &i in &self.order {
             global[i] = if let Some(parent) = self.parents[i] {
@@ -806,6 +966,66 @@ impl Rig {
             } else {
                 local[i].matrix()
             };
+        }
+        global
+    }
+
+    pub(crate) fn supports_left_hand(&self) -> bool {
+        self.left_arm.is_some()
+    }
+
+    pub(crate) fn left_hand_position(&self, sample: Sample) -> Option<Vec3> {
+        let [_, _, hand] = self.left_arm?;
+        let global = self.global_poses(&self.blended_pose(sample));
+        let position = global[hand].w_axis.truncate();
+        crate::pose_ik::valid_target(position).then_some(position)
+    }
+
+    fn apply_left_hand(&self, local: &mut [Pose], global: &[Mat4], target: Vec3) -> Option<()> {
+        let [upper, lower, hand] = self.left_arm?;
+        let point = |i: usize| global[i].w_axis.truncate();
+        if point(hand).distance_squared(target) <= 1e-12 {
+            return None;
+        }
+        let upper_parent = similarity_rotation(
+            self.parents[upper].map_or(Mat4::IDENTITY, |parent| global[parent]),
+        )?;
+        // Local rotations represent model-space deltas only for positive
+        // uniform scale without shear. Skip an unsupported animated frame.
+        let old_lower_parent = similarity_rotation(global[upper])?;
+        similarity_rotation(global[lower])?;
+        if ![upper, lower].into_iter().all(|i| {
+            let s = local[i].scale;
+            local[i].matrix.is_none()
+                && s.min_element() > 0.
+                && (s.max_element() - s.min_element()) <= s.max_element() * 1e-4
+        }) {
+            return None;
+        }
+        let solved = crate::pose_ik::solve(point(upper), point(lower), point(hand), target, None)?;
+        let lower_parent = solved.upper_delta * old_lower_parent;
+        local[upper].rotation =
+            (upper_parent.conjugate() * solved.upper_delta * upper_parent * local[upper].rotation)
+                .normalize();
+        local[lower].rotation =
+            (lower_parent.conjugate() * solved.lower_delta * lower_parent * local[lower].rotation)
+                .normalize();
+        Some(())
+    }
+
+    pub(crate) fn skin_sample(&self, sample: Sample) -> Option<Vec<Vertex>> {
+        if self.source.is_empty() {
+            return None;
+        }
+        let mut local = self.blended_pose(sample);
+        let mut global = self.global_poses(&local);
+        if let Some(target) = sample
+            .left_hand
+            .filter(|p| crate::pose_ik::valid_target(*p))
+        {
+            if self.apply_left_hand(&mut local, &global, target).is_some() {
+                global = self.global_poses(&local);
+            }
         }
         let palettes: Vec<Vec<_>> = self
             .skins
@@ -823,10 +1043,34 @@ impl Rig {
             })
             .collect();
         let mut out = self.source.clone();
+        let weights = std::array::from_fn::<_, 5, _>(|i| {
+            if self.binary_mouth[i] {
+                if sample.mouth[i] >= 0.5 {
+                    1.
+                } else {
+                    0.
+                }
+            } else {
+                sample.mouth[i]
+            }
+        });
         for span in &self.spans {
             let matrices = &palettes[span.skin];
             let expanded = out.get_mut(span.first..span.first + span.vertices.len())?;
-            for (v, skin) in expanded.iter_mut().zip(&span.vertices) {
+            let active_morphs: Vec<_> = span
+                .mouth
+                .iter()
+                .zip(weights)
+                .filter(|(d, w)| !d.is_empty() && *w > 0.)
+                .collect();
+            for (i, (v, skin)) in expanded.iter_mut().zip(&span.vertices).enumerate() {
+                let mut source_p = skin.position;
+                let mut source_n = skin.normal;
+                for &(deltas, weight) in &active_morphs {
+                    let [dp, dn] = deltas[i];
+                    source_p += dp * weight;
+                    source_n += dn * weight;
+                }
                 let mut position = Vec3::ZERO;
                 let mut normal = Vec3::ZERO;
                 let mut active = false;
@@ -835,9 +1079,9 @@ impl Rig {
                         continue;
                     }
                     let &(point, vector) = matrices.get(usize::from(j))?;
-                    position += point.transform_point3(skin.position) * w;
+                    position += point.transform_point3(source_p) * w;
                     normal += if vector.is_finite() {
-                        vector.transform_vector3(skin.normal) * w
+                        vector.transform_vector3(source_n) * w
                     } else {
                         Vec3::ZERO
                     };

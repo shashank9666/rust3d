@@ -536,6 +536,10 @@ pub struct Actor {
     pub playback: Option<crate::rig::Playback>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub animation_sections: Vec<crate::rig::Section>,
+    #[serde(default, skip_serializing_if = "crate::mouth::Keys::is_empty")]
+    pub mouth_keys: crate::mouth::Keys,
+    #[serde(default, skip_serializing_if = "crate::pose_ik::HandKeys::is_empty")]
+    pub left_hand_keys: crate::pose_ik::HandKeys,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<SceneActor>,
 }
@@ -550,7 +554,10 @@ impl Actor {
     }
 
     pub(crate) fn has_skeletal_animation(&self) -> bool {
-        self.playback.is_some() || !self.animation_sections.is_empty()
+        self.playback.is_some()
+            || !self.animation_sections.is_empty()
+            || !self.mouth_keys.is_empty()
+            || !self.left_hand_keys.is_empty()
     }
 
     pub fn is_camera(&self) -> bool {
@@ -1111,7 +1118,25 @@ impl Project {
                         .mesh
                         .rig
                         .as_ref()
-                        .is_some_and(|r| r.valid_sections(&actor.animation_sections))),
+                        .is_some_and(|r| r.valid_sections(&actor.animation_sections)))
+                && (actor.left_hand_keys.is_empty()
+                    || (asset
+                        .mesh
+                        .rig
+                        .as_ref()
+                        .is_some_and(|r| r.supports_left_hand())
+                        && actor.left_hand_keys.iter().all(|(&frame, &target)| {
+                            frame <= crate::sequence::LAST_FRAME
+                                && crate::pose_ik::valid_target(target)
+                        })))
+                && actor.mouth_keys.iter().all(|(&frame, &shape)| {
+                    frame <= crate::sequence::LAST_FRAME
+                        && asset
+                            .mesh
+                            .rig
+                            .as_ref()
+                            .is_some_and(|r| r.supports_mouth(shape))
+                }),
             "invalid settings or asset for scene actor"
         );
         Ok(())
@@ -1202,6 +1227,8 @@ impl Project {
             physics: None,
             playback: None,
             animation_sections: Vec::new(),
+            mouth_keys: Default::default(),
+            left_hand_keys: Default::default(),
             scene,
         });
         Ok(self.actors.len() - 1)

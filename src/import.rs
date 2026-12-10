@@ -207,6 +207,16 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
             None
         }
     };
+    let mouth = if rig.is_some()
+        && asset
+            .extensions_used()
+            .any(|e| matches!(e, "VRM" | "VRMC_vrm"))
+    {
+        let data: serde_json::Value = serde_json::from_slice(&container.json)?;
+        crate::mouth::Bindings::read(&data)
+    } else {
+        crate::mouth::Bindings::default()
+    };
     let mut images = ImageCache::default();
     let mut material_indices = HashMap::new();
     while let Some((node, parent, depth)) = stack.pop() {
@@ -377,6 +387,18 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
             } else {
                 None
             };
+            let morph = if skin_attrs.is_some() {
+                mouth.primitive(
+                    node.index(),
+                    mesh.index(),
+                    prim.clone(),
+                    binary,
+                    positions.len(),
+                )
+            } else {
+                Default::default()
+            };
+            let mut expanded: [Vec<[Vec3; 2]>; 5] = Default::default();
             let mut influences = Vec::new();
             let first = out.vertices.len();
             let mut triangle = |mut ids: [u32; 3]| -> Result<()> {
@@ -402,6 +424,11 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
                     if let Some(skin) = &skin_attrs {
                         if offset + 3 <= crate::rig::MAX_VERTICES {
                             for (vertex, i) in out.vertices[offset..].iter().zip(ids) {
+                                for (dst, deltas) in expanded.iter_mut().zip(&morph) {
+                                    if let Some(delta) = deltas.get(i) {
+                                        dst.push(*delta);
+                                    }
+                                }
                                 let (joints, weights) = skin[i];
                                 influences.push(crate::rig::Influence {
                                     position: positions[i],
@@ -465,6 +492,7 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
                         first,
                         skin,
                         vertices: influences,
+                        mouth: expanded,
                     });
                 }
             }
@@ -478,6 +506,7 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
         }
     }
     if let Some(mut rig) = rig.filter(|value| !value.spans.is_empty()) {
+        rig.binary_mouth = mouth.binary;
         if asset
             .extensions_used()
             .any(|e| matches!(e, "VRM" | "VRMC_vrm"))

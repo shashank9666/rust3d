@@ -10,7 +10,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::mpsc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const BG: C = C::from_rgb(15, 15, 15);
@@ -19,6 +19,7 @@ const TILE: C = C::from_rgb(36, 36, 36);
 const BLUE: C = C::from_rgb(0, 103, 192);
 const MUTED: C = C::from_rgb(157, 157, 157);
 const MAX_RECENT: usize = 12;
+const MIN_SPLASH_TIME: Duration = Duration::from_millis(700);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -783,6 +784,11 @@ struct Load {
     recovering: bool,
 }
 
+struct Warmup {
+    shown_at: Instant,
+    result: Option<mpsc::Receiver<Viewport>>,
+}
+
 pub struct Launcher {
     gpu: egui_wgpu::RenderState,
     editor: Option<editor::Editor>,
@@ -792,6 +798,8 @@ pub struct Launcher {
     recovery_prompt: Option<Request>,
     direct: Option<PathBuf>,
     starting: bool,
+    warmup: Option<Warmup>,
+    prepared_viewport: Option<Viewport>,
     load_profile: bool,
     first_browser: bool,
     draw_editor: bool,
@@ -821,6 +829,8 @@ impl Launcher {
             recovery_prompt: None,
             direct,
             starting: true,
+            warmup: None,
+            prepared_viewport: None,
             load_profile: true,
             first_browser: true,
             draw_editor: true,
@@ -941,10 +951,65 @@ impl Launcher {
     fn frame(&mut self, ctx: &egui::Context) {
         if self.starting {
             self.log("Splash UI frame", self.launch_time);
-            splash(ctx, "Loading Project Browser…");
+            splash(ctx, "Preparing renderer...");
             self.starting = false;
-            ctx.request_repaint();
+            self.warmup = Some(Warmup {
+                shown_at: Instant::now(),
+                result: None,
+            });
+            ctx.request_repaint_after(Duration::from_millis(32));
             return;
+        }
+        if let Some(mut warmup) = self.warmup.take() {
+            let elapsed = warmup.shown_at.elapsed();
+            let first_frame = Duration::from_millis(32);
+            if elapsed < first_frame {
+                self.warmup = Some(warmup);
+                splash(ctx, "Preparing renderer...");
+                ctx.request_repaint_after(first_frame - elapsed);
+                return;
+            }
+            if warmup.result.is_none() && self.prepared_viewport.is_none() {
+                let (tx, rx) = mpsc::channel();
+                let gpu = self.gpu.clone();
+                let repaint = ctx.clone();
+                match std::thread::Builder::new()
+                    .name("viewport-warmup".into())
+                    .spawn(move || {
+                        let viewport = Viewport::new(&gpu);
+                        let _ = tx.send(viewport);
+                        repaint.request_repaint();
+                    }) {
+                    Ok(_) => warmup.result = Some(rx),
+                    Err(err) => {
+                        self.browser.error = Some(format!("Renderer warmup could not start: {err}"))
+                    }
+                }
+            }
+            if let Some(rx) = &warmup.result {
+                match rx.try_recv() {
+                    Ok(viewport) => {
+                        self.prepared_viewport = Some(viewport);
+                        warmup.result = None;
+                        self.log("Viewport shaders and pipelines ready", warmup.shown_at);
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        self.warmup = Some(warmup);
+                        splash(ctx, "Compiling viewport shaders...");
+                        ctx.request_repaint_after(Duration::from_millis(32));
+                        return;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.browser.error = Some("Renderer warmup stopped unexpectedly".into());
+                    }
+                }
+            }
+            if self.prepared_viewport.is_some() && elapsed < MIN_SPLASH_TIME {
+                self.warmup = Some(warmup);
+                splash(ctx, "Viewport shaders ready");
+                ctx.request_repaint_after(MIN_SPLASH_TIME - elapsed);
+                return;
+            }
         }
         if self.load_profile {
             self.recents = Recents::load(profile_path());
@@ -973,8 +1038,11 @@ impl Launcher {
                     match result.and_then(|project| {
                         let viewport_start = Instant::now();
                         let root = project.root.clone();
-                        let mut editor =
-                            editor::Editor::from_project(Viewport::new(&self.gpu), project)?;
+                        let viewport = self
+                            .prepared_viewport
+                            .take()
+                            .unwrap_or_else(|| Viewport::new(&self.gpu));
+                        let mut editor = editor::Editor::from_project(viewport, project)?;
                         if recovering {
                             editor.resume_recovery();
                         }
@@ -1152,6 +1220,8 @@ mod tests {
             recovery_prompt: None,
             direct: None,
             starting: true,
+            warmup: None,
+            prepared_viewport: None,
             load_profile: false,
             first_browser: true,
             draw_editor: true,
@@ -1216,7 +1286,13 @@ mod tests {
             )?;
         }
         frame(&mut app, vec![]);
-        frame(&mut app, vec![]);
+        assert!(app.first_browser && app.warmup.is_some());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while app.first_browser && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            frame(&mut app, vec![]);
+        }
+        assert!(!app.first_browser && app.prepared_viewport.is_some());
         click(&mut frame, &mut app, "manager-new");
         assert!(app.browser.page == Page::New);
         app.browser.project_name = "My First Film".to_owned();

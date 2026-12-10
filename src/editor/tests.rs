@@ -330,6 +330,17 @@ fn editor_import_place_save_reopen_and_draw() -> Result<()> {
         frame(&mut app, raw());
     }
     assert!(app.project.sequence.tracks[&selected].contains_key(&0));
+    let expand = widget("test-transform-expand").center();
+    frame(&mut app, click(expand, true));
+    frame(&mut app, click(expand, false));
+    frame(&mut app, raw());
+    assert!(
+        widget("test-curve-location-x").is_positive(),
+        "expanded channel must render"
+    );
+    frame(&mut app, click(expand, true));
+    frame(&mut app, click(expand, false));
+    frame(&mut app, raw());
     let ruler = widget("test-seq-ruler");
     let ruler_point = |at| {
         Pos2::new(

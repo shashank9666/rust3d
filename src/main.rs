@@ -1,3 +1,4 @@
+mod audio;
 mod blueprint;
 mod editor;
 mod import;
@@ -7,8 +8,10 @@ mod light_bake;
 mod mesh;
 mod model_export;
 mod modeling;
+mod mouth;
 mod particles;
 mod physics;
+mod pose_ik;
 mod project;
 mod rig;
 mod sequence;

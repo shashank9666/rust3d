@@ -238,6 +238,7 @@ pub struct Editor {
     set_dressing: set_dressing::SetDressing,
     gizmo: gizmo::Gizmo,
     show_sequencer: bool,
+    show_transform_curves: bool,
     animation_workspace: animation_workspace::AnimationWorkspace,
     movie: sequencer::MovieUi,
     blueprint_ui: blueprint_ui::BlueprintUi,
@@ -757,6 +758,7 @@ impl Editor {
             set_dressing: Default::default(),
             gizmo: Default::default(),
             show_sequencer: false,
+            show_transform_curves: false,
             animation_workspace: Default::default(),
             movie: sequencer::MovieUi::default(),
             blueprint_ui: Default::default(),
@@ -1217,8 +1219,10 @@ impl Editor {
                     return None;
                 }
                 let rig = self.project.assets.get(actor.asset)?.mesh.rig.as_ref()?;
-                let sample =
+                let mut sample =
                     rig.sample(actor.playback, &actor.animation_sections, frame as f32, fps);
+                sample.mouth = crate::mouth::sample(&actor.mouth_keys, frame as f32);
+                sample.left_hand = crate::pose_ik::sample_hand(&actor.left_hand_keys, frame as f32);
                 let base = self
                     .asset_modes
                     .mesh_for(&self.project, selected, i)

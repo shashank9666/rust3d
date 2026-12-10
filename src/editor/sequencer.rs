@@ -5,6 +5,8 @@ use crate::sequence::{Interpolation, Pose, LAST_FRAME, RATES};
 pub(super) use movie::MovieUi;
 #[path = "skeletal_sections.rs"]
 mod skeletal_sections;
+#[path = "transform_curves.rs"]
+mod transform_curves;
 
 impl Editor {
     pub(super) fn animated_pose(&self, index: usize) -> Option<Pose> {
@@ -239,6 +241,7 @@ impl Editor {
         self.show_sequencer = !self.show_sequencer;
         if !self.show_sequencer {
             self.animation_workspace.detached = false;
+            self.show_transform_curves = false;
         }
         self.follow_camera_cuts = false;
         self.transport.playing = false;
@@ -264,6 +267,7 @@ impl Editor {
     pub(super) fn sequencer(&mut self, ctx: &egui::Context) {
         if self.animation_workspace.detached {
             self.animation_editor(ctx);
+            self.transform_curve_window(ctx);
             return;
         }
         egui::TopBottomPanel::bottom("sequencer")
@@ -272,6 +276,186 @@ impl Editor {
             .default_height(205.)
             .frame(surface(PANEL, 4))
             .show(ctx, |ui| self.sequencer_body(ui));
+        self.transform_curve_window(ctx);
+    }
+
+    fn mouth_keys_menu(&mut self, ui: &mut egui::Ui, actor: usize, frame: u32) {
+        use crate::mouth::Shape;
+        let item = &self.project.actors[actor];
+        let Some(rig) = self.project.assets[item.asset].mesh.rig.as_ref() else {
+            ui.weak("Select a VRM actor with vowel presets");
+            return;
+        };
+        if !rig.supports_mouth(Shape::Rest) {
+            ui.weak("This actor has no supported VRM mouth shapes");
+            return;
+        }
+        ui.strong(format!("Mouth key · {frame:04}"));
+        for shape in std::iter::once(Shape::Rest).chain(Shape::VOWELS) {
+            let supported = rig.supports_mouth(shape);
+            let keyed = item.mouth_keys.get(&frame) == Some(&shape);
+            if ui
+                .add_enabled(supported, egui::Button::new(shape.label()).selected(keyed))
+                .clicked()
+            {
+                self.project.actors[actor].mouth_keys.insert(frame, shape);
+                self.transport.playing = false;
+                self.dirty = true;
+                ui.close_menu();
+                return;
+            }
+        }
+        if ui
+            .add_enabled(
+                item.mouth_keys.contains_key(&frame),
+                egui::Button::new("Delete key"),
+            )
+            .clicked()
+        {
+            self.project.actors[actor].mouth_keys.remove(&frame);
+            self.dirty = true;
+            ui.close_menu();
+        }
+    }
+
+    fn hand_target_menu(&mut self, ui: &mut egui::Ui, actor: usize, frame: u32) {
+        let item = &self.project.actors[actor];
+        let Some(rig) = self.project.assets[item.asset]
+            .mesh
+            .rig
+            .as_ref()
+            .filter(|r| r.supports_left_hand())
+        else {
+            ui.weak("Select a VRM with a supported left arm chain.");
+            return;
+        };
+        let body = rig.sample(
+            item.playback,
+            &item.animation_sections,
+            frame as f32,
+            self.project.sequence.fps,
+        );
+        let current = crate::pose_ik::sample_hand(&item.left_hand_keys, frame as f32);
+        let Some(mut target) = current.or_else(|| rig.left_hand_position(body)) else {
+            ui.weak("The wrist position is invalid at this frame.");
+            return;
+        };
+        let keyed = item.left_hand_keys.contains_key(&frame);
+        ui.strong(format!("Left Hand IK · {frame:04}"));
+        ui.weak("Model-space position. Drag a value to key it.");
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            for (name, value) in [
+                ("X", &mut target.x),
+                ("Y", &mut target.y),
+                ("Z", &mut target.z),
+            ] {
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(value)
+                            .speed(0.003)
+                            .range(-100_000.0..=100_000.0)
+                            .max_decimals(4)
+                            .prefix(format!("{name} ")),
+                    )
+                    .changed();
+            }
+        });
+        let set = ui
+            .button(if keyed { "Update Key" } else { "Set Key" })
+            .clicked();
+        let reset = ui
+            .button("Key Current Wrist")
+            .on_hover_text("Use the wrist from the original body clip")
+            .clicked();
+        let remove = ui
+            .add_enabled(keyed, egui::Button::new("Delete Key"))
+            .clicked();
+        let keys = &mut self.project.actors[actor].left_hand_keys;
+        let updated = if remove {
+            keys.remove(&frame).is_some()
+        } else if changed || set || reset {
+            let next = if reset {
+                rig.left_hand_position(body)
+            } else {
+                Some(target)
+            };
+            next.filter(|p| crate::pose_ik::valid_target(*p))
+                .is_some_and(|p| keys.insert(frame, p) != Some(p))
+        } else {
+            false
+        };
+        if updated {
+            self.transport.playing = false;
+            self.dirty = true;
+        }
+    }
+
+    fn dialogue_menu(&mut self, ui: &mut egui::Ui, frame: u32) {
+        ui.strong("Dialogue Audio");
+        #[cfg(target_os = "windows")]
+        if ui.button("Add or replace WAV…").clicked() {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("Choose dialogue WAV")
+                .add_filter("16-bit PCM WAV", &["wav"])
+                .pick_file()
+            {
+                self.import_dialogue(&path, frame);
+                ui.close_menu();
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let id = ui.id().with("dialogue-path");
+            let mut path = ui
+                .ctx()
+                .data(|d| d.get_temp::<String>(id))
+                .unwrap_or_default();
+            ui.add(egui::TextEdit::singleline(&mut path).hint_text("Local WAV path"));
+            ui.ctx().data_mut(|d| d.insert_temp(id, path.clone()));
+            if ui
+                .add_enabled(
+                    !path.trim().is_empty(),
+                    egui::Button::new("Add or replace WAV"),
+                )
+                .clicked()
+            {
+                self.import_dialogue(std::path::Path::new(path.trim()), frame);
+                ui.close_menu();
+            }
+        }
+        if let Some(clip) = &mut self.project.sequence.dialogue {
+            let changed = ui
+                .add(
+                    egui::DragValue::new(&mut clip.start)
+                        .range(0..=LAST_FRAME)
+                        .prefix("Start frame "),
+                )
+                .changed();
+            self.dirty |= changed;
+            if ui.button("Move to playhead").clicked() {
+                self.dirty |= clip.start != frame;
+                clip.start = frame;
+                ui.close_menu();
+            }
+            if ui.button("Remove dialogue").clicked() {
+                self.project.sequence.dialogue = None;
+                self.dirty = true;
+                ui.close_menu();
+            }
+        }
+        ui.weak("Included in MP4 export. Timeline preview is silent.");
+    }
+
+    fn import_dialogue(&mut self, path: &std::path::Path, frame: u32) {
+        match crate::audio::Dialogue::import(&self.project.root, path, frame) {
+            Ok(clip) => {
+                self.status = (true, format!("Added dialogue at frame {frame:04}"));
+                self.project.sequence.dialogue = Some(clip);
+                self.dirty = true;
+            }
+            Err(error) => self.status = (false, format!("Could not add dialogue: {error:#}")),
+        }
     }
 
     pub(super) fn sequencer_body(&mut self, ui: &mut egui::Ui) {
@@ -358,6 +542,27 @@ impl Editor {
             #[cfg(test)]
             ui.ctx()
                 .data_mut(|d| d.insert_temp(egui::Id::new("test-seq-camera"), camera.rect));
+            ui.menu_button("Audio", |ui| self.dialogue_menu(ui, frame));
+            ui.menu_button("Pose", |ui| {
+                if let Some(actor) = selected {
+                    self.hand_target_menu(ui, actor, frame);
+                } else {
+                    ui.weak("Select a VRM actor.");
+                }
+            });
+            ui.menu_button("Mouth", |ui| {
+                if let Some(actor) = selected {
+                    self.mouth_keys_menu(ui, actor, frame);
+                } else {
+                    ui.weak("Select a VRM actor");
+                }
+            });
+            if ui
+                .selectable_label(self.show_transform_curves, "Curves")
+                .clicked()
+            {
+                self.show_transform_curves = !self.show_transform_curves;
+            }
             ui.menu_button("Track", |ui| {
                 if let Some(actor) = selected {
                     if let Some(keys) = self.project.sequence.tracks.get_mut(&actor) {
@@ -438,6 +643,7 @@ impl Editor {
         let mut pick = None;
         let mut scrub = None;
         let mut timing_edit = None;
+        let mut curve_channel = None;
         let color = C::from_rgb(214, 59, 53);
         let playhead = x(self.transport.frame());
         ui.painter().line_segment(
@@ -465,6 +671,167 @@ impl Editor {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 self.camera_cut_row(ui, time, x);
+                if let Some(clip) = &self.project.sequence.dialogue {
+                    let (row, _) = ui
+                        .allocate_exact_size(egui::vec2(ui.available_width(), 22.), Sense::hover());
+                    ui.painter().rect_filled(row, 0., BG);
+                    ui.painter().text(
+                        row.left_center() + egui::vec2(6., 0.),
+                        egui::Align2::LEFT_CENTER,
+                        "Dialogue Audio",
+                        egui::FontId::proportional(12.),
+                        TEXT,
+                    );
+                    let section = Rect::from_min_max(
+                        Pos2::new(x(clip.start) - 3., row.top() + 3.),
+                        Pos2::new(
+                            x(clip.end_frame(fps).min(LAST_FRAME)) + 3.,
+                            row.bottom() - 3.,
+                        ),
+                    );
+                    ui.painter()
+                        .rect_filled(section, 2., C::from_rgb(46, 103, 84));
+                    ui.painter()
+                        .with_clip_rect(section.intersect(ui.clip_rect()))
+                        .text(
+                            section.left_center() + egui::vec2(4., 0.),
+                            egui::Align2::LEFT_CENTER,
+                            &clip.label,
+                            egui::FontId::proportional(11.),
+                            TEXT,
+                        );
+                    let hit = ui
+                        .interact(section, ui.id().with("dialogue-section"), Sense::click())
+                        .on_hover_text(format!(
+                            "{} · starts at frame {:04}",
+                            clip.label, clip.start
+                        ));
+                    if hit.clicked() {
+                        scrub = Some(clip.start);
+                    }
+                    let p = x(self.transport.frame());
+                    ui.painter().line_segment(
+                        [Pos2::new(p, row.top()), Pos2::new(p, row.bottom())],
+                        Stroke::new(1_f32, color),
+                    );
+                    hit.context_menu(|ui| self.dialogue_menu(ui, frame));
+                }
+                if let Some(actor) = selected {
+                    let item = &self.project.actors[actor];
+                    if self.project.assets[item.asset]
+                        .mesh
+                        .rig
+                        .as_ref()
+                        .is_some_and(|r| r.supports_mouth(crate::mouth::Shape::Rest))
+                        && item.name.to_lowercase().contains(&search)
+                    {
+                        let (row, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 22.),
+                            Sense::hover(),
+                        );
+                        ui.painter().rect_filled(row, 0., BG);
+                        ui.painter().text(
+                            row.left_center() + egui::vec2(6., 0.),
+                            egui::Align2::LEFT_CENTER,
+                            "Mouth Shapes",
+                            egui::FontId::proportional(12.),
+                            TEXT,
+                        );
+                        let p = x(frame);
+                        ui.painter().line_segment(
+                            [Pos2::new(p, row.top()), Pos2::new(p, row.bottom())],
+                            Stroke::new(1_f32, color),
+                        );
+                        for (&at, shape) in &item.mouth_keys {
+                            let center = Pos2::new(x(at), row.center().y);
+                            ui.painter().text(
+                                center,
+                                egui::Align2::CENTER_CENTER,
+                                if *shape == crate::mouth::Shape::Rest {
+                                    "·"
+                                } else {
+                                    shape.label()
+                                },
+                                egui::FontId::monospace(12.),
+                                if at == frame {
+                                    C::WHITE
+                                } else {
+                                    C::from_rgb(110, 197, 175)
+                                },
+                            );
+                        }
+                        let strip = Rect::from_min_max(Pos2::new(time.left(), row.top()), row.max);
+                        let hit =
+                            ui.interact(strip, ui.id().with(("mouth-row", actor)), Sense::click());
+                        if hit.clicked() {
+                            if let Some(pos) = hit.interact_pointer_pos() {
+                                scrub = Some(
+                                    item.mouth_keys
+                                        .keys()
+                                        .copied()
+                                        .filter(|&f| (x(f) - pos.x).abs() <= 6.)
+                                        .min_by(|a, b| {
+                                            (x(*a) - pos.x).abs().total_cmp(&(x(*b) - pos.x).abs())
+                                        })
+                                        .unwrap_or_else(|| to_frame(pos)),
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(actor) = selected {
+                    let item = &self.project.actors[actor];
+                    if !item.left_hand_keys.is_empty() && item.name.to_lowercase().contains(&search)
+                    {
+                        let (row, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 22.),
+                            Sense::hover(),
+                        );
+                        ui.painter().rect_filled(row, 0., BG);
+                        ui.painter().text(
+                            row.left_center() + egui::vec2(6., 0.),
+                            egui::Align2::LEFT_CENTER,
+                            "Left Hand IK",
+                            egui::FontId::proportional(12.),
+                            TEXT,
+                        );
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(x(frame), row.top()),
+                                Pos2::new(x(frame), row.bottom()),
+                            ],
+                            Stroke::new(1_f32, color),
+                        );
+                        let strip = Rect::from_min_max(Pos2::new(time.left(), row.top()), row.max);
+                        let hit =
+                            ui.interact(strip, ui.id().with(("hand-row", actor)), Sense::click());
+                        for &at in item.left_hand_keys.keys() {
+                            if x(at) >= strip.left() && x(at) <= strip.right() {
+                                ui.painter().circle_filled(
+                                    Pos2::new(x(at), row.center().y),
+                                    4.,
+                                    if at == frame {
+                                        C::WHITE
+                                    } else {
+                                        C::from_rgb(110, 197, 175)
+                                    },
+                                );
+                            }
+                        }
+                        if let Some(pos) = hit.interact_pointer_pos().filter(|_| hit.clicked()) {
+                            scrub = Some(
+                                item.left_hand_keys
+                                    .keys()
+                                    .copied()
+                                    .filter(|&f| (x(f) - pos.x).abs() <= 6.)
+                                    .min_by(|&a, &b| {
+                                        (x(a) - pos.x).abs().total_cmp(&(x(b) - pos.x).abs())
+                                    })
+                                    .unwrap_or_else(|| to_frame(pos)),
+                            );
+                        }
+                    }
+                }
                 let skeletal: Vec<_> = self
                     .project
                     .actors
@@ -512,15 +879,56 @@ impl Editor {
                                 TOOL
                             },
                         );
-                        ui.painter().with_clip_rect(left.shrink(2.)).text(
-                            left.left_center() + egui::vec2(6., 0.),
+                        let arrow = Rect::from_min_size(left.min, egui::vec2(20., row.height()));
+                        let expansion = ui.id().with("transform-expand");
+                        let mut expanded = ui
+                            .ctx()
+                            .data(|d| d.get_temp::<bool>(expansion))
+                            .unwrap_or(false);
+                        let toggle = ui
+                            .interact(arrow, expansion, Sense::click())
+                            .on_hover_text("Expand or collapse transform channels");
+                        if toggle.clicked() {
+                            expanded = !expanded;
+                            ui.ctx().data_mut(|d| d.insert_temp(expansion, expanded));
+                            pick = Some(actor);
+                        }
+                        #[cfg(test)]
+                        if active {
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(egui::Id::new("test-transform-expand"), arrow)
+                            });
+                        }
+                        let p = arrow.center();
+                        let points = if expanded {
+                            [
+                                p + egui::vec2(-4., -2.),
+                                p + egui::vec2(4., -2.),
+                                p + egui::vec2(0., 3.),
+                            ]
+                        } else {
+                            [
+                                p + egui::vec2(-2., -4.),
+                                p + egui::vec2(-2., 4.),
+                                p + egui::vec2(3., 0.),
+                            ]
+                        };
+                        ui.painter().add(egui::Shape::convex_polygon(
+                            points.to_vec(),
+                            TEXT,
+                            Stroke::NONE,
+                        ));
+                        let label =
+                            Rect::from_min_max(Pos2::new(arrow.right(), left.top()), left.max);
+                        ui.painter().with_clip_rect(label.shrink(2.)).text(
+                            label.left_center() + egui::vec2(2., 0.),
                             egui::Align2::LEFT_CENTER,
                             format!("{}  ·  Transform", truncate(name, 22)),
                             egui::FontId::proportional(12.),
                             TEXT,
                         );
                         if ui
-                            .interact(left, ui.id().with("binding"), Sense::click())
+                            .interact(label, ui.id().with("binding"), Sense::click())
                             .clicked()
                         {
                             pick = Some(actor);
@@ -623,9 +1031,94 @@ impl Editor {
                                 }
                             });
                         }
+                        if expanded {
+                            for (channel, (label, accent)) in [
+                                ("Location X", C::from_rgb(222, 98, 93)),
+                                ("Location Y", C::from_rgb(112, 193, 111)),
+                                ("Location Z", C::from_rgb(104, 161, 234)),
+                                ("Rotation X", C::from_rgb(222, 98, 93)),
+                                ("Rotation Y", C::from_rgb(112, 193, 111)),
+                                ("Rotation Z", C::from_rgb(104, 161, 234)),
+                                ("Uniform Scale", DIM),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let (row, _) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width(), 18.),
+                                    Sense::hover(),
+                                );
+                                let split = time.left();
+                                let left =
+                                    Rect::from_min_max(row.min, Pos2::new(split, row.bottom()));
+                                let right =
+                                    Rect::from_min_max(Pos2::new(split, row.top()), row.max);
+                                ui.painter().rect_filled(left, 0., TOOL);
+                                ui.painter().rect_filled(right, 0., BG);
+                                ui.painter().text(
+                                    left.left_center() + egui::vec2(26., 0.),
+                                    egui::Align2::LEFT_CENTER,
+                                    label,
+                                    egui::FontId::proportional(11.),
+                                    accent,
+                                );
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(playhead, row.top()),
+                                        Pos2::new(playhead, row.bottom()),
+                                    ],
+                                    Stroke::new(1_f32, color),
+                                );
+                                for &at in keys.keys() {
+                                    ui.painter().circle_filled(
+                                        Pos2::new(x(at), row.center().y),
+                                        2.5,
+                                        if active && at == frame {
+                                            C::WHITE
+                                        } else {
+                                            accent
+                                        },
+                                    );
+                                }
+                                let hit = ui
+                                    .interact(
+                                        left,
+                                        ui.id().with(("curve-binding", channel)),
+                                        Sense::click(),
+                                    )
+                                    .on_hover_text("Open this channel in the Curve Editor");
+                                #[cfg(test)]
+                                if active && channel == 0 {
+                                    ui.ctx().data_mut(|d| {
+                                        d.insert_temp(
+                                            egui::Id::new("test-curve-location-x"),
+                                            hit.rect,
+                                        )
+                                    });
+                                }
+                                if hit.clicked() {
+                                    pick = Some(actor);
+                                    curve_channel = Some(channel);
+                                }
+                                let timeline = ui.interact(
+                                    right,
+                                    ui.id().with(("curve-time", channel)),
+                                    Sense::click(),
+                                );
+                                if timeline.clicked() {
+                                    if let Some(p) = timeline.interact_pointer_pos() {
+                                        pick = Some(actor);
+                                        scrub = Some(nearest(p).unwrap_or_else(|| to_frame(p)));
+                                    }
+                                }
+                            }
+                        }
                     });
                 }
             });
+        if let Some(channel) = curve_channel {
+            self.open_transform_curve(ui.ctx(), channel);
+        }
         if let Some((actor, at, mode)) = timing_edit {
             if self.project.sequence.set_interpolation(actor, at, mode) {
                 self.pose_draft = None;

@@ -8,7 +8,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use eframe::egui;
 use glam::Mat4;
 use std::{
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -179,6 +179,7 @@ struct MovieScene {
     unlit: bool,
     baked_shadow: Option<Arc<crate::light_bake::Shadow>>,
     physics: Vec<(usize, crate::physics::Body)>,
+    dialogue: Option<Vec<u8>>,
 }
 
 impl MovieScene {
@@ -287,12 +288,14 @@ impl MovieScene {
                 let rig = rig.as_ref()?;
                 let mesh = self.meshes[i].as_ref()?;
                 let actor = &self.actors[i];
-                let sample = rig.sample(
+                let mut sample = rig.sample(
                     actor.playback,
                     &actor.animation_sections,
                     subframe,
                     self.sequence.fps,
                 );
+                sample.mouth = crate::mouth::sample(&actor.mouth_keys, subframe);
+                sample.left_hand = crate::pose_ik::sample_hand(&actor.left_hand_keys, subframe);
                 let data = rig.skin_sample(sample)?;
                 Some((
                     i,
@@ -552,6 +555,21 @@ impl Editor {
                 Some(rig)
             })
             .collect();
+        let dialogue = self
+            .project
+            .sequence
+            .dialogue
+            .as_ref()
+            .map(|clip| {
+                clip.render_range(
+                    &self.project.root,
+                    self.project.sequence.fps,
+                    opts.first,
+                    opts.last,
+                )
+            })
+            .transpose()?
+            .flatten();
         let scene = MovieScene {
             actors: self.project.actors.clone(),
             rigs,
@@ -580,6 +598,7 @@ impl Editor {
             unlit: self.gpu.unlit,
             baked_shadow: self.active_baked_shadow(),
             physics,
+            dialogue,
         };
         let state = self.gpu.render_state();
         let total = opts.total();
@@ -667,7 +686,8 @@ fn export_movie(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let mut child = command.args([
+    command
+        .args([
             "-hide_banner",
             "-loglevel",
             "error",
@@ -682,10 +702,25 @@ fn export_movie(
         .arg(format!("{width}x{height}"))
         .arg("-framerate")
         .arg(scene.sequence.fps.to_string())
-        .args([
-            "-i",
-            "pipe:0",
-            "-an",
+        .args(["-i", "pipe:0"]);
+    let audio_file = scene
+        .dialogue
+        .as_ref()
+        .map(|bytes| -> Result<_> {
+            let mut file = tempfile::Builder::new().suffix(".wav").tempfile()?;
+            file.write_all(bytes)?;
+            file.flush()?;
+            Ok(file.into_temp_path())
+        })
+        .transpose()?;
+    if let Some(file) = &audio_file {
+        command.arg("-i").arg(file).args([
+            "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "160k", "-ar", "48000",
+        ]);
+    } else {
+        command.arg("-an");
+    }
+    let mut child = command.args([
             "-filter_threads",
             "1",
             "-vf",
@@ -839,6 +874,131 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "native wgpu adapter and FFmpeg required"]
+    fn mouth_keys_render_to_mp4_without_a_body_clip() -> Result<()> {
+        use crate::mouth::Shape;
+        let gpu = offscreen_gpu()?;
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::open(dir.path())?;
+        let source = dir.path().join("vowel.vrm");
+        crate::mouth::test_avatar(&source)?;
+        let asset = project.import(&source)?;
+        let actor = project.place(asset)?;
+        project.actors[actor].mouth_keys =
+            crate::mouth::Keys::from([(0, Shape::Rest), (5, Shape::A)]);
+        project.save()?;
+        let saved = Project::open(&project.root)?;
+        assert_eq!(
+            saved.actors[actor].mouth_keys,
+            project.actors[actor].mouth_keys
+        );
+        let mut app = Editor::from_project(Viewport::new(&gpu), saved)?;
+        app.camera = OrbitCamera {
+            target: Vec3::new(0., 0.8, 0.),
+            distance: 3.,
+            yaw: 0.,
+            pitch: 0.,
+        };
+        app.transport.seek(0);
+        app.refresh_rig_poses(Some(actor));
+        let first = app.posed_meshes[&actor].sample;
+        app.transport.seek(5);
+        app.refresh_rig_poses(Some(actor));
+        assert_ne!(app.posed_meshes[&actor].sample, first);
+        let opts = Options::new(dir.path(), "mouth.mp4", [320, 180], 0, 5)?;
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        app.start_movie(opts.clone(), &ctx)?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(45);
+        while app.movie.job.is_some() && std::time::Instant::now() < deadline {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| app.draw(ctx));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(app.movie.job.is_none() && app.status.0, "{}", app.status.1);
+        let ffmpeg = std::env::var_os("RE5_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
+        let decoded = Command::new(ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&opts.path)
+            .args(["-map", "0:v:0", "-f", "framemd5", "-"])
+            .output()?;
+        assert!(decoded.status.success());
+        let text = String::from_utf8(decoded.stdout)?;
+        let frames: Vec<_> = text
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.rsplit(',').next().map(str::trim))
+            .collect();
+        assert_eq!(frames.len(), 6);
+        assert_ne!(
+            frames[0], frames[5],
+            "only vowel morphs can change this shot"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "native wgpu adapter and FFmpeg required"]
+    fn hand_keys_survive_reopen_and_reach_preview_and_movie() -> Result<()> {
+        let gpu = offscreen_gpu()?;
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::open(dir.path())?;
+        let source = dir.path().join("hand.vrm");
+        crate::rig::test_hand_avatar(&source)?;
+        let asset = project.import(&source)?;
+        let actor = project.place(asset)?;
+        let start = Vec3::new(0., 1.5, 0.);
+        let end = Vec3::new(0.8, 1.05, 0.);
+        project.actors[actor].left_hand_keys = [(0, start), (5, end)].into();
+        project.save()?;
+        let saved = Project::open(&project.root)?;
+        assert_eq!(
+            saved.actors[actor].left_hand_keys,
+            project.actors[actor].left_hand_keys
+        );
+        let mut app = Editor::from_project(Viewport::new(&gpu), saved)?;
+        app.camera = OrbitCamera {
+            target: Vec3::Y * 0.8,
+            distance: 3.,
+            yaw: 0.,
+            pitch: 0.,
+        };
+        for (frame, target) in [(0, start), (5, end)] {
+            app.transport.seek(frame);
+            app.refresh_rig_poses(Some(actor));
+            assert_eq!(app.posed_meshes[&actor].sample.left_hand, Some(target));
+        }
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let opts = Options::new(dir.path(), "hand.mp4", [320, 180], 0, 5)?;
+        app.start_movie(opts.clone(), &ctx)?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(45);
+        while app.movie.job.is_some() && std::time::Instant::now() < deadline {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| app.draw(ctx));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(app.movie.job.is_none() && app.status.0, "{}", app.status.1);
+        let ffmpeg = std::env::var_os("RE5_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
+        let decoded = Command::new(ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&opts.path)
+            .args(["-map", "0:v:0", "-f", "framemd5", "-"])
+            .output()?;
+        assert!(decoded.status.success());
+        let text = String::from_utf8(decoded.stdout)?;
+        let frames: Vec<_> = text
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.rsplit(',').next().map(str::trim))
+            .collect();
+        assert_eq!(frames.len(), 6);
+        assert_ne!(
+            frames[0], frames[5],
+            "only hand IK changes the fixed-camera shot"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn export_options_validate_range_output_type_and_dimensions() -> Result<()> {
         let folder = tempfile::tempdir()?;
         let root = folder.path();
@@ -942,6 +1102,10 @@ mod tests {
         }
         project.sequence.set_cut(0, wide, &project.actors)?;
         project.sequence.set_cut(3, close, &project.actors)?;
+        let dialogue = folder.path().join("voice.wav");
+        std::fs::write(&dialogue, crate::audio::fixture_wave())?;
+        project.sequence.dialogue =
+            Some(crate::audio::Dialogue::import(&project.root, &dialogue, 2)?);
         let graph = &mut project.blueprint;
         graph.wave(wide, project.actors.len())?;
         graph.nodes.values_mut().for_each(|node| {
@@ -1063,11 +1227,57 @@ mod tests {
         assert_eq!(stream["height"], 720);
         assert_eq!(stream["r_frame_rate"], "24/1");
         assert_eq!(stream["nb_read_frames"], "6");
+        let probe_audio = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "stream=codec_name,sample_rate,duration",
+                "-of",
+                "json",
+            ])
+            .arg(&output)
+            .output()?;
+        assert!(probe_audio.status.success());
+        let info: serde_json::Value = serde_json::from_slice(&probe_audio.stdout)?;
+        assert_eq!(info["streams"][0]["codec_name"], "aac");
+        assert_eq!(info["streams"][0]["sample_rate"], "48000");
+        let duration: f32 = info["streams"][0]["duration"]
+            .as_str()
+            .context("No audio duration")?
+            .parse()?;
+        assert!((duration - 0.25).abs() < 0.025, "{duration}");
         let ffmpeg = std::env::var_os("RE5_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
+        let pcm = Command::new(&ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&output)
+            .args(["-map", "0:a:0", "-f", "s16le", "-"])
+            .output()?;
+        assert!(pcm.status.success());
+        let samples: Vec<_> = pcm
+            .stdout
+            .chunks_exact(2)
+            .map(|p| i16::from_le_bytes([p[0], p[1]]).unsigned_abs())
+            .collect();
+        assert!(samples.len() >= 11000);
+        assert!(
+            samples[..2400].iter().copied().max().unwrap() < 50,
+            "early dialogue"
+        );
+        assert!(
+            samples[4800..6000].iter().copied().max().unwrap() > 6000,
+            "missing dialogue"
+        );
+        assert!(
+            samples[10000..11000].iter().copied().max().unwrap() < 50,
+            "dialogue tail too long"
+        );
         let decoded = Command::new(ffmpeg)
             .args(["-v", "error", "-i"])
             .arg(&output)
-            .args(["-f", "framemd5", "-"])
+            .args(["-map", "0:v:0", "-f", "framemd5", "-"])
             .output()?;
         assert!(
             decoded.status.success(),

@@ -34,9 +34,9 @@ impl Interpolation {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pose {
-    position: Vec3,
-    rotation: Vec3,
-    scale: f32,
+    pub(crate) position: Vec3,
+    pub(crate) rotation: Vec3,
+    pub(crate) scale: f32,
     /// Timing for the segment from this key to the next one.
     #[serde(default, skip_serializing_if = "Interpolation::is_linear")]
     pub interpolation: Interpolation,
@@ -84,6 +84,8 @@ pub struct Sequence {
     /// Each section runs from its first frame until the next cut or sequence end.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     camera_cuts: BTreeMap<u32, usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialogue: Option<crate::audio::Dialogue>,
 }
 
 impl Default for Sequence {
@@ -92,12 +94,16 @@ impl Default for Sequence {
             fps: 24,
             tracks: BTreeMap::new(),
             camera_cuts: BTreeMap::new(),
+            dialogue: None,
         }
     }
 }
 
 impl Sequence {
     pub fn validate(&self, actors: &[Actor]) -> Result<()> {
+        if let Some(dialogue) = &self.dialogue {
+            dialogue.validate()?;
+        }
         if !RATES.contains(&self.fps)
             || self.camera_cuts.iter().any(|(&frame, &camera)| {
                 frame > LAST_FRAME || !actors.get(camera).is_some_and(Actor::is_camera)

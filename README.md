@@ -24,7 +24,29 @@ The editor separates its menu and level tab from the compact action strip and th
 - **File → Save Project** (Ctrl+S) writes `scene.re5.json` to the project folder. Source meshes are copied into its `Content/` folder. Launch with the same project directory to reopen. The editor prompts before closing over unsaved scene edits.
 - **Autosave** runs every minute while the project has unsaved changes. It writes a separate `scene.autosave.re5.json` recovery copy, without overwriting the manual save. When you next open a project with a newer recovery copy, choose **Recover Autosave** or **Open Last Save**. Recovery stays unsaved until you use **Save Project**. An explicit discard removes this editing session's recovery copy. Temporary poses are not autosaved until keyed.
 
+## Pose a VRM avatar's left hand
+
+Select a rigged VRM avatar, open **Sequencer → Pose**, and drag the X/Y/Z
+values to put a left-hand target at the playhead. **Set Key** records the
+displayed value without moving it; **Key Current Wrist** records the wrist
+from the original body pose. Click the **Left Hand IK** track to seek.
+Targets interpolate in model space and hold after the last key. They affect
+the viewport and MP4 renderer. The arm preserves its length and clamps to
+its reach; this is not a full-body rig or a world-space pin.
+
+## Key an avatar's mouth shapes
+
+Select a rigged VRM avatar and choose **Sequencer → Mouth → A / I / U / E / O** at the playhead. Add **Rest** to close the mouth; markers on the Mouth Shapes row are clickable. The editor blends between keys in the viewport and MP4 export. This supports authored vowel presets on skinned meshes in VRM 0.x and VRM 1.0. It does not analyze the audio or create keys automatically.
+
+## Add dialogue to a movie
+
+In **Sequencer → Audio → Add or replace WAV**, choose a mono or stereo 16-bit PCM WAV (8–96 kHz, up to 16 MiB). One dialogue section per sequence is supported. It starts at the playhead; the **Audio** menu adjusts its start or removes it, and clicking the green section jumps to its start. Save the project to keep the edit. A copy lives in the project's `Content/Audio` folder, so the original recording can move.
+
+MP4 export mixes the section into the selected frame range as AAC, padding before and after it with silence as needed. A range outside the section exports without an audio track. The editor preview is still silent, and lip sync is not generated yet. See [Epic's Audio Track documentation](https://dev.epicgames.com/documentation/unreal-engine/cinematic-audio-track-in-unreal-engine) for the reference workflow and the [VRM expression reference](https://vrm.dev/vrm1/expression/) for vowel preset names.
+
 ## Shape transform key timing
+
+Expand an actor’s **Transform** row to see the Location, Rotation, and Uniform Scale channels. Click a channel label or use **Curves** to open the Curve Editor. The channels currently share the existing transform key times.
 
 Right-click a Transform key in **Sequencer** and choose **Linear**, **Hold**, or **Ease In/Out** for the segment leading to the next key. Hold stays still until the next key; Ease In/Out starts and ends the move gently. The choice is saved with the project and used in preview and movie export. Existing keys remain Linear until changed.
 

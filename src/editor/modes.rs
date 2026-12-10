@@ -593,6 +593,8 @@ impl Editor {
             actor.asset = new_asset;
             actor.playback = None;
             actor.animation_sections.clear();
+            actor.mouth_keys.clear();
+            actor.left_hand_keys.clear();
             actor.position += delta;
             self.selected_actor = Some(index);
             self.dirty = true;
@@ -730,6 +732,8 @@ impl Editor {
             self.project.actors[index].asset = asset;
             self.project.actors[index].playback = None;
             self.project.actors[index].animation_sections.clear();
+            self.project.actors[index].mouth_keys.clear();
+            self.project.actors[index].left_hand_keys.clear();
             self.status = (true, format!("Rebuilt {}", self.project.actors[index].name));
         } else {
             let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.));

@@ -1,0 +1,659 @@
+//! Native Blueprint graph window. Wiring and evaluation live in the Blueprint model.
+use super::{Editor, BG, BLUE, DIM, ERROR, LINE, PANEL, TEXT, TOOL};
+use crate::blueprint::{Blueprint, Channel, Node, NodeId, NodeKind, Wire, PLACE_LIMIT};
+use eframe::egui::{
+    self, epaint::CubicBezierShape, Align2, Color32 as Color, FontId, Pos2, Rect, Sense, Stroke,
+    StrokeKind, Vec2,
+};
+
+const NODE_W: f32 = 164.;
+const NODE_H: f32 = 92.;
+const BOARD: Vec2 = egui::vec2(1308., 780.);
+const WIRE: Color = Color::from_rgb(92, 214, 165);
+const NAVY: Color = Color::from_rgb(48, 77, 107);
+
+#[derive(Default)]
+pub(super) struct BlueprintUi {
+    open: bool,
+    selected: Option<NodeId>,
+    wire_from: Option<NodeId>,
+    message: Option<String>,
+}
+
+impl BlueprintUi {
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+}
+
+impl Editor {
+    pub(super) fn open_blueprints(&mut self) {
+        self.blueprint_ui.open = true;
+    }
+
+    pub(super) fn blueprint_window(&mut self, ctx: &egui::Context) {
+        if !self.blueprint_ui.open || self.exit_prompt || self.project_prompt.is_some() {
+            return;
+        }
+        let mut open = self.blueprint_ui.open;
+        let window = egui::Window::new("Scene Blueprints")
+            .default_size([1020., 500.])
+            .min_size([540., 290.])
+            .default_pos([65., 86.])
+            .open(&mut open);
+        window.show(ctx, |ui| {
+            let graph = &mut self.project.blueprint;
+            let state = &mut self.blueprint_ui;
+            let actor = self.selected_actor;
+            let actors = &self.project.actors;
+            let frame = self.transport.frame();
+            let fps = self.project.sequence.fps;
+            ui.horizontal_wrapped(|ui| {
+                let palette = ui.menu_button("+ Node", |ui| {
+                    for kind in [
+                        NodeKind::Time,
+                        NodeKind::Number { value: 1. },
+                        NodeKind::Add,
+                        NodeKind::Multiply,
+                        NodeKind::Sine,
+                        NodeKind::Output { actor: None, channel: Channel::MoveY },
+                    ] {
+                        if ui.button(kind.name()).clicked() {
+                            let spot = spawn_position(graph);
+                            match graph.add(kind, spot) {
+                                Ok(id) => {
+                                    state.selected = Some(id);
+                                    state.message = None;
+                                    self.dirty = true;
+                                }
+                                Err(err) => state.message = Some(err.to_string()),
+                            }
+                            ui.close_menu();
+                        }
+                    }
+                });
+                palette.response.on_hover_text("Create a scalar animation node");
+                let wave = ui
+                    .add_enabled(
+                        graph.is_empty() && actor.is_some(),
+                        egui::Button::new("Demo: Wave Selected Actor"),
+                    )
+                    .on_hover_text("Start an empty graph with a sine-wave Y offset for the selected actor");
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-blueprint-wave"), wave.rect));
+                if wave.clicked() {
+                    if let Some(actor) = actor {
+                        match graph.wave(actor, actors.len()) {
+                            Ok(id) => {
+                                state.selected = Some(id);
+                                state.message = None;
+                                self.dirty = true;
+                            }
+                            Err(err) => state.message = Some(err.to_string()),
+                        }
+                    }
+                }
+                ui.separator();
+                ui.monospace(format!("Frame {frame:04} · {:.2} s", frame as f32 / fps as f32));
+            });
+            ui.weak(if state.wire_from.is_some() {
+                "Choose an input pin to connect. Click the highlighted output again to cancel."
+            } else {
+                "Drag a node by its title. Click an output, then an input. Right-click an input to disconnect."
+            });
+            if let Some(message) = &state.message {
+                ui.colored_label(ERROR, message);
+            }
+            ui.separator();
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(177.);
+                    ui.set_min_height(255.);
+                    self.dirty |= inspector(ui, graph, state, actors, frame, fps);
+                });
+                ui.separator();
+                ui.vertical(|ui| {
+                    self.dirty |= board(ui, graph, state, actors);
+                });
+            });
+        });
+        self.blueprint_ui.open = open;
+    }
+}
+
+fn spawn_position(graph: &Blueprint) -> [f32; 2] {
+    for row in 0..6 {
+        for column in 0..7 {
+            let pt = [18. + column as f32 * 180., 20. + row as f32 * 108.];
+            if graph.nodes.values().all(|node| {
+                (node.position[0] - pt[0]).abs() >= NODE_W
+                    || (node.position[1] - pt[1]).abs() >= NODE_H
+            }) {
+                return pt;
+            }
+        }
+    }
+    let spread = (graph.nodes.len() % 17) as f32 * 7.;
+    [16. + spread, 20. + spread]
+}
+
+fn inspector(
+    ui: &mut egui::Ui,
+    graph: &mut Blueprint,
+    state: &mut BlueprintUi,
+    actors: &[crate::project::Actor],
+    frame: u32,
+    fps: u32,
+) -> bool {
+    ui.label(egui::RichText::new("Node Details").strong());
+    ui.add_space(5.);
+    let Some(id) = state.selected else {
+        ui.weak("Select a node.");
+        return false;
+    };
+    let Some(node) = graph.nodes.get(&id).copied() else {
+        state.selected = None;
+        return false;
+    };
+    ui.label(node.kind.name());
+    let mut changed = false;
+    match node.kind {
+        NodeKind::Number { mut value } => {
+            ui.label("Value");
+            if ui
+                .add(
+                    egui::DragValue::new(&mut value)
+                        .speed(0.05)
+                        .range(-100_000. ..=100_000.),
+                )
+                .changed()
+            {
+                graph.nodes.get_mut(&id).unwrap().kind = NodeKind::Number { value };
+                changed = true;
+            }
+        }
+        NodeKind::Output {
+            mut actor,
+            mut channel,
+        } => {
+            ui.label("Scene Actor");
+            egui::ComboBox::from_id_salt("blueprint_actor")
+                .width(156.)
+                .selected_text(actor_name(actors, actor))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut actor, None, "Unbound");
+                    for (index, item) in actors.iter().enumerate() {
+                        ui.selectable_value(&mut actor, Some(index), &item.name);
+                    }
+                });
+            ui.label("Target property");
+            egui::ComboBox::from_id_salt("blueprint_channel")
+                .width(156.)
+                .selected_text(channel.label())
+                .show_ui(ui, |ui| {
+                    for candidate in Channel::ALL {
+                        ui.selectable_value(&mut channel, candidate, candidate.label());
+                    }
+                });
+            if node.kind != (NodeKind::Output { actor, channel }) {
+                match graph.set_output(id, actor, channel, actors.len()) {
+                    Ok(()) => {
+                        changed = true;
+                        state.message = None;
+                    }
+                    Err(err) => state.message = Some(err.to_string()),
+                }
+            }
+            ui.weak("Position and rotation add after Sequencer keys; scale multiplies the keyed or base scale.");
+            if !graph.wires.iter().any(|wire| wire.target == id) {
+                ui.weak("No value connected.");
+            }
+        }
+        NodeKind::Time => {
+            ui.weak("Time in seconds follows the Sequencer playhead.");
+        }
+        NodeKind::Add => {
+            ui.weak("Output = A + B.");
+        }
+        NodeKind::Multiply => {
+            ui.weak("Output = A × B.");
+        }
+        NodeKind::Sine => {
+            ui.weak("Input is cycles, not radians. Output ranges from −1 to 1.");
+        }
+    }
+    if let Some(signal) = graph.preview(id, frame, fps) {
+        ui.add_space(5.);
+        ui.monospace(format!("Signal: {signal:.3}"));
+    }
+    ui.add_space(9.);
+    if ui.small_button("Delete Node").clicked() {
+        graph.delete(id);
+        state.selected = None;
+        if state.wire_from == Some(id) {
+            state.wire_from = None;
+        }
+        state.message = None;
+        changed = true;
+    }
+    changed
+}
+
+fn actor_name(actors: &[crate::project::Actor], index: Option<usize>) -> &str {
+    index
+        .and_then(|i| actors.get(i))
+        .map(|actor| actor.name.as_str())
+        .unwrap_or("Unbound")
+}
+
+fn card(board: Rect, node: &Node) -> Rect {
+    Rect::from_min_size(
+        board.min + Vec2::from(node.position),
+        egui::vec2(NODE_W, NODE_H),
+    )
+}
+
+fn input_pin(rect: Rect, index: u8) -> Pos2 {
+    egui::pos2(rect.left() + 10., rect.top() + 38. + index as f32 * 19.)
+}
+
+fn output_pin(rect: Rect) -> Pos2 {
+    egui::pos2(rect.right() - 10., rect.top() + 38.)
+}
+
+fn cable(painter: &egui::Painter, from: Pos2, to: Pos2, color: Color) {
+    let handle = (from.x - to.x).abs().mul_add(0.45, 18.).min(130.);
+    painter.add(CubicBezierShape::from_points_stroke(
+        [
+            from,
+            from + egui::vec2(handle, 0.),
+            to - egui::vec2(handle, 0.),
+            to,
+        ],
+        false,
+        Color::TRANSPARENT,
+        Stroke::new(2_f32, color),
+    ));
+}
+
+fn board(
+    ui: &mut egui::Ui,
+    graph: &mut Blueprint,
+    state: &mut BlueprintUi,
+    actors: &[crate::project::Actor],
+) -> bool {
+    let mut changed = false;
+    egui::ScrollArea::both()
+        .id_salt("blueprint_board_scroll")
+        .drag_to_scroll(false)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let (rect, response) = ui.allocate_exact_size(BOARD, Sense::click());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, 0., BG);
+            let visible = rect.intersect(painter.clip_rect());
+            for i in 1..(BOARD.x as i32 / 24) {
+                let x = rect.left() + (i * 24) as f32;
+                if (visible.left()..=visible.right()).contains(&x) {
+                    painter.vline(x, visible.y_range(), Stroke::new(0.5_f32, TOOL));
+                }
+            }
+            for i in 1..(BOARD.y as i32 / 24) {
+                let y = rect.top() + (i * 24) as f32;
+                if (visible.top()..=visible.bottom()).contains(&y) {
+                    painter.hline(visible.x_range(), y, Stroke::new(0.5_f32, TOOL));
+                }
+            }
+            if graph.is_empty() {
+                painter.text(
+                    rect.min + egui::vec2(19., 19.),
+                    Align2::LEFT_TOP,
+                    "This graph is empty. Use + Node or start with the wave demo.",
+                    FontId::proportional(13.),
+                    DIM,
+                );
+            }
+            for wire in &graph.wires {
+                let (Some(from), Some(to)) =
+                    (graph.nodes.get(&wire.source), graph.nodes.get(&wire.target))
+                else {
+                    continue;
+                };
+                cable(
+                    &painter,
+                    output_pin(card(rect, from)),
+                    input_pin(card(rect, to), wire.input),
+                    WIRE,
+                );
+            }
+            if let Some(source) = state.wire_from.and_then(|node| graph.nodes.get(&node)) {
+                if let Some(position) = ui
+                    .input(|i| i.pointer.hover_pos())
+                    .filter(|p| visible.contains(*p))
+                {
+                    cable(
+                        &painter,
+                        output_pin(card(rect, source)),
+                        position,
+                        WIRE.linear_multiply(0.65),
+                    );
+                }
+            }
+            let mut wire_event = None;
+            let mut disconnect = None;
+            if response.clicked() {
+                state.selected = None;
+            }
+            // Draw the selected node last so it remains interactive above overlapping cards.
+            let mut keys: Vec<_> = graph.nodes.keys().copied().collect();
+            keys.sort_by_key(|id| state.selected == Some(*id));
+            for id in keys {
+                let node = graph.nodes.get_mut(&id).unwrap();
+                let rect = card(rect, node);
+                if !rect.intersects(visible) {
+                    continue;
+                }
+                let header =
+                    Rect::from_min_max(rect.min, egui::pos2(rect.right(), rect.top() + 24.));
+                let caption = ui.interact(
+                    header,
+                    ui.id().with(("blueprint_header", id)),
+                    Sense::click_and_drag(),
+                );
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(egui::Id::new(("test-blueprint-node", id)), caption.rect)
+                });
+                if caption.clicked() || caption.drag_started() {
+                    state.selected = Some(id);
+                }
+                if caption.dragged() {
+                    let delta = caption.drag_delta();
+                    let new = [
+                        (node.position[0] + delta.x).clamp(0., PLACE_LIMIT[0]),
+                        (node.position[1] + delta.y).clamp(0., PLACE_LIMIT[1]),
+                    ];
+                    if new != node.position {
+                        node.position = new;
+                        changed = true;
+                    }
+                }
+                painter.rect_filled(rect, 5., PANEL);
+                let selected = state.selected == Some(id);
+                painter.rect_stroke(
+                    rect,
+                    5.,
+                    Stroke::new(
+                        if selected { 2_f32 } else { 1_f32 },
+                        if selected { BLUE } else { LINE },
+                    ),
+                    StrokeKind::Inside,
+                );
+                painter.rect_filled(
+                    header.shrink(1.),
+                    4.,
+                    match node.kind {
+                        NodeKind::Time | NodeKind::Number { .. } => NAVY,
+                        NodeKind::Output { .. } => Color::from_rgb(81, 61, 108),
+                        _ => Color::from_rgb(48, 87, 71),
+                    },
+                );
+                painter.text(
+                    header.left_center() + egui::vec2(10., 0.),
+                    Align2::LEFT_CENTER,
+                    node.kind.name(),
+                    FontId::proportional(13.),
+                    TEXT,
+                );
+                for (index, text) in node.kind.inputs().iter().enumerate() {
+                    let at = input_pin(rect, index as u8);
+                    let pin = ui
+                        .interact(
+                            Rect::from_center_size(at, egui::vec2(18., 17.)),
+                            ui.id().with(("blueprint_input", id, index)),
+                            Sense::click(),
+                        )
+                        .on_hover_text(
+                            "Click to connect selected output · Right-click to disconnect",
+                        );
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(
+                            egui::Id::new(("test-blueprint-input", id, index as u8)),
+                            pin.rect,
+                        )
+                    });
+                    let connected = graph
+                        .wires
+                        .iter()
+                        .any(|w| w.target == id && w.input == index as u8);
+                    painter.circle_filled(
+                        at,
+                        if pin.hovered() { 5. } else { 3.8 },
+                        if connected || pin.hovered() {
+                            WIRE
+                        } else {
+                            DIM
+                        },
+                    );
+                    painter.text(
+                        at + egui::vec2(8., 0.),
+                        Align2::LEFT_CENTER,
+                        text,
+                        FontId::proportional(11.),
+                        TEXT,
+                    );
+                    if pin.clicked() {
+                        state.selected = Some(id);
+                        if let Some(source) = state.wire_from {
+                            wire_event = Some(Wire {
+                                source,
+                                target: id,
+                                input: index as u8,
+                            });
+                        }
+                    }
+                    if pin.secondary_clicked() {
+                        disconnect = Some((id, index as u8));
+                    }
+                }
+                if let Some(label) = node.kind.output() {
+                    let at = output_pin(rect);
+                    let pin = ui
+                        .interact(
+                            Rect::from_center_size(at, egui::vec2(18., 18.)),
+                            ui.id().with(("blueprint_output", id)),
+                            Sense::click(),
+                        )
+                        .on_hover_text("Click, then choose an input pin");
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(egui::Id::new(("test-blueprint-output", id)), pin.rect)
+                    });
+                    painter.circle_filled(
+                        at,
+                        if pin.hovered() || state.wire_from == Some(id) {
+                            5.5
+                        } else {
+                            3.8
+                        },
+                        WIRE,
+                    );
+                    painter.text(
+                        at - egui::vec2(8., 0.),
+                        Align2::RIGHT_CENTER,
+                        label,
+                        FontId::proportional(11.),
+                        TEXT,
+                    );
+                    if pin.clicked() {
+                        state.wire_from = (state.wire_from != Some(id)).then_some(id);
+                        state.selected = Some(id);
+                        state.message = None;
+                    }
+                }
+                let footer = match node.kind {
+                    NodeKind::Number { value } => Some(format!("{value:.3}")),
+                    NodeKind::Output { actor, .. } => Some(actor_name(actors, actor).to_owned()),
+                    _ => None,
+                };
+                if let Some(footer) = footer {
+                    painter.with_clip_rect(rect.shrink(4.)).text(
+                        rect.left_bottom() + egui::vec2(10., -13.),
+                        Align2::LEFT_CENTER,
+                        footer,
+                        FontId::monospace(11.),
+                        DIM,
+                    );
+                }
+            }
+            if let Some(wire) = wire_event {
+                match graph.connect(wire) {
+                    Ok(()) => {
+                        state.wire_from = None;
+                        state.message = None;
+                        changed = true;
+                    }
+                    Err(err) => state.message = Some(err.to_string()),
+                }
+            }
+            if let Some((target, input)) = disconnect {
+                changed |= graph.disconnect(target, input);
+            }
+        });
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        editor::{
+            tests::{offscreen_gpu, snapshot},
+            theme,
+        },
+        project::{Project, SceneActorKind},
+        viewport::Viewport,
+    };
+    use anyhow::Result;
+
+    #[test]
+    #[ignore = "wgpu adapter required; RE5_BLUEPRINT_CAPTURE optionally writes a screenshot"]
+    fn blueprint_window_wire_edit_animates_viewport_and_saves() -> Result<()> {
+        let gpu = offscreen_gpu()?;
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let folder = tempfile::tempdir()?;
+        let mut project = Project::create(folder.path(), "Blueprint Demo")?;
+        let actor = project.place_scene_actor(SceneActorKind::PointLight, glam::Vec3::ZERO)?;
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        app.toggle_sequencer();
+        app.select_actor(actor);
+        app.open_blueprints();
+        let size = [1360, 870];
+        let textures = std::cell::RefCell::new(egui::TexturesDelta::default());
+        let draw = |app: &mut Editor, events| {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        egui::vec2(size[0] as f32, size[1] as f32),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.draw(ctx),
+            );
+            textures.borrow_mut().append(out.textures_delta);
+            out.shapes
+        };
+        let click = |app: &mut Editor, id, button| {
+            for _ in 0..2 {
+                draw(app, vec![]);
+            }
+            let pos = ctx.data(|d| d.get_temp::<Rect>(id)).unwrap().center();
+            for pressed in [true, false] {
+                draw(
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            draw(app, vec![]);
+        };
+
+        click(
+            &mut app,
+            egui::Id::new("test-blueprint-wave"),
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(app.project.blueprint.nodes.len(), 5);
+        let final_wire = *app.project.blueprint.wires.last().unwrap();
+        let output = egui::Id::new(("test-blueprint-output", final_wire.source));
+        let target = egui::Id::new(("test-blueprint-input", final_wire.target, 0_u8));
+        app.transport.seek(6);
+        let current_y = |app: &Editor| {
+            app.actor_visual_transform(actor, &app.project.actors[actor])
+                .w_axis
+                .y
+        };
+        assert!((current_y(&app) - 1.5).abs() < 1e-4);
+        click(&mut app, target, egui::PointerButton::Secondary);
+        assert_eq!(current_y(&app), 0.);
+        assert!(!app.project.blueprint.affects_actor(actor));
+        click(&mut app, output, egui::PointerButton::Primary);
+        assert_eq!(app.blueprint_ui.wire_from, Some(final_wire.source));
+        click(&mut app, target, egui::PointerButton::Primary);
+        assert!((current_y(&app) - 1.5).abs() < 1e-4);
+        assert_eq!(
+            app.project.actors[actor].position.y, 0.,
+            "authoring position is not baked"
+        );
+        let id = final_wire.source;
+        let before = app.project.blueprint.nodes[&id].position;
+        let header = egui::Id::new(("test-blueprint-node", id));
+        let origin = ctx.data(|d| d.get_temp::<Rect>(header)).unwrap().center();
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(origin),
+                egui::Event::PointerButton {
+                    pos: origin,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let moved = origin + egui::vec2(32., 18.);
+        draw(&mut app, vec![egui::Event::PointerMoved(moved)]);
+        draw(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: moved,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_ne!(
+            app.project.blueprint.nodes[&id].position, before,
+            "node is draggable"
+        );
+        assert!(app.save());
+        let reopened = Project::open(&app.project.root)?;
+        assert_eq!(reopened.blueprint, app.project.blueprint);
+        if let Some(file) = std::env::var_os("RE5_BLUEPRINT_CAPTURE") {
+            let shapes = draw(&mut app, vec![egui::Event::PointerGone]);
+            snapshot(&gpu, &ctx, shapes, textures.into_inner(), size, file)?;
+        }
+        Ok(())
+    }
+}

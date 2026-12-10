@@ -37,3 +37,5 @@ Read: [How to make movies](https://dev.epicgames.com/documentation/en-us/unreal-
 ## 5. Shaders, lighting and color
 
 The companion [rendering study](ue5-rendering-study.md) compares Epic's public material and render-pass concepts with our current WGSL viewport and lays out an incremental plan for textured materials, filmic output, and pipeline reuse.
+
+For the static-lighting workflow and roadmap, see [Unreal lighting bake study](ue5-lighting-bake-study.md).

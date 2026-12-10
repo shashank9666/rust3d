@@ -1122,6 +1122,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2055,7 +2057,7 @@ dependencies = [
 
 [[package]]
 name = "rust-engine-5"
-version = "0.3.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -2063,6 +2065,7 @@ dependencies = [
  "egui-wgpu",
  "glam",
  "gltf",
+ "image",
  "png",
  "pollster",
  "rfd",

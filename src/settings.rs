@@ -1,4 +1,4 @@
-//! Per-workspace preferences for transform snapping.
+//! Per-workspace preferences for the viewport and transform snapping.
 //! Layout reference: Unreal Editor, Edit > Editor Preferences > Viewports > Snap.
 
 use std::{
@@ -19,6 +19,7 @@ const SCALE_RANGE: std::ops::RangeInclusive<f32> = 0.001..=100.0;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EditorSettings {
+    pub show_grid: Option<bool>,
     pub translation_snap: bool,
     pub rotation_snap: bool,
     pub scale_snap: bool,
@@ -30,6 +31,7 @@ pub struct EditorSettings {
 impl Default for EditorSettings {
     fn default() -> Self {
         Self {
+            show_grid: None,
             translation_snap: true,
             rotation_snap: true,
             scale_snap: true,
@@ -177,6 +179,7 @@ mod tests {
         defaults.save(&path).unwrap();
         let expected = EditorSettings {
             translation_step: 0.25,
+            show_grid: Some(false),
             rotation_snap: false,
             ..defaults
         };

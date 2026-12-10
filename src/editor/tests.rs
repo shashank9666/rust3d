@@ -6,21 +6,7 @@ use anyhow::{Context, Result};
 fn editor_import_place_save_reopen_and_draw() -> Result<()> {
     const W: u32 = 1360;
     const H: u32 = 850;
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
-    let adapter =
-        pollster::block_on(instance.request_adapter(&Default::default())).context("adapter")?;
-    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default(), None))?;
-    let format = wgpu::TextureFormat::Rgba8Unorm;
-    let state = egui_wgpu::RenderState {
-        adapter,
-        available_adapters: vec![],
-        renderer: std::sync::Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(
-            &device, format, None, 1, false,
-        ))),
-        device,
-        queue,
-        target_format: format,
-    };
+    let state = offscreen_gpu()?;
     let context = egui::Context::default();
     theme(&context);
     let dir = tempfile::tempdir()?;
@@ -34,6 +20,9 @@ fn editor_import_place_save_reopen_and_draw() -> Result<()> {
         ..Default::default()
     };
     let mut input = raw();
+    input
+        .events
+        .push(egui::Event::PointerMoved(Pos2::new(1350., 230.)));
     for file in [
         "quad.obj",
         "triangle.vrm",
@@ -46,12 +35,34 @@ fn editor_import_place_save_reopen_and_draw() -> Result<()> {
             ..Default::default()
         });
     }
-    let mut textures = egui::TexturesDelta::default();
-    let mut frame = |app: &mut Editor, input: egui::RawInput| {
+    let textures = std::cell::RefCell::new(egui::TexturesDelta::default());
+    let frame = |app: &mut Editor, input: egui::RawInput| {
         let output = context.run(input, |ctx| app.draw(ctx));
-        textures.append(output.textures_delta);
+        textures.borrow_mut().append(output.textures_delta);
         output.shapes
     };
+    let click = |p: Pos2, pressed| {
+        let mut input = raw();
+        input.events = vec![
+            egui::Event::PointerMoved(p),
+            egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        input
+    };
+    let widget = |name| {
+        context
+            .data(|d| d.get_temp::<Rect>(egui::Id::new(name)))
+            .unwrap()
+    };
+    frame(&mut app, raw());
+    frame(&mut app, raw());
+    let full_viewport = widget("test-viewport-rect");
+    assert!(!app.drawer_open && !app.show_content);
     frame(&mut app, input);
     anyhow::ensure!(
         app.project.assets.len() == 5,
@@ -80,6 +91,66 @@ fn editor_import_place_save_reopen_and_draw() -> Result<()> {
     }
     assert_eq!(app.project.actors.len(), 1);
     assert_eq!(app.selected_actor, Some(0));
+    assert!(app.drawer_open && !app.show_content);
+    assert_eq!(widget("test-viewport-rect"), full_viewport);
+    if let Some(path) = std::env::var_os("RE5_DRAWER_CAPTURE") {
+        let shapes = frame(&mut app, raw());
+        snapshot(
+            &state,
+            &context,
+            shapes,
+            textures.borrow().clone(),
+            [W, H],
+            path,
+        )?;
+    }
+    let outside = full_viewport.left_top() + egui::vec2(50., 55.);
+    frame(&mut app, click(outside, true));
+    frame(&mut app, click(outside, false));
+    assert!(!app.drawer_open, "outside click must dismiss an overlay");
+    let mut shortcut = raw();
+    shortcut.events.push(egui::Event::Key {
+        key: egui::Key::Space,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::CTRL,
+    });
+    frame(&mut app, shortcut);
+    frame(&mut app, raw());
+    assert!(app.drawer_open);
+    let dock = widget("test-dock-content").center();
+    frame(&mut app, click(dock, true));
+    frame(&mut app, click(dock, false));
+    frame(&mut app, raw());
+    assert!(
+        app.show_content && !app.drawer_open,
+        "Dock in Layout must dock the browser"
+    );
+    assert!(widget("test-viewport-rect").height() < full_viewport.height());
+    let drawer = widget("test-toggle-drawer").center();
+    frame(&mut app, click(drawer, true));
+    frame(&mut app, click(drawer, false));
+    frame(&mut app, raw());
+    assert!(!app.show_content && !app.drawer_open);
+
+    frame(&mut app, raw());
+    let before = app.gpu.render_passes;
+    for _ in 0..12 {
+        frame(&mut app, raw());
+    }
+    assert_eq!(
+        app.gpu.render_passes, before,
+        "unchanged UI frames must not submit the 3D viewport"
+    );
+    app.gpu.unlit = !app.gpu.unlit;
+    frame(&mut app, raw());
+    assert_eq!(
+        app.gpu.render_passes,
+        before + 1,
+        "a view mode change must redraw"
+    );
+    app.gpu.unlit = !app.gpu.unlit;
     let mut save = raw();
     save.events = vec![egui::Event::Key {
         key: egui::Key::S,
@@ -149,31 +220,15 @@ fn editor_import_place_save_reopen_and_draw() -> Result<()> {
     app.import_paths(
         vec![fixtures.join("missing.obj"), fixtures.join("quad.obj")],
         true,
+        None,
     );
     assert_eq!(app.project.actors.len(), count + 1);
     assert_eq!(app.project.assets.len(), 6);
     assert!(!app.status.0 && app.status.1.contains("Imported 1 file(s)"));
+    app.drawer_open = false;
     app.toggle_sequencer();
     frame(&mut app, raw());
     frame(&mut app, raw());
-    let click = |p: Pos2, pressed| {
-        let mut input = raw();
-        input.events = vec![
-            egui::Event::PointerMoved(p),
-            egui::Event::PointerButton {
-                pos: p,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            },
-        ];
-        input
-    };
-    let widget = |name| {
-        context
-            .data(|d| d.get_temp::<Rect>(egui::Id::new(name)))
-            .unwrap()
-    };
     let selected = app.selected_actor.unwrap();
     for name in ["test-seq-add", "test-seq-key"] {
         let p = widget(name).center();
@@ -238,7 +293,7 @@ fn editor_import_place_save_reopen_and_draw() -> Result<()> {
         .parent()
         .context("fixtures directory")?
         .join("demo/Studio sculpture.obj");
-    assert!(app.import_file(demo));
+    assert!(app.import_file(demo, true));
     app.project.actors.clear();
     app.project.sequence.tracks.clear();
     app.selected_actor = None;
@@ -249,10 +304,48 @@ fn editor_import_place_save_reopen_and_draw() -> Result<()> {
     pose.rotation.y = 30.;
     app.project.sequence.key(actor, 96, Pose::capture(&pose))?;
     let shapes = frame(&mut app, raw());
+    snapshot(
+        &state,
+        &context,
+        shapes,
+        textures.into_inner(),
+        [W, H],
+        file,
+    )
+}
+
+pub(crate) fn offscreen_gpu() -> Result<egui_wgpu::RenderState> {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+    let adapter =
+        pollster::block_on(instance.request_adapter(&Default::default())).context("adapter")?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default(), None))?;
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    Ok(egui_wgpu::RenderState {
+        adapter,
+        available_adapters: vec![],
+        renderer: std::sync::Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(
+            &device, format, None, 1, false,
+        ))),
+        device,
+        queue,
+        target_format: format,
+    })
+}
+
+pub(crate) fn snapshot(
+    state: &egui_wgpu::RenderState,
+    context: &egui::Context,
+    shapes: Vec<egui::epaint::ClippedShape>,
+    textures: egui::TexturesDelta,
+    size_px: [u32; 2],
+    file: impl AsRef<std::path::Path>,
+) -> Result<()> {
+    let [w, h] = size_px;
+    let format = state.target_format;
     let jobs = context.tessellate(shapes, 1.);
     let size = wgpu::Extent3d {
-        width: W,
-        height: H,
+        width: w,
+        height: h,
         depth_or_array_layers: 1,
     };
     let image = state.device.create_texture(&wgpu::TextureDescriptor {
@@ -266,16 +359,16 @@ fn editor_import_place_save_reopen_and_draw() -> Result<()> {
         view_formats: &[],
     });
     let view = image.create_view(&Default::default());
-    let pitch = (W * 4).div_ceil(256) * 256;
+    let pitch = (w * 4).div_ceil(256) * 256;
     let read = state.device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        size: u64::from(pitch) * u64::from(H),
+        size: u64::from(pitch) * u64::from(h),
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut e = state.device.create_command_encoder(&Default::default());
     let screen = egui_wgpu::ScreenDescriptor {
-        size_in_pixels: [W, H],
+        size_in_pixels: [w, h],
         pixels_per_point: 1.,
     };
     {
@@ -310,7 +403,7 @@ fn editor_import_place_save_reopen_and_draw() -> Result<()> {
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(pitch),
-                    rows_per_image: Some(H),
+                    rows_per_image: Some(h),
                 },
             },
             size,
@@ -325,9 +418,9 @@ fn editor_import_place_save_reopen_and_draw() -> Result<()> {
     state.device.poll(wgpu::Maintain::Wait);
     rx.recv()??;
     let map = slice.get_mapped_range();
-    let mut pixels = Vec::with_capacity((W * H * 4) as usize);
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
     for row in map.chunks_exact(pitch as usize) {
-        pixels.extend_from_slice(&row[..W as usize * 4]);
+        pixels.extend_from_slice(&row[..w as usize * 4]);
     }
     anyhow::ensure!(
         pixels
@@ -337,9 +430,821 @@ fn editor_import_place_save_reopen_and_draw() -> Result<()> {
             > 300,
         "expected the editor blue accent or mesh"
     );
-    let mut png = png::Encoder::new(std::fs::File::create(file)?, W, H);
+    let mut png = png::Encoder::new(std::fs::File::create(file)?, w, h);
     png.set_color(png::ColorType::Rgba);
     png.set_depth(png::BitDepth::Eight);
     png.write_header()?.write_image_data(&pixels)?;
+    Ok(())
+}
+
+/// Verify the compact workspace using the same Editor::draw callback and real wgpu viewport.
+#[test]
+#[ignore = "native wgpu adapter required; set RE5_WORKSPACE_CAPTURE for a PNG"]
+fn workspace_chrome_controls_and_layout() -> Result<()> {
+    let state = offscreen_gpu()?;
+    let context = egui::Context::default();
+    theme(&context);
+    let dir = tempfile::tempdir()?;
+    let project = Project::create(dir.path(), "Studio Sequence")?;
+    let mut app = Editor::from_project(Viewport::new(&state), project)?;
+    let demo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/demo/Studio sculpture.obj");
+    assert!(app.import_file(demo, true));
+    app.place_selected();
+    assert!(app.save());
+    app.selected_actor = None;
+    app.drawer_open = false;
+    let mut textures = egui::TexturesDelta::default();
+    let mut frame = |app: &mut Editor, size: [u32; 2], event: Option<(Pos2, bool)>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                egui::vec2(size[0] as f32, size[1] as f32),
+            )),
+            ..Default::default()
+        };
+        if let Some((pos, pressed)) = event {
+            input.events = vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+        }
+        let out = context.run(input, |ctx| app.draw(ctx));
+        textures.append(out.textures_delta);
+        out.shapes
+    };
+    let widget = |name| {
+        context
+            .data(|d| d.get_temp::<Rect>(egui::Id::new(name)))
+            .unwrap()
+    };
+    // Actual default launcher window, then the reference-shaped 16:9 desktop.
+    for size in [[1136, 680], [1500, 800]] {
+        for _ in 0..3 {
+            frame(&mut app, size, None);
+        }
+        let viewport = widget("test-viewport-rect");
+        assert!(
+            viewport.width() > size[0] as f32 * 0.65
+                && viewport.top() < 150.
+                && viewport.bottom() <= size[1] as f32 - 25.
+        );
+        for id in [
+            "test-workspace-world",
+            "test-workspace-log",
+            "test-workspace-play",
+        ] {
+            let r = widget(id);
+            assert!(
+                r.is_positive()
+                    && r.left() >= 0.
+                    && r.right() <= size[0] as f32
+                    && r.bottom() <= size[1] as f32
+            );
+        }
+    }
+    let size = [1500, 800];
+    for id in [
+        "test-workspace-world",
+        "test-workspace-log",
+        "test-workspace-play",
+    ] {
+        let p = widget(id).center();
+        for down in [true, false] {
+            frame(&mut app, size, Some((p, down)));
+        }
+    }
+    assert!(app.chrome.world && app.chrome.log_open && app.transport.playing && app.show_sequencer);
+    assert_eq!(
+        app.chrome.log.back().map(|e| e.1.as_str()),
+        Some("Project saved")
+    );
+    app.chrome.world = false;
+    app.chrome.log_open = false;
+    app.toggle_sequencer();
+    frame(&mut app, size, None);
+    assert!(app.gpu.show_grid);
+    for id in ["test-viewport-show", "test-viewport-show-grid"] {
+        let p = widget(id).center();
+        for down in [true, false] {
+            frame(&mut app, size, Some((p, down)));
+        }
+        frame(&mut app, size, None);
+    }
+    assert!(!app.gpu.show_grid);
+    assert_eq!(
+        EditorSettings::load(&app.project.root.join("editor-preferences.json"))?.show_grid,
+        Some(false)
+    );
+    assert!(
+        app.settings.translation_snap,
+        "visibility must not affect snapping"
+    );
+    assert!(!app.dirty);
+    app.settings.show_grid = Some(true);
+
+    // Resize an existing editor preserves its user-resizable Outliner width.
+    // Fresh screenshot should use the default dock split for its own desktop size.
+    if let Some(path) = std::env::var_os("RE5_WORKSPACE_CAPTURE") {
+        context.memory_mut(|m| *m = Default::default());
+        for _ in 0..3 {
+            frame(&mut app, size, None);
+        }
+        let shapes = frame(&mut app, size, None);
+        snapshot(&state, &context, shapes, textures, size, path)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "native wgpu adapter required; optional RE5_LANDSCAPE_CAPTURE renders a PNG"]
+fn outdoor_workspace_starts_with_the_starter_view() -> Result<()> {
+    let state = offscreen_gpu()?;
+    let context = egui::Context::default();
+    theme(&context);
+    let dir = tempfile::tempdir()?;
+    let project = Project::create_with_starter(
+        dir.path(),
+        "Outdoor Stage",
+        crate::project::Starter::Outdoor,
+    )?;
+    let mut app = Editor::from_project(Viewport::new(&state), project)?;
+    assert!(app.gpu.outdoor);
+    assert!(app.selected_actor.is_none());
+    assert!(!app.drawer_open && !app.show_sequencer);
+    let size = [1500, 800];
+    let mut textures = egui::TexturesDelta::default();
+    let mut shapes = Vec::new();
+    for _ in 0..4 {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                egui::vec2(size[0] as f32, size[1] as f32),
+            )),
+            ..Default::default()
+        };
+        let out = context.run(raw, |ctx| app.draw(ctx));
+        textures.append(out.textures_delta);
+        shapes = out.shapes;
+    }
+    assert!(app.gpu.render_passes > 0);
+    let rect = |name| context.data(|d| d.get_temp::<Rect>(egui::Id::new(name)).unwrap());
+    let viewport = rect("test-viewport-rect");
+    let split = (rect("test-outliner-divider").center().y - viewport.top()) / viewport.height();
+    assert!(
+        (0.58..0.72).contains(&split),
+        "outdoor default split was {split}"
+    );
+    if let Some(file) = std::env::var_os("RE5_LANDSCAPE_CAPTURE") {
+        snapshot(&state, &context, shapes, textures, size, file)?;
+    }
+    let before = app.gpu.render_passes;
+    app.camera.orbit(egui::vec2(28., 0.));
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(
+            Pos2::ZERO,
+            egui::vec2(size[0] as f32, size[1] as f32),
+        )),
+        ..Default::default()
+    };
+    let _ = context.run(raw, |ctx| app.draw(ctx));
+    assert_eq!(
+        app.gpu.render_passes,
+        before + 1,
+        "orbit must redraw the outdoor view"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "native wgpu adapter required"]
+fn dropping_files_and_content_tiles_places_meshes_in_the_viewport() -> Result<()> {
+    let state = offscreen_gpu()?;
+    let context = egui::Context::default();
+    theme(&context);
+    let dir = tempfile::tempdir()?;
+    let mut app = Editor::from_project(Viewport::new(&state), Project::open(dir.path())?)?;
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/quad.obj");
+    let frame = |app: &mut Editor, events: Vec<egui::Event>, paths: Vec<PathBuf>| {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 800.))),
+            events,
+            dropped_files: paths
+                .into_iter()
+                .map(|path| egui::DroppedFile {
+                    path: Some(path),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let _ = context.run(input, |ctx| app.draw(ctx));
+    };
+    let widget = |id: egui::Id| context.data(|d| d.get_temp::<Rect>(id)).unwrap();
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(&mut app, vec![], vec![]);
+    let target = widget(egui::Id::new("test-viewport-rect")).center();
+    frame(
+        &mut app,
+        vec![egui::Event::PointerMoved(target)],
+        vec![fixture],
+    );
+    assert_eq!(app.project.assets.len(), 1);
+    assert_eq!(app.project.actors.len(), 1);
+    assert_eq!(app.selected_actor, Some(0));
+    assert!(!app.drawer_open);
+    assert!(
+        (app.project.actors[0].position.y
+            + app.project.assets[0]
+                .mesh
+                .vertices
+                .iter()
+                .map(|v| v.position[1])
+                .fold(f32::INFINITY, f32::min))
+        .abs()
+            < 1e-4
+    );
+    app.show_content = true;
+    frame(&mut app, vec![], vec![]);
+    frame(&mut app, vec![], vec![]);
+    let view = widget(egui::Id::new("test-viewport-rect"));
+    let tile = widget(egui::Id::new(("test-asset-tile", 0_usize))).center();
+    let target = view.center() + Vec2::new(80., 24.);
+    frame(
+        &mut app,
+        vec![egui::Event::PointerMoved(tile), button(tile, true)],
+        vec![],
+    );
+    frame(&mut app, vec![egui::Event::PointerMoved(target)], vec![]);
+    frame(&mut app, vec![button(target, false)], vec![]);
+    assert_eq!(app.project.assets.len(), 1, "tile drop must not reimport");
+    assert_eq!(
+        app.project.actors.len(),
+        2,
+        "tile drop must create an actor"
+    );
+    assert_eq!(app.selected_actor, Some(1));
+    assert_ne!(
+        app.project.actors[0].position,
+        app.project.actors[1].position
+    );
+    assert!(app.save());
+    assert_eq!(Project::open(dir.path())?.actors.len(), 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "native wgpu adapter required; RE5_TEST_GLB can select a local GLB"]
+fn mesh_keeps_materials_and_texture_tiles_after_reopen() -> Result<()> {
+    const W: u32 = 1280;
+    const H: u32 = 800;
+    let state = offscreen_gpu()?;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let dir = tempfile::tempdir()?;
+    let source = std::env::var_os("RE5_TEST_GLB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/material-panels.glb")
+        });
+    let mut app = Editor::from_project(Viewport::new(&state), Project::open(dir.path())?)?;
+    let frame = |app: &mut Editor| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(W as f32, H as f32),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx),
+        )
+    };
+    app.import_paths(vec![source], true, None);
+    anyhow::ensure!(app.project.actors.len() == 1, "import: {}", app.status.1);
+    assert_eq!(app.project.actors.len(), 1);
+    let materials = &app.project.assets[0].mesh.materials;
+    assert!(materials.iter().any(|m| m.base_color_texture.is_some()));
+    assert!(materials.iter().any(|m| m.metal_rough_texture.is_some()));
+    assert!(materials.iter().any(|m| m.normal_texture.is_some()));
+    let slots = materials.len();
+    let count = app.project.assets[0].mesh.primitives.len();
+    assert!(app.save());
+    drop(app);
+    let mut app = Editor::from_project(Viewport::new(&state), Project::open(dir.path())?)?;
+    assert_eq!(app.project.assets[0].mesh.materials.len(), slots);
+    assert_eq!(app.project.assets[0].mesh.primitives.len(), count);
+    assert_eq!(app.project.actors.len(), 1);
+    app.show_content = true;
+    app.content_kind = ContentKind::Textures;
+    let mut textures = egui::TexturesDelta::default();
+    let mut shapes = Vec::new();
+    for _ in 0..3 {
+        let output = frame(&mut app);
+        textures.append(output.textures_delta);
+        shapes = output.shapes;
+    }
+    assert!(app.texture_thumbnails.len() >= 3);
+    if let Some(file) = std::env::var_os("RE5_MATERIAL_CAPTURE") {
+        snapshot(&state, &ctx, shapes, textures, [W, H], file)?;
+    }
+    eprintln!(
+        "Adapter: {}; {} material slots, {} mesh primitives, {} texture tiles",
+        state.adapter.get_info().name,
+        slots,
+        count,
+        app.texture_thumbnails.len()
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "native wgpu adapter required; RE5_TERRAIN_MODE_CAPTURE writes an editor screenshot"]
+fn landscape_mode_sculpts_paints_undoes_and_saves_through_editor() -> Result<()> {
+    let state = offscreen_gpu()?;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let dir = tempfile::tempdir()?;
+    let project = Project::create_with_starter(
+        dir.path(),
+        "Landscape workbench",
+        crate::project::Starter::Outdoor,
+    )?;
+    let root = project.root.clone();
+    let mut editor = Editor::from_project(Viewport::new(&state), project)?;
+    let terrain = editor
+        .project
+        .terrain_actor()
+        .context("outdoor landscape is missing")?;
+    let asset = editor.project.actors[terrain].asset;
+    let size = [1500, 860];
+    let textures = std::cell::RefCell::new(egui::TexturesDelta::default());
+    let frame = |editor: &mut Editor, events: Vec<egui::Event>, modifiers| {
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(size[0] as f32, size[1] as f32),
+                )),
+                events,
+                modifiers,
+                ..Default::default()
+            },
+            |ctx| editor.draw(ctx),
+        );
+        textures.borrow_mut().append(output.textures_delta);
+        output.shapes
+    };
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let key = |key, modifiers| egui::Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    let click = |editor: &mut Editor, pos| {
+        let none = egui::Modifiers::NONE;
+        frame(
+            editor,
+            vec![egui::Event::PointerMoved(pos), button(pos, true)],
+            none,
+        );
+        frame(editor, vec![button(pos, false)], none);
+    };
+    let rect = |id: egui::Id| ctx.data(|d| d.get_temp::<Rect>(id)).unwrap();
+    let vertices = |editor: &Editor| editor.project.assets[asset].mesh.vertices.clone();
+
+    let none = egui::Modifiers::NONE;
+    frame(&mut editor, vec![], none);
+    frame(
+        &mut editor,
+        vec![key(egui::Key::Num2, egui::Modifiers::SHIFT)],
+        egui::Modifiers::SHIFT,
+    );
+    assert_eq!(editor.modes.active, modes::EditorMode::Landscape);
+    frame(&mut editor, vec![], none);
+    let viewport = rect(egui::Id::new("test-viewport-rect"));
+    let point = viewport.center() + Vec2::new(0., 35.);
+    let before = vertices(&editor);
+    click(&mut editor, point);
+    let raised = vertices(&editor);
+    assert!(raised
+        .iter()
+        .zip(&before)
+        .any(|(a, b)| a.position[1] > b.position[1] + 1e-4));
+    assert!(editor.dirty);
+    frame(
+        &mut editor,
+        vec![key(egui::Key::Z, egui::Modifiers::COMMAND)],
+        egui::Modifiers::COMMAND,
+    );
+    assert!(vertices(&editor)
+        .iter()
+        .zip(&before)
+        .all(|(a, b)| a.position == b.position));
+    frame(
+        &mut editor,
+        vec![key(egui::Key::Y, egui::Modifiers::COMMAND)],
+        egui::Modifiers::COMMAND,
+    );
+    assert!(vertices(&editor)
+        .iter()
+        .zip(&raised)
+        .all(|(a, b)| a.position == b.position));
+    click(
+        &mut editor,
+        rect(egui::Id::new(("test-terrain-tab", "Paint"))).center(),
+    );
+    click(&mut editor, point);
+    let painted = vertices(&editor);
+    assert!(painted
+        .iter()
+        .zip(&raised)
+        .all(|(a, b)| a.position == b.position));
+    assert!(painted.iter().zip(&raised).any(|(a, b)| a.color != b.color));
+    assert!(editor.save());
+    let reopened = Project::open(&root)?;
+    let saved = &reopened.assets[asset].mesh.vertices;
+    assert_eq!(saved.len(), painted.len());
+    assert!(saved
+        .iter()
+        .zip(&painted)
+        .all(|(a, b)| a.position == b.position && a.color == b.color));
+
+    if let Some(path) = std::env::var_os("RE5_TERRAIN_MODE_CAPTURE") {
+        click(
+            &mut editor,
+            rect(egui::Id::new(("test-terrain-tab", "Sculpt"))).center(),
+        );
+        let shapes = frame(&mut editor, vec![egui::Event::PointerMoved(point)], none);
+        snapshot(&state, &ctx, shapes, textures.into_inner(), size, path)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "native wgpu adapter required"]
+fn placed_cameras_pilot_and_scene_actor_properties_round_trip() -> Result<()> {
+    use super::add_menu::AddItem;
+    use crate::project::{SceneActor, SceneActorKind};
+    let state = offscreen_gpu()?;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let dir = tempfile::tempdir()?;
+    let mut editor = Editor::from_project(Viewport::new(&state), Project::open(dir.path())?)?;
+    let default = editor.camera;
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200., 780.));
+    let (initial_eye, initial_ray) = Editor::viewport_ray(default, rect, rect.center());
+    assert!(editor.execute_add_item(AddItem::CineCameraActor, None));
+    let camera_index = editor.selected_actor.unwrap();
+    let Some(SceneActor::CineCamera(settings)) = editor.project.actors[camera_index].scene.as_mut()
+    else {
+        panic!("expected cine camera")
+    };
+    settings.fov_deg = 32.;
+    editor.pilot_camera = Some(camera_index);
+    let (camera, fov) = editor
+        .active_scene_camera()
+        .context("camera was not available to pilot")?;
+    let (eye, ray) = Editor::viewport_ray_view(camera, fov, rect, rect.center());
+    assert!((eye - initial_eye).length() < 1e-4);
+    assert!((ray - initial_ray).length() < 1e-4);
+    assert_eq!(fov, 32.);
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        },
+        |ctx| editor.draw(ctx),
+    );
+    assert_eq!(editor.gpu.fov_deg, 32.);
+    let escape = egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(rect),
+            events: vec![escape],
+            ..Default::default()
+        },
+        |ctx| editor.draw(ctx),
+    );
+    assert!(editor.pilot_camera.is_none());
+    assert_eq!(editor.camera, default);
+    assert_eq!(editor.gpu.fov_deg, 45.);
+
+    let position = Vec3::new(7., 2., -3.);
+    assert!(editor.execute_add_item(AddItem::PointLight, Some(position)));
+    let light = editor.selected_actor.unwrap();
+    assert_eq!(
+        editor.project.actors[light].position,
+        position + Vec3::Y * 3.
+    );
+    editor.duplicate_selected();
+    let duplicate = editor.selected_actor.unwrap();
+    assert_ne!(light, duplicate);
+    assert_eq!(
+        editor.project.actors[light].scene,
+        editor.project.actors[duplicate].scene
+    );
+    assert!(editor.execute_add_item(AddItem::BoundsVolume, None));
+    assert!(editor.execute_add_item(AddItem::LevelSequenceActor, None));
+    assert!(editor.show_sequencer);
+    assert!(editor.save());
+    let reopened = Project::open(dir.path())?;
+    let kinds: Vec<_> = reopened
+        .actors
+        .iter()
+        .filter_map(|a| a.scene.map(|scene| scene.kind()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            SceneActorKind::CineCamera,
+            SceneActorKind::PointLight,
+            SceneActorKind::PointLight,
+            SceneActorKind::Volume,
+            SceneActorKind::LevelSequence
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "native wgpu adapter required"]
+fn orthographic_view_controls_share_the_editor_ray_and_camera_speed() -> Result<()> {
+    let state = offscreen_gpu()?;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let dir = tempfile::tempdir()?;
+    let mut editor = Editor::from_project(Viewport::new(&state), Project::open(dir.path())?)?;
+    let model = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/quad.obj");
+    editor.import_paths(vec![model], true, None);
+    assert_eq!(editor.project.actors.len(), 1);
+    // Move the mesh off the origin, so a successful viewport click also tests
+    // projection and pan offsets rather than just the center pixel.
+    editor.project.actors[0].position = Vec3::new(1.1, 0., 0.5);
+    editor.selected_actor = None;
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1300., 800.));
+    let none = egui::Modifiers::NONE;
+    let alt = egui::Modifiers::ALT;
+    let frame = |editor: &mut Editor, events: Vec<egui::Event>, modifiers| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                modifiers,
+                ..Default::default()
+            },
+            |ctx| editor.draw(ctx),
+        );
+    };
+    let key = |key, modifiers| egui::Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    let mouse = |pos, button, pressed| egui::Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: none,
+    };
+    let view_rect = || {
+        ctx.data(|d| d.get_temp::<Rect>(egui::Id::new("test-viewport-rect")))
+            .unwrap()
+    };
+    frame(&mut editor, vec![], none);
+    frame(&mut editor, vec![key(egui::Key::J, alt)], alt);
+    assert_eq!(editor.gpu.projection, Projection::Top);
+    let rect = view_rect();
+    let config = editor.free_view_config();
+    let mat = editor.camera.matrix_for(rect.aspect_ratio(), config);
+    let p = mat.project_point3(editor.project.actors[0].position);
+    let at = rect.center() + Vec2::new(p.x, -p.y) * rect.size() * 0.5;
+    frame(
+        &mut editor,
+        vec![
+            egui::Event::PointerMoved(at),
+            mouse(at, egui::PointerButton::Primary, true),
+        ],
+        none,
+    );
+    frame(
+        &mut editor,
+        vec![mouse(at, egui::PointerButton::Primary, false)],
+        none,
+    );
+    assert_eq!(editor.selected_actor, Some(0));
+    let (_, d) = editor.world_ray(rect, at);
+    assert!((d + Vec3::Y).length() < 1e-4);
+    let center = rect.center();
+    let speed = editor.camera_speed_multiplier(editor.camera);
+    let distance = editor.camera.distance;
+    frame(
+        &mut editor,
+        vec![
+            egui::Event::PointerMoved(center),
+            mouse(center, egui::PointerButton::Secondary, true),
+        ],
+        none,
+    );
+    frame(
+        &mut editor,
+        vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0., 120.),
+            modifiers: none,
+        }],
+        none,
+    );
+    frame(
+        &mut editor,
+        vec![mouse(center, egui::PointerButton::Secondary, false)],
+        none,
+    );
+    assert!(editor.camera_speed_multiplier(editor.camera) > speed);
+    assert_eq!(
+        editor.camera.distance, distance,
+        "hold+wheel adjusts speed, not distance"
+    );
+    frame(
+        &mut editor,
+        vec![egui::Event::Key {
+            key: egui::Key::J,
+            physical_key: Some(egui::Key::J),
+            pressed: false,
+            repeat: false,
+            modifiers: none,
+        }],
+        none,
+    );
+    let shifted = alt.plus(egui::Modifiers::SHIFT);
+    frame(&mut editor, vec![key(egui::Key::J, shifted)], shifted);
+    assert_eq!(editor.gpu.projection, Projection::Bottom);
+    assert!(editor.execute_add_item(super::add_menu::AddItem::CameraActor, None));
+    let new_camera = editor.project.actors.last().unwrap();
+    assert!(
+        new_camera.rotation.is_finite(),
+        "vertical view must author a valid camera basis"
+    );
+    assert!(
+        (new_camera
+            .transform()
+            .transform_vector3(-Vec3::Z)
+            .normalize()
+            - Vec3::Y)
+            .length()
+            < 1e-4
+    );
+    frame(&mut editor, vec![key(egui::Key::G, alt)], alt);
+    assert_eq!(editor.gpu.projection, Projection::Perspective);
+    Ok(())
+}
+
+#[test]
+#[ignore = "native wgpu adapter required; optionally set RE5_CUTS_CAPTURE"]
+fn sequencer_camera_button_and_lock_follow_scrub_and_playback() -> Result<()> {
+    use crate::project::{SceneActor, Starter};
+    let gpu = offscreen_gpu()?;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let dir = tempfile::tempdir()?;
+    let project = Project::create_with_starter(dir.path(), "Cuts", Starter::Outdoor)?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    let free = app.camera;
+    let size = [1360u32, 850u32];
+    let textures = std::cell::RefCell::new(egui::TexturesDelta::default());
+    let draw = |app: &mut Editor, events| {
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(size[0] as f32, size[1] as f32),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx),
+        );
+        textures.borrow_mut().append(output.textures_delta);
+        output.shapes
+    };
+    let widget = |name| {
+        ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(name)))
+            .unwrap()
+    };
+    let click = |app: &mut Editor, pos| {
+        for pressed in [true, false] {
+            draw(
+                app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        draw(app, vec![]);
+    };
+
+    app.toggle_sequencer();
+    draw(&mut app, vec![]);
+    draw(&mut app, vec![]);
+    click(&mut app, widget("test-seq-camera").center());
+    let a = app.selected_actor.context("missing first camera")?;
+    assert_eq!(app.project.sequence.cut_at(0), Some(a));
+    assert_eq!(app.active_camera_index(), Some(a));
+
+    let scrub = |app: &mut Editor, frame: u32| {
+        let rect = widget("test-seq-ruler");
+        click(
+            app,
+            Pos2::new(
+                rect.left()
+                    + 5.
+                    + (rect.width() - 10.) * frame as f32 / crate::sequence::LAST_FRAME as f32,
+                rect.center().y,
+            ),
+        );
+        assert_eq!(app.transport.frame(), frame);
+    };
+    scrub(&mut app, 72);
+    click(&mut app, widget("test-seq-camera").center());
+    let b = app.selected_actor.context("missing second camera")?;
+    assert_ne!(a, b);
+    assert_eq!(app.project.sequence.cut_at(72), Some(b));
+    app.project.actors[b].position.x += 12.;
+    if let Some(SceneActor::CineCamera(settings)) = app.project.actors[b].scene.as_mut() {
+        settings.fov_deg = 62.;
+    }
+    draw(&mut app, vec![]);
+    assert_eq!(app.gpu.fov_deg, 62.);
+    scrub(&mut app, 71);
+    assert_eq!(app.active_camera_index(), Some(a));
+    assert_ne!(app.gpu.fov_deg, 62.);
+    assert_eq!(
+        app.selected_actor,
+        Some(b),
+        "cuts must not change selection"
+    );
+    app.transport.playing = true;
+    app.transport.tick(2. / 24., 24);
+    app.transport.playing = false;
+    draw(&mut app, vec![]);
+    assert_eq!(app.active_camera_index(), Some(b));
+    assert_eq!(app.gpu.fov_deg, 62.);
+    let pos = app.project.actors[b].position;
+    let mut animated = app.project.actors[b].clone();
+    animated.position.y += 2.;
+    app.project
+        .sequence
+        .key(b, 72, Pose::capture(&app.project.actors[b]))?;
+    app.project.sequence.key(b, 96, Pose::capture(&animated))?;
+    scrub(&mut app, 84);
+    let (camera, config) = app.displayed_view();
+    let viewport = widget("test-viewport-rect");
+    let (eye, _) = Editor::screen_ray(camera, config, viewport, viewport.center());
+    assert!((eye - (pos + Vec3::Y)).length() < 0.001);
+    click(&mut app, widget("test-seq-cut-lock").center());
+    assert_eq!(app.displayed_view().0, free);
+    click(&mut app, widget("test-seq-cut-lock").center());
+    assert_eq!(app.active_camera_index(), Some(b));
+
+    if let Some(file) = std::env::var_os("RE5_CUTS_CAPTURE") {
+        let shapes = draw(&mut app, vec![egui::Event::PointerGone]);
+        snapshot(&gpu, &ctx, shapes, textures.into_inner(), size, file)?;
+    }
+    assert!(app.save());
+    let reopened = Project::open(&app.project.root)?;
+    assert_eq!(reopened.sequence.cut_at(71), Some(a));
+    assert_eq!(reopened.sequence.cut_at(72), Some(b));
+    app.toggle_sequencer();
+    assert_eq!(app.displayed_view().0, free);
     Ok(())
 }

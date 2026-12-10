@@ -1,0 +1,762 @@
+use super::{Editor, ERROR};
+use crate::{
+    project::{Actor, SceneActor},
+    sequence::{Sequence, LAST_FRAME, RATES},
+    viewport::{GpuMesh, Instance, OrbitCamera, Projection, ViewConfig, Viewport},
+};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use eframe::egui;
+use glam::{Mat4, Vec3};
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        mpsc, Arc,
+    },
+    time::Duration,
+};
+
+const SIZES: [([u32; 2], &str); 2] = [
+    ([1280, 720], "1280 × 720 (HD)"),
+    ([1920, 1080], "1920 × 1080 (Full HD)"),
+];
+
+pub(in crate::editor) struct MovieUi {
+    open: bool,
+    destination: String,
+    size: usize,
+    first: u32,
+    last: u32,
+    error: Option<String>,
+    job: Option<MovieJob>,
+}
+
+impl MovieUi {
+    pub(in crate::editor) fn is_open(&self) -> bool {
+        self.open
+    }
+}
+
+impl Default for MovieUi {
+    fn default() -> Self {
+        Self {
+            open: false,
+            destination: "Shot_1.mp4".into(),
+            size: 1,
+            first: 0,
+            last: LAST_FRAME,
+            error: None,
+            job: None,
+        }
+    }
+}
+
+struct MovieJob {
+    counts: Arc<Progress>,
+    total: u32,
+    finished: mpsc::Receiver<Result<PathBuf>>,
+}
+
+impl Drop for MovieJob {
+    fn drop(&mut self) {
+        self.counts.cancel.store(true, Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct Progress {
+    cancel: AtomicBool,
+    written: AtomicU32,
+}
+
+#[derive(Clone, Debug)]
+struct Options {
+    path: PathBuf,
+    size: [u32; 2],
+    first: u32,
+    last: u32,
+}
+
+impl Options {
+    fn new(root: &Path, output: &str, size: [u32; 2], first: u32, last: u32) -> Result<Self> {
+        let output = Path::new(output.trim());
+        ensure!(
+            output
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")),
+            "Enter a filename ending in .mp4"
+        );
+        ensure!(
+            first <= last && last <= LAST_FRAME,
+            "Enter a frame range between 0 and {LAST_FRAME}"
+        );
+        ensure!(
+            size.iter().all(|&v| (2..=2048).contains(&v) && v % 2 == 0),
+            "Export resolution must be even and within the viewport limits"
+        );
+        Ok(Self {
+            path: root.join(output),
+            size,
+            first,
+            last,
+        })
+    }
+
+    fn total(&self) -> u32 {
+        self.last - self.first + 1
+    }
+}
+
+struct MovieScene {
+    actors: Vec<Actor>,
+    meshes: Vec<Option<GpuMesh>>,
+    sequence: Sequence,
+    blueprint: crate::blueprint::Blueprint,
+    camera: OrbitCamera,
+    view: ViewConfig,
+    exposure_ev: f32,
+    outdoor: bool,
+    unlit: bool,
+    baked_shadow: Option<Arc<crate::light_bake::Shadow>>,
+}
+
+impl MovieScene {
+    fn transform(
+        &self,
+        index: usize,
+        frame: u32,
+        procedural: Option<&crate::blueprint::Adjustment>,
+    ) -> Mat4 {
+        let actor = &self.actors[index];
+        let pose = self.sequence.sample(index, frame);
+        if pose.is_some() || procedural.is_some() {
+            let mut animated = actor.clone();
+            if let Some(pose) = pose {
+                pose.apply(&mut animated);
+            }
+            if let Some(adjustment) = procedural {
+                adjustment.apply(&mut animated);
+            }
+            animated.transform()
+        } else {
+            actor.transform()
+        }
+    }
+
+    fn view_at(&self, frame: u32, transforms: &[Mat4]) -> (OrbitCamera, ViewConfig) {
+        let Some(index) = self.sequence.cut_at(frame) else {
+            return (self.camera, self.view);
+        };
+        let actor = &self.actors[index];
+        let Some(SceneActor::Camera(settings) | SceneActor::CineCamera(settings)) = actor.scene
+        else {
+            return (self.camera, self.view);
+        };
+        let transform = transforms[index];
+        let Some(forward) = transform.transform_vector3(-Vec3::Z).try_normalize() else {
+            return (self.camera, self.view);
+        };
+        let back = -forward;
+        let yaw = if back.x.hypot(back.z) < 0.0001 {
+            let right = transform.transform_vector3(Vec3::X);
+            (-right.z).atan2(right.x)
+        } else {
+            back.x.atan2(back.z)
+        };
+        let pitch = back.y.clamp(-0.99999, 0.99999).asin();
+        let (s, c) = pitch.sin_cos();
+        let back = Vec3::new(yaw.sin() * c, s, yaw.cos() * c);
+        (
+            OrbitCamera {
+                target: transform.w_axis.truncate() - back * 8.,
+                distance: 8.,
+                yaw,
+                pitch,
+            },
+            ViewConfig {
+                fov_deg: settings.fov_deg,
+                projection: Projection::Perspective,
+                ..self.view
+            },
+        )
+    }
+
+    fn render(&self, viewport: &mut Viewport, size: [u32; 2], frame: u32) {
+        let adjustments = self.blueprint.evaluate(frame, self.sequence.fps);
+        let transforms: Vec<_> = (0..self.actors.len())
+            .map(|index| self.transform(index, frame, adjustments.get(&index)))
+            .collect();
+        let (camera, config) = self.view_at(frame, &transforms);
+        viewport.fov_deg = config.fov_deg;
+        viewport.projection = config.projection;
+        viewport.near_clip = config.near_clip;
+        viewport.far_clip = config.far_clip;
+        viewport.show_grid = false;
+        viewport.unlit = self.unlit;
+        viewport.outdoor = self.outdoor;
+        viewport.exposure_ev = self.exposure_ev;
+        viewport.set_scene_effects(self.actors.iter().zip(&transforms).filter_map(
+            |(actor, &transform)| {
+                actor
+                    .scene
+                    .as_ref()
+                    .filter(|_| actor.visible)
+                    .map(|scene| (scene, transform))
+            },
+        ));
+        let instances: Vec<_> = self
+            .meshes
+            .iter()
+            .zip(&transforms)
+            .filter_map(|(mesh, &transform)| {
+                mesh.as_ref().map(|mesh| Instance {
+                    mesh,
+                    transform,
+                    selected: false,
+                })
+            })
+            .collect();
+        viewport.render(size, &camera, &instances);
+    }
+}
+
+impl Editor {
+    pub(in crate::editor) fn open_movie_export(&mut self) {
+        self.movie.open = true;
+    }
+
+    pub(super) fn movie_button(&mut self, ui: &mut egui::Ui) {
+        let title = if self.movie.job.is_some() {
+            "MP4 Export…"
+        } else {
+            "Export MP4…"
+        };
+        let button = ui
+            .small_button(title)
+            .on_hover_text("Render camera cuts to a clean H.264 video");
+        #[cfg(test)]
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::new("test-export-mp4"), button.rect));
+        if button.clicked() {
+            self.open_movie_export();
+        }
+    }
+
+    pub(in crate::editor) fn movie_export_ui(&mut self, ctx: &egui::Context) {
+        if let Some(job) = &self.movie.job {
+            let result = match job.finished.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(anyhow!("Export worker stopped")))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                self.movie.job = None;
+                self.status = match result {
+                    Ok(path) => {
+                        self.movie.open = false;
+                        self.movie.error = None;
+                        (true, format!("Wrote {}", path.display()))
+                    }
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        self.movie.error = Some(message.clone());
+                        (false, message)
+                    }
+                };
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+
+        if !self.movie.open || self.exit_prompt || self.project_prompt.is_some() {
+            return;
+        }
+
+        let fps = self.project.sequence.fps;
+        let locked = self.movie.job.is_some();
+        let mut start = false;
+        let mut close = false;
+        #[cfg(target_os = "windows")]
+        let mut browse = false;
+        let res = egui::Modal::new(egui::Id::new("mp4_export")).show(ctx, |ui| {
+            ui.set_min_width(405.);
+            ui.heading("Export Sequencer to MP4");
+            ui.label(
+                "Camera cuts are always used. Frames before the first cut use the free viewport.",
+            );
+            ui.weak(
+                "H.264, no audio or editor overlays. FFmpeg must be on PATH or set in RE5_FFMPEG.",
+            );
+            ui.add_space(6.);
+            ui.add_enabled_ui(!locked, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Output");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.movie.destination).desired_width(255.),
+                    );
+                    #[cfg(target_os = "windows")]
+                    {
+                        browse = ui.button("Browse…").clicked();
+                    }
+                });
+                ui.weak(format!(
+                    "Relative paths are saved in {}",
+                    self.project.root.display()
+                ));
+                ui.horizontal(|ui| {
+                    ui.label("Resolution");
+                    egui::ComboBox::from_id_salt("movie-size")
+                        .selected_text(SIZES[self.movie.size].1)
+                        .show_ui(ui, |ui| {
+                            for (index, (_, name)) in SIZES.iter().enumerate() {
+                                ui.selectable_value(&mut self.movie.size, index, *name);
+                            }
+                        });
+                    ui.label(format!("{fps} fps"));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Frames");
+                    ui.add(egui::DragValue::new(&mut self.movie.first).range(0..=LAST_FRAME));
+                    ui.label("to");
+                    ui.add(egui::DragValue::new(&mut self.movie.last).range(0..=LAST_FRAME));
+                    ui.weak("(inclusive)");
+                });
+            });
+            if let Some(error) = &self.movie.error {
+                ui.colored_label(ERROR, error);
+            }
+            if let Some(job) = &self.movie.job {
+                let done = job.counts.written.load(Relaxed);
+                let caption = if job.counts.cancel.load(Relaxed) {
+                    "Cancelling…".into()
+                } else if done == job.total {
+                    "Finalizing MP4…".into()
+                } else {
+                    format!("Rendering {done} / {} frames", job.total)
+                };
+                ui.add(egui::ProgressBar::new(done as f32 / job.total as f32).text(caption));
+                ui.horizontal(|ui| {
+                    if ui.small_button("Cancel export").clicked() {
+                        job.counts.cancel.store(true, Relaxed);
+                    }
+                    close = ui.small_button("Hide").clicked();
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    let submit = ui.button("Start Export");
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(egui::Id::new("test-export-start"), submit.rect)
+                    });
+                    start = submit.clicked();
+                    close = ui.button("Close").clicked();
+                });
+            }
+        });
+
+        #[cfg(target_os = "windows")]
+        if browse {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_directory(&self.project.root)
+                .set_file_name("Shot_1.mp4")
+                .add_filter("MP4 video", &["mp4"])
+                .save_file()
+            {
+                self.movie.destination = path.to_string_lossy().into_owned();
+            }
+        }
+
+        if close || res.should_close() {
+            self.movie.open = false;
+        }
+        if start {
+            let result = Options::new(
+                &self.project.root,
+                &self.movie.destination,
+                SIZES[self.movie.size].0,
+                self.movie.first,
+                self.movie.last,
+            )
+            .and_then(|opts| self.start_movie(opts, ctx));
+            if let Err(error) = result {
+                self.movie.error = Some(format!("{error:#}"));
+            }
+        }
+    }
+
+    fn start_movie(&mut self, opts: Options, ctx: &egui::Context) -> Result<()> {
+        ensure!(self.movie.job.is_none(), "An export is already running");
+        validate_destination(&opts.path)?;
+        self.prepare_asset_modes(false);
+        let scene = MovieScene {
+            actors: self.project.actors.clone(),
+            meshes: self
+                .project
+                .actors
+                .iter()
+                .enumerate()
+                .map(|(i, actor)| {
+                    if !actor.visible || actor.scene.is_some() {
+                        return None;
+                    }
+                    self.asset_modes
+                        .mesh_for(&self.project, None, i)
+                        .or_else(|| self.meshes.get(actor.asset))
+                        .cloned()
+                })
+                .collect(),
+            sequence: self.project.sequence.clone(),
+            blueprint: self.project.blueprint.clone(),
+            camera: self.camera,
+            view: self.free_view_config(),
+            exposure_ev: self.viewport_exposure_ev(),
+            outdoor: self.project.outdoor,
+            unlit: self.gpu.unlit,
+            baked_shadow: self.active_baked_shadow(),
+        };
+        let state = self.gpu.render_state();
+        let total = opts.total();
+        let counts = Arc::new(Progress::default());
+        let worker_counts = Arc::clone(&counts);
+        let (tx, finished) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("re5-movie-export".into())
+            .spawn(move || {
+                let _ = tx.send(export_movie(&scene, &state, &opts, &worker_counts));
+                ctx.request_repaint();
+            })
+            .context("start MP4 export worker")?;
+        self.movie.error = None;
+        self.movie.job = Some(MovieJob {
+            counts,
+            total,
+            finished,
+        });
+        self.status = (true, "Rendering Sequencer MP4…".into());
+        Ok(())
+    }
+}
+
+fn validate_destination(path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    ensure!(
+        parent.is_dir(),
+        "Output folder does not exist: {}",
+        parent.display()
+    );
+    ensure!(
+        !path.exists(),
+        "The output already exists: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+fn check_cancel(progress: &Progress) -> Result<()> {
+    ensure!(
+        !progress.cancel.load(Relaxed),
+        "Export canceled; no video was written"
+    );
+    Ok(())
+}
+
+fn export_movie(
+    scene: &MovieScene,
+    state: &egui_wgpu::RenderState,
+    opts: &Options,
+    progress: &Progress,
+) -> Result<PathBuf> {
+    check_cancel(progress)?;
+    ensure!(
+        RATES.contains(&scene.sequence.fps),
+        "Unsupported sequence frame rate"
+    );
+    let parent = opts
+        .path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let temporary = tempfile::Builder::new()
+        .prefix(".re5-export-")
+        .suffix(".mp4")
+        .tempfile_in(parent)?
+        .into_temp_path();
+    let mut log = tempfile::tempfile()?;
+    let ffmpeg = std::env::var_os("RE5_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
+    let [width, height] = opts.size;
+    let mut command = Command::new(ffmpeg);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-video_size",
+        ])
+        .arg(format!("{width}x{height}"))
+        .arg("-framerate")
+        .arg(scene.sequence.fps.to_string())
+        .args([
+            "-i",
+            "pipe:0",
+            "-an",
+            "-filter_threads",
+            "1",
+            "-vf",
+            "scale=out_color_matrix=bt709,format=yuv420p",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "18",
+            "-threads",
+            "4",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "iec61966-2-1",
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+        ])
+        .arg(&temporary)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log.try_clone()?))
+        .spawn()
+        .context("Could not start FFmpeg. Install a build with libx264 and add it to PATH, or set RE5_FFMPEG to the executable")?;
+
+    let rendering = (|| -> Result<()> {
+        let mut input = child.stdin.take().context("FFmpeg input unavailable")?;
+        let mut viewport = Viewport::new_capture(state);
+        viewport.set_baked_shadow(scene.baked_shadow.clone());
+        let mut staging = None;
+        for frame in opts.first..=opts.last {
+            check_cancel(progress)?;
+            scene.render(&mut viewport, opts.size, frame);
+            viewport
+                .read_rgba(opts.size, &mut staging, &mut input)
+                .context("send frame to FFmpeg")?;
+            progress.written.fetch_add(1, Relaxed);
+        }
+        Ok(())
+    })();
+    if rendering.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().context("wait for FFmpeg")?;
+    check_cancel(progress)?;
+    if !status.success() || rendering.is_err() {
+        use std::io::{Seek, SeekFrom};
+        let _ = log.seek(SeekFrom::Start(0));
+        let mut details = Vec::new();
+        let _ = log.take(8192).read_to_end(&mut details);
+        let details = String::from_utf8_lossy(&details);
+        if !details.trim().is_empty() {
+            bail!("FFmpeg could not encode the MP4: {}", details.trim());
+        }
+        rendering?;
+        bail!("FFmpeg encoding failed ({status})");
+    }
+    temporary
+        .persist_noclobber(&opts.path)
+        .with_context(|| format!("Save {}", opts.path.display()))?;
+    Ok(opts.path.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        editor::{tests::offscreen_gpu, theme},
+        project::{Project, SceneActorKind, Starter},
+    };
+
+    #[test]
+    fn export_options_validate_range_output_type_and_dimensions() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let root = folder.path();
+        let opts = Options::new(root, "shot.MP4", [1920, 1080], 0, 2)?;
+        assert_eq!(opts.path, root.join("shot.MP4"));
+        assert_eq!(opts.total(), 3);
+        assert!(Options::new(root, "shot.png", [1920, 1080], 0, 2).is_err());
+        assert!(Options::new(root, "shot.mp4", [1920, 1080], 3, 2).is_err());
+        assert!(Options::new(root, "shot.mp4", [1920, 1080], 0, LAST_FRAME + 1).is_err());
+        assert!(Options::new(root, "shot.mp4", [1921, 1080], 0, 2).is_err());
+        std::fs::write(&opts.path, "existing video")?;
+        assert!(validate_destination(&opts.path).is_err());
+        let progress = Progress::default();
+        progress.cancel.store(true, Relaxed);
+        assert!(check_cancel(&progress).is_err());
+        assert_eq!(std::fs::read_to_string(&opts.path)?, "existing video");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "native wgpu adapter, FFmpeg and ffprobe required; RE5_TEST_EXPORT_MP4 optionally saves the resulting clip"]
+    fn sequencer_export_writes_camera_cut_mp4() -> Result<()> {
+        let gpu = offscreen_gpu()?;
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let folder = tempfile::tempdir()?;
+        let mut project = Project::create_with_starter(folder.path(), "Movie", Starter::Outdoor)?;
+        let wide =
+            project.place_scene_actor(SceneActorKind::CineCamera, Vec3::new(0., 22., 35.))?;
+        let close =
+            project.place_scene_actor(SceneActorKind::CineCamera, Vec3::new(0., 22., 35.))?;
+        project.actors[wide].rotation.x = -28.;
+        project.actors[close].rotation.x = 50.;
+        project.sequence.set_cut(0, wide, &project.actors)?;
+        project.sequence.set_cut(3, close, &project.actors)?;
+        let graph = &mut project.blueprint;
+        graph.wave(wide, project.actors.len())?;
+        graph.nodes.values_mut().for_each(|node| {
+            if matches!(node.kind, crate::blueprint::NodeKind::Number { .. }) {
+                node.kind = crate::blueprint::NodeKind::Number { value: 24. };
+            }
+        });
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        app.toggle_sequencer();
+        app.transport.seek(9);
+        let output = std::env::var_os("RE5_TEST_EXPORT_MP4")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| folder.path().join("test.mp4"));
+        app.movie.destination = output.to_string_lossy().into_owned();
+        app.movie.last = 5;
+        app.movie.size = 0;
+        let draw = |app: &mut Editor, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1360., 850.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.draw(ctx),
+            );
+        };
+        let click = |app: &mut Editor, widget| {
+            draw(app, vec![]);
+            draw(app, vec![]);
+            let rect = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(widget)))
+                .unwrap();
+            let pos = rect.center();
+            for pressed in [true, false] {
+                draw(
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        click(&mut app, "test-export-mp4");
+        assert!(
+            app.movie.open,
+            "Sequencer export button must open the dialog"
+        );
+        click(&mut app, "test-export-start");
+        assert!(
+            app.movie.job.is_some(),
+            "Start Export must spawn worker: {:?}",
+            app.movie.error
+        );
+        assert!(
+            !app.follow_camera_cuts,
+            "export is independent of editor lock"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while app.movie.job.is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(40));
+            draw(&mut app, vec![]);
+        }
+        assert!(app.movie.job.is_none(), "MP4 export timed out");
+        assert!(app.status.0, "{}", app.status.1);
+        assert_eq!(
+            app.transport.frame(),
+            9,
+            "export must not move the user's playhead"
+        );
+        let media_info = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-count_frames",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=codec_name,width,height,r_frame_rate,nb_read_frames",
+                "-of",
+                "json",
+            ])
+            .arg(&output)
+            .output()?;
+        assert!(
+            media_info.status.success(),
+            "{}",
+            String::from_utf8_lossy(&media_info.stderr)
+        );
+        let info: serde_json::Value = serde_json::from_slice(&media_info.stdout)?;
+        let stream = &info["streams"][0];
+        assert_eq!(stream["codec_name"], "h264");
+        assert_eq!(stream["width"], 1280);
+        assert_eq!(stream["height"], 720);
+        assert_eq!(stream["r_frame_rate"], "24/1");
+        assert_eq!(stream["nb_read_frames"], "6");
+        let ffmpeg = std::env::var_os("RE5_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
+        let decoded = Command::new(ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&output)
+            .args(["-f", "framemd5", "-"])
+            .output()?;
+        assert!(
+            decoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        let hashes = String::from_utf8(decoded.stdout)?;
+        let hashes: Vec<_> = hashes
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .filter_map(|line| line.rsplit(',').next().map(str::trim))
+            .collect();
+        assert_eq!(hashes.len(), 6);
+        assert_ne!(
+            hashes[0], hashes[2],
+            "Blueprint-driven camera should move within the first shot"
+        );
+        assert_ne!(hashes[2], hashes[3], "cut should change the rendered image");
+        Ok(())
+    }
+}

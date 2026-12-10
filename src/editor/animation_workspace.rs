@@ -1,0 +1,357 @@
+//! A separate authoring window for the same sequence, with a clean camera preview.
+use super::*;
+
+#[derive(Default)]
+pub(super) struct AnimationWorkspace {
+    pub(super) detached: bool,
+    preview: Option<Viewport>,
+}
+
+impl Editor {
+    pub(super) fn open_animation_editor(&mut self) {
+        if !self.show_sequencer {
+            self.toggle_sequencer();
+        }
+        self.animation_workspace.detached = true;
+    }
+
+    pub(super) fn release_animation_preview(&mut self) {
+        if !self.animation_workspace.detached {
+            self.animation_workspace.preview = None;
+        }
+    }
+
+    pub(super) fn animation_editor(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        let size = ctx.screen_rect().size();
+        egui::Window::new("Animation Editor")
+            .id(egui::Id::new("animation_workspace"))
+            .open(&mut open)
+            .default_size([900.0, 540.0])
+            .default_pos([66., 94.])
+            .max_size(size - Vec2::new(22., 45.))
+            .min_size([530., 350.])
+            .resizable(true)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let button = ui.button("Dock Timeline");
+                    #[cfg(test)]
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(egui::Id::new("test-seq-dock"), button.rect));
+                    if button.clicked() {
+                        self.animation_workspace.detached = false;
+                    }
+                    if ui.button("Blueprint Graph…").clicked() {
+                        self.open_blueprints();
+                    }
+                    if ui.button("Save Project").clicked() {
+                        self.save();
+                    }
+                    ui.separator();
+                    ui.weak("Shot preview follows Camera Cuts");
+                });
+                ui.separator();
+                self.animation_preview(ui);
+                ui.separator();
+                self.animation_transform(ui);
+                ui.separator();
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), ui.available_height().max(208.)),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| self.sequencer_body(ui),
+                );
+            });
+        if !open && self.show_sequencer {
+            // Closing the floating workspace restores the docked timeline and current pose.
+            self.animation_workspace.detached = false;
+        }
+    }
+
+    fn animation_preview_camera(&self) -> (OrbitCamera, ViewConfig, Option<usize>) {
+        let free = self.free_view_config();
+        let frame = self.transport.frame();
+        if let Some(actor) = self.project.sequence.cut_at(frame) {
+            if let Some((camera, fov_deg)) = self.scene_camera_at(actor) {
+                return (
+                    camera,
+                    ViewConfig {
+                        projection: Projection::Perspective,
+                        fov_deg,
+                        ..free
+                    },
+                    Some(actor),
+                );
+            }
+        }
+        (self.camera, free, None)
+    }
+
+    fn animation_preview(&mut self, ui: &mut egui::Ui) {
+        let (camera, config, shot) = self.animation_preview_camera();
+        let label = shot.map_or("Free View", |index| {
+            self.project.actors[index].name.as_str()
+        });
+        ui.weak(format!("{label}   •   Frame {:04}", self.transport.frame()));
+        let aspect = 16. / 9.;
+        let width = ui.available_width();
+        let height = (width / aspect)
+            .min(260.)
+            .min((ui.available_height() - 220.).max(84.));
+        let (panel, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+        let rect = Rect::from_center_size(panel.center(), Vec2::new(height * aspect, height));
+        ui.painter().rect_filled(panel, 0., BG);
+        let shadow = self.active_baked_shadow();
+        let exposure = self.viewport_exposure_ev();
+        // Evaluate actor data once before borrowing the preview renderer.
+        let transforms: Vec<_> = self
+            .project
+            .actors
+            .iter()
+            .enumerate()
+            .map(|(i, actor)| self.actor_visual_transform(i, actor))
+            .collect();
+        let project = &self.project;
+        let meshes = &self.meshes;
+        let modes = &self.asset_modes;
+        let effects = project
+            .actors
+            .iter()
+            .zip(&transforms)
+            .filter(|(actor, _)| actor.visible)
+            .filter_map(|(actor, &transform)| actor.scene.as_ref().map(|scene| (scene, transform)));
+        let instances: Vec<_> = project
+            .actors
+            .iter()
+            .zip(&transforms)
+            .enumerate()
+            .filter(|(_, (actor, _))| actor.visible && actor.scene.is_none())
+            .map(|(i, (actor, &transform))| Instance {
+                mesh: modes
+                    .mesh_for(project, None, i)
+                    .unwrap_or(&meshes[actor.asset]),
+                transform,
+                selected: false,
+            })
+            .collect();
+        let preview = self
+            .animation_workspace
+            .preview
+            .get_or_insert_with(|| Viewport::new(&self.gpu.render_state()));
+        preview.outdoor = self.project.outdoor;
+        preview.unlit = self.gpu.unlit;
+        preview.show_grid = false;
+        preview.projection = config.projection;
+        preview.fov_deg = config.fov_deg;
+        preview.near_clip = config.near_clip;
+        preview.far_clip = config.far_clip;
+        preview.exposure_ev = exposure;
+        preview.set_scene_effects(effects);
+        preview.set_baked_shadow(shadow);
+        let dpr = ui.ctx().pixels_per_point();
+        let size = [
+            (rect.width() * dpr).max(1.) as u32,
+            (rect.height() * dpr).max(1.) as u32,
+        ];
+        let image = preview.draw(size, &camera, &instances);
+        ui.painter().image(
+            image,
+            rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
+            C::WHITE,
+        );
+    }
+
+    fn animation_transform(&mut self, ui: &mut egui::Ui) {
+        let mut select = None;
+        let mut selected = self.selected_actor;
+        ui.horizontal(|ui| {
+            ui.label("Actor");
+            egui::ComboBox::from_id_salt("animation-workbench-actor")
+                .selected_text(
+                    selected.map_or("Select actor", |i| self.project.actors[i].name.as_str()),
+                )
+                .show_ui(ui, |ui| {
+                    for (i, actor) in self.project.actors.iter().enumerate() {
+                        if ui
+                            .selectable_label(selected == Some(i), &actor.name)
+                            .clicked()
+                        {
+                            select = Some(i);
+                        }
+                    }
+                });
+            if let Some(actor) = select {
+                self.select_actor(actor);
+                selected = Some(actor);
+            }
+            if let Some(index) = selected {
+                let key = ui.button("Set Transform Key");
+                #[cfg(test)]
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(egui::Id::new("test-animation-key"), key.rect));
+                if key.clicked() {
+                    self.set_transform_key(index);
+                }
+                if ui
+                    .add_enabled(
+                        self.pose_draft.is_some(),
+                        egui::Button::new("Reset Preview"),
+                    )
+                    .clicked()
+                {
+                    self.pose_draft = None;
+                }
+            }
+        });
+        if let Some(index) = selected {
+            let mut actor = self.project.actors[index].clone();
+            if let Some(pose) = self.animated_pose(index) {
+                pose.apply(&mut actor);
+            }
+            let original = Pose::capture(&actor);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Location");
+                for i in 0..3 {
+                    ui.add(
+                        egui::DragValue::new(&mut actor.position[i])
+                            .range(-100000. ..=100000.)
+                            .speed(0.1),
+                    );
+                }
+                ui.separator();
+                ui.label("Rotation");
+                for i in 0..3 {
+                    ui.add(
+                        egui::DragValue::new(&mut actor.rotation[i])
+                            .range(-360000. ..=360000.)
+                            .speed(0.4)
+                            .suffix("°"),
+                    );
+                }
+                ui.separator();
+                ui.label("Scale");
+                ui.add(
+                    egui::DragValue::new(&mut actor.scale)
+                        .range(0.001..=1000.)
+                        .speed(0.01),
+                );
+            });
+            let edited = Pose::capture(&actor);
+            if original != edited {
+                self.transport.playing = false;
+                self.pose_draft = Some((index, self.transport.frame(), edited));
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        editor::tests::{offscreen_gpu, snapshot},
+        project::{SceneActor, SceneActorKind, Starter},
+    };
+    use anyhow::{Context as _, Result};
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn animation_editor_undocks_previews_cut_and_keys_without_a_second_timeline() -> Result<()> {
+        let gpu = offscreen_gpu()?;
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let dir = tempfile::tempdir()?;
+        let mut project =
+            Project::create_with_starter(dir.path(), "Animation Studio", Starter::Outdoor)?;
+        let terrain = project.terrain_actor().context("terrain missing")?;
+        let actor =
+            project.place_scene_actor(SceneActorKind::CineCamera, Vec3::new(0., 12., 24.))?;
+        project.actors[actor].rotation.x = -15.;
+        if let Some(SceneActor::CineCamera(settings)) = project.actors[actor].scene.as_mut() {
+            settings.fov_deg = 62.;
+        }
+        project.sequence.set_cut(12, actor, &project.actors)?;
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        app.select_actor(terrain);
+        app.toggle_sequencer();
+        app.transport.seek(24);
+        let size = [1360, 850];
+        let textures = std::cell::RefCell::new(egui::TexturesDelta::default());
+        let draw = |app: &mut Editor, events| {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(size[0] as f32, size[1] as f32),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.draw(ctx),
+            );
+            textures.borrow_mut().append(output.textures_delta);
+            output.shapes
+        };
+        let click = |app: &mut Editor, name| {
+            draw(app, vec![]);
+            draw(app, vec![]);
+            let rect = ctx
+                .data(|d| d.get_temp::<Rect>(egui::Id::new(name)))
+                .unwrap();
+            let pos = rect.center();
+            for pressed in [true, false] {
+                draw(
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            draw(app, vec![]);
+        };
+        click(&mut app, "test-seq-undock");
+        assert!(app.animation_workspace.detached);
+        assert!(
+            !app.follow_camera_cuts,
+            "preview must not lock the main viewport"
+        );
+        assert_eq!(app.animation_preview_camera().2, Some(actor));
+        assert_eq!(
+            app.animation_workspace.preview.as_ref().unwrap().fov_deg,
+            62.
+        );
+        let mut pose = app.project.actors[terrain].clone();
+        pose.position.x += 3.;
+        app.pose_draft = Some((terrain, 24, Pose::capture(&pose)));
+        click(&mut app, "test-animation-key");
+        assert_eq!(
+            app.project.sequence.sample(terrain, 24),
+            Some(Pose::capture(&pose))
+        );
+        assert!(app.pose_draft.is_none());
+        if let Some(path) = std::env::var_os("RE5_ANIMATION_EDITOR_CAPTURE") {
+            let shapes = draw(&mut app, vec![egui::Event::PointerGone]);
+            snapshot(&gpu, &ctx, shapes, textures.borrow().clone(), size, path)?;
+        }
+        click(&mut app, "test-seq-dock");
+        assert!(!app.animation_workspace.detached && app.show_sequencer);
+        assert!(app.animation_workspace.preview.is_none());
+        assert_eq!(app.transport.frame(), 24);
+        assert!(app.save());
+        assert_eq!(
+            Project::open(&app.project.root)?
+                .sequence
+                .sample(terrain, 24),
+            Some(Pose::capture(&pose))
+        );
+        Ok(())
+    }
+}

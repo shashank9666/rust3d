@@ -1,0 +1,527 @@
+//! A bounded, deterministic scalar graph for authoring animation, not gameplay scripts.
+use crate::project::Actor;
+use anyhow::{ensure, Context, Result};
+use glam::Vec3;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+
+pub type NodeId = u32;
+pub const MAX_NODES: usize = 96;
+pub const PLACE_LIMIT: [f32; 2] = [1136., 674.];
+
+#[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Blueprint {
+    pub nodes: BTreeMap<NodeId, Node>,
+    pub wires: Vec<Wire>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Node {
+    pub position: [f32; 2],
+    pub kind: NodeKind,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum NodeKind {
+    Time,
+    Number {
+        value: f32,
+    },
+    Add,
+    Multiply,
+    Sine,
+    Output {
+        actor: Option<usize>,
+        channel: Channel,
+    },
+}
+
+impl NodeKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Time => "Sequence Time",
+            Self::Number { .. } => "Number",
+            Self::Add => "Add",
+            Self::Multiply => "Multiply",
+            Self::Sine => "Sine Wave",
+            Self::Output { .. } => "Actor Output",
+        }
+    }
+
+    pub fn inputs(self) -> &'static [&'static str] {
+        match self {
+            Self::Time | Self::Number { .. } => &[],
+            Self::Add | Self::Multiply => &["A", "B"],
+            Self::Sine => &["Cycles"],
+            Self::Output { .. } => &["Value"],
+        }
+    }
+
+    pub fn output(self) -> Option<&'static str> {
+        match self {
+            Self::Time => Some("Seconds"),
+            Self::Output { .. } => None,
+            _ => Some("Value"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Channel {
+    MoveX,
+    MoveY,
+    MoveZ,
+    RotateX,
+    RotateY,
+    RotateZ,
+    Scale,
+}
+
+impl Channel {
+    pub const ALL: [Self; 7] = [
+        Self::MoveX,
+        Self::MoveY,
+        Self::MoveZ,
+        Self::RotateX,
+        Self::RotateY,
+        Self::RotateZ,
+        Self::Scale,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MoveX => "Position X offset",
+            Self::MoveY => "Position Y offset",
+            Self::MoveZ => "Position Z offset",
+            Self::RotateX => "Rotation X offset (°)",
+            Self::RotateY => "Rotation Y offset (°)",
+            Self::RotateZ => "Rotation Z offset (°)",
+            Self::Scale => "Scale multiplier",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Wire {
+    pub source: NodeId,
+    pub target: NodeId,
+    pub input: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Adjustment {
+    move_by: Vec3,
+    rotate_by: Vec3,
+    scale_by: f32,
+}
+
+impl Default for Adjustment {
+    fn default() -> Self {
+        Self {
+            move_by: Vec3::ZERO,
+            rotate_by: Vec3::ZERO,
+            scale_by: 1.,
+        }
+    }
+}
+
+impl Adjustment {
+    pub fn apply(self, actor: &mut Actor) {
+        actor.position += self.move_by;
+        actor.rotation += self.rotate_by;
+        actor.scale = (actor.scale * self.scale_by).clamp(0.001, 1000.);
+    }
+
+    fn set(&mut self, channel: Channel, value: f32) {
+        match channel {
+            Channel::MoveX => self.move_by.x = value,
+            Channel::MoveY => self.move_by.y = value,
+            Channel::MoveZ => self.move_by.z = value,
+            Channel::RotateX => self.rotate_by.x = value,
+            Channel::RotateY => self.rotate_by.y = value,
+            Channel::RotateZ => self.rotate_by.z = value,
+            Channel::Scale => self.scale_by = value.clamp(0.001, 1000.),
+        }
+    }
+}
+
+impl Blueprint {
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    pub fn add(&mut self, kind: NodeKind, position: [f32; 2]) -> Result<NodeId> {
+        ensure!(
+            self.nodes.len() < MAX_NODES,
+            "This graph can contain at most {MAX_NODES} nodes"
+        );
+        let id = (1..=MAX_NODES as NodeId)
+            .find(|id| !self.nodes.contains_key(id))
+            .context("No free node ID")?;
+        self.nodes.insert(id, Node { position, kind });
+        Ok(id)
+    }
+
+    pub fn delete(&mut self, id: NodeId) {
+        self.nodes.remove(&id);
+        self.wires
+            .retain(|wire| wire.source != id && wire.target != id);
+    }
+
+    pub fn disconnect(&mut self, target: NodeId, input: u8) -> bool {
+        let before = self.wires.len();
+        self.wires
+            .retain(|wire| wire.target != target || wire.input != input);
+        self.wires.len() != before
+    }
+
+    fn check_wire(&self, wire: Wire) -> Result<()> {
+        let source = self
+            .nodes
+            .get(&wire.source)
+            .context("Missing source node")?;
+        let target = self
+            .nodes
+            .get(&wire.target)
+            .context("Missing destination node")?;
+        ensure!(
+            source.kind.output().is_some(),
+            "The source node has no output"
+        );
+        ensure!(
+            (wire.input as usize) < target.kind.inputs().len(),
+            "The destination input does not exist"
+        );
+        Ok(())
+    }
+
+    pub fn connect(&mut self, wire: Wire) -> Result<()> {
+        self.check_wire(wire)?;
+        ensure!(
+            !self.reaches(wire.target, wire.source, &mut HashSet::new()),
+            "This wire would create a feedback loop"
+        );
+        self.disconnect(wire.target, wire.input);
+        self.wires.push(wire);
+        Ok(())
+    }
+
+    fn reaches(&self, from: NodeId, to: NodeId, seen: &mut HashSet<NodeId>) -> bool {
+        from == to
+            || (seen.insert(from)
+                && self
+                    .wires
+                    .iter()
+                    .filter(|wire| wire.source == from)
+                    .any(|wire| self.reaches(wire.target, to, seen)))
+    }
+
+    pub fn set_output(
+        &mut self,
+        id: NodeId,
+        actor: Option<usize>,
+        channel: Channel,
+        actor_count: usize,
+    ) -> Result<()> {
+        ensure!(
+            actor.is_none_or(|n| n < actor_count),
+            "Choose a valid actor"
+        );
+        ensure!(
+            actor.is_none()
+                || !self.nodes.iter().any(|(&other, node)| {
+                    other != id && node.kind == NodeKind::Output { actor, channel }
+                }),
+            "This property already has an Actor Output"
+        );
+        let node = self.nodes.get_mut(&id).context("Missing output node")?;
+        ensure!(
+            matches!(node.kind, NodeKind::Output { .. }),
+            "Choose an Actor Output node"
+        );
+        node.kind = NodeKind::Output { actor, channel };
+        Ok(())
+    }
+
+    pub fn actor_removed(&mut self, index: usize) {
+        for node in self.nodes.values_mut() {
+            if let NodeKind::Output {
+                actor: Some(target),
+                channel,
+            } = node.kind
+            {
+                let actor = if target == index {
+                    None
+                } else {
+                    Some(target - usize::from(target > index))
+                };
+                node.kind = NodeKind::Output { actor, channel };
+            }
+        }
+    }
+
+    pub fn validate(&self, actors: usize) -> Result<()> {
+        ensure!(
+            self.nodes.len() <= MAX_NODES && self.wires.len() <= MAX_NODES * 2,
+            "Blueprint is too large"
+        );
+        let mut sinks = HashSet::new();
+        for (&id, node) in &self.nodes {
+            ensure!(
+                (1..=MAX_NODES as NodeId).contains(&id),
+                "Invalid blueprint node ID"
+            );
+            ensure!(
+                node.position
+                    .iter()
+                    .zip(PLACE_LIMIT)
+                    .all(|(&v, limit)| (0. ..=limit).contains(&v)),
+                "Invalid blueprint node position"
+            );
+            match node.kind {
+                NodeKind::Number { value } => ensure!(
+                    (-100_000. ..=100_000.).contains(&value),
+                    "Invalid blueprint number"
+                ),
+                NodeKind::Output {
+                    actor: Some(actor),
+                    channel,
+                } => {
+                    ensure!(
+                        actor < actors,
+                        "Blueprint output references a missing actor"
+                    );
+                    ensure!(
+                        sinks.insert((actor, channel)),
+                        "Duplicate blueprint output for actor property"
+                    );
+                }
+                _ => (),
+            }
+        }
+        let mut slots = HashSet::new();
+        for wire in &self.wires {
+            self.check_wire(*wire)?;
+            ensure!(
+                slots.insert((wire.target, wire.input)),
+                "Blueprint input has multiple wires"
+            );
+            ensure!(
+                !self.reaches(wire.target, wire.source, &mut HashSet::new()),
+                "Blueprint contains a feedback loop"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn affects_actor(&self, index: usize) -> bool {
+        self.wires.iter().any(|wire| {
+            self.nodes.get(&wire.target).is_some_and(|node| {
+                matches!(node.kind, NodeKind::Output { actor: Some(actor), .. } if actor == index)
+            })
+        })
+    }
+
+    pub fn preview(&self, id: NodeId, frame: u32, fps: u32) -> Option<f32> {
+        let node = self.nodes.get(&id)?;
+        let inputs: BTreeMap<_, _> = self
+            .wires
+            .iter()
+            .map(|wire| ((wire.target, wire.input), wire.source))
+            .collect();
+        let id = if matches!(node.kind, NodeKind::Output { .. }) {
+            *inputs.get(&(id, 0))?
+        } else {
+            id
+        };
+        Some(self.signal(
+            id,
+            &inputs,
+            &mut BTreeMap::new(),
+            frame as f32 / fps.max(1) as f32,
+            0,
+        ))
+    }
+
+    fn evaluate_with(
+        &self,
+        frame: u32,
+        fps: u32,
+        only: Option<usize>,
+    ) -> BTreeMap<usize, Adjustment> {
+        let mut out: BTreeMap<usize, Adjustment> = BTreeMap::new();
+        let driven: Vec<_> = self
+            .nodes
+            .iter()
+            .filter_map(|(&id, node)| match node.kind {
+                NodeKind::Output {
+                    actor: Some(actor),
+                    channel,
+                } if only.is_none_or(|only| only == actor) => Some((id, actor, channel)),
+                _ => None,
+            })
+            .collect();
+        if driven.is_empty() {
+            return out;
+        }
+        let inputs: BTreeMap<_, _> = self
+            .wires
+            .iter()
+            .map(|wire| ((wire.target, wire.input), wire.source))
+            .collect();
+        let mut cache = BTreeMap::new();
+        let t = frame as f32 / fps.max(1) as f32;
+        for (id, actor, channel) in driven {
+            if let Some(&input) = inputs.get(&(id, 0)) {
+                let value = self.signal(input, &inputs, &mut cache, t, 0);
+                out.entry(actor).or_default().set(channel, value);
+            }
+        }
+        out
+    }
+
+    pub fn evaluate(&self, frame: u32, fps: u32) -> BTreeMap<usize, Adjustment> {
+        self.evaluate_with(frame, fps, None)
+    }
+
+    pub fn adjustment(&self, actor: usize, frame: u32, fps: u32) -> Option<Adjustment> {
+        self.affects_actor(actor)
+            .then(|| self.evaluate_with(frame, fps, Some(actor)).remove(&actor))
+            .flatten()
+    }
+
+    fn signal(
+        &self,
+        id: NodeId,
+        inputs: &BTreeMap<(NodeId, u8), NodeId>,
+        cache: &mut BTreeMap<NodeId, f32>,
+        seconds: f32,
+        depth: usize,
+    ) -> f32 {
+        if let Some(&value) = cache.get(&id) {
+            return value;
+        }
+        if depth >= MAX_NODES {
+            return 0.;
+        }
+        let Some(node) = self.nodes.get(&id) else {
+            return 0.;
+        };
+        let mut input = |slot| {
+            inputs.get(&(id, slot)).map_or(0., |&from| {
+                self.signal(from, inputs, cache, seconds, depth + 1)
+            })
+        };
+        let value = match node.kind {
+            NodeKind::Time => seconds,
+            NodeKind::Number { value } => value,
+            NodeKind::Add => input(0) + input(1),
+            NodeKind::Multiply => input(0) * input(1),
+            NodeKind::Sine => (input(0).fract() * std::f32::consts::TAU).sin(),
+            NodeKind::Output { .. } => 0.,
+        }
+        .clamp(-100_000., 100_000.);
+        cache.insert(id, value);
+        value
+    }
+
+    pub fn wave(&mut self, actor: usize, actor_count: usize) -> Result<NodeId> {
+        let mut draft = self.clone();
+        let time = draft.add(NodeKind::Time, [30., 50.])?;
+        let sine = draft.add(NodeKind::Sine, [235., 50.])?;
+        let amp = draft.add(NodeKind::Number { value: 1.5 }, [235., 175.])?;
+        let mul = draft.add(NodeKind::Multiply, [440., 50.])?;
+        let sink = draft.add(
+            NodeKind::Output {
+                actor: None,
+                channel: Channel::MoveY,
+            },
+            [645., 50.],
+        )?;
+        draft.set_output(sink, Some(actor), Channel::MoveY, actor_count)?;
+        for (source, target, input) in [
+            (time, sine, 0),
+            (sine, mul, 0),
+            (amp, mul, 1),
+            (mul, sink, 0),
+        ] {
+            draft.connect(Wire {
+                source,
+                target,
+                input,
+            })?;
+        }
+        *self = draft;
+        Ok(sink)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::{Project, SceneActorKind};
+
+    #[test]
+    fn wave_is_deterministic_and_remaps_targets() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::open(dir.path())?;
+        project.place_scene_actor(SceneActorKind::Empty, Vec3::ZERO)?;
+        let actor = project.place_scene_actor(SceneActorKind::Empty, Vec3::ZERO)?;
+        let sink = project.blueprint.wave(actor, project.actors.len())?;
+        let before = project.blueprint.clone();
+        assert!(project.blueprint.wave(actor, project.actors.len()).is_err());
+        assert_eq!(project.blueprint, before, "template must be atomic");
+        let mut result = project.actors[actor].clone();
+        project
+            .blueprint
+            .adjustment(actor, 6, 24)
+            .unwrap()
+            .apply(&mut result);
+        assert!((result.position.y - 1.5).abs() < 1e-5);
+        let mut result = project.actors[actor].clone();
+        project.blueprint.evaluate(18, 24)[&actor].apply(&mut result);
+        assert!((result.position.y + 1.5).abs() < 1e-5);
+        project.blueprint.validate(project.actors.len())?;
+        project.save()?;
+        assert_eq!(Project::open(dir.path())?.blueprint, project.blueprint);
+        project.blueprint.actor_removed(0);
+        assert!(project.blueprint.adjustment(0, 6, 24).is_some());
+        project.blueprint.actor_removed(0);
+        assert_eq!(
+            project.blueprint.nodes[&sink].kind,
+            NodeKind::Output {
+                actor: None,
+                channel: Channel::MoveY
+            }
+        );
+        assert!(project.blueprint.evaluate(6, 24).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn wires_replace_single_inputs_but_reject_cycles() -> Result<()> {
+        let mut graph = Blueprint::default();
+        let a = graph.add(NodeKind::Add, [0., 0.])?;
+        let b = graph.add(NodeKind::Add, [180., 0.])?;
+        let c = graph.add(NodeKind::Number { value: 1. }, [0., 90.])?;
+        let link = |source, target, input| Wire {
+            source,
+            target,
+            input,
+        };
+        graph.connect(link(a, b, 0))?;
+        assert!(graph.connect(link(b, a, 1)).is_err());
+        assert_eq!(graph.wires, vec![link(a, b, 0)]);
+        graph.connect(link(c, b, 0))?;
+        assert_eq!(graph.wires, vec![link(c, b, 0)]);
+        graph.delete(c);
+        assert!(graph.wires.is_empty());
+        graph.validate(0)?;
+        Ok(())
+    }
+}

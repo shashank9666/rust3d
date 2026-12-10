@@ -1,5 +1,5 @@
-use crate::{import, mesh::Mesh, sequence::Sequence};
-use anyhow::{anyhow, bail, Context, Result};
+use crate::{blueprint::Blueprint, import, landscape, mesh::Mesh, sequence::Sequence};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -7,6 +7,232 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
 };
+
+/// Editor-native scene entities. No importer, gameplay runtime or retained
+/// external object is needed to load one from the project manifest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SceneActorKind {
+    Empty,
+    Camera,
+    CineCamera,
+    DirectionalLight,
+    PointLight,
+    SpotLight,
+    RectLight,
+    SkyLight,
+    HeightFog,
+    SkyAtmosphere,
+    Volume,
+    LevelSequence,
+}
+
+impl SceneActorKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Empty => "Empty Actor",
+            Self::Camera => "Camera Actor",
+            Self::CineCamera => "Cine Camera Actor",
+            Self::DirectionalLight => "Directional Light",
+            Self::PointLight => "Point Light",
+            Self::SpotLight => "Spot Light",
+            Self::RectLight => "Rect Light",
+            Self::SkyLight => "Sky Light",
+            Self::HeightFog => "Exponential Height Fog",
+            Self::SkyAtmosphere => "Sky Atmosphere",
+            Self::Volume => "Bounds Volume",
+            Self::LevelSequence => "Level Sequence Actor",
+        }
+    }
+
+    fn settings(self) -> SceneActor {
+        use SceneActorKind as K;
+        let camera = CameraSettings {
+            fov_deg: 45.,
+            aperture: 2.8,
+            focus_distance: 10.,
+        };
+        let light = LightSettings {
+            intensity: 4.,
+            color: [1.; 3],
+            range: 24.,
+            cone_deg: 45.,
+            width: 5.,
+            height: 3.,
+        };
+        match self {
+            K::Empty => SceneActor::Empty,
+            K::Camera => SceneActor::Camera(camera),
+            K::CineCamera => SceneActor::CineCamera(CameraSettings {
+                fov_deg: 39.6,
+                ..camera
+            }),
+            K::DirectionalLight => SceneActor::DirectionalLight(LightSettings {
+                intensity: 0.9,
+                ..light
+            }),
+            K::PointLight => SceneActor::PointLight(light),
+            K::SpotLight => SceneActor::SpotLight(LightSettings {
+                intensity: 7.,
+                ..light
+            }),
+            K::RectLight => SceneActor::RectLight(LightSettings {
+                intensity: 6.,
+                ..light
+            }),
+            K::SkyLight => SceneActor::SkyLight(LightSettings {
+                intensity: 0.35,
+                ..light
+            }),
+            K::HeightFog => SceneActor::HeightFog(FogSettings {
+                density: 0.018,
+                color: [0.53, 0.63, 0.71],
+                falloff: 0.1,
+            }),
+            K::SkyAtmosphere => SceneActor::SkyAtmosphere(AtmosphereSettings {
+                color: [0.41, 0.60, 0.83],
+                strength: 1.,
+            }),
+            K::LevelSequence => SceneActor::LevelSequence,
+            K::Volume => SceneActor::Volume(VolumeSettings {
+                size: Vec3::splat(6.),
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraSettings {
+    /// Vertical field of view in degrees.
+    pub fov_deg: f32,
+    pub aperture: f32,
+    pub focus_distance: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LightSettings {
+    /// Preview-light multiplier; not a photometric lumen or lux measure.
+    pub intensity: f32,
+    pub color: [f32; 3],
+    pub range: f32,
+    /// Outer cone angle, in degrees, from light axis to the edge.
+    pub cone_deg: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FogSettings {
+    pub density: f32,
+    pub color: [f32; 3],
+    pub falloff: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AtmosphereSettings {
+    pub color: [f32; 3],
+    pub strength: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VolumeSettings {
+    /// Full local-space size (not a radius or half extent).
+    pub size: Vec3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "settings",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum SceneActor {
+    Empty,
+    Camera(CameraSettings),
+    CineCamera(CameraSettings),
+    DirectionalLight(LightSettings),
+    PointLight(LightSettings),
+    SpotLight(LightSettings),
+    RectLight(LightSettings),
+    SkyLight(LightSettings),
+    HeightFog(FogSettings),
+    SkyAtmosphere(AtmosphereSettings),
+    Volume(VolumeSettings),
+    LevelSequence,
+}
+
+impl SceneActor {
+    pub const fn kind(self) -> SceneActorKind {
+        match self {
+            Self::Empty => SceneActorKind::Empty,
+            Self::Camera(_) => SceneActorKind::Camera,
+            Self::CineCamera(_) => SceneActorKind::CineCamera,
+            Self::DirectionalLight(_) => SceneActorKind::DirectionalLight,
+            Self::PointLight(_) => SceneActorKind::PointLight,
+            Self::SpotLight(_) => SceneActorKind::SpotLight,
+            Self::RectLight(_) => SceneActorKind::RectLight,
+            Self::SkyLight(_) => SceneActorKind::SkyLight,
+            Self::HeightFog(_) => SceneActorKind::HeightFog,
+            Self::SkyAtmosphere(_) => SceneActorKind::SkyAtmosphere,
+            Self::Volume(_) => SceneActorKind::Volume,
+            Self::LevelSequence => SceneActorKind::LevelSequence,
+        }
+    }
+
+    pub fn valid(self) -> bool {
+        let color = |v: [f32; 3]| v.into_iter().all(|c| (0.0..=1.).contains(&c));
+        match self {
+            Self::Empty | Self::LevelSequence => true,
+            Self::Camera(c) | Self::CineCamera(c) => {
+                (5.0..=170.).contains(&c.fov_deg)
+                    && (0.7..=64.).contains(&c.aperture)
+                    && (0.01..=100_000.).contains(&c.focus_distance)
+            }
+            Self::DirectionalLight(l)
+            | Self::PointLight(l)
+            | Self::SpotLight(l)
+            | Self::RectLight(l)
+            | Self::SkyLight(l) => {
+                (0.0..=1000.).contains(&l.intensity)
+                    && color(l.color)
+                    && (0.05..=10_000.).contains(&l.range)
+                    && (1.0..=89.).contains(&l.cone_deg)
+                    && (0.01..=10_000.).contains(&l.width)
+                    && (0.01..=10_000.).contains(&l.height)
+            }
+            Self::HeightFog(f) => {
+                color(f.color)
+                    && (0.0..=2.).contains(&f.density)
+                    && (0.0..=10.).contains(&f.falloff)
+            }
+            Self::SkyAtmosphere(s) => color(s.color) && (0.0..=4.).contains(&s.strength),
+            Self::Volume(v) => {
+                v.size.is_finite()
+                    && v.size.min_element() >= 0.01
+                    && v.size.max_element() <= 10_000.
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mobility {
+    #[default]
+    Static,
+    Movable,
+}
+
+impl Mobility {
+    fn is_static(&self) -> bool {
+        *self == Self::Static
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,9 +243,22 @@ pub struct Actor {
     pub rotation: Vec3,
     pub scale: f32,
     pub visible: bool,
+    #[serde(default, skip_serializing_if = "Mobility::is_static")]
+    pub mobility: Mobility,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_tint: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<SceneActor>,
 }
 
 impl Actor {
+    pub fn is_camera(&self) -> bool {
+        matches!(
+            self.scene,
+            Some(SceneActor::Camera(_) | SceneActor::CineCamera(_))
+        )
+    }
+
     pub fn transform(&self) -> Mat4 {
         let r = self.rotation.to_array().map(f32::to_radians);
         Mat4::from_scale_rotation_translation(
@@ -30,10 +269,54 @@ impl Actor {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Starter {
+    Outdoor,
+    Blank,
+}
+
+/// Stable recipe identifiers. Keep these names and geometry stable for existing projects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Builtin {
+    Landscape,
+    Stage,
+    SceneProxy,
+}
+
+impl Builtin {
+    fn file(self) -> &'static str {
+        match self {
+            Self::Landscape => "starter-landscape-v1",
+            Self::Stage => "starter-stage-v1",
+            Self::SceneProxy => "scene-actor-proxy-v1",
+        }
+    }
+
+    fn asset(self, name: String, terrain: Option<&landscape::Terrain>) -> Asset {
+        let mesh = match self {
+            Self::Landscape => terrain.expect("initialized terrain").mesh(),
+            Self::Stage => landscape::stage(),
+            Self::SceneProxy => Mesh::default(),
+        };
+        Asset {
+            name,
+            file: self.file().to_owned(),
+            mesh,
+            builtin: Some(self),
+        }
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 pub struct Asset {
     pub name: String,
     pub file: String,
     pub mesh: Mesh,
+    pub builtin: Option<Builtin>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -44,6 +327,15 @@ struct Manifest {
     actors: Vec<Actor>,
     #[serde(default)]
     sequence: Sequence,
+    #[serde(default, skip_serializing_if = "Blueprint::is_empty")]
+    blueprint: Blueprint,
+    #[serde(default, skip_serializing_if = "is_false")]
+    outdoor: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "landscape::TerrainRecord::procedural_default"
+    )]
+    terrain: landscape::TerrainRecord,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -51,18 +343,155 @@ struct Manifest {
 struct AssetRef {
     name: String,
     file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    builtin: Option<Builtin>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    material_overrides: std::collections::BTreeMap<usize, crate::mesh::MaterialParams>,
 }
 
 pub struct Project {
     pub root: PathBuf,
     pub assets: Vec<Asset>,
+    material_overrides: std::collections::BTreeMap<
+        usize,
+        std::collections::BTreeMap<usize, crate::mesh::MaterialParams>,
+    >,
     pub actors: Vec<Actor>,
     pub sequence: Sequence,
+    pub blueprint: Blueprint,
+    pub outdoor: bool,
+    terrain: Option<landscape::Terrain>,
 }
 
 impl Project {
+    pub const MANIFEST: &'static str = "scene.re5.json";
+    const RECOVERY: &'static str = "scene.autosave.re5.json";
+    const MAX_MANIFEST: u64 = 8 * 1024 * 1024;
+
+    pub fn name(&self) -> String {
+        self.root
+            .file_name()
+            .unwrap_or(self.root.as_os_str())
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Open only a saved project. Browsing to a typo cannot create a workspace.
+    pub fn open_existing(path: &Path) -> Result<Self> {
+        let root = Self::workspace_path(path);
+        ensure!(
+            root.is_dir(),
+            "Choose a project folder or its {}",
+            Self::MANIFEST
+        );
+        ensure!(
+            root.join(Self::MANIFEST).is_file(),
+            "No saved project found under {}",
+            root.display()
+        );
+        Self::open(root)
+    }
+
+    pub(crate) fn workspace_path(path: &Path) -> &Path {
+        if !path.is_dir() && path.file_name().is_some_and(|n| n == Self::MANIFEST) {
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+        } else {
+            path
+        }
+    }
+
+    pub(crate) fn recovery_available(root: &Path) -> bool {
+        let path = root.join(Self::RECOVERY);
+        let Ok(recovery) = path.symlink_metadata() else {
+            return false;
+        };
+        if !recovery.is_file() || recovery.len() > Self::MAX_MANIFEST {
+            return false;
+        }
+        match fs::metadata(root.join(Self::MANIFEST)) {
+            Ok(manual) => match (recovery.modified(), manual.modified()) {
+                (Ok(a), Ok(b)) => a >= b,
+                _ => false,
+            },
+            Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+
+    pub(crate) fn open_recovery(root: &Path) -> Result<Self> {
+        Self::open_manifest(root, Self::RECOVERY, false)
+    }
+
+    /// Blank project helper for fixtures and tests.
+    #[cfg(test)]
+    pub fn create(parent: &Path, name: &str) -> Result<Self> {
+        Self::create_with_starter(parent, name, Starter::Blank)
+    }
+
+    /// Save a project in a new folder; do not modify existing projects.
+    pub fn create_with_starter(parent: &Path, name: &str, starter: Starter) -> Result<Self> {
+        let name = name.trim();
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end()
+            .to_ascii_uppercase();
+        let reserved = matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || ["COM", "LPT"].into_iter().any(|dev| {
+            stem.strip_prefix(dev).is_some_and(|digit| {
+                matches!(
+                    digit,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+        });
+        ensure!(
+            !name.is_empty()
+                && name.chars().count() <= 64
+                && !name.ends_with('.')
+                && !name.chars().any(|c| c.is_control()
+                    || matches!(c, '<' | '>' | ':' | '/' | '\\' | '"' | '|' | '?' | '*'))
+                && !reserved,
+            "Choose a valid project name of 1–64 characters"
+        );
+        let parent = parent
+            .canonicalize()
+            .context("Choose an existing location for the project")?;
+        ensure!(parent.is_dir(), "Project location must be a directory");
+        let root = parent.join(name);
+        fs::create_dir(&root).with_context(|| {
+            format!(
+                "Create a new folder at {} (it must not already exist)",
+                root.display()
+            )
+        })?;
+        let mut project = Self::open(&root)?;
+        if starter == Starter::Outdoor {
+            project.outdoor = true;
+            project.terrain = Some(landscape::Terrain::new(landscape::TerrainRecord::default())?);
+            project.assets.extend([
+                Builtin::Landscape.asset("Landscape".to_owned(), project.terrain.as_ref()),
+                Builtin::Stage.asset("Tiled Platform".to_owned(), None),
+            ]);
+            project.place(0)?;
+            project.place(1)?;
+        }
+        project.save()?;
+        Ok(project)
+    }
+
     pub fn open(root: &Path) -> Result<Self> {
-        fs::create_dir_all(root).context("create project directory")?;
+        Self::open_manifest(root, Self::MANIFEST, true)
+    }
+
+    fn open_manifest(root: &Path, name: &str, allow_missing: bool) -> Result<Self> {
+        if allow_missing {
+            fs::create_dir_all(root).context("create project directory")?;
+        }
         let root = root.canonicalize()?;
         fs::create_dir_all(root.join("Content"))?;
         let content = root.join("Content").canonicalize()?;
@@ -72,20 +501,56 @@ impl Project {
         let mut project = Self {
             root,
             assets: vec![],
+            material_overrides: Default::default(),
             actors: vec![],
             sequence: Sequence::default(),
+            blueprint: Blueprint::default(),
+            outdoor: false,
+            terrain: None,
         };
-        let manifest = match fs::File::open(project.root.join("scene.re5.json")) {
+        let manifest = match fs::File::open(project.root.join(name)) {
             Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(project),
+            Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(project)
+            }
             Err(err) => return Err(err).context("open scene manifest"),
         };
-        let manifest: Manifest = serde_json::from_reader(manifest.take(2 * 1024 * 1024))
+        let metadata = manifest.metadata()?;
+        ensure!(
+            metadata.is_file() && metadata.len() <= Self::MAX_MANIFEST,
+            "scene manifest is not a regular file or is too large"
+        );
+        let manifest: Manifest = serde_json::from_reader(manifest.take(Self::MAX_MANIFEST + 1))
             .context("read scene manifest")?;
         if manifest.version != 1 || manifest.assets.len() > 256 || manifest.actors.len() > 1024 {
             bail!("unsupported manifest version or scene size");
         }
+        project.outdoor = manifest.outdoor;
+        let mut terrain_record = Some(manifest.terrain);
+        let mut builtins_seen = std::collections::HashSet::new();
         for item in manifest.assets {
+            if let Some(builtin) = item.builtin {
+                ensure!(
+                    item.material_overrides.is_empty(),
+                    "built-in assets do not support imported material overrides"
+                );
+                ensure!(
+                    (project.outdoor || builtin == Builtin::SceneProxy)
+                        && item.file == builtin.file()
+                        && !item.name.trim().is_empty()
+                        && builtins_seen.insert(builtin),
+                    "invalid or duplicate built-in asset"
+                );
+                if builtin == Builtin::Landscape {
+                    project.terrain = Some(landscape::Terrain::new(
+                        terrain_record.take().unwrap_or_default(),
+                    )?);
+                }
+                project
+                    .assets
+                    .push(builtin.asset(item.name, project.terrain.as_ref()));
+                continue;
+            }
             let leaf = Path::new(&item.file);
             if item.name.trim().is_empty()
                 || leaf.file_name() != Some(leaf.as_os_str())
@@ -100,29 +565,70 @@ impl Project {
             if full.parent() != Some(content.as_path()) {
                 bail!("asset points outside project Content");
             }
-            let mesh = import::load(&full).with_context(|| format!("load {}", item.name))?;
+            let mut mesh = import::load(&full).with_context(|| format!("load {}", item.name))?;
+            for (&slot, &edits) in &item.material_overrides {
+                ensure!(edits.valid(), "invalid material settings in {}", item.name);
+                let material = mesh
+                    .materials
+                    .get_mut(slot)
+                    .context("material override points to a missing slot")?;
+                edits.apply(material);
+            }
+            if !item.material_overrides.is_empty() {
+                project
+                    .material_overrides
+                    .insert(project.assets.len(), item.material_overrides);
+            }
             project.assets.push(Asset {
                 name: item.name,
                 file: item.file,
                 mesh,
+                builtin: None,
             });
         }
+        ensure!(
+            terrain_record
+                .as_ref()
+                .map_or(true, landscape::TerrainRecord::procedural_default),
+            "landscape edits require a landscape asset"
+        );
         for actor in &manifest.actors {
-            if actor.asset >= project.assets.len()
-                || actor.name.trim().is_empty()
-                || !actor.position.is_finite()
-                || actor.position.abs().max_element() > 100_000.
-                || !actor.rotation.is_finite()
-                || actor.rotation.abs().max_element() > 360_000.
-                || !(0.001..=1000.).contains(&actor.scale)
-            {
-                bail!("invalid actor in saved scene");
-            }
+            project.validate_actor(actor)?;
         }
-        manifest.sequence.validate(manifest.actors.len())?;
+        manifest.sequence.validate(&manifest.actors)?;
+        manifest.blueprint.validate(manifest.actors.len())?;
         project.sequence = manifest.sequence;
+        project.blueprint = manifest.blueprint;
         project.actors = manifest.actors;
         Ok(project)
+    }
+
+    pub(crate) fn edit_material(
+        &mut self,
+        asset: usize,
+        slot: usize,
+        edits: crate::mesh::MaterialParams,
+    ) -> Result<()> {
+        ensure!(edits.valid(), "invalid material values");
+        let asset_ref = self
+            .assets
+            .get_mut(asset)
+            .context("select an imported mesh")?;
+        ensure!(
+            asset_ref.builtin.is_none(),
+            "built-in materials cannot be edited here"
+        );
+        let material = asset_ref
+            .mesh
+            .materials
+            .get_mut(slot)
+            .context("select a material slot")?;
+        edits.apply(material);
+        self.material_overrides
+            .entry(asset)
+            .or_default()
+            .insert(slot, edits);
+        Ok(())
     }
 
     pub fn import(&mut self, source: &Path) -> Result<usize> {
@@ -170,7 +676,12 @@ impl Project {
             let dest = content.join(&file);
             match copy.persist_noclobber(&dest) {
                 Ok(_) => {
-                    self.assets.push(Asset { name, file, mesh });
+                    self.assets.push(Asset {
+                        name,
+                        file,
+                        mesh,
+                        builtin: None,
+                    });
                     return Ok(self.assets.len() - 1);
                 }
                 Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -182,15 +693,87 @@ impl Project {
         bail!("no free asset filename");
     }
 
+    fn validate_actor(&self, actor: &Actor) -> Result<()> {
+        let asset = self
+            .assets
+            .get(actor.asset)
+            .context("invalid actor asset index")?;
+        ensure!(
+            !actor.name.trim().is_empty()
+                && actor.position.is_finite()
+                && actor.position.abs().max_element() <= 100_000.
+                && actor.rotation.is_finite()
+                && actor.rotation.abs().max_element() <= 360_000.
+                && (0.001..=1000.).contains(&actor.scale)
+                && actor
+                    .material_tint
+                    .map_or(true, |c| c.iter().all(|v| (0.0..=1.0).contains(v))),
+            "invalid actor in scene"
+        );
+        ensure!(
+            (asset.builtin == Some(Builtin::SceneProxy)) == actor.scene.is_some()
+                && actor.scene.map_or(true, SceneActor::valid),
+            "invalid settings or asset for scene actor"
+        );
+        Ok(())
+    }
+
     pub fn place(&mut self, asset: usize) -> Result<usize> {
-        if self.actors.len() >= 1024 {
-            bail!("this prototype supports up to 1024 objects");
-        }
         let item = self.assets.get(asset).context("select an imported asset")?;
+        ensure!(
+            item.builtin != Some(Builtin::SceneProxy),
+            "choose a scene actor type to place"
+        );
         let stem = Path::new(&item.name)
             .file_stem()
             .and_then(|n| n.to_str())
-            .unwrap_or("Mesh");
+            .unwrap_or("Mesh")
+            .to_owned();
+        self.place_named(asset, &stem, Vec3::ZERO, None)
+    }
+
+    pub fn place_scene_actor(&mut self, kind: SceneActorKind, position: Vec3) -> Result<usize> {
+        ensure!(
+            position.is_finite() && position.abs().max_element() <= 100_000.,
+            "invalid placement position"
+        );
+        ensure!(
+            self.actors.len() < 1024,
+            "this prototype supports up to 1024 objects"
+        );
+        let proxy = Builtin::SceneProxy;
+        let asset = if let Some(i) = self.assets.iter().position(|a| a.builtin == Some(proxy)) {
+            i
+        } else {
+            ensure!(
+                self.assets.len() < 256,
+                "this prototype supports up to 256 assets"
+            );
+            self.assets
+                .push(proxy.asset("Scene Actor Proxy".to_owned(), None));
+            self.assets.len() - 1
+        };
+        let actor = self.place_named(asset, kind.label(), position, Some(kind.settings()))?;
+        self.actors[actor].rotation = match kind {
+            SceneActorKind::DirectionalLight => Vec3::new(-50., -30., 0.),
+            SceneActorKind::SpotLight => Vec3::new(-32., 0., 0.),
+            SceneActorKind::RectLight => Vec3::new(-25., 0., 0.),
+            _ => Vec3::ZERO,
+        };
+        Ok(actor)
+    }
+
+    fn place_named(
+        &mut self,
+        asset: usize,
+        stem: &str,
+        position: Vec3,
+        scene: Option<SceneActor>,
+    ) -> Result<usize> {
+        ensure!(
+            self.actors.len() < 1024,
+            "this prototype supports up to 1024 objects"
+        );
         let mut name = stem.to_owned();
         let mut suffix = 2;
         while self.actors.iter().any(|actor| actor.name == name) {
@@ -200,41 +783,447 @@ impl Project {
         self.actors.push(Actor {
             name,
             asset,
-            position: Vec3::ZERO,
+            position,
             rotation: Vec3::ZERO,
             scale: 1.,
             visible: true,
+            mobility: Mobility::Static,
+            material_tint: None,
+            scene,
         });
         Ok(self.actors.len() - 1)
     }
 
+    fn terrain_asset(&self) -> Option<usize> {
+        self.assets
+            .iter()
+            .position(|asset| asset.builtin == Some(Builtin::Landscape))
+    }
+
+    pub fn terrain_actor(&self) -> Option<usize> {
+        let key = self.terrain_asset()?;
+        self.actors
+            .iter()
+            .position(|actor| actor.asset == key && actor.visible)
+            .or_else(|| self.actors.iter().position(|actor| actor.asset == key))
+    }
+
+    pub fn create_terrain(&mut self) -> Result<usize> {
+        if let Some(actor) = self.terrain_actor() {
+            return Ok(actor);
+        }
+        ensure!(
+            self.actors.len() < 1024,
+            "this prototype supports up to 1024 objects"
+        );
+        let asset = if let Some(asset) = self.terrain_asset() {
+            asset
+        } else {
+            ensure!(
+                self.assets.len() < 256,
+                "this prototype supports up to 256 assets"
+            );
+            let terrain = landscape::Terrain::new(landscape::TerrainRecord::flat())?;
+            self.assets
+                .push(Builtin::Landscape.asset("Landscape".to_owned(), Some(&terrain)));
+            self.terrain = Some(terrain);
+            self.assets.len() - 1
+        };
+        let actor = self.place(asset)?;
+        self.outdoor = true;
+        Ok(actor)
+    }
+
+    pub fn terrain_hit(&self, actor: usize, ray_origin: Vec3, ray_direction: Vec3) -> Option<Vec3> {
+        self.terrain_hit_impl(actor, ray_origin, ray_direction, false)
+    }
+
+    pub fn terrain_hit_through_holes(
+        &self,
+        actor: usize,
+        ray_origin: Vec3,
+        ray_direction: Vec3,
+    ) -> Option<Vec3> {
+        self.terrain_hit_impl(actor, ray_origin, ray_direction, true)
+    }
+
+    fn terrain_hit_impl(
+        &self,
+        actor: usize,
+        ray_origin: Vec3,
+        ray_direction: Vec3,
+        include_holes: bool,
+    ) -> Option<Vec3> {
+        let item = self.actors.get(actor)?;
+        if !item.visible || self.terrain_asset()? != item.asset {
+            return None;
+        }
+        let inv = item.transform().inverse();
+        let o = inv.transform_point3(ray_origin);
+        let d = inv.transform_vector3(ray_direction);
+        let terrain = self.terrain.as_ref()?;
+        if include_holes {
+            terrain.ray_hit_through_holes(o, d)
+        } else {
+            terrain.ray_hit(o, d)
+        }
+    }
+
+    pub fn terrain_local_height(&self, x: f32, z: f32) -> Option<f32> {
+        self.terrain.as_ref()?.surface_height(x, z)
+    }
+
+    pub fn terrain_world_hit(
+        &self,
+        actor: usize,
+        ray_origin: Vec3,
+        ray_direction: Vec3,
+    ) -> Option<Vec3> {
+        let local = self.terrain_hit(actor, ray_origin, ray_direction)?;
+        Some(self.actors.get(actor)?.transform().transform_point3(local))
+    }
+
+    #[cfg(test)]
+    pub fn brush_terrain(
+        &mut self,
+        actor: usize,
+        hit: Vec3,
+        radius: f32,
+        strength: f32,
+        tool: landscape::Brush,
+    ) -> Result<bool> {
+        self.brush_terrain_with(
+            actor,
+            hit,
+            landscape::BrushSettings {
+                radius,
+                strength,
+                ..Default::default()
+            },
+            tool,
+        )
+    }
+
+    pub fn brush_terrain_with(
+        &mut self,
+        actor: usize,
+        hit: Vec3,
+        settings: landscape::BrushSettings,
+        tool: landscape::Brush,
+    ) -> Result<bool> {
+        let asset = self.terrain_asset().context("create a landscape first")?;
+        ensure!(
+            self.actors
+                .get(actor)
+                .is_some_and(|item| item.asset == asset && item.visible),
+            "select a visible landscape"
+        );
+        let terrain = self.terrain.as_mut().context("create a landscape first")?;
+        if !terrain.dab_with(hit, settings, tool)? {
+            return Ok(false);
+        }
+        self.assets[asset].mesh = terrain.mesh();
+        Ok(true)
+    }
+
+    pub fn terrain_edits(&self) -> Option<landscape::TerrainRecord> {
+        Some(self.terrain.as_ref()?.record.clone())
+    }
+
+    pub fn restore_terrain(&mut self, snapshot: landscape::TerrainRecord) -> Result<()> {
+        let asset = self.terrain_asset().context("create a landscape first")?;
+        let terrain = landscape::Terrain::new(snapshot)?;
+        self.assets[asset].mesh = terrain.mesh();
+        self.terrain = Some(terrain);
+        Ok(())
+    }
+
+    pub fn reset_terrain(&mut self) -> Result<()> {
+        let original = self
+            .terrain
+            .as_ref()
+            .context("create a landscape first")?
+            .record
+            .without_edits();
+        self.restore_terrain(original)
+    }
+
     pub fn save(&self) -> Result<()> {
+        self.write_manifest(Self::MANIFEST, false).map(|_| ())
+    }
+
+    pub(crate) fn save_recovery(&self) -> Result<bool> {
+        self.write_manifest(Self::RECOVERY, true)
+    }
+
+    pub(crate) fn clear_recovery(&self) -> Result<()> {
+        match fs::remove_file(self.root.join(Self::RECOVERY)) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err).context("remove superseded recovery copy"),
+        }
+    }
+
+    fn write_manifest(&self, name: &str, skip_unchanged: bool) -> Result<bool> {
+        for actor in &self.actors {
+            self.validate_actor(actor)?;
+        }
+        self.sequence.validate(&self.actors)?;
+        self.blueprint.validate(self.actors.len())?;
         let manifest = Manifest {
             version: 1,
             assets: self
                 .assets
                 .iter()
-                .map(|a| AssetRef {
+                .enumerate()
+                .map(|(i, a)| AssetRef {
                     name: a.name.clone(),
                     file: a.file.clone(),
+                    builtin: a.builtin,
+                    material_overrides: self
+                        .material_overrides
+                        .get(&i)
+                        .cloned()
+                        .unwrap_or_default(),
                 })
                 .collect(),
             actors: self.actors.clone(),
             sequence: self.sequence.clone(),
+            blueprint: self.blueprint.clone(),
+            outdoor: self.outdoor,
+            terrain: self.terrain_edits().unwrap_or_default(),
         };
+        let mut data = serde_json::to_vec_pretty(&manifest)?;
+        data.push(b'\n');
+        ensure!(
+            data.len() as u64 <= Self::MAX_MANIFEST,
+            "scene manifest exceeds 8 MiB; remove unused animation tracks or assets before saving"
+        );
+        let path = self.root.join(name);
+        if skip_unchanged {
+            if let Ok(metadata) = path.symlink_metadata() {
+                if metadata.is_file() && metadata.len() == data.len() as u64 {
+                    if let Ok(file) = fs::File::open(&path) {
+                        let mut previous = Vec::with_capacity(data.len());
+                        if file
+                            .take(Self::MAX_MANIFEST + 1)
+                            .read_to_end(&mut previous)
+                            .is_ok()
+                            && previous == data
+                        {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+        }
         let mut file = tempfile::NamedTempFile::new_in(&self.root)?;
-        serde_json::to_writer_pretty(file.as_file_mut(), &manifest)?;
-        file.write_all(b"\n")?;
+        file.write_all(&data)?;
         file.as_file().sync_all()?;
-        file.persist(self.root.join("scene.re5.json"))
-            .context("save scene manifest")?;
-        Ok(())
+        file.persist(path).context("save scene manifest")?;
+        Ok(true)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_scene_entities_share_proxy_and_round_trip_without_outdoor_template() -> Result<()> {
+        use SceneActorKind::*;
+        let temp = tempfile::tempdir()?;
+        let mut project = Project::create(temp.path(), "typed-actors")?;
+        let kinds = [
+            Empty,
+            Camera,
+            CineCamera,
+            DirectionalLight,
+            PointLight,
+            SpotLight,
+            RectLight,
+            SkyLight,
+            HeightFog,
+            SkyAtmosphere,
+            Volume,
+            LevelSequence,
+        ];
+        for (i, kind) in kinds.into_iter().enumerate() {
+            let id = project.place_scene_actor(kind, Vec3::new(i as f32, 2., -1.))?;
+            assert_eq!(id, i);
+            assert_eq!(project.actors[id].name, kind.label());
+            assert_eq!(project.actors[id].scene.unwrap().kind(), kind);
+        }
+        assert_eq!(project.assets.len(), 1);
+        assert_eq!(project.assets[0].builtin, Some(Builtin::SceneProxy));
+        assert!(project.assets[0].mesh.vertices.is_empty());
+        assert!(project.place(0).is_err());
+        let duplicate = project.place_scene_actor(Camera, Vec3::ZERO)?;
+        assert_eq!(project.actors[duplicate].name, "Camera Actor 2");
+        let SceneActor::Camera(mut lens) = project.actors[1].scene.unwrap() else {
+            unreachable!()
+        };
+        lens.fov_deg = 70.;
+        project.actors[1].scene = Some(SceneActor::Camera(lens));
+        project.save()?;
+        let reopened = Project::open_existing(&project.root)?;
+        assert!(!reopened.outdoor);
+        assert_eq!(reopened.actors.len(), project.actors.len());
+        assert!(reopened
+            .actors
+            .iter()
+            .zip(&project.actors)
+            .all(|(a, b)| a.scene == b.scene && a.position == b.position));
+        assert_eq!(reopened.actors[1].scene, Some(SceneActor::Camera(lens)));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_scene_actor_edit_never_replaces_saved_project() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut project = Project::create(temp.path(), "invalid-actors")?;
+        let i = project.place_scene_actor(SceneActorKind::SpotLight, Vec3::ZERO)?;
+        project.save()?;
+        let valid = fs::read(project.root.join(Project::MANIFEST))?;
+        let SceneActor::SpotLight(mut settings) = project.actors[i].scene.unwrap() else {
+            unreachable!()
+        };
+        settings.cone_deg = 90.;
+        project.actors[i].scene = Some(SceneActor::SpotLight(settings));
+        assert!(project.save().is_err());
+        project.actors[i].scene = None;
+        assert!(project.save().is_err());
+        let index = project.actors.len();
+        assert!(project
+            .place_scene_actor(SceneActorKind::SkyLight, Vec3::splat(f32::INFINITY))
+            .is_err());
+        assert_eq!(project.actors.len(), index);
+        assert_eq!(valid, fs::read(project.root.join(Project::MANIFEST))?);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_manifest_is_rejected_on_load() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = Project::create(temp.path(), "oversized")?;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(project.root.join(Project::MANIFEST))?;
+        file.set_len(Project::MAX_MANIFEST + 1)?;
+        let err = Project::open_existing(&project.root)
+            .err()
+            .expect("must reject oversized manifests");
+        assert!(err.to_string().contains("too large"));
+        Ok(())
+    }
+
+    #[test]
+    fn terrain_holes_persist_and_can_be_painted_back_in_project() -> Result<()> {
+        use landscape::{Brush, BrushSettings};
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::create(dir.path(), "holes")?;
+        let actor = project.create_terrain()?;
+        let ray = Vec3::new(0.3, 15., 0.5);
+        let point = project.terrain_hit(actor, ray, -Vec3::Y).unwrap();
+        let brush = BrushSettings {
+            radius: 5.,
+            strength: 1.,
+            ..Default::default()
+        };
+        let original_faces = project.assets[project.actors[actor].asset]
+            .mesh
+            .vertices
+            .len();
+        assert!(project.brush_terrain_with(
+            actor,
+            point,
+            brush,
+            Brush::Visibility { hidden: true }
+        )?);
+        project.save()?;
+        let mut p = Project::open_existing(&project.root)?;
+        assert!(p.terrain_hit(actor, ray, -Vec3::Y).is_none());
+        let hit = p.terrain_hit_through_holes(actor, ray, -Vec3::Y).unwrap();
+        assert_eq!(hit, point);
+        assert!(p.brush_terrain_with(actor, hit, brush, Brush::Visibility { hidden: false })?);
+        assert_eq!(p.terrain_hit(actor, ray, -Vec3::Y), Some(point));
+        assert_eq!(
+            p.assets[p.actors[actor].asset].mesh.vertices.len(),
+            original_faces
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn editable_terrain_world_hit_round_trip_restore_and_reset() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::create(dir.path(), "editable-terrain")?;
+        assert!(project.terrain_actor().is_none());
+        let i = project.create_terrain()?;
+        assert_eq!(project.create_terrain()?, i);
+        project.actors[i].position = Vec3::new(20., 3., -8.);
+        project.actors[i].scale = 2.;
+        let o = Vec3::new(20., 100., -8.);
+        let hit = project.terrain_hit(i, o, -Vec3::Y).unwrap();
+        assert_eq!(hit, Vec3::ZERO);
+        let original = project.terrain_edits().unwrap();
+        assert!(project.brush_terrain(i, hit, 6.0, 1.0, landscape::Brush::Raise)?);
+        assert!(project.brush_terrain(
+            i,
+            hit,
+            6.0,
+            1.0,
+            landscape::Brush::Paint([0.1, 0.3, 0.6])
+        )?);
+        let current = project.terrain_edits().unwrap();
+        let height = project.terrain_world_hit(i, o, -Vec3::Y).unwrap().y;
+        assert!((height - 6.6).abs() < 1e-3);
+        project.restore_terrain(original)?;
+        assert!((project.terrain_world_hit(i, o, -Vec3::Y).unwrap().y - 3.).abs() < 1e-3);
+        project.restore_terrain(current)?;
+        project.actors[i].material_tint = Some([0.1, 0.3, 0.6]);
+        project.save()?;
+        let mut reopened = Project::open_existing(&project.root)?;
+        assert_eq!(reopened.terrain_actor(), Some(i));
+        assert_eq!(reopened.actors[i].material_tint, Some([0.1, 0.3, 0.6]));
+        let a = &project.assets[project.actors[i].asset].mesh.vertices;
+        let b = &reopened.assets[reopened.actors[i].asset].mesh.vertices;
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(a),
+            bytemuck::cast_slice::<_, u8>(b)
+        );
+        reopened.reset_terrain()?;
+        assert!((reopened.terrain_world_hit(i, o, -Vec3::Y).unwrap().y - 3.).abs() < 1e-3);
+        Ok(())
+    }
+
+    #[test]
+    fn outdoor_template_round_trips_builtins_and_actor_edits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut project =
+            Project::create_with_starter(dir.path(), "Landscape test", Starter::Outdoor)?;
+        assert!(project.outdoor);
+        assert_eq!(project.assets.len(), 2);
+        assert_eq!(project.actors.len(), 2);
+        assert_eq!(project.assets[0].builtin, Some(Builtin::Landscape));
+        assert_eq!(project.assets[1].builtin, Some(Builtin::Stage));
+        assert!(project.assets.iter().all(|a| !a.mesh.vertices.is_empty()));
+        assert_eq!(fs::read_dir(project.root.join("Content"))?.count(), 0);
+        project.actors[0].visible = false;
+        project.actors[1].position.x = 3.;
+        project.save()?;
+        let reopened = Project::open_existing(&project.root)?;
+        assert!(reopened.outdoor);
+        assert_eq!(
+            reopened.assets[0].mesh.vertices.len(),
+            project.assets[0].mesh.vertices.len()
+        );
+        assert!(!reopened.actors[0].visible);
+        assert_eq!(reopened.actors[1].position.x, 3.);
+        let blank = Project::create(dir.path(), "Blank test")?;
+        assert!(!blank.outdoor && blank.actors.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn import_place_save_and_reopen_independent_objects() -> Result<()> {
         let dir = tempfile::tempdir()?;

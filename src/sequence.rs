@@ -53,6 +53,9 @@ impl Pose {
 pub struct Sequence {
     pub fps: u32,
     pub tracks: BTreeMap<usize, BTreeMap<u32, Pose>>,
+    /// Each section runs from its first frame until the next cut or sequence end.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    camera_cuts: BTreeMap<u32, usize>,
 }
 
 impl Default for Sequence {
@@ -60,16 +63,20 @@ impl Default for Sequence {
         Self {
             fps: 24,
             tracks: BTreeMap::new(),
+            camera_cuts: BTreeMap::new(),
         }
     }
 }
 
 impl Sequence {
-    pub fn validate(&self, actors: usize) -> Result<()> {
+    pub fn validate(&self, actors: &[Actor]) -> Result<()> {
         if !RATES.contains(&self.fps)
+            || self.camera_cuts.iter().any(|(&frame, &camera)| {
+                frame > LAST_FRAME || !actors.get(camera).is_some_and(Actor::is_camera)
+            })
             || self.tracks.values().map(BTreeMap::len).sum::<usize>() > MAX_KEYS
             || self.tracks.iter().any(|(&actor, keys)| {
-                actor >= actors
+                actor >= actors.len()
                     || keys
                         .iter()
                         .any(|(&f, pose)| f > LAST_FRAME || !pose.valid())
@@ -106,7 +113,48 @@ impl Sequence {
         }
     }
 
+    pub fn camera_cuts(&self) -> &BTreeMap<u32, usize> {
+        &self.camera_cuts
+    }
+
+    pub fn cut_at(&self, frame: u32) -> Option<usize> {
+        self.camera_cuts
+            .range(..=frame)
+            .next_back()
+            .map(|(_, &actor)| actor)
+    }
+
+    pub fn set_cut(&mut self, frame: u32, camera: usize, actors: &[Actor]) -> Result<()> {
+        if frame > LAST_FRAME || !actors.get(camera).is_some_and(Actor::is_camera) {
+            bail!("Choose a camera and a frame within the sequence");
+        }
+        self.camera_cuts.insert(frame, camera);
+        Ok(())
+    }
+
+    pub fn move_cut(&mut self, from: u32, to: u32) -> bool {
+        if from == to || to > LAST_FRAME || self.camera_cuts.contains_key(&to) {
+            return false;
+        }
+        let Some(camera) = self.camera_cuts.remove(&from) else {
+            return false;
+        };
+        self.camera_cuts.insert(to, camera);
+        true
+    }
+
+    pub fn remove_cut(&mut self, frame: u32) -> bool {
+        self.camera_cuts.remove(&frame).is_some()
+    }
+
     pub fn actor_removed(&mut self, removed: usize) {
+        self.camera_cuts.retain(|_, camera| {
+            if *camera == removed {
+                return false;
+            }
+            *camera -= usize::from(*camera > removed);
+            true
+        });
         self.tracks = std::mem::take(&mut self.tracks)
             .into_iter()
             .filter_map(|(index, keys)| match index.cmp(&removed) {
@@ -177,9 +225,57 @@ mod tests {
         sequence.actor_removed(0);
         assert!(sequence.sample(0, 12).is_none());
         assert_eq!(sequence.sample(1, 36), Some(end));
-        assert!(sequence.validate(1).is_err());
+        assert!(sequence.validate(&[]).is_err());
         sequence.key(1, 36, start)?;
         assert_eq!(sequence.sample(1, 36), Some(start));
+        Ok(())
+    }
+
+    #[test]
+    fn camera_cuts_validate_retime_and_remap_without_changing_other_bindings() -> Result<()> {
+        use crate::project::{Project, SceneActorKind};
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::open(dir.path())?;
+        let prop = project.place_scene_actor(SceneActorKind::Empty, Vec3::ZERO)?;
+        let wide = project.place_scene_actor(SceneActorKind::Camera, Vec3::ZERO)?;
+        let close = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::ZERO)?;
+        let mut sequence: Sequence = serde_json::from_str(r#"{"fps":24,"tracks":{}}"#)?;
+        assert!(sequence.camera_cuts().is_empty(), "legacy manifest");
+        assert!(sequence.set_cut(0, prop, &project.actors).is_err());
+        assert!(sequence.set_cut(0, close + 1, &project.actors).is_err());
+        assert!(sequence
+            .set_cut(LAST_FRAME + 1, close, &project.actors)
+            .is_err());
+        sequence.set_cut(12, wide, &project.actors)?;
+        sequence.set_cut(72, close, &project.actors)?;
+        assert_eq!(sequence.cut_at(11), None);
+        assert_eq!(sequence.cut_at(12), Some(wide));
+        assert_eq!(sequence.cut_at(71), Some(wide));
+        assert_eq!(sequence.cut_at(72), Some(close));
+        assert!(!sequence.move_cut(72, 12));
+        assert!(sequence.move_cut(72, 80));
+        assert_eq!(sequence.cut_at(79), Some(wide));
+        assert_eq!(sequence.cut_at(80), Some(close));
+        sequence.set_cut(80, wide, &project.actors)?;
+        assert_eq!(sequence.cut_at(80), Some(wide));
+        assert!(sequence.remove_cut(80));
+        sequence.set_cut(80, close, &project.actors)?;
+
+        sequence.actor_removed(prop);
+        project.actors.remove(prop);
+        assert_eq!(sequence.cut_at(LAST_FRAME), Some(close - 1));
+        sequence.actor_removed(wide - 1);
+        project.actors.remove(wide - 1);
+        assert_eq!(sequence.cut_at(79), None);
+        assert_eq!(sequence.cut_at(80), Some(0));
+        sequence.validate(&project.actors)?;
+
+        let bad: Sequence =
+            serde_json::from_str(r#"{"fps":24,"tracks":{},"camera_cuts":{"240":0}}"#)?;
+        assert!(bad.validate(&project.actors).is_err());
+        let bad: Sequence =
+            serde_json::from_str(r#"{"fps":24,"tracks":{},"camera_cuts":{"0":4}}"#)?;
+        assert!(bad.validate(&project.actors).is_err());
         Ok(())
     }
 

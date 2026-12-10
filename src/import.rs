@@ -1,10 +1,16 @@
 //! Static mesh import. Imported scene transforms are baked into a right-handed,
-//! Y-up triangle list; external sidecars and embedded media are not loaded.
-use crate::mesh::{Mesh, Vertex};
+//! Y-up triangle list. GLB materials use embedded PNG/JPEG maps.
+use crate::mesh::{ImportedImage, Material, Mesh, Primitive, TexCoords, TextureMap, Vertex, Wrap};
 use anyhow::{anyhow, ensure, Context, Result};
 use glam::{Mat4, Vec3};
 use gltf::{buffer::Source, mesh::Mode};
-use std::{fs::File, io::Read, path::Path};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{Cursor, Read},
+    path::Path,
+    sync::Arc,
+};
 
 pub const EXTENSIONS: &[&str] = &["glb", "vrm", "fbx", "obj"];
 const FILE_LIMIT: u64 = 64 * 1024 * 1024;
@@ -35,23 +41,23 @@ pub fn load(path: &Path) -> Result<Mesh> {
         bytes.len() as u64 <= FILE_LIMIT,
         "the asset exceeds the 64 MiB import limit"
     );
-    let mut vertices = Vec::new();
+    let mut mesh = Mesh::default();
     match ext.as_str() {
-        "glb" | "vrm" => glb(&bytes, &mut vertices)?,
-        "fbx" => fbx_or_obj(&bytes, ufbx::FileFormat::Fbx, &mut vertices)?,
-        "obj" => fbx_or_obj(&bytes, ufbx::FileFormat::Obj, &mut vertices)?,
+        "glb" | "vrm" => glb(&bytes, &mut mesh)?,
+        "fbx" => fbx_or_obj(&bytes, ufbx::FileFormat::Fbx, &mut mesh.vertices)?,
+        "obj" => fbx_or_obj(&bytes, ufbx::FileFormat::Obj, &mut mesh.vertices)?,
         _ => unreachable!(),
     }
     ensure!(
-        !vertices.is_empty(),
+        !mesh.vertices.is_empty(),
         "the asset contains no supported nondegenerate triangles"
     );
-    let name = path
+    mesh.name = path
         .file_stem()
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    Ok(Mesh { name, vertices })
+    Ok(mesh)
 }
 
 fn emit(out: &mut Vec<Vertex>, p: [Vec3; 3], n: [Vec3; 3], color: [f32; 3]) -> Result<()> {
@@ -103,7 +109,7 @@ fn check_accessor_range(
     Ok(())
 }
 
-fn glb(bytes: &[u8], out: &mut Vec<Vertex>) -> Result<()> {
+fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
     ensure!(
         bytes.starts_with(b"glTF"),
         "GLB/VRM files must use the binary glTF container"
@@ -193,6 +199,8 @@ fn glb(bytes: &[u8], out: &mut Vec<Vertex>) -> Result<()> {
         .map(|node| (node, Mat4::IDENTITY, 0))
         .collect();
     let mut visited = 0;
+    let mut images = ImageCache::default();
+    let mut material_indices = HashMap::new();
     while let Some((node, parent, depth)) = stack.pop() {
         visited += 1;
         ensure!(
@@ -244,7 +252,53 @@ fn glb(bytes: &[u8], out: &mut Vec<Vertex>) -> Result<()> {
                 indices.iter().all(|i| (*i as usize) < positions.len()),
                 "triangle index outside position data"
             );
-            let [r, g, b, _] = prim.material().pbr_metallic_roughness().base_color_factor();
+            let source_material = prim.material();
+            let material = *material_indices
+                .entry(source_material.index())
+                .or_insert_with(|| {
+                    let index = out.materials.len();
+                    out.materials.push(read_material(
+                        source_material,
+                        binary,
+                        &mut images,
+                        &mut out.warnings,
+                    ));
+                    index
+                });
+            let descriptor = &out.materials[material];
+            let mut selected_uv = |map: Option<&TextureMap>| -> Vec<[f32; 2]> {
+                let Some(map) = map else {
+                    return Vec::new();
+                };
+                if let Some(values) = reader.read_tex_coords(map.tex_coord) {
+                    let values = values.into_f32();
+                    if values.len() == positions.len() {
+                        return values
+                            .map(|uv| {
+                                uv.map(|v| {
+                                    if v.is_finite() {
+                                        v.clamp(-1.0e6, 1.0e6)
+                                    } else {
+                                        0.
+                                    }
+                                })
+                            })
+                            .collect();
+                    }
+                }
+                let message = format!(
+                    "Material {} has no matching TEXCOORD_{}; missing UVs use (0, 0).",
+                    descriptor.name, map.tex_coord
+                );
+                if !out.warnings.contains(&message) {
+                    out.warnings.push(message);
+                }
+                Vec::new()
+            };
+            let base = selected_uv(descriptor.base_color_texture.as_ref());
+            let mr = selected_uv(descriptor.metal_rough_texture.as_ref());
+            let normal_uv = selected_uv(descriptor.normal_texture.as_ref());
+            let first = out.vertices.len();
             let mut triangle = |mut ids: [u32; 3]| -> Result<()> {
                 if determinant < 0. {
                     ids.swap(1, 2);
@@ -257,7 +311,16 @@ fn glb(bytes: &[u8], out: &mut Vec<Vertex>) -> Result<()> {
                         .map(|n| direction.transform_vector3(*n))
                         .unwrap_or(Vec3::ZERO)
                 });
-                emit(out, p, n, [r, g, b])
+                let offset = out.vertices.len();
+                emit(&mut out.vertices, p, n, [1.; 3])?;
+                if offset != out.vertices.len() {
+                    out.uvs.extend(ids.map(|i| TexCoords {
+                        base: base.get(i).copied().unwrap_or_default(),
+                        metal_rough: mr.get(i).copied().unwrap_or_default(),
+                        normal: normal_uv.get(i).copied().unwrap_or_default(),
+                    }));
+                }
+                Ok(())
             };
             match prim.mode() {
                 Mode::Triangles => {
@@ -285,9 +348,167 @@ fn glb(bytes: &[u8], out: &mut Vec<Vertex>) -> Result<()> {
                 }
                 _ => unreachable!(),
             }
+            let count = out.vertices.len() - first;
+            if count > 0 {
+                out.primitives.push(Primitive {
+                    first: first as u32,
+                    count: count as u32,
+                    material,
+                });
+            }
         }
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct ImageCache {
+    bytes: usize,
+    items: HashMap<usize, Option<Arc<ImportedImage>>>,
+}
+
+impl ImageCache {
+    fn map(
+        &mut self,
+        texture: gltf::Texture<'_>,
+        tex_coord: u32,
+        bin: &[u8],
+        warnings: &mut Vec<String>,
+    ) -> Option<TextureMap> {
+        use gltf::texture::{MagFilter, MinFilter, WrappingMode};
+        let source = texture.source();
+        let index = source.index();
+        let image = if let Some(image) = self.items.get(&index) {
+            image.clone()
+        } else {
+            let name = source
+                .name()
+                .or_else(|| texture.name())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("Image {index}"));
+            let image = self
+                .decode_image(source, bin, name.clone())
+                .map(Arc::new)
+                .map_err(|e| warnings.push(format!("{name}: {e:#}")))
+                .ok();
+            self.items.insert(index, image.clone());
+            image
+        }?;
+        let wrap = |mode| match mode {
+            WrappingMode::ClampToEdge => Wrap::Clamp,
+            WrappingMode::MirroredRepeat => Wrap::Mirror,
+            WrappingMode::Repeat => Wrap::Repeat,
+        };
+        let sampler = texture.sampler();
+        Some(TextureMap {
+            image,
+            tex_coord,
+            wrap_u: wrap(sampler.wrap_s()),
+            wrap_v: wrap(sampler.wrap_t()),
+            min_linear: !matches!(
+                sampler.min_filter(),
+                Some(
+                    MinFilter::Nearest
+                        | MinFilter::NearestMipmapNearest
+                        | MinFilter::NearestMipmapLinear
+                )
+            ),
+            mag_linear: !matches!(sampler.mag_filter(), Some(MagFilter::Nearest)),
+        })
+    }
+
+    fn decode_image(
+        &mut self,
+        source: gltf::Image<'_>,
+        bin: &[u8],
+        name: String,
+    ) -> Result<ImportedImage> {
+        use gltf::image::Source;
+        let Source::View { view, mime_type } = source.source() else {
+            anyhow::bail!("external and URI images are not imported; export the GLB with embedded PNG or JPEG.");
+        };
+        let format = match mime_type {
+            "image/png" => image::ImageFormat::Png,
+            "image/jpeg" => image::ImageFormat::Jpeg,
+            _ => anyhow::bail!("unsupported texture format {mime_type}; use PNG or JPEG."),
+        };
+        let data = bin
+            .get(view.offset()..view.offset() + view.length())
+            .context("image view lies outside the GLB buffer")?;
+        const LIMIT: usize = 128 * 1024 * 1024;
+        let (width, height) =
+            image::ImageReader::with_format(Cursor::new(data), format).into_dimensions()?;
+        ensure!(
+            width > 0 && height > 0 && width <= 4096 && height <= 4096,
+            "texture exceeds the 4096 × 4096 limit."
+        );
+        let raw_bytes = (width * height * 4) as usize;
+        ensure!(
+            raw_bytes <= LIMIT - self.bytes,
+            "asset exceeds the 128 MiB decoded texture budget."
+        );
+        let mut reader = image::ImageReader::with_format(Cursor::new(data), format);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(4096);
+        limits.max_image_height = Some(4096);
+        limits.max_alloc = Some(LIMIT as u64);
+        reader.limits(limits);
+        let rgba = reader.decode()?.into_rgba8().into_raw();
+        self.bytes += raw_bytes;
+        Ok(ImportedImage {
+            name,
+            width,
+            height,
+            rgba,
+        })
+    }
+}
+
+fn read_material(
+    material: gltf::Material<'_>,
+    bin: &[u8],
+    cache: &mut ImageCache,
+    warnings: &mut Vec<String>,
+) -> Material {
+    let name = material.name().map(str::to_owned).unwrap_or_else(|| {
+        material
+            .index()
+            .map_or_else(|| "Default Material".into(), |i| format!("Material {i}"))
+    });
+    let pbr = material.pbr_metallic_roughness();
+    let base_color_texture = pbr
+        .base_color_texture()
+        .and_then(|t| cache.map(t.texture(), t.tex_coord(), bin, warnings));
+    let metal_rough_texture = pbr
+        .metallic_roughness_texture()
+        .and_then(|t| cache.map(t.texture(), t.tex_coord(), bin, warnings));
+    let normal = material.normal_texture();
+    let normal_texture = normal
+        .as_ref()
+        .and_then(|t| cache.map(t.texture(), t.tex_coord(), bin, warnings));
+    let normal_scale = normal.map_or(1., |t| t.scale()).clamp(-16., 16.);
+    let alpha_cutoff = match material.alpha_mode() {
+        gltf::material::AlphaMode::Opaque => None,
+        gltf::material::AlphaMode::Mask => Some(material.alpha_cutoff().unwrap_or(0.5)),
+        gltf::material::AlphaMode::Blend => {
+            warnings.push(format!(
+                "{name}: alpha blending is approximated as alpha masking in this viewport."
+            ));
+            Some(0.5)
+        }
+    };
+    Material {
+        name,
+        base_color: pbr.base_color_factor(),
+        metallic: pbr.metallic_factor(),
+        roughness: pbr.roughness_factor(),
+        base_color_texture,
+        metal_rough_texture,
+        normal_texture,
+        normal_scale,
+        alpha_cutoff,
+        unlit: material.unlit(),
+    }
 }
 
 fn vec3(v: ufbx::Vec3) -> Vec3 {
@@ -374,6 +595,48 @@ mod tests {
             .join(file)
     }
     #[test]
+    fn unreadable_embedded_texture_warns_but_keeps_mesh_and_other_maps() {
+        let mut bytes = std::fs::read(fixture("material-panels.glb")).unwrap();
+        let png = b"\x89PNG\r\n\x1a\n";
+        let offset = bytes.windows(png.len()).position(|w| w == png).unwrap();
+        bytes[offset] = 0;
+        let mut mesh = Mesh::default();
+        glb(&bytes, &mut mesh).unwrap();
+        assert_eq!(mesh.vertices.len(), 12);
+        let material = &mesh.materials[mesh.primitives[0].material];
+        assert!(material.base_color_texture.is_none());
+        assert!(material.normal_texture.is_some());
+        assert!(mesh.warnings.iter().any(|w| w.contains("Paint Bands")));
+    }
+
+    #[test]
+    fn glb_preserves_material_slots_maps_and_uv_sets() {
+        let mesh = load(&fixture("material-panels.glb")).unwrap();
+        assert!(mesh.warnings.is_empty(), "{:?}", mesh.warnings);
+        assert_eq!(mesh.primitives.len(), 2);
+        assert_eq!(mesh.vertices.len(), 12);
+        assert_eq!(mesh.uvs.len(), mesh.vertices.len());
+        let first = &mesh.primitives[0];
+        let printed = &mesh.materials[first.material];
+        let enamel = &mesh.materials[mesh.primitives[1].material];
+        assert_eq!(printed.name, "Printed Paint");
+        assert_eq!(enamel.base_color, [0.04, 0.16, 0.94, 1.0]);
+        assert_eq!(printed.metallic, 0.85);
+        assert_eq!(printed.roughness, 0.9);
+        assert_eq!(printed.normal_scale, 0.8);
+        let base = printed.base_color_texture.as_ref().unwrap();
+        assert_eq!(base.image.name, "Paint Bands");
+        assert_eq!([base.image.width, base.image.height], [4, 4]);
+        assert_eq!(&base.image.rgba[..4], &[235, 22, 18, 255]);
+        assert_eq!(printed.metal_rough_texture.as_ref().unwrap().tex_coord, 1);
+        assert_eq!(printed.normal_texture.as_ref().unwrap().tex_coord, 1);
+        assert_ne!(
+            mesh.uvs[first.first as usize].base,
+            mesh.uvs[first.first as usize].normal
+        );
+    }
+
+    #[test]
     fn malformed_glb_accessor_is_rejected_without_rendering() {
         let mut data = std::fs::read(fixture("triangle.glb")).unwrap();
         let marker = b"\"count\":3";
@@ -382,9 +645,9 @@ mod tests {
             .position(|w| w == marker)
             .unwrap();
         data[position + marker.len() - 1] = b'9';
-        let mut vertices = Vec::new();
-        assert!(glb(&data, &mut vertices).is_err());
-        assert!(vertices.is_empty());
+        let mut mesh = Mesh::default();
+        assert!(glb(&data, &mut mesh).is_err());
+        assert!(mesh.vertices.is_empty());
     }
 
     #[test]

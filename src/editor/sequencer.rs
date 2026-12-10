@@ -1,5 +1,8 @@
 use super::*;
+#[path = "movie.rs"]
+mod movie;
 use crate::sequence::{Pose, LAST_FRAME, RATES};
+pub(super) use movie::MovieUi;
 
 impl Editor {
     pub(super) fn animated_pose(&self, index: usize) -> Option<Pose> {
@@ -15,6 +18,216 @@ impl Editor {
         self.project.sequence.sample(index, frame)
     }
 
+    pub(super) fn sequencer_camera_index(&self) -> Option<usize> {
+        if !self.show_sequencer || !self.follow_camera_cuts {
+            return None;
+        }
+        self.project.sequence.cut_at(self.transport.frame())
+    }
+
+    pub(super) fn active_camera_index(&self) -> Option<usize> {
+        self.sequencer_camera_index().or(self.pilot_camera)
+    }
+
+    fn bind_camera_cut(&mut self, at: u32, camera: usize) {
+        match self
+            .project
+            .sequence
+            .set_cut(at, camera, &self.project.actors)
+        {
+            Ok(()) => {
+                self.dirty = true;
+                self.status = (true, format!("Camera cut set at frame {at:04}"));
+            }
+            Err(error) => self.status = (false, error.to_string()),
+        }
+    }
+
+    fn create_sequence_camera(&mut self) {
+        use super::add_menu::AddItem;
+        let (_, view) = self.displayed_view();
+        if self.execute_add_item(AddItem::CineCameraActor, None) {
+            if let Some(camera) = self.selected_actor {
+                if let Some(crate::project::SceneActor::CineCamera(settings)) =
+                    self.project.actors[camera].scene.as_mut()
+                {
+                    settings.fov_deg = view.fov_deg;
+                }
+                self.project.sequence.tracks.entry(camera).or_default();
+                self.bind_camera_cut(self.transport.frame(), camera);
+                self.follow_camera_cuts = true;
+            }
+        }
+    }
+
+    fn camera_cut_picker(&self, ui: &mut egui::Ui) -> Option<usize> {
+        let mut chosen = None;
+        let mut cameras = self
+            .project
+            .actors
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.is_camera())
+            .peekable();
+        if cameras.peek().is_none() {
+            ui.weak("Create a camera first");
+        }
+        egui::ScrollArea::vertical()
+            .max_height(240.)
+            .show(ui, |ui| {
+                for (index, actor) in cameras {
+                    ui.push_id(index, |ui| {
+                        if ui.button(&actor.name).clicked() {
+                            chosen = Some(index);
+                            ui.close_menu();
+                        }
+                    });
+                }
+            });
+        chosen
+    }
+
+    fn camera_cut_row(&mut self, ui: &mut egui::Ui, time: Rect, x: impl Fn(u32) -> f32) {
+        let frame = self.transport.frame();
+        let search = self.track_search.trim().to_lowercase();
+        let cuts = self.project.sequence.camera_cuts();
+        if !search.is_empty()
+            && !"camera cuts".contains(&search)
+            && !cuts
+                .values()
+                .any(|&i| self.project.actors[i].name.to_lowercase().contains(&search))
+        {
+            return;
+        }
+        let (row, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.), Sense::hover());
+        let left = Rect::from_min_max(row.min, Pos2::new(time.left(), row.bottom()));
+        let right = Rect::from_min_max(Pos2::new(time.left(), row.top()), row.max);
+        ui.painter().rect_filled(left, 0., TOOL);
+        ui.painter().rect_filled(right, 0., BG);
+
+        let mut toggle_lock = false;
+        let mut bind = None;
+        let mut seek = None;
+        let mut retime = None;
+        let mut remove = None;
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(left.shrink2(egui::vec2(4., 2.))),
+            |ui| {
+                ui.horizontal(|ui| {
+                    let locked = ui
+                        .selectable_label(self.follow_camera_cuts, "Lock")
+                        .on_hover_text("Lock viewport to Camera Cuts");
+                    toggle_lock = locked.clicked();
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(egui::Id::new("test-seq-cut-lock"), locked.rect)
+                    });
+                    ui.label("Camera Cuts");
+                    ui.menu_button("+", |ui| {
+                        bind = self.camera_cut_picker(ui).map(|i| (frame, i));
+                    })
+                    .response
+                    .on_hover_text("Bind camera at the playhead");
+                });
+            },
+        );
+        if cuts.is_empty() {
+            ui.painter().with_clip_rect(right).text(
+                right.left_center() + egui::vec2(6., 0.),
+                egui::Align2::LEFT_CENTER,
+                "Bind a camera at the playhead to start a shot",
+                egui::FontId::proportional(11.),
+                DIM,
+            );
+        }
+        let mut sections = cuts.iter().peekable();
+        while let Some((&start, &camera)) = sections.next() {
+            let end = sections.peek().map_or(LAST_FRAME + 1, |(&f, _)| f);
+            let left_x = x(start);
+            let right_x = if end > LAST_FRAME {
+                right.right()
+            } else {
+                x(end)
+            };
+            let clip = Rect::from_min_max(
+                Pos2::new(left_x, row.top() + 3.),
+                Pos2::new(right_x.max(left_x + 1.) - 1., row.bottom() - 3.),
+            )
+            .intersect(right);
+            let name = &self.project.actors[camera].name;
+            let hit = ui
+                .interact(clip, ui.id().with(("shot", start)), Sense::click())
+                .on_hover_text(format!(
+                    "{name} · frames {start:04}–{:04}\nRight-click for cut options",
+                    end - 1
+                ));
+            if hit.clicked() {
+                seek = Some(start);
+            }
+            hit.context_menu(|ui| {
+                if ui
+                    .add_enabled(
+                        start != frame && !cuts.contains_key(&frame),
+                        egui::Button::new(format!("Move start to frame {frame:04}")),
+                    )
+                    .clicked()
+                {
+                    retime = Some(start);
+                    ui.close_menu();
+                }
+                ui.menu_button("Replace Camera", |ui| {
+                    bind = self.camera_cut_picker(ui).map(|i| (start, i));
+                });
+                if ui.button("Remove Cut").clicked() {
+                    remove = Some(start);
+                    ui.close_menu();
+                }
+            });
+            ui.painter().rect_filled(
+                clip,
+                2.,
+                if (start..end).contains(&frame) {
+                    C::from_rgb(48, 86, 114)
+                } else {
+                    C::from_rgb(65, 68, 73)
+                },
+            );
+            ui.painter()
+                .with_clip_rect(clip.intersect(ui.clip_rect()))
+                .text(
+                    clip.left_center() + egui::vec2(5., 0.),
+                    egui::Align2::LEFT_CENTER,
+                    name,
+                    egui::FontId::proportional(11.),
+                    TEXT,
+                );
+        }
+        let playhead = x(frame);
+        ui.painter().line_segment(
+            [
+                Pos2::new(playhead, row.top()),
+                Pos2::new(playhead, row.bottom()),
+            ],
+            Stroke::new(1_f32, C::from_rgb(214, 59, 53)),
+        );
+        if toggle_lock {
+            self.follow_camera_cuts = !self.follow_camera_cuts;
+        }
+        if let Some(at) = seek {
+            self.seek_sequence(at);
+        }
+        if let Some((at, camera)) = bind {
+            self.bind_camera_cut(at, camera);
+        }
+        if let Some(at) = retime {
+            self.dirty |= self.project.sequence.move_cut(at, frame);
+        }
+        if let Some(at) = remove {
+            self.dirty |= self.project.sequence.remove_cut(at);
+        }
+    }
+
     fn seek_sequence(&mut self, frame: u32) {
         self.pose_draft = None;
         self.transport.seek(frame);
@@ -22,11 +235,15 @@ impl Editor {
 
     pub(super) fn toggle_sequencer(&mut self) {
         self.show_sequencer = !self.show_sequencer;
+        if !self.show_sequencer {
+            self.animation_workspace.detached = false;
+        }
+        self.follow_camera_cuts = false;
         self.transport.playing = false;
         self.pose_draft = None;
     }
 
-    fn set_transform_key(&mut self, actor: usize) {
+    pub(super) fn set_transform_key(&mut self, actor: usize) {
         self.transport.playing = false;
         let frame = self.transport.frame();
         let pose = self
@@ -43,356 +260,374 @@ impl Editor {
     }
 
     pub(super) fn sequencer(&mut self, ctx: &egui::Context) {
-        let fps = self.project.sequence.fps;
-        let frame = self.transport.frame();
-        let selected = self.selected_actor;
-        let bound = selected.is_some_and(|i| self.project.sequence.tracks.contains_key(&i));
+        if self.animation_workspace.detached {
+            self.animation_editor(ctx);
+            return;
+        }
         egui::TopBottomPanel::bottom("sequencer")
             .resizable(true)
             .height_range(152. ..=300.)
             .default_height(205.)
             .frame(surface(PANEL, 4))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    glyph(ui, Icon::Scene, 14., DIM);
-                    ui.label(RichText::new("Sequencer").strong());
-                    ui.separator();
-                    ui.label("Shot_1");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            .show(ctx, |ui| self.sequencer_body(ui));
+    }
+
+    pub(super) fn sequencer_body(&mut self, ui: &mut egui::Ui) {
+        let fps = self.project.sequence.fps;
+        let frame = self.transport.frame();
+        let selected = self.selected_actor;
+        let bound = selected.is_some_and(|i| self.project.sequence.tracks.contains_key(&i));
+        ui.horizontal(|ui| {
+            glyph(ui, Icon::Scene, 14., DIM);
+            ui.label(RichText::new("Sequencer").strong());
+            ui.separator();
+            ui.label("Shot_1");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("×")
+                    .on_hover_text("Close Sequencer")
+                    .clicked()
+                {
+                    self.toggle_sequencer();
+                }
+                ui.menu_button(format!("{fps} fps"), |ui| {
+                    for rate in RATES {
                         if ui
-                            .small_button("×")
-                            .on_hover_text("Close Sequencer")
+                            .selectable_label(fps == rate, format!("{rate} fps"))
                             .clicked()
                         {
-                            self.toggle_sequencer();
+                            self.project.sequence.fps = rate;
+                            self.dirty |= rate != fps;
+                            ui.close_menu();
                         }
-                        ui.menu_button(format!("{fps} fps"), |ui| {
-                            for rate in RATES {
-                                if ui
-                                    .selectable_label(fps == rate, format!("{rate} fps"))
-                                    .clicked()
-                                {
-                                    self.project.sequence.fps = rate;
-                                    self.dirty |= rate != fps;
-                                    ui.close_menu();
-                                }
-                            }
-                        })
-                        .response
-                        .on_hover_text("Display rate");
-                    });
-                });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let add = tool(ui, Icon::Add, "Add", selected.is_some() && !bound)
-                        .on_hover_text("Add the selected actor as a transform track");
-                    if add.clicked() {
-                        if let Some(actor) = selected {
-                            self.project.sequence.tracks.entry(actor).or_default();
+                    }
+                })
+                .response
+                .on_hover_text("Display rate");
+                self.movie_button(ui);
+                if !self.animation_workspace.detached {
+                    let undock = ui
+                        .small_button("Undock")
+                        .on_hover_text("Open the dedicated Animation Editor");
+                    #[cfg(test)]
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(egui::Id::new("test-seq-undock"), undock.rect));
+                    if undock.clicked() {
+                        self.open_animation_editor();
+                    }
+                }
+            });
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            let add = tool(ui, Icon::Add, "Add", selected.is_some() && !bound)
+                .on_hover_text("Add the selected actor as a transform track");
+            if add.clicked() {
+                if let Some(actor) = selected {
+                    self.project.sequence.tracks.entry(actor).or_default();
+                    self.dirty = true;
+                }
+            }
+            #[cfg(test)]
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new("test-seq-add"), add.rect));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.track_search)
+                    .hint_text("Search Tracks")
+                    .desired_width(126.),
+            );
+            let key = ui
+                .add_enabled(bound, egui::Button::new("◇  Key Transform"))
+                .on_hover_text("Set or replace the selected actor's transform key at the playhead");
+            if key.clicked() {
+                if let Some(actor) = selected {
+                    self.set_transform_key(actor);
+                }
+            }
+            #[cfg(test)]
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new("test-seq-key"), key.rect));
+            let camera = tool(ui, Icon::Camera, "Camera", true).on_hover_text(
+                "Create a Cine Camera from the viewport and set a cut at the playhead",
+            );
+            if camera.clicked() {
+                self.create_sequence_camera();
+            }
+            #[cfg(test)]
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new("test-seq-camera"), camera.rect));
+            ui.menu_button("Track", |ui| {
+                if let Some(actor) = selected {
+                    if let Some(keys) = self.project.sequence.tracks.get_mut(&actor) {
+                        if ui
+                            .add_enabled(
+                                keys.contains_key(&frame),
+                                egui::Button::new("Delete key at playhead"),
+                            )
+                            .clicked()
+                        {
+                            keys.remove(&frame);
+                            self.pose_draft = None;
                             self.dirty = true;
+                            ui.close_menu();
                         }
-                    }
-                    #[cfg(test)]
-                    ui.ctx()
-                        .data_mut(|d| d.insert_temp(egui::Id::new("test-seq-add"), add.rect));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.track_search)
-                            .hint_text("Search Tracks")
-                            .desired_width(126.),
-                    );
-                    let key = ui
-                        .add_enabled(bound, egui::Button::new("◇  Key Transform"))
-                        .on_hover_text(
-                            "Set or replace the selected actor's transform key at the playhead",
-                        );
-                    if key.clicked() {
-                        if let Some(actor) = selected {
-                            self.set_transform_key(actor);
+                        if ui.button("Remove track").clicked() {
+                            self.project.sequence.tracks.remove(&actor);
+                            self.pose_draft = None;
+                            self.dirty = true;
+                            ui.close_menu();
                         }
+                    } else {
+                        ui.weak("Select a bound actor");
                     }
-                    #[cfg(test)]
-                    ui.ctx()
-                        .data_mut(|d| d.insert_temp(egui::Id::new("test-seq-key"), key.rect));
-                    ui.menu_button("Track", |ui| {
-                        if let Some(actor) = selected {
-                            if let Some(keys) = self.project.sequence.tracks.get_mut(&actor) {
-                                if ui
-                                    .add_enabled(
-                                        keys.contains_key(&frame),
-                                        egui::Button::new("Delete key at playhead"),
-                                    )
-                                    .clicked()
-                                {
-                                    keys.remove(&frame);
-                                    self.pose_draft = None;
-                                    self.dirty = true;
-                                    ui.close_menu();
-                                }
-                                if ui.button("Remove track").clicked() {
-                                    self.project.sequence.tracks.remove(&actor);
-                                    self.pose_draft = None;
-                                    self.dirty = true;
-                                    ui.close_menu();
-                                }
-                            } else {
-                                ui.weak("Select a bound actor");
-                            }
-                        } else {
-                            ui.weak("Select a bound actor");
-                        }
-                    });
-                });
-
-                let track_width = (ui.available_width() * 0.26).clamp(130., 218.);
-                let (ruler, _) =
-                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.), Sense::hover());
-                let time = Rect::from_min_max(ruler.min + egui::vec2(track_width, 0.), ruler.max);
-                ui.painter().rect_filled(ruler, 0., BG);
-                ui.painter().text(
-                    ruler.left_center() + egui::vec2(6., 0.),
-                    egui::Align2::LEFT_CENTER,
-                    format!("{frame:04}  /  {LAST_FRAME:04}"),
-                    egui::FontId::monospace(12.),
-                    TEXT,
-                );
-                let x = |f: u32| {
-                    time.left() + 5. + f as f32 / LAST_FRAME as f32 * (time.width() - 10.).max(1.)
-                };
-                let to_frame = |p: Pos2| {
-                    ((p.x - x(0)) / (x(LAST_FRAME) - x(0)) * LAST_FRAME as f32)
-                        .round()
-                        .clamp(0., LAST_FRAME as f32) as u32
-                };
-                let ruler_hit = ui.interact(time, ui.id().with("ruler"), Sense::click_and_drag());
-                if ruler_hit.is_pointer_button_down_on() || ruler_hit.clicked() {
-                    if let Some(p) = ruler_hit.interact_pointer_pos() {
-                        self.seek_sequence(to_frame(p));
-                    }
-                }
-                #[cfg(test)]
-                ui.ctx()
-                    .data_mut(|d| d.insert_temp(egui::Id::new("test-seq-ruler"), time));
-                let step = if time.width() < 500. && fps < 30 {
-                    fps * 2
                 } else {
-                    fps
-                };
-                for f in (0..=LAST_FRAME).step_by(step as usize) {
-                    let p = Pos2::new(x(f), time.top());
-                    ui.painter().line_segment(
-                        [p + egui::vec2(0., 18.), p + egui::vec2(0., 24.)],
-                        Stroke::new(1_f32, DIM),
-                    );
-                    ui.painter().text(
-                        p + egui::vec2(3., 3.),
-                        egui::Align2::LEFT_TOP,
-                        format!("{f:04}"),
-                        egui::FontId::monospace(10.),
-                        DIM,
-                    );
+                    ui.weak("Select a bound actor");
                 }
-                let mut pick = None;
-                let mut scrub = None;
-                let color = C::from_rgb(214, 59, 53);
-                let playhead = x(self.transport.frame());
-                ui.painter().line_segment(
-                    [Pos2::new(x(0), time.top()), Pos2::new(x(0), time.bottom())],
-                    Stroke::new(2_f32, C::from_rgb(65, 172, 89)),
-                );
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(x(LAST_FRAME), time.top()),
-                        Pos2::new(x(LAST_FRAME), time.bottom()),
-                    ],
-                    Stroke::new(2_f32, color),
-                );
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(playhead, time.top()),
-                        Pos2::new(playhead, time.bottom()),
-                    ],
-                    Stroke::new(2_f32, color),
-                );
-                let search = self.track_search.trim().to_lowercase();
-                egui::ScrollArea::vertical()
-                    .id_salt("sequencer_tracks")
-                    .max_height((ui.available_height() - 32.).max(22.))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if self.project.sequence.tracks.is_empty() {
-                            ui.weak("Select an actor and click Add to animate its transform.");
+            });
+        });
+
+        let track_width = (ui.available_width() * 0.26).clamp(130., 218.);
+        let (ruler, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.), Sense::hover());
+        let time = Rect::from_min_max(ruler.min + egui::vec2(track_width, 0.), ruler.max);
+        ui.painter().rect_filled(ruler, 0., BG);
+        ui.painter().text(
+            ruler.left_center() + egui::vec2(6., 0.),
+            egui::Align2::LEFT_CENTER,
+            format!("{frame:04}  /  {LAST_FRAME:04}"),
+            egui::FontId::monospace(12.),
+            TEXT,
+        );
+        let x =
+            |f: u32| time.left() + 5. + f as f32 / LAST_FRAME as f32 * (time.width() - 10.).max(1.);
+        let to_frame = |p: Pos2| {
+            ((p.x - x(0)) / (x(LAST_FRAME) - x(0)) * LAST_FRAME as f32)
+                .round()
+                .clamp(0., LAST_FRAME as f32) as u32
+        };
+        let ruler_hit = ui.interact(time, ui.id().with("ruler"), Sense::click_and_drag());
+        if ruler_hit.is_pointer_button_down_on() || ruler_hit.clicked() {
+            if let Some(p) = ruler_hit.interact_pointer_pos() {
+                self.seek_sequence(to_frame(p));
+            }
+        }
+        #[cfg(test)]
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::new("test-seq-ruler"), time));
+        let step = if time.width() < 500. && fps < 30 {
+            fps * 2
+        } else {
+            fps
+        };
+        for f in (0..=LAST_FRAME).step_by(step as usize) {
+            let p = Pos2::new(x(f), time.top());
+            ui.painter().line_segment(
+                [p + egui::vec2(0., 18.), p + egui::vec2(0., 24.)],
+                Stroke::new(1_f32, DIM),
+            );
+            ui.painter().text(
+                p + egui::vec2(3., 3.),
+                egui::Align2::LEFT_TOP,
+                format!("{f:04}"),
+                egui::FontId::monospace(10.),
+                DIM,
+            );
+        }
+        let mut pick = None;
+        let mut scrub = None;
+        let color = C::from_rgb(214, 59, 53);
+        let playhead = x(self.transport.frame());
+        ui.painter().line_segment(
+            [Pos2::new(x(0), time.top()), Pos2::new(x(0), time.bottom())],
+            Stroke::new(2_f32, C::from_rgb(65, 172, 89)),
+        );
+        ui.painter().line_segment(
+            [
+                Pos2::new(x(LAST_FRAME), time.top()),
+                Pos2::new(x(LAST_FRAME), time.bottom()),
+            ],
+            Stroke::new(2_f32, color),
+        );
+        ui.painter().line_segment(
+            [
+                Pos2::new(playhead, time.top()),
+                Pos2::new(playhead, time.bottom()),
+            ],
+            Stroke::new(2_f32, color),
+        );
+        let search = self.track_search.trim().to_lowercase();
+        egui::ScrollArea::vertical()
+            .id_salt("sequencer_tracks")
+            .max_height((ui.available_height() - 32.).max(22.))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.camera_cut_row(ui, time, x);
+                if self.project.sequence.tracks.is_empty() {
+                    ui.weak("Select an actor and click Add to animate its transform.");
+                }
+                for (&actor, keys) in &self.project.sequence.tracks {
+                    let name = &self.project.actors[actor].name;
+                    if !name.to_lowercase().contains(&search) {
+                        continue;
+                    }
+                    ui.push_id(actor, |ui| {
+                        let (row, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 22.),
+                            Sense::hover(),
+                        );
+                        let left =
+                            Rect::from_min_max(row.min, Pos2::new(time.left(), row.bottom()));
+                        let right = Rect::from_min_max(Pos2::new(time.left(), row.top()), row.max);
+                        let active = selected == Some(actor);
+                        ui.painter().rect_filled(
+                            left,
+                            0.,
+                            if active {
+                                C::from_rgb(18, 66, 111)
+                            } else {
+                                TOOL
+                            },
+                        );
+                        ui.painter().with_clip_rect(left.shrink(2.)).text(
+                            left.left_center() + egui::vec2(6., 0.),
+                            egui::Align2::LEFT_CENTER,
+                            format!("{}  ·  Transform", truncate(name, 22)),
+                            egui::FontId::proportional(12.),
+                            TEXT,
+                        );
+                        if ui
+                            .interact(left, ui.id().with("binding"), Sense::click())
+                            .clicked()
+                        {
+                            pick = Some(actor);
                         }
-                        for (&actor, keys) in &self.project.sequence.tracks {
-                            let name = &self.project.actors[actor].name;
-                            if !name.to_lowercase().contains(&search) {
-                                continue;
+                        ui.painter().rect_filled(right, 0., BG);
+                        if let (Some((&first, _)), Some((&last, _))) =
+                            (keys.first_key_value(), keys.last_key_value())
+                        {
+                            let clip = Rect::from_min_max(
+                                Pos2::new(x(first) - 4., row.top() + 3.),
+                                Pos2::new(x(last) + 4., row.bottom() - 3.),
+                            );
+                            ui.painter().rect_filled(clip, 2., C::from_rgb(54, 58, 64));
+                        }
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(playhead, row.top()),
+                                Pos2::new(playhead, row.bottom()),
+                            ],
+                            Stroke::new(1_f32, color),
+                        );
+                        for &f in keys.keys() {
+                            let center = Pos2::new(x(f), row.center().y);
+                            let points = [
+                                egui::vec2(0., -4.),
+                                egui::vec2(4., 0.),
+                                egui::vec2(0., 4.),
+                                egui::vec2(-4., 0.),
+                            ];
+                            ui.painter().add(egui::Shape::convex_polygon(
+                                points.into_iter().map(|v| center + v).collect(),
+                                if active && self.transport.frame() == f {
+                                    C::WHITE
+                                } else {
+                                    DIM
+                                },
+                                Stroke::NONE,
+                            ));
+                        }
+                        let hit = ui.interact(right, ui.id().with("keys"), Sense::click());
+                        if hit.clicked() {
+                            if let Some(p) = hit.interact_pointer_pos() {
+                                pick = Some(actor);
+                                scrub = Some(
+                                    keys.keys()
+                                        .copied()
+                                        .filter(|&f| (x(f) - p.x).abs() <= 6.)
+                                        .min_by(|&a, &b| {
+                                            (x(a) - p.x).abs().total_cmp(&(x(b) - p.x).abs())
+                                        })
+                                        .unwrap_or_else(|| to_frame(p)),
+                                );
                             }
-                            ui.push_id(actor, |ui| {
-                                let (row, _) = ui.allocate_exact_size(
-                                    egui::vec2(ui.available_width(), 22.),
-                                    Sense::hover(),
-                                );
-                                let left = Rect::from_min_max(
-                                    row.min,
-                                    Pos2::new(time.left(), row.bottom()),
-                                );
-                                let right =
-                                    Rect::from_min_max(Pos2::new(time.left(), row.top()), row.max);
-                                let active = selected == Some(actor);
-                                ui.painter().rect_filled(
-                                    left,
-                                    0.,
-                                    if active {
-                                        C::from_rgb(18, 66, 111)
-                                    } else {
-                                        TOOL
-                                    },
-                                );
-                                ui.painter().with_clip_rect(left.shrink(2.)).text(
-                                    left.left_center() + egui::vec2(6., 0.),
-                                    egui::Align2::LEFT_CENTER,
-                                    format!("{}  ·  Transform", truncate(name, 22)),
-                                    egui::FontId::proportional(12.),
-                                    TEXT,
-                                );
-                                if ui
-                                    .interact(left, ui.id().with("binding"), Sense::click())
-                                    .clicked()
-                                {
-                                    pick = Some(actor);
-                                }
-                                ui.painter().rect_filled(right, 0., BG);
-                                if let (Some((&first, _)), Some((&last, _))) =
-                                    (keys.first_key_value(), keys.last_key_value())
-                                {
-                                    let clip = Rect::from_min_max(
-                                        Pos2::new(x(first) - 4., row.top() + 3.),
-                                        Pos2::new(x(last) + 4., row.bottom() - 3.),
-                                    );
-                                    ui.painter().rect_filled(clip, 2., C::from_rgb(54, 58, 64));
-                                }
-                                ui.painter().line_segment(
-                                    [
-                                        Pos2::new(playhead, row.top()),
-                                        Pos2::new(playhead, row.bottom()),
-                                    ],
-                                    Stroke::new(1_f32, color),
-                                );
-                                for &f in keys.keys() {
-                                    let center = Pos2::new(x(f), row.center().y);
-                                    let points = [
-                                        egui::vec2(0., -4.),
-                                        egui::vec2(4., 0.),
-                                        egui::vec2(0., 4.),
-                                        egui::vec2(-4., 0.),
-                                    ];
-                                    ui.painter().add(egui::Shape::convex_polygon(
-                                        points.into_iter().map(|v| center + v).collect(),
-                                        if active && self.transport.frame() == f {
-                                            C::WHITE
-                                        } else {
-                                            DIM
-                                        },
-                                        Stroke::NONE,
-                                    ));
-                                }
-                                let hit = ui.interact(right, ui.id().with("keys"), Sense::click());
-                                if hit.clicked() {
-                                    if let Some(p) = hit.interact_pointer_pos() {
-                                        pick = Some(actor);
-                                        scrub = Some(
-                                            keys.keys()
-                                                .copied()
-                                                .filter(|&f| (x(f) - p.x).abs() <= 6.)
-                                                .min_by(|&a, &b| {
-                                                    (x(a) - p.x)
-                                                        .abs()
-                                                        .total_cmp(&(x(b) - p.x).abs())
-                                                })
-                                                .unwrap_or_else(|| to_frame(p)),
-                                        );
-                                    }
-                                }
-                            });
                         }
                     });
-                if let Some(actor) = pick {
-                    if self.selected_actor != Some(actor) {
-                        self.pose_draft = None;
-                    }
-                    self.selected_actor = Some(actor);
-                    self.selected_asset = Some(self.project.actors[actor].asset);
                 }
-                if let Some(frame) = scrub {
-                    self.seek_sequence(frame);
-                }
+            });
+        if let Some(actor) = pick {
+            if self.selected_actor != Some(actor) {
+                self.pose_draft = None;
+            }
+            self.selected_actor = Some(actor);
+            self.selected_asset = Some(self.project.actors[actor].asset);
+        }
+        if let Some(frame) = scrub {
+            self.seek_sequence(frame);
+        }
 
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let frame = self.transport.frame();
-                    let keys = selected.and_then(|i| self.project.sequence.tracks.get(&i));
-                    let prev = keys.and_then(|k| k.range(..frame).next_back().map(|(&f, _)| f));
-                    let next = keys
-                        .and_then(|k| k.range(frame.saturating_add(1)..).next().map(|(&f, _)| f));
-                    if transport_button(ui, "Go to start", true, -1., Marker::Bar).clicked() {
+        ui.separator();
+        ui.horizontal(|ui| {
+            let frame = self.transport.frame();
+            let keys = selected.and_then(|i| self.project.sequence.tracks.get(&i));
+            let prev = keys.and_then(|k| k.range(..frame).next_back().map(|(&f, _)| f));
+            let next =
+                keys.and_then(|k| k.range(frame.saturating_add(1)..).next().map(|(&f, _)| f));
+            if transport_button(ui, "Go to start", true, -1., Marker::Bar).clicked() {
+                self.seek_sequence(0);
+            }
+            if transport_button(ui, "Previous key", prev.is_some(), -1., Marker::Key).clicked() {
+                if let Some(f) = prev {
+                    self.seek_sequence(f);
+                }
+            }
+            if transport_button(ui, "Previous frame", true, -1., Marker::Step).clicked() {
+                self.seek_sequence(frame.saturating_sub(1));
+            }
+            let playing = self.transport.playing;
+            let symbol = if playing { Marker::Pause } else { Marker::None };
+            let action = if playing { "Pause" } else { "Play" };
+            let play = transport_button(ui, action, true, 1., symbol);
+            #[cfg(test)]
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new("test-seq-play"), play.rect));
+            if play.clicked() {
+                if !playing {
+                    if frame == LAST_FRAME {
                         self.seek_sequence(0);
                     }
-                    if transport_button(ui, "Previous key", prev.is_some(), -1., Marker::Key)
-                        .clicked()
-                    {
-                        if let Some(f) = prev {
-                            self.seek_sequence(f);
-                        }
-                    }
-                    if transport_button(ui, "Previous frame", true, -1., Marker::Step).clicked() {
-                        self.seek_sequence(frame.saturating_sub(1));
-                    }
-                    let playing = self.transport.playing;
-                    let symbol = if playing { Marker::Pause } else { Marker::None };
-                    let action = if playing { "Pause" } else { "Play" };
-                    let play = transport_button(ui, action, true, 1., symbol);
-                    #[cfg(test)]
-                    ui.ctx()
-                        .data_mut(|d| d.insert_temp(egui::Id::new("test-seq-play"), play.rect));
-                    if play.clicked() {
-                        if !playing {
-                            if frame == LAST_FRAME {
-                                self.seek_sequence(0);
-                            }
-                            self.pose_draft = None;
-                        }
-                        self.transport.playing = !playing;
-                    }
-                    if transport_button(ui, "Next frame", true, 1., Marker::Step).clicked() {
-                        self.seek_sequence(frame + 1);
-                    }
-                    if transport_button(ui, "Next key", next.is_some(), 1., Marker::Key).clicked() {
-                        if let Some(f) = next {
-                            self.seek_sequence(f);
-                        }
-                    }
-                    if transport_button(ui, "Go to end", true, 1., Marker::Bar).clicked() {
-                        self.seek_sequence(LAST_FRAME);
-                    }
-                    if ui
-                        .selectable_label(self.transport.looping, "Loop")
-                        .clicked()
-                    {
-                        self.transport.looping = !self.transport.looping;
-                    }
-                    let mut frame = self.transport.frame();
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut frame)
-                                .range(0..=LAST_FRAME)
-                                .prefix("Frame "),
-                        )
-                        .changed()
-                    {
-                        self.seek_sequence(frame);
-                    }
-                });
-            });
+                    self.pose_draft = None;
+                }
+                self.transport.playing = !playing;
+            }
+            if transport_button(ui, "Next frame", true, 1., Marker::Step).clicked() {
+                self.seek_sequence(frame + 1);
+            }
+            if transport_button(ui, "Next key", next.is_some(), 1., Marker::Key).clicked() {
+                if let Some(f) = next {
+                    self.seek_sequence(f);
+                }
+            }
+            if transport_button(ui, "Go to end", true, 1., Marker::Bar).clicked() {
+                self.seek_sequence(LAST_FRAME);
+            }
+            if ui
+                .selectable_label(self.transport.looping, "Loop")
+                .clicked()
+            {
+                self.transport.looping = !self.transport.looping;
+            }
+            let mut frame = self.transport.frame();
+            if ui
+                .add(
+                    egui::DragValue::new(&mut frame)
+                        .range(0..=LAST_FRAME)
+                        .prefix("Frame "),
+                )
+                .changed()
+            {
+                self.seek_sequence(frame);
+            }
+        });
     }
 }
 

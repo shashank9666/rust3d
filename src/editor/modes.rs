@@ -1,0 +1,900 @@
+//! UE-style editing modes and lightweight parametric modeling/brush tools.
+use super::*;
+use std::io::Write;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum EditorMode {
+    #[default]
+    Selection,
+    Landscape,
+    Foliage,
+    MeshPaint,
+    Modeling,
+    Fracture,
+    BrushEditing,
+    Animation,
+    Pcg,
+}
+
+impl EditorMode {
+    const ALL: [Self; 9] = [
+        Self::Selection,
+        Self::Landscape,
+        Self::Foliage,
+        Self::MeshPaint,
+        Self::Modeling,
+        Self::Fracture,
+        Self::BrushEditing,
+        Self::Animation,
+        Self::Pcg,
+    ];
+
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::Selection => "Selection",
+            Self::Landscape => "Landscape",
+            Self::Foliage => "Foliage",
+            Self::MeshPaint => "Mesh Paint",
+            Self::Modeling => "Modeling",
+            Self::Fracture => "Fracture",
+            Self::BrushEditing => "Brush Editing",
+            Self::Animation => "Animation",
+            Self::Pcg => "PCG",
+        }
+    }
+
+    pub(super) fn paint_icon(self, p: &egui::Painter, rect: Rect, color: C) {
+        let point = |x: f32, y: f32| rect.min + egui::vec2(x * rect.width(), y * rect.height());
+        let stroke = Stroke::new((rect.width() / 11.).max(1.1), color);
+        let path = |vertices: &[(f32, f32)]| {
+            p.add(egui::Shape::line(
+                vertices.iter().map(|&(x, y)| point(x, y)).collect(),
+                stroke,
+            ));
+        };
+        match self {
+            Self::Selection => paint_glyph(p, rect, Icon::Cursor, color),
+            Self::Modeling => paint_glyph(p, rect, Icon::Mesh, color),
+            Self::Landscape => {
+                path(&[
+                    (0.06, 0.78),
+                    (0.34, 0.29),
+                    (0.50, 0.49),
+                    (0.70, 0.16),
+                    (0.94, 0.78),
+                    (0.06, 0.78),
+                ]);
+                path(&[(0.60, 0.31), (0.70, 0.41), (0.79, 0.34)]);
+            }
+            Self::Foliage => {
+                path(&[(0.22, 0.92), (0.51, 0.57), (0.70, 0.27)]);
+                path(&[
+                    (0.51, 0.57),
+                    (0.34, 0.51),
+                    (0.28, 0.28),
+                    (0.49, 0.36),
+                    (0.51, 0.57),
+                ]);
+                path(&[
+                    (0.51, 0.57),
+                    (0.54, 0.27),
+                    (0.80, 0.12),
+                    (0.79, 0.38),
+                    (0.66, 0.57),
+                    (0.51, 0.57),
+                ]);
+            }
+            Self::MeshPaint => {
+                path(&[
+                    (0.39, 0.61),
+                    (0.83, 0.14),
+                    (0.92, 0.23),
+                    (0.52, 0.74),
+                    (0.39, 0.61),
+                ]);
+                path(&[
+                    (0.39, 0.61),
+                    (0.22, 0.64),
+                    (0.16, 0.82),
+                    (0.08, 0.90),
+                    (0.35, 0.88),
+                    (0.52, 0.74),
+                ]);
+            }
+            Self::Fracture => {
+                paint_glyph(p, rect, Icon::Mesh, color);
+                path(&[(0.59, 0.12), (0.38, 0.40), (0.62, 0.56), (0.45, 0.85)]);
+            }
+            Self::BrushEditing => {
+                path(&[
+                    (0.06, 0.43),
+                    (0.39, 0.58),
+                    (0.39, 0.92),
+                    (0.06, 0.76),
+                    (0.06, 0.43),
+                    (0.38, 0.25),
+                    (0.70, 0.42),
+                    (0.39, 0.58),
+                ]);
+                path(&[(0.39, 0.92), (0.70, 0.75), (0.70, 0.62)]);
+                path(&[
+                    (0.54, 0.61),
+                    (0.82, 0.13),
+                    (0.92, 0.20),
+                    (0.64, 0.66),
+                    (0.54, 0.61),
+                ]);
+            }
+            Self::Animation => {
+                p.circle_stroke(point(0.53, 0.20), rect.width() * 0.12, stroke);
+                path(&[(0.19, 0.43), (0.49, 0.40), (0.75, 0.33), (0.86, 0.16)]);
+                path(&[(0.49, 0.40), (0.51, 0.65), (0.29, 0.89)]);
+                path(&[(0.51, 0.65), (0.73, 0.73), (0.84, 0.89)]);
+            }
+            Self::Pcg => {
+                path(&[(0.26, 0.50), (0.67, 0.23)]);
+                path(&[(0.26, 0.50), (0.67, 0.77)]);
+                for (x, y) in [(0.20, 0.50), (0.74, 0.21), (0.74, 0.79)] {
+                    p.rect_filled(
+                        Rect::from_center_size(point(x, y), rect.size() * 0.24),
+                        1.,
+                        color,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Modes {
+    pub(super) active: EditorMode,
+    model: ModelForm,
+    brush: BrushForm,
+    animation_opened_sequencer: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Shape {
+    #[default]
+    Box,
+    Plane,
+    Cylinder,
+    Cone,
+    Sphere,
+    Ramp,
+    Prism,
+}
+
+impl Shape {
+    const MODEL: [Self; 5] = [
+        Self::Box,
+        Self::Plane,
+        Self::Cylinder,
+        Self::Cone,
+        Self::Sphere,
+    ];
+    const BRUSH: [Self; 3] = [Self::Box, Self::Ramp, Self::Prism];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Box => "Box",
+            Self::Plane => "Plane",
+            Self::Cylinder => "Cylinder",
+            Self::Cone => "Cone",
+            Self::Sphere => "Sphere",
+            Self::Ramp => "Ramp",
+            Self::Prism => "Triangular Prism",
+        }
+    }
+}
+
+struct ModelForm {
+    shape: Shape,
+    size: Vec3,
+    sides: u32,
+}
+
+impl Default for ModelForm {
+    fn default() -> Self {
+        Self {
+            shape: Shape::Box,
+            size: Vec3::splat(2.),
+            sides: 24,
+        }
+    }
+}
+
+struct BrushForm {
+    shape: Shape,
+    size: Vec3,
+}
+
+impl Default for BrushForm {
+    fn default() -> Self {
+        Self {
+            shape: Shape::Box,
+            size: Vec3::new(4., 2., 3.),
+        }
+    }
+}
+
+impl Editor {
+    fn set_mode(&mut self, mode: EditorMode) {
+        if self.modes.active == mode || self.gizmo_active() {
+            return;
+        }
+        if self.modes.active == EditorMode::Animation
+            && self.modes.animation_opened_sequencer
+            && self.show_sequencer
+        {
+            self.toggle_sequencer();
+        }
+        self.modes.active = mode;
+        self.modes.animation_opened_sequencer =
+            mode == EditorMode::Animation && !self.show_sequencer;
+        if self.modes.animation_opened_sequencer {
+            self.toggle_sequencer();
+        }
+    }
+
+    pub(super) fn mode_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.gizmo_active() {
+            return;
+        }
+        use egui::Key::*;
+        let switches = [Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9];
+        let selected = ctx.input_mut(|input| {
+            let mut selected = None;
+            input.events.retain(|event| {
+                if let egui::Event::Key {
+                    key,
+                    modifiers,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                } = event
+                {
+                    if modifiers.matches_exact(egui::Modifiers::SHIFT) {
+                        if let Some(i) = switches.iter().position(|wanted| wanted == key) {
+                            selected = Some(EditorMode::ALL[i]);
+                            return false;
+                        }
+                    }
+                }
+                true
+            });
+            selected
+        });
+        if let Some(mode) = selected {
+            self.set_mode(mode);
+        }
+    }
+
+    pub(super) fn mode_menu_contents(&mut self, ui: &mut egui::Ui) {
+        ui.set_width(234.);
+        ui.spacing_mut().item_spacing.y = 1.;
+        for (i, mode) in EditorMode::ALL.into_iter().enumerate() {
+            let selected = self.modes.active == mode;
+            let (rect, r) = ui.allocate_exact_size(Vec2::new(234., 26.), Sense::click());
+            let color = if selected || r.hovered() {
+                TEXT
+            } else {
+                C::from_gray(197)
+            };
+            let keyboard = format!("Shift+{}", i + 1);
+            r.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::SelectableLabel,
+                    true,
+                    selected,
+                    format!("{} ({keyboard})", mode.name()),
+                )
+            });
+            if selected || r.hovered() {
+                ui.painter()
+                    .rect_filled(rect, 2., if selected { BLUE } else { TOOL });
+            }
+            mode.paint_icon(
+                ui.painter(),
+                Rect::from_center_size(
+                    Pos2::new(rect.left() + 13., rect.center().y),
+                    Vec2::splat(15.),
+                ),
+                color,
+            );
+            ui.painter().text(
+                rect.left_center() + egui::vec2(29., 0.),
+                egui::Align2::LEFT_CENTER,
+                mode.name(),
+                egui::FontId::proportional(13.),
+                color,
+            );
+            ui.painter().text(
+                rect.right_center() - egui::vec2(7., 0.),
+                egui::Align2::RIGHT_CENTER,
+                &keyboard,
+                egui::FontId::proportional(12.),
+                if selected { TEXT } else { DIM },
+            );
+            mode_test_rect(ui, ("test-mode-row", mode.name()), &r);
+            if r.clicked() {
+                self.set_mode(mode);
+                ui.close_menu();
+            }
+        }
+    }
+
+    pub(super) fn draw_modes(&mut self, ctx: &egui::Context) {
+        let mode = self.modes.active;
+        if mode == EditorMode::Selection {
+            return;
+        }
+        egui::SidePanel::left("editor_mode_tools")
+            .default_width(216.)
+            .width_range(184. ..=340.)
+            .frame(surface(PANEL, 5))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(15.), Sense::hover());
+                    mode.paint_icon(ui.painter(), rect, TEXT);
+                    ui.label(RichText::new(mode.name()).strong().size(14.));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("×")
+                            .on_hover_text("Return to Selection (Shift+1)")
+                            .clicked()
+                        {
+                            self.set_mode(EditorMode::Selection);
+                        }
+                    });
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt(mode.name())
+                    .auto_shrink([false; 2])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        match mode {
+                            EditorMode::Selection => {}
+                            EditorMode::Landscape => self.terrain_panel(ui),
+                            EditorMode::Foliage => self.foliage_panel(ui),
+                            EditorMode::MeshPaint => self.mesh_paint_panel(ui),
+                            EditorMode::Modeling => self.modeling_panel(ui),
+                            EditorMode::Fracture => self.fracture_panel(ui),
+                            EditorMode::BrushEditing => self.brush_panel(ui),
+                            EditorMode::Animation => self.animation_panel(ui),
+                            EditorMode::Pcg => self.pcg_panel(ui),
+                        }
+                    });
+            });
+    }
+
+    fn modeling_panel(&mut self, ui: &mut egui::Ui) {
+        ui.strong("Create primitives");
+        let form = &mut self.modes.model;
+        shape_buttons(ui, &mut form.shape, &Shape::MODEL);
+        dimensions(ui, &mut form.size, form.shape == Shape::Plane);
+        if matches!(form.shape, Shape::Cylinder | Shape::Cone | Shape::Sphere) {
+            ui.horizontal(|ui| {
+                ui.label("Segments");
+                ui.add(egui::DragValue::new(&mut form.sides).range(8..=64));
+            });
+        }
+        ui.separator();
+        let r = ui.button("Create and Place").on_hover_text(
+            "Create a mesh asset in project Content and place it at the center of the view.",
+        );
+        mode_test_rect(ui, "test-mode-create", &r);
+        if r.clicked() {
+            self.author_mesh(
+                self.modes.model.shape,
+                self.modes.model.size,
+                self.modes.model.sides,
+                false,
+                None,
+            );
+        }
+        ui.add_space(6.);
+        ui.small(
+            "Creates editable scene actors. Vertex tools, booleans and remeshing are not included.",
+        );
+    }
+
+    fn brush_panel(&mut self, ui: &mut egui::Ui) {
+        ui.strong("Brush geometry");
+        let brush = self.selected_actor.and_then(|i| {
+            let asset = &self.project.assets[self.project.actors[i].asset];
+            let name = asset.name.strip_prefix("Brush - ")?.strip_suffix(".obj")?;
+            let shape = Shape::BRUSH.into_iter().find(|s| s.label() == name)?;
+            Some((i, shape))
+        });
+        let form = &mut self.modes.brush;
+        shape_buttons(ui, &mut form.shape, &Shape::BRUSH);
+        dimensions(ui, &mut form.size, false);
+        ui.separator();
+        let r = ui.button("Add Brush");
+        mode_test_rect(ui, "test-mode-brush-add", &r);
+        let create = r.clicked();
+        let load = ui
+            .add_enabled(
+                brush.is_some(),
+                egui::Button::new("Load Selected Brush Dimensions"),
+            )
+            .clicked();
+        let r=ui.add_enabled(brush.is_some(),egui::Button::new("Rebuild Selected Brush"))
+            .on_hover_text("Replace only this actor's mesh with a new asset. Transform and animation remain unchanged.");
+        mode_test_rect(ui, "test-mode-brush-rebuild", &r);
+        let rebuild = r.clicked();
+        let (shape_to_author, size_to_author) = (form.shape, form.size);
+        if create {
+            self.author_mesh(shape_to_author, size_to_author, 16, true, None);
+        } else if let Some((i, shape)) = brush {
+            if rebuild {
+                self.author_mesh(shape_to_author, size_to_author, 16, true, Some(i));
+            } else if load {
+                let vertices = &self.project.assets[self.project.actors[i].asset]
+                    .mesh
+                    .vertices;
+                let (lo, hi) = vertices.iter().fold(
+                    (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+                    |(l, h), v| {
+                        let p = Vec3::from_array(v.position);
+                        (l.min(p), h.max(p))
+                    },
+                );
+                form.shape = shape;
+                form.size = hi - lo;
+            }
+        }
+        ui.add_space(6.);
+        ui.small("Brushes are parametric meshes for blocking out shots, not additive/subtractive BSP or CSG.");
+    }
+
+    fn animation_panel(&mut self, ui: &mut egui::Ui) {
+        ui.strong("Transform animation");
+        if ui
+            .selectable_label(self.show_sequencer, "Sequencer")
+            .clicked()
+        {
+            self.toggle_sequencer();
+            // Choosing a dock state explicitly overrides the mode's temporary ownership.
+            self.modes.animation_opened_sequencer = false;
+        }
+        ui.label(format!(
+            "{} fps · {} tracks",
+            self.project.sequence.fps,
+            self.project.sequence.tracks.len()
+        ));
+        ui.small("Select a scene actor, add its transform track in Sequencer, then scrub and set keyframes.");
+    }
+
+    fn author_mesh(
+        &mut self,
+        shape: Shape,
+        size: Vec3,
+        sides: u32,
+        is_brush: bool,
+        replace: Option<usize>,
+    ) {
+        self.author_mesh_at(shape, size, sides, is_brush, replace, None);
+    }
+
+    pub(super) fn author_mesh_at(
+        &mut self,
+        shape: Shape,
+        size: Vec3,
+        sides: u32,
+        is_brush: bool,
+        replace: Option<usize>,
+        point: Option<Vec3>,
+    ) {
+        let result = (|| -> anyhow::Result<()> {
+            anyhow::ensure!(
+                replace.is_some() || self.project.actors.len() < 1024,
+                "Scene has no room for another actor"
+            );
+            anyhow::ensure!(
+                size.is_finite() && size.min_element() >= 0.05 && size.max_element() <= 1000.,
+                "Dimensions must be between 0.05 and 1000 units"
+            );
+            let temp = tempfile::tempdir()?;
+            let path = temp.path().join(format!(
+                "{}{}.obj",
+                if is_brush { "Brush - " } else { "" },
+                shape.label()
+            ));
+            let geometry = primitive(shape, size, sides);
+            geometry.write_obj(std::fs::File::create(&path)?)?;
+            // Import copies to project Content synchronously while the source still exists.
+            if self.import_file(path, false) {
+                Ok(())
+            } else {
+                anyhow::bail!("{}", self.status.1);
+            }
+        })();
+        if let Err(err) = result {
+            self.status = (false, format!("Mesh creation failed: {err:#}"));
+            return;
+        }
+        let Some(asset) = self.selected_asset else {
+            return;
+        };
+        if let Some(index) = replace {
+            self.project.actors[index].asset = asset;
+            self.status = (true, format!("Rebuilt {}", self.project.actors[index].name));
+        } else {
+            let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.));
+            let point = point.unwrap_or_else(|| self.drop_position(rect, rect.center()));
+            self.place_asset(asset, Some(point));
+        }
+    }
+}
+
+fn shape_buttons(ui: &mut egui::Ui, shape: &mut Shape, options: &[Shape]) {
+    ui.horizontal_wrapped(|ui| {
+        for &s in options {
+            ui.selectable_value(shape, s, s.label());
+        }
+    });
+    ui.separator();
+}
+
+fn dimensions(ui: &mut egui::Ui, size: &mut Vec3, plane: bool) {
+    egui::Grid::new("mode-size-fields")
+        .num_columns(2)
+        .show(ui, |ui| {
+            for i in [0, 2, 1] {
+                if i == 1 && plane {
+                    continue;
+                }
+                ui.label(["Width X", "Height Y", "Depth Z"][i]);
+                ui.add(
+                    egui::DragValue::new(&mut size[i])
+                        .range(0.05..=1000.)
+                        .speed(0.04)
+                        .max_decimals(3),
+                );
+                ui.end_row();
+            }
+        });
+}
+
+fn mode_test_rect(_ui: &egui::Ui, _id: impl std::hash::Hash, _r: &egui::Response) {
+    #[cfg(test)]
+    _ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::new(_id), _r.rect));
+}
+
+#[derive(Default)]
+struct Geometry {
+    v: Vec<Vec3>,
+    f: Vec<[usize; 3]>,
+}
+
+impl Geometry {
+    fn push_face(&mut self, ids: &[usize], inside: Option<Vec3>) {
+        for i in 1..ids.len() - 1 {
+            let mut tri = [ids[0], ids[i], ids[i + 1]];
+            let [a, b, c] = tri.map(|j| self.v[j]);
+            if inside.is_some_and(|p| (b - a).cross(c - a).dot(a - p) < 0.) {
+                tri.swap(1, 2);
+            }
+            self.f.push(tri);
+        }
+    }
+
+    fn write_obj(&self, mut file: impl Write) -> std::io::Result<()> {
+        writeln!(file, "# Rust Engine 5 parametric primitive")?;
+        for v in &self.v {
+            writeln!(file, "v {:.8} {:.8} {:.8}", v.x, v.y, v.z)?;
+        }
+        for [a, b, c] in &self.f {
+            writeln!(file, "f {} {} {}", a + 1, b + 1, c + 1)?;
+        }
+        Ok(())
+    }
+}
+
+fn primitive(shape: Shape, size: Vec3, sides: u32) -> Geometry {
+    let mut g = Geometry::default();
+    let x = size.x * 0.5;
+    let y = size.y;
+    let z = size.z * 0.5;
+    let sides = sides.clamp(8, 64) as usize;
+    let inside = Some(Vec3::Y * y * 0.5);
+    match shape {
+        Shape::Box | Shape::Ramp | Shape::Prism | Shape::Plane => {
+            g.v.extend([
+                Vec3::new(-x, 0., -z),
+                Vec3::new(-x, 0., z),
+                Vec3::new(x, 0., z),
+                Vec3::new(x, 0., -z),
+            ]);
+            let faces: &[&[usize]] = match shape {
+                Shape::Box => {
+                    g.v.extend((0..4).map(|i| g.v[i] + Vec3::Y * y).collect::<Vec<_>>());
+                    &[
+                        &[0, 1, 2, 3],
+                        &[4, 5, 6, 7],
+                        &[0, 1, 5, 4],
+                        &[1, 2, 6, 5],
+                        &[2, 3, 7, 6],
+                        &[3, 0, 4, 7],
+                    ]
+                }
+                Shape::Ramp => {
+                    g.v.extend([Vec3::new(-x, y, z), Vec3::new(x, y, z)]);
+                    &[
+                        &[0, 1, 2, 3],
+                        &[0, 1, 4],
+                        &[1, 2, 5, 4],
+                        &[2, 3, 5],
+                        &[3, 0, 4, 5],
+                    ]
+                }
+                Shape::Prism => {
+                    g.v.extend([Vec3::new(0., y, -z), Vec3::new(0., y, z)]);
+                    &[
+                        &[0, 1, 2, 3],
+                        &[0, 1, 5, 4],
+                        &[2, 3, 4, 5],
+                        &[0, 3, 4],
+                        &[1, 2, 5],
+                    ]
+                }
+                _ => &[&[0, 1, 2, 3]], // +Y winding, usable from above
+            };
+            for face in faces {
+                g.push_face(
+                    face,
+                    match shape {
+                        Shape::Ramp | Shape::Prism => Some(Vec3::Y * y * 0.25),
+                        Shape::Plane => None,
+                        _ => inside,
+                    },
+                );
+            }
+        }
+        Shape::Cone | Shape::Cylinder => {
+            let cone = shape == Shape::Cone;
+            for j in 0..sides {
+                let (s, c) = (std::f32::consts::TAU * j as f32 / sides as f32).sin_cos();
+                g.v.push(Vec3::new(x * c, 0., z * s));
+            }
+            if cone {
+                g.v.push(Vec3::Y * y);
+            } else {
+                g.v.extend((0..sides).map(|i| g.v[i] + Vec3::Y * y).collect::<Vec<_>>());
+            }
+            for j in 0..sides {
+                let next = (j + 1) % sides;
+                if cone {
+                    g.push_face(&[j, next, sides], inside);
+                } else {
+                    g.push_face(&[j, next, next + sides, j + sides], inside);
+                }
+            }
+            // Center fan avoids degeneracy of a long skinny fan from the perimeter.
+            let base = g.v.len();
+            g.v.push(Vec3::ZERO);
+            let cap = g.v.len();
+            if !cone {
+                g.v.push(Vec3::Y * y);
+            }
+            for j in 0..sides {
+                let next = (j + 1) % sides;
+                g.push_face(&[base, j, next], inside);
+                if !cone {
+                    g.push_face(&[cap, j + sides, next + sides], inside);
+                }
+            }
+        }
+        Shape::Sphere => {
+            let stacks = sides / 2;
+            for k in 1..stacks {
+                let (a, b) = (std::f32::consts::PI * k as f32 / stacks as f32).sin_cos();
+                for j in 0..sides {
+                    let (s, c) = (std::f32::consts::TAU * j as f32 / sides as f32).sin_cos();
+                    g.v.push(Vec3::new(x * a * c, y * 0.5 * (1. - b), z * a * s));
+                }
+            }
+            for k in 0..stacks - 2 {
+                for j in 0..sides {
+                    let a = k * sides + j;
+                    let b = k * sides + (j + 1) % sides;
+                    g.push_face(&[a, b, b + sides, a + sides], inside);
+                }
+            }
+            let lower = g.v.len();
+            g.v.extend([Vec3::ZERO, Vec3::Y * y]);
+            let last = lower - sides;
+            for j in 0..sides {
+                let n = (j + 1) % sides;
+                g.push_face(&[lower, j, n], inside);
+                g.push_face(&[lower + 1, last + j, last + n], inside);
+            }
+        }
+    }
+    g
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::tests::{offscreen_gpu, snapshot};
+
+    #[test]
+    fn primitives_have_nondegenerate_faces_and_solid_brushes_are_closed() {
+        let dim = Vec3::new(3., 2., 4.);
+        for shape in [
+            Shape::Box,
+            Shape::Plane,
+            Shape::Cylinder,
+            Shape::Cone,
+            Shape::Sphere,
+            Shape::Ramp,
+            Shape::Prism,
+        ] {
+            let mesh = primitive(shape, dim, 24);
+            let mut edges = std::collections::HashMap::<(usize, usize), i32>::new();
+            for [i, j, k] in mesh.f {
+                let [a, b, c] = [i, j, k].map(|q| mesh.v[q]);
+                let normal = (b - a).cross(c - a);
+                assert!(normal.length_squared() > 1e-12, "degenerate {shape:?}");
+                if shape == Shape::Plane {
+                    assert!(normal.y > 0.);
+                } else {
+                    let center = Vec3::Y
+                        * dim.y
+                        * if matches!(shape, Shape::Ramp | Shape::Prism) {
+                            0.25
+                        } else {
+                            0.5
+                        };
+                    assert!(
+                        normal.dot(a - center) > 0.,
+                        "face orientation for {shape:?}"
+                    );
+                }
+                for (a, b) in [(i, j), (j, k), (k, i)] {
+                    *edges.entry((a.min(b), a.max(b))).or_default() += if a < b { 1 } else { -1 };
+                }
+            }
+            if shape != Shape::Plane {
+                assert!(
+                    edges.values().all(|&orientation| orientation == 0),
+                    "{shape:?} has open/inconsistent edges"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "native wgpu adapter required; RE5_MODES_CAPTURE optionally writes a PNG"]
+    fn workspace_modes_use_dropdown_shortcuts_and_persist_authored_geometry() -> anyhow::Result<()>
+    {
+        let state = offscreen_gpu()?;
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let dir = tempfile::tempdir()?;
+        let mut app = Editor::from_project(
+            Viewport::new(&state),
+            Project::create(dir.path(), "Mode Studio")?,
+        )?;
+        let size = [1200, 740];
+        let textures = std::cell::RefCell::new(egui::TexturesDelta::default());
+        let frame = |app: &mut Editor, events| {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        egui::vec2(size[0] as f32, size[1] as f32),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.draw(ctx),
+            );
+            textures.borrow_mut().append(out.textures_delta);
+            out.shapes
+        };
+        let click = |app: &mut Editor, id: egui::Id| {
+            let p = ctx.data(|x| x.get_temp::<Rect>(id)).unwrap().center();
+            for pressed in [true, false] {
+                frame(
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(p),
+                        egui::Event::PointerButton {
+                            pos: p,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        let shift = |app: &mut Editor, key| {
+            frame(
+                app,
+                vec![
+                    egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::SHIFT,
+                    },
+                    egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: false,
+                        repeat: false,
+                        modifiers: egui::Modifiers::SHIFT,
+                    },
+                ],
+            );
+        };
+        for _ in 0..3 {
+            frame(&mut app, vec![]);
+        }
+        click(&mut app, egui::Id::new("test-mode-menu"));
+        let shapes = frame(&mut app, vec![]);
+        if let Some(p) = std::env::var_os("RE5_MODES_CAPTURE") {
+            snapshot(&state, &ctx, shapes, textures.borrow().clone(), size, p)?;
+        }
+        for mode in EditorMode::ALL {
+            assert!(
+                ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(("test-mode-row", mode.name()))))
+                    .is_some(),
+                "{mode:?} missing from popup"
+            );
+        }
+        click(&mut app, egui::Id::new(("test-mode-row", "Modeling")));
+        assert_eq!(app.modes.active, EditorMode::Modeling);
+        frame(&mut app, vec![]);
+        click(&mut app, egui::Id::new("test-mode-create"));
+        assert_eq!(app.project.actors.len(), 1, "{}", app.status.1);
+        assert_eq!(app.project.assets[0].mesh.vertices.len(), 36);
+        shift(&mut app, egui::Key::Num7);
+        assert_eq!(app.modes.active, EditorMode::BrushEditing);
+        app.modes.brush.shape = Shape::Ramp;
+        frame(&mut app, vec![]);
+        click(&mut app, egui::Id::new("test-mode-brush-add"));
+        assert_eq!(app.project.actors.len(), 2, "{}", app.status.1);
+        let index = app.selected_actor.unwrap();
+        let pose = Pose::capture(&app.project.actors[index]);
+        app.project.sequence.key(index, 0, pose)?;
+        let old_asset = app.project.actors[index].asset;
+        app.modes.brush.shape = Shape::Prism;
+        app.modes.brush.size.y = 4.;
+        frame(&mut app, vec![]);
+        click(&mut app, egui::Id::new("test-mode-brush-rebuild"));
+        assert_ne!(app.project.actors[index].asset, old_asset);
+        assert_eq!(app.project.actors.len(), 2);
+        assert_eq!(Pose::capture(&app.project.actors[index]), pose);
+        assert_eq!(app.project.sequence.sample(index, 0), Some(pose));
+
+        shift(&mut app, egui::Key::Num8);
+        assert_eq!(app.modes.active, EditorMode::Animation);
+        assert!(app.show_sequencer);
+        shift(&mut app, egui::Key::Num1);
+        assert_eq!(app.modes.active, EditorMode::Selection);
+        assert!(!app.show_sequencer);
+        assert!(app.save());
+        let saved = Project::open(&app.project.root)?;
+        let mesh = &saved.assets[saved.actors[index].asset].mesh;
+        assert_eq!(
+            mesh.vertices
+                .iter()
+                .map(|v| v.position[1])
+                .fold(0_f32, f32::max),
+            4.
+        );
+        assert_eq!(saved.sequence.sample(index, 0), Some(pose));
+        Ok(())
+    }
+}

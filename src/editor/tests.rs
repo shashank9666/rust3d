@@ -650,6 +650,82 @@ fn viewport_view_modes_menu_switches_render_state() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires native wgpu adapter; drives actual Outliner selections"]
+fn landscape_outliner_proxies_follow_preferences_and_real_components() -> Result<()> {
+    let state = offscreen_gpu()?;
+    let ctx = egui::Context::default();
+    super::theme(&ctx);
+    let dir = tempfile::tempdir()?;
+    let mut project = Project::create(dir.path(), "Outliner terrain")?;
+    let actor = project.create_terrain()?;
+    let mut app = Editor::from_project(Viewport::new(&state), project)?;
+    let frame = |app: &mut Editor, events| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1500., 900.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx),
+        );
+    };
+    let click = |app: &mut Editor, id: egui::Id| {
+        let at = ctx
+            .data(|d| d.get_temp::<Rect>(id))
+            .expect("visible Outliner widget")
+            .center();
+        for pressed in [true, false] {
+            frame(
+                app,
+                vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton {
+                        pos: at,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    };
+    assert!(app.settings.show_landscape_streaming_proxies);
+    for _ in 0..2 {
+        frame(&mut app, vec![]);
+    }
+    let id = egui::Id::new(("test-outliner-proxy", actor, [0usize, 0]));
+    assert!(ctx.data(|d| d.get_temp::<Rect>(id)).is_none());
+    click(
+        &mut app,
+        egui::Id::new(("test-outliner-landscape-fold", actor)),
+    );
+    frame(&mut app, vec![]);
+    click(&mut app, id);
+    assert_eq!(app.selected_landscape_proxy(), Some((actor, [0, 0])));
+    app.remove_selected();
+    assert_eq!(
+        app.project.actors.len(),
+        1,
+        "proxy Delete must not remove the parent"
+    );
+    app.settings.show_landscape_streaming_proxies = false;
+    ctx.data_mut(|d| d.remove::<Rect>(id));
+    frame(&mut app, vec![]);
+    assert!(ctx.data(|d| d.get_temp::<Rect>(id)).is_none());
+    assert_eq!(app.selected_landscape_proxy(), None);
+    app.settings.show_landscape_streaming_proxies = true;
+    let mut snapshot = app.project.terrain_edits().unwrap();
+    snapshot.set_component_enabled(0, 0, false)?;
+    app.project.restore_terrain(snapshot)?;
+    frame(&mut app, vec![]);
+    assert!(ctx.data(|d| d.get_temp::<Rect>(id)).is_none());
+    assert!(ctx
+        .data(|d| d.get_temp::<Rect>(egui::Id::new(("test-outliner-proxy", actor, [0usize, 1]))))
+        .is_some());
+    Ok(())
+}
+
+#[test]
 #[ignore = "native wgpu adapter required; set RE5_WORKSPACE_CAPTURE for a PNG"]
 fn workspace_chrome_controls_and_layout() -> Result<()> {
     let state = offscreen_gpu()?;

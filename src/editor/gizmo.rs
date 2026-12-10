@@ -391,6 +391,9 @@ impl Editor {
     }
 
     fn gizmo_guide(&self, rect: Rect) -> Option<(usize, Actor, Guide)> {
+        if self.chrome.gizmo_hidden || self.selected_landscape_proxy().is_some() {
+            return None;
+        }
         let i = self.selected_actor?;
         let mut a = self.project.actors.get(i)?.clone();
         if !a.visible {
@@ -412,7 +415,7 @@ impl Editor {
         {
             adjustment.apply(&mut displayed);
         }
-        let guide = Guide::new(
+        let mut guide = Guide::new(
             self.camera,
             self.free_view_config(),
             rect,
@@ -424,6 +427,7 @@ impl Editor {
                     .truncate()
             },
         )?;
+        guide.radius *= self.chrome.gizmo_scale.unwrap_or(1.);
         Some((i, a, guide))
     }
 

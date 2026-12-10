@@ -3,7 +3,9 @@
 use crate::mesh::{Mesh, Vertex};
 use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+pub(crate) mod heightmap;
+pub(crate) mod weightmap;
 
 fn hill(x: f32, z: f32, cx: f32, cz: f32, sx: f32, sz: f32) -> f32 {
     (-((x - cx) / sx).powi(2) - ((z - cz) / sz).powi(2)).exp()
@@ -51,10 +53,11 @@ fn height(x: f32, z: f32) -> f32 {
 // Soft baked sun visibility for this fixed procedural surface only. Shader
 // supplies the matching directional/hemispherical preview lighting.
 const N: usize = 156;
-const WIDTH: usize = N + 1;
+pub(crate) const WIDTH: usize = N + 1;
+pub(crate) const COMPONENT_QUADS: usize = 32;
 const SAMPLES: usize = WIDTH * WIDTH;
 const STEP: f32 = 1.9;
-const HALF: f32 = N as f32 * STEP * 0.5;
+pub(crate) const HALF: f32 = N as f32 * STEP * 0.5;
 const DEFAULT_COLOR: [f32; 3] = [0.66, 0.54, 0.43];
 const HEIGHT_LIMIT_CM: i16 = 6400;
 
@@ -73,6 +76,7 @@ pub enum Brush {
     Mirror { axis: MirrorAxis, plane: f32 },
     Copy { source: Vec3 },
     Paint([f32; 3]),
+    LayerWeight { layer: usize, subtract: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,22 +203,144 @@ pub(crate) struct TerrainRecord {
     flat: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     edits: BTreeMap<u16, Sample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    imported_base: Option<ImportedBase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    component_quads: Option<u16>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    removed_components: BTreeSet<[u16; 2]>,
+    #[serde(default, skip_serializing_if = "weightmap::WeightLayers::is_empty")]
+    pub(crate) weights: weightmap::WeightLayers,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportedBase {
+    samples: Vec<u16>,
+    z_scale: f32,
+}
+
+impl ImportedBase {
+    fn height(&self, x: usize, z: usize) -> f32 {
+        (f32::from(self.samples[index(x, z)]) - 32768.) * (self.z_scale / 12800.)
+    }
 }
 
 impl TerrainRecord {
+    pub const COMPONENT_PRESETS: [u16; 7] = [13, 26, 32, 39, 52, 78, 156];
+
+    pub fn component_quads(&self) -> u16 {
+        self.component_quads.unwrap_or(COMPONENT_QUADS as u16)
+    }
+
+    pub fn component_count(&self) -> usize {
+        N.div_ceil(self.component_quads() as usize)
+    }
+
+    pub fn component_enabled(&self, x: usize, z: usize) -> bool {
+        !self.removed_components.contains(&[x as u16, z as u16])
+    }
+
+    pub fn set_component_quads(&mut self, quads: u16) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            Self::COMPONENT_PRESETS.contains(&quads),
+            "Unsupported component size"
+        );
+        anyhow::ensure!(
+            quads == self.component_quads() || self.removed_components.is_empty(),
+            "Restore deleted components before changing component size."
+        );
+        self.component_quads = (quads != COMPONENT_QUADS as u16).then_some(quads);
+        Ok(())
+    }
+
+    pub fn set_component_enabled(
+        &mut self,
+        x: usize,
+        z: usize,
+        enabled: bool,
+    ) -> anyhow::Result<bool> {
+        let count = self.component_count();
+        anyhow::ensure!(x < count && z < count, "Component is out of bounds");
+        let coord = [x as u16, z as u16];
+        if enabled {
+            Ok(self.removed_components.remove(&coord))
+        } else if self.removed_components.contains(&coord) {
+            Ok(false)
+        } else {
+            anyhow::ensure!(
+                self.removed_components.len() + 1 < count * count,
+                "Keep at least one Landscape component"
+            );
+            Ok(self.removed_components.insert(coord))
+        }
+    }
+
+    fn cell_in_removed_component(&self, x: usize, z: usize) -> bool {
+        let size = self.component_quads() as usize;
+        !self.component_enabled(x / size, z / size)
+    }
+
+    pub fn component_at(&self, point: Vec3) -> Option<[usize; 2]> {
+        let q = (Vec2::new(point.x, point.z) + Vec2::splat(HALF)) / STEP;
+        if !q.is_finite() || q.min_element() < 0. || q.max_element() > N as f32 {
+            return None;
+        }
+        let size = self.component_quads() as usize;
+        Some([
+            (q.x as usize).min(N - 1) / size,
+            (q.y as usize).min(N - 1) / size,
+        ])
+    }
+
+    pub fn component_bounds(&self, x: usize, z: usize) -> [Vec2; 2] {
+        let size = self.component_quads() as usize;
+        [
+            Vec2::new(coord(x * size), coord(z * size)),
+            Vec2::new(
+                coord(((x + 1) * size).min(N)),
+                coord(((z + 1) * size).min(N)),
+            ),
+        ]
+    }
+
+    pub fn component_center(&self, x: usize, z: usize) -> Vec2 {
+        let size = self.component_quads() as usize;
+        let axis = |i: usize| (coord(i * size) + coord(((i + 1) * size).min(N))) * 0.5;
+        Vec2::new(axis(x), axis(z))
+    }
+
+    pub fn with_heightmap(mut self, samples: Vec<u16>, z_scale: f32) -> Self {
+        self.flat = true;
+        self.imported_base = Some(ImportedBase { samples, z_scale });
+        self
+    }
+    pub fn heightmap_scale(&self) -> f32 {
+        self.imported_base.as_ref().map_or(100., |b| b.z_scale)
+    }
     pub fn procedural_default(&self) -> bool {
-        !self.flat && self.edits.is_empty()
+        !self.flat
+            && self.edits.is_empty()
+            && self.component_quads.is_none()
+            && self.removed_components.is_empty()
+            && self.weights.is_empty()
     }
     pub fn flat() -> Self {
         Self {
             flat: true,
             edits: BTreeMap::new(),
+            imported_base: None,
+            ..Self::default()
         }
     }
     pub fn without_edits(&self) -> Self {
         Self {
             flat: self.flat,
             edits: BTreeMap::new(),
+            imported_base: self.imported_base.clone(),
+            component_quads: self.component_quads,
+            removed_components: self.removed_components.clone(),
+            weights: self.weights.clone(),
         }
     }
 }
@@ -244,22 +370,49 @@ impl Terrain {
                 && (!e.hidden || ((k as usize) % WIDTH < N && (k as usize) / WIDTH < N))),
             "invalid landscape edit sample"
         );
+        anyhow::ensure!(
+            record.imported_base.as_ref().is_none_or(
+                |base| base.samples.len() == SAMPLES && (1. ..=1000.).contains(&base.z_scale)
+            ),
+            "invalid imported landscape base"
+        );
+        anyhow::ensure!(
+            TerrainRecord::COMPONENT_PRESETS.contains(&record.component_quads()),
+            "Invalid Landscape component size"
+        );
+        let count = record.component_count();
+        anyhow::ensure!(
+            record.removed_components.len() < count * count
+                && record
+                    .removed_components
+                    .iter()
+                    .all(|[x, z]| usize::from(*x) < count && usize::from(*z) < count),
+            "Invalid deleted Landscape components"
+        );
+        record.weights.validate(WIDTH, WIDTH)?;
         let flat = record.flat;
         let mut base = Vec::with_capacity(SAMPLES);
         let mut grid = Vec::with_capacity(SAMPLES);
         for z in 0..WIDTH {
             for x in 0..WIDTH {
                 let pos = vertex(x, z);
-                let y = if flat { 0. } else { height(pos.x, pos.z) };
+                let y = if let Some(base) = &record.imported_base {
+                    base.height(x, z)
+                } else if flat {
+                    0.
+                } else {
+                    height(pos.x, pos.z)
+                };
                 let surface = record
                     .edits
                     .get(&(index(x, z) as u16))
                     .copied()
                     .unwrap_or_default();
-                let color = surface
+                let base_color = surface
                     .paint
                     .map(|rgb| rgb.map(|v| f32::from(v) / 255.))
                     .unwrap_or(DEFAULT_COLOR);
+                let color = record.weights.color_at(index(x, z), base_color);
                 base.push(y);
                 grid.push(Vertex {
                     position: [pos.x, y + f32::from(surface.offset_cm) * 0.01, pos.z],
@@ -271,12 +424,32 @@ impl Terrain {
         let mut state = Self { record, base, grid };
         for z in 0..WIDTH {
             for x in 0..WIDTH {
-                if !flat || !state.record.edits.is_empty() {
+                if !flat || state.record.imported_base.is_some() || !state.record.edits.is_empty() {
                     state.update_grid_normal(x, z);
                 }
             }
         }
         Ok(state)
+    }
+
+    pub fn heightmap_pixels(&self, z_scale: f32, flip: bool) -> anyhow::Result<Vec<u16>> {
+        anyhow::ensure!(
+            (1. ..=1000.).contains(&z_scale),
+            "Invalid Heightmap Z Scale"
+        );
+        let mut pixels = Vec::with_capacity(SAMPLES);
+        for z in 0..WIDTH {
+            let row = if flip { N - z } else { z };
+            for x in 0..WIDTH {
+                let v = self.grid_y(x, row) * (12800. / z_scale) + 32768.;
+                anyhow::ensure!(
+                    (0. ..=65535.).contains(&v.round()),
+                    "Height exceeds the export range. Increase Heightmap Z Scale."
+                );
+                pixels.push(v.round() as u16);
+            }
+        }
+        Ok(pixels)
     }
 
     fn grid_y(&self, x: usize, z: usize) -> f32 {
@@ -302,6 +475,9 @@ impl Terrain {
     }
 
     fn height_at(&self, x: f32, z: f32) -> f32 {
+        if self.record.imported_base.is_some() {
+            return Self::interpolate(x, z, |i, j| self.grid_y(i, j));
+        }
         let base = if self.record.flat { 0. } else { height(x, z) };
         if self.record.edits.is_empty() {
             return base;
@@ -312,7 +488,13 @@ impl Terrain {
     /// Height on the actual triangle mesh, not the smooth surface used for lighting.
     pub fn surface_height(&self, x: f32, z: f32) -> Option<f32> {
         ((-HALF..=HALF).contains(&x) && (-HALF..=HALF).contains(&z))
-            .then(|| Self::interpolate(x, z, |i, j| self.grid_y(i, j)))
+            .then(|| {
+                let [cx, cz] = self.record.component_at(Vec3::new(x, 0., z))?;
+                self.record
+                    .component_enabled(cx, cz)
+                    .then(|| Self::interpolate(x, z, |i, j| self.grid_y(i, j)))
+            })
+            .flatten()
     }
 
     fn update_grid_normal(&mut self, x: usize, z: usize) {
@@ -420,21 +602,26 @@ impl Terrain {
     }
 
     fn cell_hidden(&self, x: usize, z: usize) -> bool {
-        self.record
-            .edits
-            .get(&(index(x, z) as u16))
-            .is_some_and(|sample| sample.hidden)
+        self.record.cell_in_removed_component(x, z)
+            || self
+                .record
+                .edits
+                .get(&(index(x, z) as u16))
+                .is_some_and(|sample| sample.hidden)
     }
 
     pub fn mesh(&self) -> Mesh {
         let mut vertices = Vec::with_capacity(N * N * 6);
         let mut draw_sections = Vec::new();
-        const COMPONENT_QUADS: usize = 32;
-        for tile_z in (0..N).step_by(COMPONENT_QUADS) {
-            for tile_x in (0..N).step_by(COMPONENT_QUADS) {
+        let component_quads = self.record.component_quads() as usize;
+        for tile_z in (0..N).step_by(component_quads) {
+            for tile_x in (0..N).step_by(component_quads) {
+                if self.record.cell_in_removed_component(tile_x, tile_z) {
+                    continue;
+                }
                 let first = vertices.len() as u32;
-                for z in tile_z..(tile_z + COMPONENT_QUADS).min(N) {
-                    for x in tile_x..(tile_x + COMPONENT_QUADS).min(N) {
+                for z in tile_z..(tile_z + component_quads).min(N) {
+                    for x in tile_x..(tile_x + component_quads).min(N) {
                         if self.cell_hidden(x, z) {
                             continue;
                         }
@@ -519,7 +706,9 @@ impl Terrain {
         for _ in 0..N * 2 + 2 {
             let k = index(x, z);
             let l = k + WIDTH;
-            if include_holes || !self.cell_hidden(x, z) {
+            if !self.record.cell_in_removed_component(x, z)
+                && (include_holes || !self.cell_hidden(x, z))
+            {
                 let hit = tri(k, l, k + 1)
                     .into_iter()
                     .chain(tri(k + 1, l, l + 1))
@@ -622,6 +811,20 @@ impl Terrain {
             .then(|| self.hydraulic_deltas(a, settings, (x0, x1), (z0, z1)));
         let mut changes = Vec::new();
         let mut geometry = false;
+        let mut weight_changed = false;
+        let weight_target = if let Brush::LayerWeight { layer, subtract } = brush {
+            let name = self
+                .record
+                .weights
+                .layers()
+                .get(layer)
+                .ok_or_else(|| anyhow::anyhow!("Select a target layer first"))?
+                .name
+                .clone();
+            Some((name, if subtract { -1. } else { 1. }))
+        } else {
+            None
+        };
         for z in z0..=z1 {
             for x in x0..=x1 {
                 let q = Vec2::new(coord(x), coord(z));
@@ -645,12 +848,42 @@ impl Terrain {
                 if amount <= 0. {
                     continue;
                 }
+                if self
+                    .record
+                    .cell_in_removed_component(x.min(N - 1), z.min(N - 1))
+                    && self
+                        .record
+                        .cell_in_removed_component(x.saturating_sub(1), z.saturating_sub(1))
+                    && self
+                        .record
+                        .cell_in_removed_component(x.saturating_sub(1), z.min(N - 1))
+                    && self
+                        .record
+                        .cell_in_removed_component(x.min(N - 1), z.saturating_sub(1))
+                {
+                    continue;
+                }
                 let old = self
                     .record
                     .edits
                     .get(&(k as u16))
                     .copied()
                     .unwrap_or_default();
+                let unweighted_color = old
+                    .paint
+                    .map(|rgb| rgb.map(|v| f32::from(v) / 255.))
+                    .unwrap_or(DEFAULT_COLOR);
+                if let Some((name, sign)) = &weight_target {
+                    if self
+                        .record
+                        .weights
+                        .paint_sample(name, k, amount * sign * 0.18)
+                    {
+                        self.grid[k].color = self.record.weights.color_at(k, unweighted_color);
+                        weight_changed = true;
+                    }
+                    continue;
+                }
                 let mut new = old;
                 let y = self.grid_y(x, z);
                 let mut write_y = |target: f32| {
@@ -659,7 +892,7 @@ impl Terrain {
                         cm.clamp(f32::from(-HEIGHT_LIMIT_CM), f32::from(HEIGHT_LIMIT_CM)) as i16;
                 };
                 let paint = |target: [f32; 3]| {
-                    let current = self.grid[k].color;
+                    let current = unweighted_color;
                     let mixed = std::array::from_fn(|i| {
                         ((current[i] + (target[i] - current[i]) * amount) * 255.).round() as u8
                     });
@@ -667,6 +900,7 @@ impl Terrain {
                     (mixed != base).then_some(mixed)
                 };
                 match brush {
+                    Brush::LayerWeight { .. } => unreachable!("handled above"),
                     Brush::Raise => write_y(if settings.clay {
                         y.max(p.y + 1.8)
                     } else {
@@ -758,14 +992,15 @@ impl Terrain {
             }
         }
         if changes.is_empty() {
-            return Ok(false);
+            return Ok(weight_changed);
         }
         for (k, new) in changes {
             self.grid[k].position[1] = self.base[k] + f32::from(new.offset_cm) * 0.01;
-            self.grid[k].color = new
+            let base_color = new
                 .paint
                 .map(|rgb| rgb.map(|v| f32::from(v) / 255.))
                 .unwrap_or(DEFAULT_COLOR);
+            self.grid[k].color = self.record.weights.color_at(k, base_color);
             if new == Sample::default() {
                 self.record.edits.remove(&(k as u16));
             } else {
@@ -823,6 +1058,72 @@ pub fn stage() -> Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn component_retiling_and_removal_preserve_height_samples() -> anyhow::Result<()> {
+        let mut record = TerrainRecord::flat().with_heightmap(vec![33000; WIDTH * WIDTH], 100.);
+        record.set_component_quads(26)?;
+        let original = Terrain::new(record.clone())?;
+        assert_eq!(original.mesh().draw_sections.len(), 36);
+        let c = record.component_center(2, 3);
+        let o = Vec3::new(c.x, 10., c.y);
+        assert_eq!(record.component_at(o), Some([2, 3]));
+        assert!(record.set_component_enabled(2, 3, false)?);
+        assert!(record.set_component_quads(39).is_err());
+        let reopened: TerrainRecord = serde_json::from_str(&serde_json::to_string(&record)?)?;
+        let removed = Terrain::new(reopened)?;
+        assert_eq!(removed.mesh().draw_sections.len(), 35);
+        assert!(removed.ray_hit(o, -Vec3::Y).is_none());
+        assert!(removed.ray_hit_through_holes(o, -Vec3::Y).is_none());
+        assert!(removed.surface_height(c.x, c.y).is_none());
+        assert_eq!(
+            original.heightmap_pixels(100., false)?,
+            removed.heightmap_pixels(100., false)?
+        );
+        assert!(record.set_component_enabled(2, 3, true)?);
+        record.set_component_quads(39)?;
+        let restored = Terrain::new(record)?;
+        assert_eq!(restored.mesh().draw_sections.len(), 16);
+        assert!(restored.ray_hit(o, -Vec3::Y).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn layer_brush_roundtrips_and_changes_rendered_vertex_color() -> anyhow::Result<()> {
+        let mut record = TerrainRecord::flat();
+        record
+            .weights
+            .set_layer("Rock", [24, 64, 180], vec![0; WIDTH * WIDTH], WIDTH, WIDTH)?;
+        let mut t = Terrain::new(record)?;
+        let initial = t.grid[index(N / 2, N / 2)].color;
+        let brush = BrushSettings {
+            radius: 10.,
+            strength: 1.,
+            ..Default::default()
+        };
+        assert!(t.dab_with(
+            Vec3::ZERO,
+            brush,
+            Brush::LayerWeight {
+                layer: 0,
+                subtract: false
+            }
+        )?);
+        let color = t.grid[index(N / 2, N / 2)].color;
+        assert_ne!(initial, color);
+        let mut reopened = Terrain::new(serde_json::from_str(&serde_json::to_string(&t.record)?)?)?;
+        assert_eq!(reopened.grid[index(N / 2, N / 2)].color, color);
+        assert!(reopened.dab_with(
+            Vec3::ZERO,
+            brush,
+            Brush::LayerWeight {
+                layer: 0,
+                subtract: true
+            }
+        )?);
+        assert_eq!(reopened.grid[index(N / 2, N / 2)].color, initial);
+        Ok(())
+    }
+
     #[test]
     fn brush_raises_smooths_flattens_paints_and_lowers() {
         let mut t = Terrain::new(TerrainRecord::flat()).unwrap();

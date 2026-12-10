@@ -1,6 +1,9 @@
 //! Landscape editing controls and viewport brush interaction.
 use super::*;
-use crate::landscape::{Brush, BrushSettings, BrushShape, Falloff, MirrorAxis, TerrainRecord};
+use crate::landscape::{
+    heightmap, Brush, BrushSettings, BrushShape, Falloff, MirrorAxis, TerrainRecord, WIDTH,
+};
+use glam::{Mat4, Quat};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Page {
@@ -71,6 +74,25 @@ impl Sculpt {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum HeightmapAction {
+    #[default]
+    Create,
+    Import,
+    Export,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ManageTool {
+    #[default]
+    Transfer,
+    Select,
+    Add,
+    Delete,
+    Resize,
+    Mesh,
+}
+
 pub(super) struct TerrainMode {
     page: Page,
     tool: Sculpt,
@@ -88,6 +110,21 @@ pub(super) struct TerrainMode {
     undo: std::collections::VecDeque<TerrainRecord>,
     redo: Vec<TerrainRecord>,
     confirm_reset: bool,
+    heightmap_action: HeightmapAction,
+    heightmap_tiled: bool,
+    manage_tool: ManageTool,
+    selected_component: Option<[usize; 2]>,
+    create_component_size: u16,
+    heightmap_input: String,
+    heightmap_output: String,
+    heightmap_flip: bool,
+    heightmap_resample: bool,
+    heightmap_scale: f32,
+    heightmap_dimensions: Option<[u32; 2]>,
+    heightmap_message: String,
+    placement_position: Vec3,
+    placement_rotation: Vec3,
+    placement_scale: f32,
 }
 
 impl Default for TerrainMode {
@@ -113,7 +150,33 @@ impl Default for TerrainMode {
             undo: Default::default(),
             redo: Default::default(),
             confirm_reset: false,
+            heightmap_action: HeightmapAction::Create,
+            heightmap_tiled: false,
+            manage_tool: ManageTool::Transfer,
+            selected_component: None,
+            create_component_size: crate::landscape::COMPONENT_QUADS as u16,
+            heightmap_input: String::new(),
+            heightmap_output: String::new(),
+            heightmap_flip: false,
+            heightmap_resample: false,
+            heightmap_scale: 100.,
+            heightmap_dimensions: None,
+            heightmap_message: String::new(),
+            placement_position: Vec3::ZERO,
+            placement_rotation: Vec3::ZERO,
+            placement_scale: 1.,
         }
+    }
+}
+
+impl TerrainMode {
+    fn placement_matrix(&self) -> Mat4 {
+        let [x, y, z] = self.placement_rotation.to_array().map(f32::to_radians);
+        Mat4::from_scale_rotation_translation(
+            Vec3::splat(self.placement_scale),
+            Quat::from_euler(glam::EulerRot::XYZ, x, y, z),
+            self.placement_position,
+        )
     }
 }
 
@@ -146,7 +209,562 @@ impl Editor {
         }
     }
 
+    fn load_heightmap(&self) -> anyhow::Result<heightmap::Heightmap> {
+        let path = std::path::Path::new(self.terrain_mode.heightmap_input.trim());
+        if self.terrain_mode.heightmap_tiled {
+            heightmap::Heightmap::load_tiled(path)
+        } else {
+            heightmap::Heightmap::load(path)
+        }
+    }
+
+    fn component_panel(&mut self, ui: &mut egui::Ui, actor: usize) {
+        let tool = self.terrain_mode.manage_tool;
+        let record = self.project.terrain_record().expect("Landscape record");
+        let count = record.component_count();
+        ui.strong("Landscape Components");
+        ui.label(format!(
+            "{} x {} components | {} quads per component",
+            count,
+            count,
+            record.component_quads()
+        ));
+        if tool == ManageTool::Resize {
+            let mut quads = record.component_quads();
+            egui::ComboBox::from_id_salt("landscape-component-size")
+                .selected_text(format!("{quads} quads"))
+                .show_ui(ui, |ui| {
+                    for n in TerrainRecord::COMPONENT_PRESETS {
+                        ui.selectable_value(&mut quads, n, format!("{n} quads"));
+                    }
+                });
+            if quads != record.component_quads() {
+                self.edit_component_record(actor, |record| {
+                    record.set_component_quads(quads).map(|()| true)
+                });
+                self.terrain_mode.selected_component = None;
+            }
+            ui.small("Retiles the terrain without resampling heights or weights.");
+            return;
+        }
+        ui.small(match tool {
+            ManageTool::Add => "Click an empty tile to restore its retained terrain.",
+            ManageTool::Delete => "Click a tile to remove it. Undo or Add brings it back.",
+            _ => "Click a component in the map or the viewport to select it.",
+        });
+        let selected = self.terrain_mode.selected_component;
+        let w = ((ui.available_width() - 2. * count as f32) / count as f32).clamp(9., 38.);
+        let mut clicked = None;
+        for z in 0..count {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(2., 2.);
+                for x in 0..count {
+                    let enabled = record.component_enabled(x, z);
+                    let color = if selected == Some([x, z]) {
+                        BLUE
+                    } else if enabled {
+                        C::from_rgb(58, 100, 67)
+                    } else {
+                        C::from_rgb(37, 37, 37)
+                    };
+                    let response = ui
+                        .add_sized([w, w], egui::Button::new("").fill(color))
+                        .on_hover_text(format!(
+                            "Component {x}, {z} {}",
+                            if enabled { "" } else { "(removed)" }
+                        ));
+                    if response.clicked() {
+                        clicked = Some([x, z]);
+                    }
+                }
+            });
+        }
+        if let Some(cell) = clicked {
+            self.component_action(actor, cell);
+        }
+        if let Some([x, z]) = self.terrain_mode.selected_component {
+            ui.label(format!("Selected: {x}, {z}"));
+        }
+        self.history_buttons(ui);
+        if !self.terrain_mode.heightmap_message.is_empty() {
+            ui.colored_label(C::LIGHT_RED, &self.terrain_mode.heightmap_message);
+        }
+    }
+
+    fn edit_component_record(
+        &mut self,
+        actor: usize,
+        edit: impl FnOnce(&mut TerrainRecord) -> anyhow::Result<bool>,
+    ) {
+        let Some(before) = self.project.terrain_edits() else {
+            return;
+        };
+        let mut after = before.clone();
+        match edit(&mut after).and_then(|changed| {
+            if changed {
+                self.project.restore_terrain(after)?;
+            }
+            Ok(changed)
+        }) {
+            Ok(true) => {
+                self.record_terrain_change(Some(before));
+                self.refresh_terrain(actor);
+                self.terrain_mode.heightmap_message.clear();
+                self.status = (true, "Landscape components updated".into());
+            }
+            Ok(false) => {}
+            Err(error) => self.terrain_mode.heightmap_message = format!("{error:#}"),
+        }
+    }
+
+    fn component_action(&mut self, actor: usize, cell @ [x, z]: [usize; 2]) {
+        self.terrain_mode.selected_component = Some(cell);
+        match self.terrain_mode.manage_tool {
+            ManageTool::Add => {
+                self.edit_component_record(actor, |r| r.set_component_enabled(x, z, true))
+            }
+            ManageTool::Delete => {
+                self.edit_component_record(actor, |r| r.set_component_enabled(x, z, false))
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn terrain_component_click(&mut self, rect: Rect, at: Pos2) -> bool {
+        if self.modes.active != modes::EditorMode::Landscape
+            || self.terrain_mode.page != Page::Manage
+            || !matches!(
+                self.terrain_mode.manage_tool,
+                ManageTool::Select | ManageTool::Delete | ManageTool::Add
+            )
+        {
+            return false;
+        }
+        let Some(actor) = self.project.terrain_actor() else {
+            return false;
+        };
+        let ndc = egui::vec2(
+            2. * (at.x - rect.left()) / rect.width() - 1.,
+            1. - 2. * (at.y - rect.top()) / rect.height(),
+        );
+        let (ro, rd) = self.camera.ray_for(
+            rect.aspect_ratio(),
+            glam::Vec2::new(ndc.x, ndc.y),
+            self.free_view_config(),
+        );
+        let cell = self
+            .project
+            .terrain_hit_through_holes(actor, ro, rd)
+            .and_then(|local| self.project.terrain_record()?.component_at(local));
+        // A deleted component cannot produce a mesh hit. In Add, also pick the
+        // projected base plane for empty slots; the component map is exact at any view.
+        let cell = cell.or_else(|| {
+            if self.terrain_mode.manage_tool != ManageTool::Add {
+                return None;
+            }
+            let inv = self.project.actors[actor].transform().inverse();
+            let o = inv.transform_point3(ro);
+            let d = inv.transform_vector3(rd);
+            if d.y.abs() < 1e-6 {
+                return None;
+            }
+            let t = -o.y / d.y;
+            if t < 0. {
+                return None;
+            }
+            self.project.terrain_record()?.component_at(o + d * t)
+        });
+        if let Some(cell) = cell {
+            self.component_action(actor, cell);
+        }
+        true
+    }
+
+    fn landscape_manage(&mut self, ui: &mut egui::Ui, actor: Option<usize>) {
+        let mut action = self.terrain_mode.heightmap_action;
+        if actor.is_some() && action == HeightmapAction::Create {
+            action = HeightmapAction::Import;
+        }
+        if actor.is_none() && action == HeightmapAction::Export {
+            action = HeightmapAction::Create;
+        }
+        if let Some(actor) = actor {
+            ui.horizontal(|ui| {
+                ui.strong("Landscape Editor");
+                ui.label(&self.project.actors[actor].name);
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Focus").clicked() {
+                    self.select_actor(actor);
+                    self.frame_selected();
+                }
+                if ui.button("Save").clicked() {
+                    self.save();
+                }
+                if ui.button("Reset Edits").clicked() {
+                    self.terrain_mode.confirm_reset = true;
+                }
+            });
+        }
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            for (label, tool, enabled) in [
+                (
+                    if actor.is_some() { "Import" } else { "New" },
+                    ManageTool::Transfer,
+                    true,
+                ),
+                ("Select", ManageTool::Select, actor.is_some()),
+                ("Add", ManageTool::Add, actor.is_some()),
+                ("Delete", ManageTool::Delete, actor.is_some()),
+                ("Resize", ManageTool::Resize, actor.is_some()),
+                ("Mesh Terrain", ManageTool::Mesh, true),
+            ] {
+                let selected = self.terrain_mode.manage_tool == tool;
+                let button = egui::Button::new(label)
+                    .min_size(egui::vec2(0., 25.))
+                    .fill(if selected { BLUE } else { TOOL });
+                if ui.add_enabled(enabled, button).clicked() {
+                    self.terrain_mode.manage_tool = tool;
+                    self.terrain_mode.heightmap_message.clear();
+                }
+            }
+        });
+        if self.terrain_mode.manage_tool == ManageTool::Mesh {
+            self.mesh_terrain_panel(ui);
+            return;
+        }
+        if let Some(actor) = actor {
+            if self.terrain_mode.manage_tool != ManageTool::Transfer {
+                self.component_panel(ui, actor);
+                return;
+            }
+        } else {
+            self.terrain_mode.manage_tool = ManageTool::Transfer;
+        }
+        let caption = if actor.is_some() {
+            "Import / Export"
+        } else {
+            "New Landscape"
+        };
+        egui::Frame::new()
+            .fill(TOOL)
+            .inner_margin(egui::Margin::same(5))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.strong(caption);
+            });
+        ui.horizontal(|ui| {
+            if actor.is_none() {
+                ui.selectable_value(&mut action, HeightmapAction::Create, "Create New");
+                ui.selectable_value(&mut action, HeightmapAction::Import, "Import from File");
+            } else {
+                ui.radio_value(&mut action, HeightmapAction::Import, "Import");
+                ui.radio_value(&mut action, HeightmapAction::Export, "Export");
+            }
+        });
+        if self.terrain_mode.heightmap_action != action {
+            self.terrain_mode.heightmap_action = action;
+            self.terrain_mode.heightmap_message.clear();
+            if action == HeightmapAction::Export {
+                self.terrain_mode.heightmap_scale = self
+                    .project
+                    .terrain_edits()
+                    .map_or(100., |record| record.heightmap_scale());
+            }
+        }
+        if self.terrain_mode.confirm_reset {
+            ui.label("Remove sculpt and paint edits? The base heightmap is retained.");
+            ui.horizontal(|ui| {
+                if ui.button("Reset").clicked() {
+                    self.terrain_mode.confirm_reset = false;
+                    if let Some(actor) = actor {
+                        let before = self.project.terrain_edits();
+                        match self.project.reset_terrain() {
+                            Ok(()) => {
+                                self.record_terrain_change(before);
+                                self.refresh_terrain(actor);
+                                self.status = (true, "Landscape edits reset".into());
+                            }
+                            Err(err) => self.status = (false, format!("{err:#}")),
+                        }
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    self.terrain_mode.confirm_reset = false;
+                }
+            });
+        }
+
+        if action != HeightmapAction::Create {
+            let exporting = action == HeightmapAction::Export;
+            ui.checkbox(&mut self.terrain_mode.heightmap_flip, "Flip Y Axis");
+            ui.label("Heightmap File");
+            let path = if exporting {
+                &mut self.terrain_mode.heightmap_output
+            } else {
+                &mut self.terrain_mode.heightmap_input
+            };
+            let changed = ui
+                .horizontal(|ui| {
+                    let width = (ui.available_width() - 39.).max(40.);
+                    let changed = ui
+                        .add(egui::TextEdit::singleline(path).desired_width(width))
+                        .changed();
+                    #[cfg(target_os = "windows")]
+                    if ui.button("...").on_hover_text("Browse").clicked() {
+                        let dialog = rfd::FileDialog::new();
+                        let chosen = if exporting {
+                            dialog
+                                .add_filter("16-bit Heightmap", &["png", "r16"])
+                                .set_file_name("heightmap.png")
+                                .save_file()
+                        } else {
+                            dialog
+                                .add_filter("Heightmap", &["png", "r8", "r16", "raw"])
+                                .pick_file()
+                        };
+                        if let Some(chosen) = chosen {
+                            *path = chosen.to_string_lossy().into_owned();
+                            return true;
+                        }
+                    }
+                    changed
+                })
+                .inner;
+            if changed {
+                self.terrain_mode.heightmap_message.clear();
+                self.terrain_mode.heightmap_dimensions = None;
+            }
+            if !exporting {
+                if ui
+                    .checkbox(&mut self.terrain_mode.heightmap_tiled, "Tiled heightmap")
+                    .changed()
+                {
+                    self.terrain_mode.heightmap_dimensions = None;
+                    self.terrain_mode.heightmap_message.clear();
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Import Type");
+                    egui::ComboBox::from_id_salt("terrain-import-type")
+                        .selected_text(if self.terrain_mode.heightmap_resample {
+                            "Resample"
+                        } else {
+                            "Original"
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.terrain_mode.heightmap_resample,
+                                false,
+                                "Original",
+                            );
+                            ui.selectable_value(
+                                &mut self.terrain_mode.heightmap_resample,
+                                true,
+                                "Resample",
+                            );
+                        });
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Import Resolution");
+                    let size = self
+                        .terrain_mode
+                        .heightmap_dimensions
+                        .map(|[w, h]| format!("{w} x {h}"))
+                        .unwrap_or_else(|| "--".into());
+                    ui.monospace(size);
+                    if ui.small_button("Validate").clicked() {
+                        match self.load_heightmap() {
+                            Ok(source) => {
+                                self.terrain_mode.heightmap_dimensions =
+                                    Some([source.width, source.height]);
+                                self.terrain_mode.heightmap_message.clear();
+                            }
+                            Err(err) => self.terrain_mode.heightmap_message = format!("{err:#}"),
+                        }
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.label("Heightmap Z Scale");
+                ui.add(
+                    egui::DragValue::new(&mut self.terrain_mode.heightmap_scale).range(1. ..=1000.),
+                );
+            });
+            ui.small(if exporting {
+                "Exports the combined local heights as 16-bit PNG or R16."
+            } else {
+                "PNG, R8, R16, or RAW + JSON. Existing sculpt, tint and holes stay on top."
+            });
+        }
+        if actor.is_none() {
+            for (label, v, speed, limit) in [
+                (
+                    "Location",
+                    &mut self.terrain_mode.placement_position,
+                    0.2,
+                    10000.,
+                ),
+                (
+                    "Rotation",
+                    &mut self.terrain_mode.placement_rotation,
+                    0.5,
+                    360.,
+                ),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    for (axis, index) in [("X", 0), ("Y", 2), ("Z", 1)] {
+                        ui.add(
+                            egui::DragValue::new(&mut v[index])
+                                .prefix(axis)
+                                .speed(speed)
+                                .range(-limit..=limit),
+                        );
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.label("Uniform Scale");
+                ui.add(
+                    egui::DragValue::new(&mut self.terrain_mode.placement_scale)
+                        .speed(0.02)
+                        .range(0.01..=100.),
+                );
+            });
+        }
+        if actor.is_none() {
+            ui.horizontal(|ui| {
+                ui.label("Component Size");
+                let quads = &mut self.terrain_mode.create_component_size;
+                egui::ComboBox::from_id_salt("landscape-new-component-size")
+                    .selected_text(format!("{quads} quads"))
+                    .show_ui(ui, |ui| {
+                        for size in TerrainRecord::COMPONENT_PRESETS {
+                            ui.selectable_value(quads, size, format!("{size} quads"));
+                        }
+                    });
+            });
+            ui.horizontal(|ui| {
+                ui.label("Number of Components");
+                let axis = (WIDTH - 1).div_ceil(self.terrain_mode.create_component_size as usize);
+                ui.monospace(format!("{axis} x {axis}"));
+            });
+        }
+        ui.horizontal(|ui| {
+            ui.label("Overall Resolution");
+            ui.monospace(format!("{WIDTH} x {WIDTH}"));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Total Components");
+            let count = self.project.terrain_record().map_or(
+                (WIDTH - 1).div_ceil(self.terrain_mode.create_component_size as usize),
+                TerrainRecord::component_count,
+            );
+            ui.monospace(format!("{}", count * count));
+        });
+        let label = match action {
+            HeightmapAction::Create => "Create",
+            HeightmapAction::Import => "Import",
+            HeightmapAction::Export => "Export",
+        };
+        if !self.terrain_mode.heightmap_message.is_empty() {
+            ui.colored_label(C::LIGHT_RED, &self.terrain_mode.heightmap_message);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let button = egui::Button::new(label).fill(C::from_rgb(0, 105, 197));
+            let response = ui.add(button);
+            #[cfg(test)]
+            ui.ctx().data_mut(|data| {
+                data.insert_temp(
+                    egui::Id::new(("test-landscape-manage", label)),
+                    response.rect,
+                )
+            });
+            if response.clicked() {
+                if let Err(err) = self.apply_landscape_manage(action, actor) {
+                    self.terrain_mode.heightmap_message = format!("{err:#}");
+                } else {
+                    self.terrain_mode.heightmap_message.clear();
+                }
+            }
+        });
+        if actor.is_some() {
+            self.history_buttons(ui);
+        }
+    }
+
+    fn apply_landscape_manage(
+        &mut self,
+        action: HeightmapAction,
+        actor: Option<usize>,
+    ) -> anyhow::Result<()> {
+        let scale = self.terrain_mode.heightmap_scale;
+        let flip = self.terrain_mode.heightmap_flip;
+        if action == HeightmapAction::Export {
+            let path = std::path::Path::new(self.terrain_mode.heightmap_output.trim());
+            let pixels = self.project.landscape_heightmap_pixels(scale, flip)?;
+            heightmap::export(path, WIDTH, &pixels)?;
+            self.status = (true, "Landscape heightmap exported".into());
+            return Ok(());
+        }
+        let creating = actor.is_none();
+        let before = self.project.terrain_edits();
+        let actor = if action == HeightmapAction::Import {
+            let source = self.load_heightmap()?;
+            self.terrain_mode.heightmap_dimensions = Some([source.width, source.height]);
+            let pixels = source.onto_grid(WIDTH, flip, self.terrain_mode.heightmap_resample)?;
+            let mut record = before
+                .clone()
+                .unwrap_or_else(TerrainRecord::flat)
+                .with_heightmap(pixels, scale);
+            if creating {
+                record.set_component_quads(self.terrain_mode.create_component_size)?;
+            }
+            if let Some(actor) = actor {
+                self.project.restore_terrain(record)?;
+                self.record_terrain_change(before);
+                actor
+            } else {
+                self.project.create_terrain_with_record(Some(record))?
+            }
+        } else {
+            let mut record = before.unwrap_or_else(TerrainRecord::flat);
+            record.set_component_quads(self.terrain_mode.create_component_size)?;
+            self.project.create_terrain_with_record(Some(record))?
+        };
+        if creating {
+            let instance = &mut self.project.actors[actor];
+            instance.position = self.terrain_mode.placement_position;
+            instance.rotation = self.terrain_mode.placement_rotation;
+            instance.scale = self.terrain_mode.placement_scale;
+        }
+        self.refresh_terrain(actor);
+        self.terrain_mode.page = Page::Sculpt;
+        self.terrain_mode.ramp_start = None;
+        self.terrain_mode.copy_source = None;
+        self.terrain_mode.last_stamp = None;
+        self.terrain_mode.flatten_height = None;
+        self.select_actor(actor);
+        if creating {
+            self.frame_selected();
+        }
+        self.status = (
+            true,
+            if action == HeightmapAction::Create {
+                "Landscape created"
+            } else {
+                "Landscape heightmap imported"
+            }
+            .into(),
+        );
+        Ok(())
+    }
+
     pub(super) fn terrain_panel(&mut self, ui: &mut egui::Ui) {
+        if self.project.terrain_actor().is_none() {
+            self.terrain_mode.page = Page::Manage;
+        }
         ui.horizontal(|ui| {
             for (page, label) in [
                 (Page::Manage, "Manage"),
@@ -166,54 +784,7 @@ impl Editor {
         ui.separator();
         let terrain = self.project.terrain_actor();
         if self.terrain_mode.page == Page::Manage || terrain.is_none() {
-            ui.strong("Landscape");
-            if let Some(actor) = terrain {
-                ui.label(&self.project.actors[actor].name);
-                if ui.button("Focus Landscape").clicked() {
-                    self.select_actor(actor);
-                    self.frame_selected();
-                }
-                if ui.button("Save Landscape").clicked() {
-                    self.save();
-                }
-                if self.terrain_mode.confirm_reset {
-                    ui.label("Discard sculpt and paint edits for this landscape?");
-                    ui.horizontal(|ui| {
-                        if ui.button("Reset").clicked() {
-                            self.terrain_mode.confirm_reset = false;
-                            let before = self.project.terrain_edits();
-                            match self.project.reset_terrain() {
-                                Ok(()) => {
-                                    self.record_terrain_change(before);
-                                    self.refresh_terrain(actor);
-                                    self.status = (true, "Landscape reset".into());
-                                }
-                                Err(err) => self.status = (false, format!("{err:#}")),
-                            }
-                        }
-                        if ui.button("Cancel").clicked() {
-                            self.terrain_mode.confirm_reset = false;
-                        }
-                    });
-                } else if ui.button("Reset Landscape…").clicked() {
-                    self.terrain_mode.confirm_reset = true;
-                }
-                self.history_buttons(ui);
-            } else {
-                ui.label("This level has no Landscape.");
-                if ui.button("Create Landscape").clicked() {
-                    match self.project.create_terrain() {
-                        Ok(actor) => {
-                            self.refresh_terrain(actor);
-                            self.terrain_mode.page = Page::Sculpt;
-                            self.camera = OrbitCamera::outdoor();
-                            self.selected_actor = None;
-                            self.status = (true, "Landscape created".into());
-                        }
-                        Err(err) => self.status = (false, format!("{err:#}")),
-                    }
-                }
-            }
+            self.landscape_manage(ui, terrain);
             return;
         }
 
@@ -310,7 +881,8 @@ impl Editor {
                 _ => {}
             }
         } else {
-            ui.strong("Target Layer");
+            self.landscape_weight_layers(ui, terrain.unwrap(), WIDTH, WIDTH);
+            ui.strong("Surface Tint");
             ui.small("Paint a blended surface tint onto the landscape.");
             ui.horizontal(|ui| {
                 ui.label("Surface Tint");
@@ -432,7 +1004,7 @@ impl Editor {
         });
     }
 
-    fn record_terrain_change(&mut self, snapshot: Option<TerrainRecord>) {
+    pub(super) fn record_terrain_change(&mut self, snapshot: Option<TerrainRecord>) {
         if let Some(snapshot) = snapshot {
             self.terrain_mode.undo.push_back(snapshot);
             if self.terrain_mode.undo.len() > 24 {
@@ -479,7 +1051,7 @@ impl Editor {
         }
     }
 
-    fn refresh_terrain(&mut self, actor: usize) {
+    pub(super) fn refresh_terrain(&mut self, actor: usize) {
         let asset = self.project.actors[actor].asset;
         let updated = self
             .gpu
@@ -562,6 +1134,17 @@ impl Editor {
                 );
             }
         } else if down && response.is_pointer_button_down_on() {
+            let layer = if on_sculpt {
+                None
+            } else {
+                self.landscape_weight_target(ctx).and_then(|name| {
+                    self.project
+                        .terrain_weight_layers()?
+                        .layers()
+                        .iter()
+                        .position(|layer| layer.name == name)
+                })
+            };
             let state = &mut self.terrain_mode;
             let dwell = state.last_stamp.is_none_or(|(t, p)| {
                 now - t >= 1. / 16.
@@ -570,8 +1153,15 @@ impl Editor {
             });
             if dwell {
                 let brush = if !on_sculpt {
-                    let rgba = egui::Rgba::from(state.tint);
-                    Some(Brush::Paint([rgba.r(), rgba.g(), rgba.b()]))
+                    if let Some(layer) = layer {
+                        Some(Brush::LayerWeight {
+                            layer,
+                            subtract: invert,
+                        })
+                    } else {
+                        let rgba = egui::Rgba::from(state.tint);
+                        Some(Brush::Paint([rgba.r(), rgba.g(), rgba.b()]))
+                    }
                 } else {
                     match tool {
                         Sculpt::Raise if invert => Some(Brush::Lower),
@@ -656,6 +1246,107 @@ impl Editor {
             }
             Ok(false) => {}
             Err(err) => self.status = (false, format!("{err:#}")),
+        }
+    }
+
+    pub(super) fn paint_selected_landscape_component(&self, ui: &egui::Ui, rect: Rect) {
+        if self.modes.active != modes::EditorMode::Landscape
+            || self.terrain_mode.page != Page::Manage
+            || !matches!(
+                self.terrain_mode.manage_tool,
+                ManageTool::Select | ManageTool::Delete | ManageTool::Add
+            )
+        {
+            return;
+        }
+        let (Some([x, z]), Some(actor), Some(record)) = (
+            self.terrain_mode.selected_component,
+            self.project.terrain_actor(),
+            self.project.terrain_record(),
+        ) else {
+            return;
+        };
+        if x >= record.component_count() || z >= record.component_count() {
+            return;
+        }
+        let p = record.component_center(x, z);
+        let y = self.project.terrain_local_height(p.x, p.y).unwrap_or(0.);
+        let matrix = self
+            .camera
+            .matrix_for(rect.width() / rect.height(), self.free_view_config())
+            * self.project.actors[actor].transform();
+        let clip = matrix * Vec3::new(p.x, y, p.y).extend(1.);
+        if clip.w <= 0.001 {
+            return;
+        }
+        let ndc = clip.truncate() / clip.w;
+        let point = rect.center() + egui::vec2(ndc.x * rect.width(), -ndc.y * rect.height()) * 0.5;
+        if rect.contains(point) {
+            let painter = ui.painter_at(rect);
+            painter.circle_stroke(point, 6., Stroke::new(2_f32, C::LIGHT_GREEN));
+            painter.text(
+                point + egui::vec2(10., 0.),
+                egui::Align2::LEFT_CENTER,
+                format!("Component {x}, {z}"),
+                egui::FontId::proportional(12.),
+                C::WHITE,
+            );
+        }
+    }
+
+    pub(super) fn paint_new_landscape_preview(&self, ui: &egui::Ui, rect: Rect) {
+        if self.modes.active != modes::EditorMode::Landscape
+            || self.terrain_mode.page != Page::Manage
+            || self.terrain_mode.manage_tool != ManageTool::Transfer
+            || self.project.terrain_actor().is_some()
+        {
+            return;
+        }
+        use crate::landscape::HALF;
+        let quads = self.terrain_mode.create_component_size as usize;
+        let matrix = self.camera.matrix_for(
+            rect.width().max(1.) / rect.height().max(1.),
+            self.free_view_config(),
+        ) * self.terrain_mode.placement_matrix();
+        let project = |p: Vec3| -> Option<Pos2> {
+            let clip = matrix * p.extend(1.);
+            if clip.w <= 0.001 || clip.z < 0. {
+                return None;
+            }
+            let v = (clip.truncate() / clip.w).clamp(Vec3::splat(-8.), Vec3::splat(8.));
+            Some(rect.center() + egui::vec2(v.x * rect.width(), -v.y * rect.height()) * 0.5)
+        };
+        let painter = ui.painter_at(rect);
+        let p = |i: usize| (2. * i as f32 / (WIDTH - 1) as f32 - 1.) * HALF;
+        let colors = [
+            C::from_rgba_unmultiplied(73, 186, 70, 86),
+            C::from_rgb(109, 235, 82),
+        ];
+        let lines = (0..WIDTH)
+            .step_by(4)
+            .chain((0..WIDTH).step_by(quads))
+            .chain(std::iter::once(WIDTH - 1))
+            .collect::<std::collections::BTreeSet<_>>();
+        for i in lines {
+            let major = i % quads == 0 || i == WIDTH - 1;
+            let stroke = Stroke::new(
+                if major { 1.6_f32 } else { 0.65_f32 },
+                colors[usize::from(major)],
+            );
+            for j in (0..WIDTH - 1).step_by(4) {
+                let end = (j + 4).min(WIDTH - 1);
+                for (a, b) in [
+                    (Vec3::new(p(i), 0., p(j)), Vec3::new(p(i), 0., p(end))),
+                    (Vec3::new(p(j), 0., p(i)), Vec3::new(p(end), 0., p(i))),
+                ] {
+                    if let (Some(a), Some(b)) = (project(a), project(b)) {
+                        painter.line_segment([a, b], stroke);
+                    }
+                }
+            }
+        }
+        if let Some(center) = project(Vec3::ZERO) {
+            painter.circle_stroke(center, 4., Stroke::new(1.5_f32, C::WHITE));
         }
     }
 
@@ -842,6 +1533,107 @@ fn tool_button(ui: &mut egui::Ui, tool: Sculpt, selected: bool, width: f32) -> e
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a native wgpu adapter; exercises the Landscape Manage panel"]
+    fn landscape_manage_import_undo_export_and_reopen() -> anyhow::Result<()> {
+        let state = super::super::tests::offscreen_gpu()?;
+        let ctx = egui::Context::default();
+        super::super::theme(&ctx);
+        let dir = tempfile::tempdir()?;
+        let project = Project::create(dir.path(), "Heightmap Studio")?;
+        let root = project.root.clone();
+        let mut app = Editor::from_project(Viewport::new(&state), project)?;
+        app.modes.active = modes::EditorMode::Landscape;
+        let src = dir.path().join("hill.r16");
+        let out = dir.path().join("combined.png");
+        let original = vec![34001; WIDTH * WIDTH];
+        heightmap::export(&src, WIDTH, &original)?;
+        app.terrain_mode.heightmap_input = src.to_string_lossy().into_owned();
+        app.terrain_mode.heightmap_output = out.to_string_lossy().into_owned();
+        app.terrain_mode.heightmap_action = HeightmapAction::Import;
+        app.terrain_mode.placement_position = Vec3::new(4., 2., -3.);
+        app.terrain_mode.placement_scale = 1.5;
+
+        let frame = |app: &mut Editor, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1550., 880.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.draw(ctx),
+            );
+        };
+        let fire = |app: &mut Editor, label| {
+            for _ in 0..2 {
+                frame(app, vec![]);
+            }
+            let pos = ctx
+                .data(|d| d.get_temp::<Rect>(egui::Id::new(("test-landscape-manage", label))))
+                .expect("visible manage action")
+                .center();
+            for pressed in [true, false] {
+                frame(
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: egui::PointerButton::Primary,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        fire(&mut app, "Import");
+        let actor = app.project.terrain_actor().expect("created from heightmap");
+        assert_eq!(app.project.actors[actor].position, Vec3::new(4., 2., -3.));
+        assert_eq!(
+            app.project.actors[actor].transform(),
+            app.terrain_mode.placement_matrix()
+        );
+        assert_eq!(
+            app.project.landscape_heightmap_pixels(100., false)?,
+            original
+        );
+        assert_eq!(app.selected_actor, Some(actor));
+
+        let replacement = vec![36007; WIDTH * WIDTH];
+        let next = dir.path().join("ridge.r16");
+        heightmap::export(&next, WIDTH, &replacement)?;
+        app.terrain_mode.page = Page::Manage;
+        app.terrain_mode.heightmap_input = next.to_string_lossy().into_owned();
+        fire(&mut app, "Import");
+        assert_eq!(
+            app.project.landscape_heightmap_pixels(100., false)?,
+            replacement
+        );
+        app.terrain_history(false);
+        assert_eq!(
+            app.project.landscape_heightmap_pixels(100., false)?,
+            original
+        );
+        app.terrain_history(true);
+        assert_eq!(
+            app.project.landscape_heightmap_pixels(100., false)?,
+            replacement
+        );
+
+        app.terrain_mode.page = Page::Manage;
+        app.terrain_mode.heightmap_action = HeightmapAction::Export;
+        fire(&mut app, "Export");
+        assert_eq!(heightmap::Heightmap::load(&out)?.samples, replacement);
+        app.project.save()?;
+        let reopened = Project::open(&root)?;
+        assert_eq!(
+            reopened.landscape_heightmap_pixels(100., false)?,
+            replacement
+        );
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires a native wgpu adapter; uses actual sculpt tool buttons and viewport clicks"]

@@ -56,6 +56,8 @@ impl Editor {
                         NodeKind::Add,
                         NodeKind::Multiply,
                         NodeKind::Sine,
+                        NodeKind::LoopPhase{period:2.},
+                        NodeKind::ActionProgress{start:1.,duration:2.},
                         NodeKind::Output { actor: None, channel: Channel::MoveY },
                     ] {
                         if ui.button(kind.name()).clicked() {
@@ -207,6 +209,51 @@ fn inspector(
             ui.weak("Position and rotation add after Sequencer keys; scale multiplies the keyed or base scale.");
             if !graph.wires.iter().any(|wire| wire.target == id) {
                 ui.weak("No value connected.");
+            }
+        }
+        NodeKind::LoopPhase { mut period } => {
+            ui.weak("Repeats a 0-to-1 cycle using Sequencer time.");
+            if ui
+                .add(
+                    egui::DragValue::new(&mut period)
+                        .range(0.01..=3600.)
+                        .speed(0.05)
+                        .prefix("Period ")
+                        .suffix(" s"),
+                )
+                .changed()
+            {
+                graph.nodes.get_mut(&id).unwrap().kind = NodeKind::LoopPhase { period };
+                changed = true;
+            }
+        }
+        NodeKind::ActionProgress {
+            mut start,
+            mut duration,
+        } => {
+            ui.weak("Eases from 0 to 1 during the action and holds its final value.");
+            let a = ui
+                .add(
+                    egui::DragValue::new(&mut start)
+                        .range(0. ..=3600.)
+                        .speed(0.05)
+                        .prefix("Start ")
+                        .suffix(" s"),
+                )
+                .changed();
+            let b = ui
+                .add(
+                    egui::DragValue::new(&mut duration)
+                        .range(0.01..=3600.)
+                        .speed(0.05)
+                        .prefix("Duration ")
+                        .suffix(" s"),
+                )
+                .changed();
+            if a || b {
+                graph.nodes.get_mut(&id).unwrap().kind =
+                    NodeKind::ActionProgress { start, duration };
+                changed = true;
             }
         }
         NodeKind::Time => {

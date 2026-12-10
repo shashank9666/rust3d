@@ -20,6 +20,9 @@ const SCALE_RANGE: std::ops::RangeInclusive<f32> = 0.001..=100.0;
 #[serde(default)]
 pub struct EditorSettings {
     pub show_grid: Option<bool>,
+    pub viewport_layout: u8,
+    pub browser_dock: u8,
+    pub show_landscape_streaming_proxies: bool,
     pub translation_snap: bool,
     pub rotation_snap: bool,
     pub scale_snap: bool,
@@ -32,6 +35,9 @@ impl Default for EditorSettings {
     fn default() -> Self {
         Self {
             show_grid: None,
+            viewport_layout: 0,
+            browser_dock: 0,
+            show_landscape_streaming_proxies: true,
             translation_snap: true,
             rotation_snap: true,
             scale_snap: true,
@@ -47,6 +53,10 @@ impl EditorSettings {
         step("Translation", self.translation_step, TRANSLATION_RANGE)?;
         step("Rotation", self.rotation_step, ROTATION_RANGE)?;
         step("Scale", self.scale_step, SCALE_RANGE)?;
+        ensure!(
+            self.viewport_layout < 12 && self.browser_dock < 4,
+            "invalid editor layout setting"
+        );
         Ok(())
     }
 
@@ -150,6 +160,15 @@ impl EditorSettings {
                     ui.end_row();
                 }
             });
+        ui.add_space(8.0);
+        ui.strong("Outliner");
+        changed |= ui
+            .checkbox(
+                &mut self.show_landscape_streaming_proxies,
+                "Show Landscape Streaming Proxies",
+            )
+            .on_hover_text("Show the existing terrain mesh blocks as children of Landscape.")
+            .changed();
         ui.add_space(8.0);
         if ui.button("Restore Defaults").clicked() {
             let defaults = Self::default();

@@ -131,6 +131,10 @@ pub(super) struct Performance {
     pub(super) material: MaterialQuality,
     pub(super) override_percent: Option<u16>,
     pub(super) display_px: [u32; 2],
+    pub(super) fx_tier: u8,
+    pub(super) shadow_tier: u8,
+    pub(super) post: bool,
+    monitor: bool,
 }
 
 impl Default for Performance {
@@ -144,6 +148,10 @@ impl Default for Performance {
             material: MaterialQuality::Epic,
             override_percent: None,
             display_px: [1; 2],
+            fx_tier: 0,
+            shadow_tier: 0,
+            post: true,
+            monitor: false,
         }
     }
 }
@@ -159,6 +167,11 @@ impl Performance {
     fn apply_preset(&mut self, preset: PreviewQuality) {
         self.preset = preset;
         self.material = preset.material();
+        self.draw_distance = preset_distance(preset);
+        self.temporal_aa = matches!(preset, PreviewQuality::Epic | PreviewQuality::Cinematic);
+        self.fx_tier = 1 + preset as u8;
+        self.shadow_tier = 1 + preset as u8;
+        self.post = !matches!(preset, PreviewQuality::Low);
         self.override_percent = None;
     }
 }
@@ -166,10 +179,36 @@ impl Performance {
 #[derive(Default)]
 pub(super) struct Workspace {
     pub(super) performance: Performance,
+    pub(super) immersive: bool,
+    pub(super) hide_sidebar: bool,
+    pub(super) aux_views: Vec<Viewport>,
+    pub(super) aux_zoom: [f32; 3],
+    pub(super) browser_float: Option<Pos2>,
+    pub(super) browser_dragging: bool,
+    pub(super) gizmo_hidden: bool,
+    pub(super) gizmo_scale: Option<f32>,
+    transform_query: String,
+    pub(super) show: ShowFlags,
+    show_query: String,
     view_command: String,
     pub(super) world: bool,
     collapsed: bool,
     lighting_collapsed: bool,
+    hlod_open: bool,
+    hlod_layer_open: bool,
+    hlod_selected: Option<[i32; 2]>,
+    hlod_page: u8,
+    folder_closed: std::collections::BTreeSet<u32>,
+    folder_selected: Option<u32>,
+    folder_rename: Option<(u32, String)>,
+    actor_rename: Option<(usize, String)>,
+    group_selection: std::collections::BTreeSet<usize>,
+    outliner_only_selected: bool,
+    outliner_hide_empty: bool,
+    outliner_type: u8,
+    outliner_menu_query: String,
+    landscape_expanded: std::collections::BTreeSet<usize>,
+    landscape_proxy: Option<(usize, [usize; 2])>,
     outliner_fraction: Option<f32>,
     pub(super) log_open: bool,
     last: Option<(bool, String)>,
@@ -348,6 +387,10 @@ impl Editor {
             self.pose_draft = None;
         }
         self.selected_actor = Some(i);
+        self.chrome.landscape_proxy = None;
+        self.chrome.hlod_selected = None;
+        self.chrome.folder_selected = None;
+        self.chrome.group_selection.clear();
         self.selected_asset = self.project.actors[i]
             .scene
             .is_none()
@@ -614,20 +657,7 @@ impl Editor {
             });
             ui.separator();
             ui.menu_button("Viewport Scalability", |ui| {
-                for preset in PreviewQuality::ALL {
-                    if ui
-                        .selectable_label(settings.preset == preset, preset.label())
-                        .clicked()
-                    {
-                        settings.apply_preset(preset);
-                    }
-                }
-                ui.separator();
-                ui.label(
-                    RichText::new("Resolution, material detail and idle refresh rate")
-                        .small()
-                        .color(DIM),
-                );
+                scalability_panel(ui, settings);
             });
             ui.menu_button("Visibility & Anti-Aliasing", |ui| {
                 ui.checkbox(&mut settings.temporal_aa, "Temporal AA (stationary)");
@@ -715,6 +745,7 @@ impl Editor {
         let before = self.settings.clone();
         strip(ui, STRIP, 30., |ui| {
             ui.spacing_mut().item_spacing.x = 3.;
+            self.transform_tools_menu(ui);
             for (mode, icon, name, key) in gizmo::Mode::TOOLS {
                 let active = self.gizmo.mode == mode;
                 let r = ui
@@ -741,6 +772,7 @@ impl Editor {
             }
             if ui.available_width() > 360. {
                 ui.separator();
+                self.snapping_tools_menu(ui);
                 let before_cm = (self.settings.translation_step * 10_000.).round() / 100.;
                 let mut cm = before_cm;
                 snap_menu(
@@ -755,14 +787,10 @@ impl Editor {
                 if before_cm != cm {
                     self.settings.translation_step = cm / 100.;
                 }
-                snap_menu(
+                rotation_increment_menu(
                     ui,
-                    Icon::Rotate,
-                    "Rotation",
                     &mut self.settings.rotation_snap,
                     &mut self.settings.rotation_step,
-                    &[1., 5., 10., 15., 45., 90.],
-                    "°",
                 );
                 snap_menu(
                     ui,
@@ -775,19 +803,10 @@ impl Editor {
                 );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.viewport_sizing_menu(ui);
                 self.performance_menu(ui);
                 let _show = pict_menu(ui, Icon::Eye, "Show", TEXT, |ui| {
-                    let mut grid = self.settings.show_grid.unwrap_or(!self.project.outdoor);
-                    let control = ui.checkbox(&mut grid, "Grid");
-                    #[cfg(test)]
-                    record(ui, "test-viewport-show-grid", &control);
-                    if control.changed() {
-                        self.settings.show_grid = Some(grid);
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    ui.checkbox(&mut self.show_actor_icons, "Actor Icons");
-                    ui.checkbox(&mut self.show_actor_guides, "Selected Actor Guides");
+                    self.viewport_show_menu(ui);
                 });
                 #[cfg(test)]
                 record(ui, "test-viewport-show", &_show.response);
@@ -825,6 +844,127 @@ impl Editor {
         }
     }
 
+    pub(super) fn selected_landscape_proxy(&self) -> Option<(usize, [usize; 2])> {
+        if !self.settings.show_landscape_streaming_proxies {
+            return None;
+        }
+        let (actor, [x, z]) = self.chrome.landscape_proxy?;
+        if self.selected_actor != Some(actor)
+            || !self
+                .project
+                .actors
+                .get(actor)
+                .and_then(|a| self.project.assets.get(a.asset))
+                .is_some_and(|a| a.builtin == Some(crate::project::Builtin::Landscape))
+        {
+            return None;
+        }
+        let record = self.project.terrain_record()?;
+        (x < record.component_count()
+            && z < record.component_count()
+            && record.component_enabled(x, z))
+        .then_some((actor, [x, z]))
+    }
+
+    pub(super) fn paint_landscape_proxy_outline(&self, ui: &egui::Ui, rect: Rect) {
+        let Some((actor, [x, z])) = self.selected_landscape_proxy() else {
+            return;
+        };
+        if !self.project.actors[actor].visible {
+            return;
+        }
+        let Some(record) = self.project.terrain_record() else {
+            return;
+        };
+        let [lo, hi] = record.component_bounds(x, z);
+        let transform = self.project.actors[actor].transform();
+        let matrix = self
+            .camera
+            .matrix_for(rect.width() / rect.height(), self.free_view_config())
+            * transform;
+        let project = |at: glam::Vec2| {
+            let center = (lo + hi) * 0.5;
+            let inner = at.lerp(center, 0.0001);
+            let y = self.project.terrain_local_height(inner.x, inner.y)?;
+            let clip = matrix * glam::Vec4::new(at.x, y + 0.027, at.y, 1.);
+            if clip.w <= 0.002 || clip.z < 0. {
+                return None;
+            }
+            let v = (clip.truncate() / clip.w).clamp(Vec3::splat(-12.), Vec3::splat(12.));
+            Some(rect.center() + egui::vec2(v.x * rect.width(), -v.y * rect.height()) * 0.5)
+        };
+        let painter = ui.painter_at(rect);
+        let points = [
+            lo,
+            glam::Vec2::new(hi.x, lo.y),
+            hi,
+            glam::Vec2::new(lo.x, hi.y),
+            lo,
+        ];
+        for pair in points.windows(2) {
+            let mut last = None;
+            for i in 0..=record.component_quads() {
+                let at = pair[0].lerp(pair[1], f32::from(i) / f32::from(record.component_quads()));
+                let next = project(at);
+                if let (Some(a), Some(b)) = (last, next) {
+                    painter.line_segment([a, b], Stroke::new(1.6_f32, C::from_rgb(255, 180, 28)));
+                }
+                last = next;
+            }
+        }
+    }
+
+    pub(super) fn landscape_proxy_label([x, z]: [usize; 2]) -> String {
+        format!("LandscapeStreamingProxy_{x}_{z}_0")
+    }
+
+    pub(super) fn landscape_proxy_details(
+        &self,
+        ui: &mut egui::Ui,
+        actor: usize,
+        [x, z]: [usize; 2],
+    ) {
+        let title = Self::landscape_proxy_label([x, z]);
+        ui.horizontal(|ui| {
+            glyph(ui, Icon::Mesh, 14., DIM);
+            ui.label(RichText::new(&title).strong().size(14.));
+        });
+        strip(ui, C::from_rgb(42, 66, 90), 23., |ui| {
+            glyph(ui, Icon::Mesh, 13., TEXT);
+            ui.label(format!("{title} (Instance)"));
+        });
+        ui.add_space(4.);
+        let Some(record) = self.project.terrain_record() else {
+            return;
+        };
+        let [lo, hi] = record.component_bounds(x, z);
+        egui::CollapsingHeader::new("Landscape Component")
+            .default_open(true)
+            .show(ui, |ui| {
+                egui::Grid::new("landscape-proxy-details")
+                    .num_columns(2)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for (k, v) in [
+                            ("Parent Landscape", self.project.actors[actor].name.clone()),
+                            ("Component Index", format!("{x}, {z}")),
+                            (
+                                "Component Size",
+                                format!("{} quads (nominal)", record.component_quads()),
+                            ),
+                            (
+                                "Local Bounds",
+                                format!("({:.1}, {:.1}) to ({:.1}, {:.1})", lo.x, lo.y, hi.x, hi.y),
+                            ),
+                        ] {
+                            ui.label(k);
+                            ui.label(v);
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
     // Reveal only on an explicit viewport pick; regular Outliner browsing keeps its filter.
     pub(super) fn select_actor_in_viewport(&mut self, i: usize) {
         self.select_actor(i);
@@ -838,9 +978,20 @@ impl Editor {
             .filter(|&i| self.selected_actor == Some(i));
         if let Some(actor) = reveal.and_then(|i| self.project.actors.get(i)) {
             self.chrome.collapsed = false;
-            self.chrome.lighting_collapsed &= !actor
-                .scene
-                .is_some_and(crate::project::SceneActor::environment_member);
+            let mut parent = outliner_parent(actor);
+            while parent > 0 {
+                self.chrome.folder_closed.remove(&parent);
+                if parent == 1 {
+                    self.chrome.lighting_collapsed = false;
+                    break;
+                }
+                parent = self
+                    .project
+                    .outliner_folders
+                    .iter()
+                    .find(|f| f.id == parent)
+                    .map_or(0, |f| f.parent);
+            }
             if !matches_actor_search(actor, &self.actors_search.trim().to_lowercase()) {
                 self.actors_search.clear();
             }
@@ -874,13 +1025,18 @@ impl Editor {
                             };
                         }
                     }
+                    self.outliner_filters(ui);
                     glyph(ui, Icon::Search, 15., DIM);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.actors_search)
                             .hint_text("Search…")
-                            .desired_width(ui.available_width() - 4.)
+                            .desired_width((ui.available_width() - 116.).max(20.))
                             .margin(egui::vec2(7., 2.)),
                     );
+                    if ui.small_button("+").on_hover_text("Create Folder").clicked() {
+                        self.add_outliner_folder(0, false);
+                    }
+                    self.outliner_options(ui);
                 });
                 let label_col = (ui.available_width() * 0.67).max(110.);
                 strip(ui, COLUMN, 23., |ui| {
@@ -929,34 +1085,40 @@ impl Editor {
                             r.response.on_hover_text("Current scene");
                             if !self.chrome.collapsed || !filter.is_empty() {
 
+                                if matches!(self.chrome.outliner_type, 0 | 1) && !self.chrome.outliner_only_selected { self.hlod_rows(ui, label_col, &filter); }
                                 let mut select = None;
-                                let is_environment = |a: &crate::project::Actor| a.scene.is_some_and(crate::project::SceneActor::environment_member);
+                                let mut select_proxy = None;
+                                let proxy_cells: Vec<_> = if self.settings.show_landscape_streaming_proxies {
+                                    self.project.terrain_record().map_or_else(Vec::new, |record| {
+                                        let count = record.component_count();
+                                        (0..count).flat_map(|x| (0..count).map(move |z|[x,z]))
+                                            .filter(|[x,z]|record.component_enabled(*x,*z)).collect()
+                                    })
+                                } else { Vec::new() };
+                                let selected_proxy = self.selected_landscape_proxy();
+                                let proxy_matches = |cell| filter.is_empty() ||
+                                    Self::landscape_proxy_label(cell).to_lowercase().contains(&filter);
                                 let matches_filter = |a: &crate::project::Actor| matches_actor_search(a, &filter);
-                                if self.project.actors.iter().filter(|a| is_environment(a)).any(matches_filter) {
-                                    let fold = ui.horizontal(|ui| {
-                                        ui.add_space(9.);
-                                        let fold = ui.add(egui::Button::new("").min_size(egui::vec2(16., 17.)).frame(false));
-                                        triangle(ui, fold.rect.center(), self.chrome.lighting_collapsed, DIM);
-                                        glyph(ui, Icon::Folder, 13., C::from_rgb(202, 167, 106));
-                                        let name = ui.add_sized([label_col - 61., 19.],
-                                            egui::Label::new("Lighting").halign(egui::Align::LEFT).sense(Sense::click()));
-                                        ui.label(RichText::new("Folder").color(DIM));
-                                        fold.clicked() || name.clicked()
-                                    });
-                                    #[cfg(test)]
-                                    ctx.data_mut(|d| d.insert_temp(egui::Id::new("test-outliner-lighting"), fold.response.rect));
-                                    if fold.inner { self.chrome.lighting_collapsed = !self.chrome.lighting_collapsed; }
-                                }
-                                let rows = [true, false].into_iter().flat_map(|lighting| {
-                                    self.project.actors.iter().enumerate().filter_map(move |(index, a)|
-                                        (is_environment(a) == lighting).then_some((index, lighting)))
-                                }).collect::<Vec<_>>();
-                                for (i, lighting) in rows {
+                                let rows = self.outliner_rows(0, 0, !filter.is_empty());
+                                let mut action = None;
+                                for (node, depth) in rows {
+                                    let i = match node {
+                                        OutlinerNode::Folder(id) => {
+                                            self.outliner_folder_row(ui, id, depth, label_col, &filter, &mut action);
+                                            continue;
+                                        }
+                                        OutlinerNode::Actor(index) => index,
+                                    };
+                                    if !self.outliner_actor_visible(i) { continue; }
                                     let a = &mut self.project.actors[i];
-                                    if !matches_filter(a) || (lighting && self.chrome.lighting_collapsed && filter.is_empty()) {
+                                    let terrain = self.project.assets[a.asset].builtin == Some(crate::project::Builtin::Landscape);
+                                    let parent_matches = matches_filter(a);
+                                    let child_matches = terrain && !filter.is_empty() &&
+                                        proxy_cells.iter().copied().any(proxy_matches);
+                                    if !parent_matches && !child_matches {
                                         continue;
                                     }
-                                    let fill = if self.selected_actor == Some(i) {
+                                    let fill = if (self.selected_actor == Some(i) && selected_proxy.is_none()) || self.chrome.group_selection.contains(&i) {
                                         C::from_rgb(27, 72, 112)
                                     } else if i % 2 == 0 {
                                         C::from_gray(30)
@@ -987,11 +1149,22 @@ impl Editor {
                                                 self.dirty = true;
                                             }
 
-                                            if lighting { ui.add_space(14.); }
+                                            ui.add_space(depth as f32 * 14.);
+                                            let branch = terrain && !proxy_cells.is_empty();
+                                            if branch {
+                                                let fold = ui.add(egui::Button::new("").min_size(egui::vec2(16.,17.)).frame(false))
+                                                    .on_hover_text("Show Landscape mesh blocks");
+                                                #[cfg(test)]
+                                                ctx.data_mut(|d|d.insert_temp(egui::Id::new(("test-outliner-landscape-fold",i)),fold.rect));
+                                                triangle(ui,fold.rect.center(),!self.chrome.landscape_expanded.contains(&i),DIM);
+                                                if fold.clicked() && !self.chrome.landscape_expanded.remove(&i) {
+                                                    self.chrome.landscape_expanded.insert(i);
+                                                }
+                                            }
                                             let row_icon = a.scene.map_or(Icon::Mesh, |s| scene_icon(s.kind()));
                                             glyph(ui, row_icon, 13., DIM);
 
-                                            let width = (label_col - if lighting { 69. } else { 55. }).max(25.);
+                                            let width = (label_col - (if branch { 76. } else { 55. }) - depth as f32 * 14.).max(25.);
                                             let r = ui.allocate_ui_with_layout(
                                                 Vec2::new(width, 19.),
                                                 egui::Layout::left_to_right(egui::Align::Center),
@@ -1008,7 +1181,35 @@ impl Editor {
                                             ui.ctx().data_mut(|d| {
                                                 d.insert_temp(egui::Id::new(("test-outliner-actor", i)), r.rect)
                                             });
-                                            r.on_hover_text(&a.name);
+                                            r.clone().on_hover_text(&a.name);
+                                            r.context_menu(|ui| {
+                                                if ui.button("Rename…").clicked() {
+                                                    action = Some(OutlinerAction::RenameActor(i));
+                                                    ui.close_menu();
+                                                }
+                                                if ui.button("Group in New Folder").clicked() {
+                                                    action = Some(OutlinerAction::Group(i));
+                                                    ui.close_menu();
+                                                }
+                                                if ui.button("Ungroup").clicked() {
+                                                    action = Some(OutlinerAction::MoveActor(i,0));
+                                                    ui.close_menu();
+                                                }
+                                                ui.menu_button("Move To", |ui| {
+                                                    for folder in &self.project.outliner_folders {
+                                                        if ui.button(&folder.name).clicked() {
+                                                            action = Some(OutlinerAction::MoveActor(i,folder.id));
+                                                            ui.close_menu();
+                                                        }
+                                                    }
+                                                });
+                                                for (label, delta) in [("Move Up",-1),("Move Down",1)] {
+                                                    if ui.button(label).clicked() {
+                                                        action = Some(OutlinerAction::Reorder(OutlinerNode::Actor(i),delta));
+                                                        ui.close_menu();
+                                                    }
+                                                }
+                                            });
                                             let kind = ui.add_sized(
                                                 [ui.available_width().max(0.), 19.],
                                                 egui::Label::new(
@@ -1043,17 +1244,51 @@ impl Editor {
                                     if reveal == Some(i) {
                                         row.response.scroll_to_me(Some(egui::Align::Center));
                                     }
+                                    if terrain && (self.chrome.landscape_expanded.contains(&i) || child_matches) {
+                                        for (order,cell) in proxy_cells.iter().copied().enumerate() {
+                                            if !proxy_matches(cell) && !parent_matches { continue; }
+                                            let title = Self::landscape_proxy_label(cell);
+                                            let fill = if selected_proxy == Some((i,cell)) {
+                                                C::from_rgb(56,84,111)
+                                            } else if order%2==0 { C::from_gray(26) } else { C::from_gray(22) };
+                                            strip(ui,fill,21.,|ui|{
+                                                ui.add_space(38.);
+                                                glyph(ui,Icon::Mesh,12.,DIM);
+                                                let label=ui.add_sized([(label_col-74.).max(26.),19.],
+                                                    egui::Label::new(&title).halign(egui::Align::LEFT).truncate().sense(Sense::click()));
+                                                #[cfg(test)]
+                                                ctx.data_mut(|d|d.insert_temp(egui::Id::new(("test-outliner-proxy",i,cell)),label.rect));
+                                                let kind=ui.add(egui::Label::new(RichText::new("LandscapeStreamingProxy").color(DIM)).truncate().sense(Sense::click()));
+                                                if label.clicked() || kind.clicked() { select_proxy=Some((i,cell)); }
+                                                label.on_hover_text(&title);
+                                            });
+                                        }
+                                    }
                                 }
-                                if let Some(i) = select {
+                                if let Some((i,cell)) = select_proxy {
                                     self.select_actor(i);
+                                    self.chrome.landscape_proxy=Some((i,cell));
+                                } else if let Some(i) = select {
+                                    let ctrl = ctx.input(|input| input.modifiers.command);
+                                    let mut marked = if ctrl { self.chrome.group_selection.clone() } else { Default::default() };
+                                    if ctrl {
+                                        if marked.is_empty() {
+                                            if let Some(previous) = self.selected_actor { marked.insert(previous); }
+                                        }
+                                        if !marked.remove(&i) { marked.insert(i); }
+                                    }
+                                    self.select_actor(i);
+                                    self.chrome.group_selection = marked;
                                 }
+                                if let Some(action) = action { self.apply_outliner(action); }
                             }
                         });
                 });
+                self.outliner_rename_ui(ui);
                 let n = self.project.actors.len();
                 strip(ui, COLUMN, 25., |ui| {
                     let total = format!("{n} actor{}", if n == 1 { "" } else { "s" });
-                    let detail = if self.selected_actor.is_some() {
+                    let detail = if self.selected_actor.is_some() || self.chrome.hlod_selected.is_some() {
                         "1 selected".to_owned()
                     } else {
                         format!("{n} loaded")
@@ -1085,27 +1320,7 @@ impl Editor {
                 egui::Frame::new().inner_margin(6).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 4.;
                     if self.chrome.world {
-                        ui.strong("Animation");
-                        ui.separator();
-                        ui.label("Sequence display rate");
-                        egui::ComboBox::from_id_salt("world_fps")
-                            .selected_text(format!("{} fps", self.project.sequence.fps))
-                            .show_ui(ui, |ui| {
-                                for rate in crate::sequence::RATES {
-                                    self.dirty |= ui
-                                        .selectable_value(
-                                            &mut self.project.sequence.fps,
-                                            rate,
-                                            format!("{rate} fps"),
-                                        )
-                                        .changed();
-                                }
-                            });
-                        ui.separator();
-                        ui.label(format!("{} imported assets", self.project.assets.len()));
-                        if ui.button("Viewport Preferences…").clicked() {
-                            self.open_preferences();
-                        }
+                        self.world_settings_details(ui);
                     } else {
                         self.actor_details(ui);
                     }
@@ -1210,4 +1425,1345 @@ fn record(_ui: &egui::Ui, _name: &'static str, _r: &egui::Response) {
     #[cfg(test)]
     _ui.ctx()
         .data_mut(|d| d.insert_temp(egui::Id::new(_name), _r.rect));
+}
+
+const HLOD_CELL_SIZE: f32 = 64.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GridCell([i32; 2]);
+
+impl GridCell {
+    fn at(position: Vec3) -> Self {
+        Self([
+            (position.x / HLOD_CELL_SIZE).floor() as i32,
+            (position.z / HLOD_CELL_SIZE).floor() as i32,
+        ])
+    }
+
+    fn center(self) -> Vec3 {
+        let [x, z] = self.0;
+        Vec3::new(
+            (x as f32 + 0.5) * HLOD_CELL_SIZE,
+            0.,
+            (z as f32 + 0.5) * HLOD_CELL_SIZE,
+        )
+    }
+
+    fn label(self) -> String {
+        let [x, y] = self.0;
+        format!("HLOD0_Instancing/OpenWorld_MainGrid_L0_X{x}_Y{y}_Z0")
+    }
+}
+
+impl Editor {
+    fn hlod_cells(&self) -> std::collections::BTreeMap<[i32; 2], usize> {
+        let mut cells = std::collections::BTreeMap::new();
+        let Some((actor, record)) = self
+            .project
+            .terrain_actor()
+            .zip(self.project.terrain_record())
+        else {
+            return cells;
+        };
+        let pose = self.project.actors[actor].transform();
+        for x in 0..record.component_count() {
+            for z in 0..record.component_count() {
+                if record.component_enabled(x, z) {
+                    let center = record.component_center(x, z);
+                    let y = self
+                        .project
+                        .terrain_local_height(center.x, center.y)
+                        .unwrap_or(0.);
+                    let cell =
+                        GridCell::at(pose.transform_point3(Vec3::new(center.x, y, center.y)));
+                    *cells.entry(cell.0).or_default() += 1;
+                }
+            }
+        }
+        cells
+    }
+
+    fn hlod_rows(&mut self, ui: &mut egui::Ui, label_col: f32, filter: &str) {
+        let cells = self.hlod_cells();
+        if cells.is_empty() {
+            return;
+        }
+        let searching = !filter.is_empty();
+        let children = cells
+            .keys()
+            .copied()
+            .filter(|&cell| {
+                !searching
+                    || "worldpartitionhlod".contains(filter)
+                    || GridCell(cell).label().to_lowercase().contains(filter)
+            })
+            .collect::<Vec<_>>();
+        if children.is_empty() {
+            return;
+        }
+        for (depth, title, open) in [
+            (9., "HLOD", &mut self.chrome.hlod_open),
+            (24., "HLOD0_Instancing", &mut self.chrome.hlod_layer_open),
+        ] {
+            strip(ui, C::from_gray(28), 21., |ui| {
+                ui.add_space(depth);
+                let toggle = ui.add(
+                    egui::Button::new("")
+                        .min_size(egui::vec2(16., 17.))
+                        .frame(false),
+                );
+                triangle(ui, toggle.rect.center(), !*open && !searching, DIM);
+                glyph(ui, Icon::Folder, 13., C::from_rgb(202, 167, 106));
+                let label = ui.add_sized(
+                    [(label_col - depth - 51.).max(25.), 19.],
+                    egui::Label::new(title)
+                        .halign(egui::Align::LEFT)
+                        .truncate()
+                        .sense(Sense::click()),
+                );
+                ui.label(RichText::new("Folder").color(DIM));
+                if toggle.clicked() || label.clicked() {
+                    *open = !*open;
+                }
+            });
+            if !*open && !searching {
+                return;
+            }
+        }
+        for (index, cell) in children.into_iter().enumerate() {
+            let title = GridCell(cell).label();
+            let fill = if self.chrome.hlod_selected == Some(cell) {
+                C::from_rgb(0, 102, 204)
+            } else {
+                C::from_gray(if index % 2 == 0 { 26 } else { 22 })
+            };
+            strip(ui, fill, 21., |ui| {
+                ui.add_space(51.);
+                glyph(ui, Icon::Mesh, 12., DIM);
+                let label = ui.add_sized(
+                    [(label_col - 81.).max(25.), 19.],
+                    egui::Label::new(&title)
+                        .halign(egui::Align::LEFT)
+                        .truncate()
+                        .sense(Sense::click()),
+                );
+                let kind = ui.add(
+                    egui::Label::new(RichText::new("WorldPartitionHLOD").color(DIM))
+                        .truncate()
+                        .sense(Sense::click()),
+                );
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(egui::Id::new(("test-hlod-row", cell)), label.rect)
+                });
+                if label.clicked() || kind.clicked() {
+                    self.selected_actor = None;
+                    self.selected_asset = None;
+                    self.pose_draft = None;
+                    self.chrome.landscape_proxy = None;
+                    self.chrome.hlod_selected = Some(cell);
+                    self.chrome.folder_selected = None;
+                    self.chrome.group_selection.clear();
+                    self.chrome.world = false;
+                }
+                label.on_hover_text(title);
+            });
+        }
+    }
+
+    pub(super) fn hlod_details(&mut self, ui: &mut egui::Ui) -> bool {
+        let Some(cell) = self.chrome.hlod_selected else {
+            return false;
+        };
+        let Some(count) = self.hlod_cells().get(&cell).copied() else {
+            self.chrome.hlod_selected = None;
+            return false;
+        };
+        let cell = GridCell(cell);
+        ui.horizontal(|ui| {
+            glyph(ui, Icon::Mesh, 13., DIM);
+            ui.add(egui::Label::new(RichText::new(cell.label()).strong()).truncate());
+        });
+        ui.horizontal(|ui| {
+            for (i, name) in ["General", "Streaming", "All"].into_iter().enumerate() {
+                ui.selectable_value(&mut self.chrome.hlod_page, i as u8, name);
+            }
+        });
+        egui::ScrollArea::vertical()
+            .id_salt("hlod-details")
+            .show(ui, |ui| {
+                if self.chrome.hlod_page != 1 {
+                    let c = cell.center();
+                    egui::CollapsingHeader::new("Grid Cell")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui.label(format!(
+                                "Grid coordinates: X {}   Y {}   Z 0",
+                                cell.0[0], cell.0[1]
+                            ));
+                            ui.label(format!("World center: X {:.1}   Z {:.1}", c.x, c.z));
+                            ui.label(format!(
+                                "World bounds: X {:.1} to {:.1}, Z {:.1} to {:.1}",
+                                c.x - HLOD_CELL_SIZE / 2.,
+                                c.x + HLOD_CELL_SIZE / 2.,
+                                c.z - HLOD_CELL_SIZE / 2.,
+                                c.z + HLOD_CELL_SIZE / 2.
+                            ));
+                            ui.label(format!("Cell size: {HLOD_CELL_SIZE:.0} world units"));
+                            ui.label(format!("Landscape components assigned by center: {count}"));
+                        });
+                }
+                if self.chrome.hlod_page != 0 {
+                    ui.strong("Tools");
+                    ui.add_enabled(false, egui::Button::new("Build HLOD"));
+                }
+                ui.small("Editor grid only. No generated HLOD meshes or runtime streaming.");
+            });
+        true
+    }
+}
+
+#[test]
+fn hlod_grid_uses_signed_world_coordinates() {
+    assert_eq!(
+        GridCell::at(Vec3::new(-0.01, 20., -64.01)),
+        GridCell([-1, -2])
+    );
+    assert_eq!(
+        GridCell::at(Vec3::new(64., 0., 0.)).label(),
+        "HLOD0_Instancing/OpenWorld_MainGrid_L0_X1_Y0_Z0"
+    );
+    assert_eq!(GridCell([-1, 0]).center(), Vec3::new(-32., 0., 32.));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutlinerNode {
+    Folder(u32),
+    Actor(usize),
+}
+
+enum OutlinerAction {
+    Add(u32),
+    RenameFolder(u32),
+    RenameActor(usize),
+    Group(usize),
+    MoveActor(usize, u32),
+    Reorder(OutlinerNode, i32),
+    Ungroup(u32),
+}
+
+fn outliner_parent(actor: &crate::project::Actor) -> u32 {
+    actor.outliner_folder.unwrap_or_else(|| {
+        u32::from(
+            actor
+                .scene
+                .is_some_and(crate::project::SceneActor::environment_member),
+        )
+    })
+}
+
+impl Workspace {
+    pub(super) fn clear_group_selection(&mut self) {
+        self.group_selection.clear();
+        self.actor_rename = None;
+    }
+}
+
+impl Editor {
+    fn outliner_children(&self, parent: u32) -> Vec<OutlinerNode> {
+        let mut rows = Vec::new();
+        for f in self
+            .project
+            .outliner_folders
+            .iter()
+            .filter(|f| f.parent == parent)
+        {
+            rows.push((f.order, OutlinerNode::Folder(f.id)));
+        }
+        for (i, a) in self
+            .project
+            .actors
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| outliner_parent(a) == parent)
+        {
+            rows.push((
+                a.outliner_order.unwrap_or(1000 + i as i32),
+                OutlinerNode::Actor(i),
+            ));
+        }
+        rows.sort_by_key(|&(order, _)| order);
+        let lighting = parent == 0
+            && (self.project.actors.iter().any(|a| outliner_parent(a) == 1)
+                || self.project.outliner_folders.iter().any(|f| f.parent == 1));
+        lighting
+            .then_some(OutlinerNode::Folder(1))
+            .into_iter()
+            .chain(rows.into_iter().map(|(_, n)| n))
+            .collect()
+    }
+
+    fn outliner_rows(&self, parent: u32, depth: usize, search: bool) -> Vec<(OutlinerNode, usize)> {
+        let mut rows = Vec::new();
+        for item in self.outliner_children(parent) {
+            if let OutlinerNode::Folder(id) = item {
+                let children = self.outliner_children(id);
+                if self.chrome.outliner_hide_empty && children.is_empty() {
+                    continue;
+                }
+                if self.chrome.outliner_only_selected && self.selected_actor.is_none() {
+                    continue;
+                }
+                rows.push((item, depth));
+                if search
+                    || (id == 1 && !self.chrome.lighting_collapsed)
+                    || (id != 1 && !self.chrome.folder_closed.contains(&id))
+                {
+                    rows.extend(self.outliner_rows(id, depth + 1, search));
+                }
+            } else {
+                rows.push((item, depth));
+            }
+        }
+        rows
+    }
+
+    fn add_outliner_folder(&mut self, parent: u32, rename: bool) -> Option<u32> {
+        if self.project.outliner_folders.len() >= 128 {
+            return None;
+        }
+        let mut id = 2;
+        while self.project.outliner_folders.iter().any(|f| f.id == id) {
+            id += 1;
+        }
+        let name = (1..).map(|i| format!("NewFolder{i}")).find(|name| {
+            !self
+                .project
+                .outliner_folders
+                .iter()
+                .any(|f| f.parent == parent && &f.name == name)
+        })?;
+        self.project
+            .outliner_folders
+            .push(crate::project::OutlinerFolder {
+                id,
+                parent,
+                name: name.clone(),
+                order: 0,
+            });
+        self.chrome.folder_closed.remove(&id);
+        self.chrome.folder_closed.remove(&parent);
+        if parent == 1 {
+            self.chrome.lighting_collapsed = false;
+        }
+        self.select_outliner_folder(id);
+        if rename {
+            self.chrome.folder_rename = Some((id, name));
+        }
+        self.dirty = true;
+        Some(id)
+    }
+
+    fn select_outliner_folder(&mut self, id: u32) {
+        self.selected_actor = None;
+        self.selected_asset = None;
+        self.pose_draft = None;
+        self.chrome.group_selection.clear();
+        self.chrome.hlod_selected = None;
+        self.chrome.landscape_proxy = None;
+        self.chrome.folder_selected = Some(id);
+    }
+
+    fn outliner_folder_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: u32,
+        depth: usize,
+        col: f32,
+        filter: &str,
+        action: &mut Option<OutlinerAction>,
+    ) {
+        let name = if id == 1 {
+            "Lighting".to_owned()
+        } else {
+            let Some(f) = self.project.outliner_folders.iter().find(|f| f.id == id) else {
+                return;
+            };
+            f.name.clone()
+        };
+        if !filter.is_empty()
+            && !name.to_lowercase().contains(filter)
+            && !self
+                .outliner_rows(id, 0, true)
+                .into_iter()
+                .any(|(n, _)| match n {
+                    OutlinerNode::Actor(i) => matches_actor_search(&self.project.actors[i], filter),
+                    OutlinerNode::Folder(f) => self
+                        .project
+                        .outliner_folders
+                        .iter()
+                        .any(|item| item.id == f && item.name.to_lowercase().contains(filter)),
+                })
+        {
+            return;
+        }
+        let closed = if id == 1 {
+            self.chrome.lighting_collapsed
+        } else {
+            self.chrome.folder_closed.contains(&id)
+        };
+        let fill = if self.chrome.folder_selected == Some(id) {
+            C::from_rgb(0, 102, 204)
+        } else {
+            C::from_gray(28)
+        };
+        strip(ui, fill, 21., |ui| {
+            let offset = 9. + depth as f32 * 14.;
+            ui.add_space(offset);
+            let arrow = ui.add(
+                egui::Button::new("")
+                    .min_size(egui::vec2(16., 17.))
+                    .frame(false),
+            );
+            triangle(ui, arrow.rect.center(), closed && filter.is_empty(), DIM);
+            glyph(ui, Icon::Folder, 13., C::from_rgb(202, 167, 106));
+            let label = ui.add_sized(
+                [(col - offset - 51.).max(25.), 19.],
+                egui::Label::new(&name)
+                    .halign(egui::Align::LEFT)
+                    .truncate()
+                    .sense(Sense::click()),
+            );
+            ui.label(RichText::new("Folder").color(DIM));
+            if label.clicked() {
+                self.select_outliner_folder(id);
+            }
+            if arrow.clicked() || label.double_clicked() || (id == 1 && label.clicked()) {
+                if id == 1 {
+                    self.chrome.lighting_collapsed = !closed;
+                } else if closed {
+                    self.chrome.folder_closed.remove(&id);
+                } else {
+                    self.chrome.folder_closed.insert(id);
+                }
+            }
+            if id == 1 {
+                record(ui, "test-outliner-lighting", &label);
+            }
+            label.context_menu(|ui| {
+                if ui.button("Create Sub Folder").clicked() {
+                    *action = Some(OutlinerAction::Add(id));
+                    ui.close_menu();
+                }
+                if id > 1 {
+                    ui.menu_button("Edit", |ui| {
+                        if ui.button("Rename…").clicked() {
+                            *action = Some(OutlinerAction::RenameFolder(id));
+                            ui.close_menu();
+                        }
+                    });
+                    if ui
+                        .button("Ungroup Folder")
+                        .on_hover_text("Remove only the folder; keep all contents.")
+                        .clicked()
+                    {
+                        *action = Some(OutlinerAction::Ungroup(id));
+                        ui.close_menu();
+                    }
+                    for (label, delta) in [("Move Up", -1), ("Move Down", 1)] {
+                        if ui.button(label).clicked() {
+                            *action =
+                                Some(OutlinerAction::Reorder(OutlinerNode::Folder(id), delta));
+                            ui.close_menu();
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    fn apply_outliner(&mut self, action: OutlinerAction) {
+        match action {
+            OutlinerAction::Add(id) => {
+                self.add_outliner_folder(id, true);
+            }
+            OutlinerAction::RenameFolder(id) => {
+                if let Some(f) = self.project.outliner_folders.iter().find(|f| f.id == id) {
+                    self.chrome.folder_rename = Some((id, f.name.clone()));
+                }
+            }
+            OutlinerAction::RenameActor(i) => {
+                self.chrome.actor_rename = Some((i, self.project.actors[i].name.clone()));
+            }
+            OutlinerAction::Group(i) => {
+                let mut marked = self.chrome.group_selection.clone();
+                if !marked.contains(&i) {
+                    marked.clear();
+                    marked.insert(i);
+                }
+                let parent = outliner_parent(&self.project.actors[i]);
+                if let Some(id) = self.add_outliner_folder(parent, true) {
+                    for index in marked {
+                        self.project.actors[index].outliner_folder = Some(id);
+                    }
+                }
+            }
+            OutlinerAction::MoveActor(i, id) => {
+                let marked = if self.chrome.group_selection.contains(&i) {
+                    self.chrome.group_selection.clone()
+                } else {
+                    std::collections::BTreeSet::from([i])
+                };
+                for index in marked {
+                    self.project.actors[index].outliner_folder = Some(id);
+                }
+                self.chrome.folder_closed.remove(&id);
+                self.dirty = true;
+            }
+            OutlinerAction::Ungroup(id) => {
+                if let Some(i) = self
+                    .project
+                    .outliner_folders
+                    .iter()
+                    .position(|f| f.id == id)
+                {
+                    let parent = self.project.outliner_folders.remove(i).parent;
+                    for child in &mut self.project.outliner_folders {
+                        if child.parent == id {
+                            child.parent = parent;
+                        }
+                    }
+                    for a in &mut self.project.actors {
+                        if a.outliner_folder == Some(id) {
+                            a.outliner_folder = Some(parent);
+                        }
+                    }
+                    self.chrome.folder_closed.remove(&id);
+                    self.chrome.folder_selected = None;
+                    self.dirty = true;
+                }
+            }
+            OutlinerAction::Reorder(node, delta) => {
+                let parent = match node {
+                    OutlinerNode::Folder(id) => self
+                        .project
+                        .outliner_folders
+                        .iter()
+                        .find(|f| f.id == id)
+                        .map_or(0, |f| f.parent),
+                    OutlinerNode::Actor(i) => outliner_parent(&self.project.actors[i]),
+                };
+                let mut children = self.outliner_children(parent);
+                children.retain(|node| *node != OutlinerNode::Folder(1));
+                let Some(from) = children.iter().position(|item| *item == node) else {
+                    return;
+                };
+                let to = from as i32 + delta;
+                if to < 0 || to as usize >= children.len() {
+                    return;
+                }
+                children.swap(from, to as usize);
+                for (rank, child) in children.into_iter().enumerate() {
+                    match child {
+                        OutlinerNode::Folder(id) => {
+                            if let Some(f) = self
+                                .project
+                                .outliner_folders
+                                .iter_mut()
+                                .find(|f| f.id == id)
+                            {
+                                f.order = rank as i32;
+                            }
+                        }
+                        OutlinerNode::Actor(i) => {
+                            self.project.actors[i].outliner_order = Some(rank as i32)
+                        }
+                    }
+                }
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn outliner_rename_ui(&mut self, ui: &mut egui::Ui) {
+        for folder in [true, false] {
+            let candidate = if folder {
+                self.chrome.folder_rename.as_mut().map(|(_, text)| text)
+            } else {
+                self.chrome.actor_rename.as_mut().map(|(_, text)| text)
+            };
+            let Some(text) = candidate else {
+                continue;
+            };
+            let mut save = false;
+            let mut cancel = false;
+            egui::Window::new(if folder {
+                "Rename Folder"
+            } else {
+                "Rename Actor"
+            })
+            .id(egui::Id::new(("outliner-rename", folder)))
+            .collapsible(false)
+            .resizable(false)
+            .show(ui.ctx(), |ui| {
+                let edit = ui.add(egui::TextEdit::singleline(text).char_limit(120));
+                save = (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                    || ui.button("Rename").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+            let name = text.trim().to_owned();
+            if !(cancel
+                || (save
+                    && !name.is_empty()
+                    && name.len() <= 120
+                    && !name.chars().any(char::is_control)))
+            {
+                continue;
+            }
+            if folder {
+                if let Some((id, _)) = self.chrome.folder_rename.take() {
+                    if !cancel {
+                        if let Some(f) = self
+                            .project
+                            .outliner_folders
+                            .iter_mut()
+                            .find(|f| f.id == id)
+                        {
+                            f.name = name;
+                            self.dirty = true;
+                        }
+                    }
+                }
+            } else if let Some((i, _)) = self.chrome.actor_rename.take() {
+                if !cancel
+                    && !self
+                        .project
+                        .actors
+                        .iter()
+                        .enumerate()
+                        .any(|(idx, a)| idx != i && a.name == name)
+                {
+                    if let Some(a) = self.project.actors.get_mut(i) {
+                        a.name = name;
+                        self.dirty = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn outliner_actor_visible(&self, i: usize) -> bool {
+        if self.chrome.outliner_only_selected
+            && self.selected_actor != Some(i)
+            && !self.chrome.group_selection.contains(&i)
+        {
+            return false;
+        }
+        let actor = &self.project.actors[i];
+        let mesh = actor.scene.is_none();
+        let rig = mesh && self.project.assets[actor.asset].mesh.rig.is_some();
+        match self.chrome.outliner_type {
+            0 => true,
+            1 => false,
+            2 => mesh && !rig,
+            3 => rig,
+            4 => actor
+                .scene
+                .is_some_and(crate::project::SceneActor::environment_member),
+            5 => actor.is_camera(),
+            6 => matches!(
+                actor.scene,
+                Some(crate::project::SceneActor::ParticleEmitter(_))
+            ),
+            _ => false,
+        }
+    }
+
+    fn outliner_filters(&mut self, ui: &mut egui::Ui) {
+        pict_menu(ui, Icon::Scene, "", TEXT, |ui| {
+            ui.set_min_width(200.);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.chrome.outliner_menu_query)
+                    .hint_text("Start typing to search"),
+            );
+            if ui.button("Reset Filters").clicked() {
+                self.chrome.outliner_type = 0;
+                self.chrome.outliner_menu_query.clear();
+            }
+            ui.weak("COMMON FILTERS");
+            let query = self.chrome.outliner_menu_query.to_lowercase();
+            for (n, label) in [
+                (3, "Skeletal Mesh Actor"),
+                (2, "Static Mesh Actor"),
+                (1, "World Partition HLOD"),
+                (4, "Environment"),
+                (5, "Cinematic"),
+                (6, "FX"),
+            ] {
+                if label.to_lowercase().contains(&query) {
+                    let mut set = self.chrome.outliner_type == n;
+                    if ui.checkbox(&mut set, label).changed() {
+                        self.chrome.outliner_type = if set { n } else { 0 };
+                    }
+                }
+            }
+            if query.is_empty() {
+                ui.weak("TYPE FILTERS");
+                for label in [
+                    "Blueprint",
+                    "Level Instance",
+                    "Post Process Volume",
+                    "Audio",
+                    "Basic",
+                    "Geometry",
+                    "Lights",
+                    "Media Plate",
+                    "Visual",
+                    "Volumes",
+                    "World",
+                ] {
+                    ui.add_enabled(false, egui::Checkbox::new(&mut false, label));
+                }
+            }
+        });
+    }
+
+    fn outliner_options(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("⚙", |ui| {
+            ui.weak("HIERARCHY");
+            if ui.button("Expand All").clicked() {
+                self.chrome.collapsed = false;
+                self.chrome.lighting_collapsed = false;
+                self.chrome.hlod_open = true;
+                self.chrome.hlod_layer_open = true;
+                self.chrome.folder_closed.clear();
+                self.chrome
+                    .landscape_expanded
+                    .extend(self.project.terrain_actor());
+            }
+            if ui.button("Collapse All").clicked() {
+                self.chrome.lighting_collapsed = true;
+                self.chrome.hlod_open = false;
+                self.chrome.hlod_layer_open = false;
+                self.chrome.folder_closed =
+                    self.project.outliner_folders.iter().map(|f| f.id).collect();
+                self.chrome.landscape_expanded.clear();
+            }
+            ui.weak("SHOW");
+            ui.checkbox(&mut self.chrome.outliner_only_selected, "Only Selected");
+            ui.checkbox(&mut self.chrome.outliner_hide_empty, "Hide Empty Folders");
+        });
+    }
+}
+
+fn preset_distance(p: PreviewQuality) -> Option<f32> {
+    [Some(110.), Some(240.), Some(480.), Some(1200.), None][p as usize]
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ShowFlags {
+    pub(super) atmosphere: bool,
+    pub(super) cloud: bool,
+    pub(super) fog: bool,
+    pub(super) landscape: bool,
+    pub(super) static_meshes: bool,
+    pub(super) skeletal: bool,
+    pub(super) cameras: bool,
+    pub(super) particles: bool,
+    pub(super) stats: bool,
+}
+
+impl Default for ShowFlags {
+    fn default() -> Self {
+        Self {
+            atmosphere: true,
+            cloud: true,
+            fog: true,
+            landscape: true,
+            static_meshes: true,
+            skeletal: true,
+            cameras: true,
+            particles: true,
+            stats: false,
+        }
+    }
+}
+
+fn scalability_panel(ui: &mut egui::Ui, settings: &mut Performance) {
+    ui.set_min_width(490.);
+    ui.heading("Scalability Groups");
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Default").clicked() {
+            let display_px = settings.display_px;
+            *settings = Performance {
+                display_px,
+                ..Default::default()
+            };
+        }
+        for preset in PreviewQuality::ALL {
+            if ui
+                .selectable_label(settings.preset == preset, preset.label())
+                .clicked()
+            {
+                settings.apply_preset(preset);
+            }
+        }
+        if ui
+            .button("Auto")
+            .on_hover_text("Choose a render budget from the viewport pixel size.")
+            .clicked()
+        {
+            let [w, h] = settings.display_px.map(u64::from);
+            settings.apply_preset(if w * h >= 2_000_000 {
+                PreviewQuality::Low
+            } else if w * h >= 1_000_000 {
+                PreviewQuality::Medium
+            } else {
+                PreviewQuality::High
+            });
+        }
+    });
+    egui::Grid::new("scalability-groups")
+        .num_columns(6)
+        .striped(true)
+        .show(ui, |ui| {
+            for (row, label) in [
+                "View Distance",
+                "Anti-Aliasing",
+                "Post Processing",
+                "Shadows",
+                "Global Illumination",
+                "Reflections",
+                "Textures",
+                "Effects",
+                "Foliage",
+                "Shading",
+                "Landscape",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                ui.strong(label);
+                for p in PreviewQuality::ALL {
+                    let tier = p as u8 + 1;
+                    let active = match row {
+                        0 => settings.draw_distance == preset_distance(p),
+                        1 => {
+                            if settings.temporal_aa {
+                                tier == 5
+                            } else {
+                                tier == 1
+                            }
+                        }
+                        2 => {
+                            if settings.post {
+                                tier == 4
+                            } else {
+                                tier == 1
+                            }
+                        }
+                        3 => {
+                            if settings.shadow_tier == 0 {
+                                tier == 4
+                            } else {
+                                settings.shadow_tier == tier
+                            }
+                        }
+                        7 => settings.fx_tier == tier || (settings.fx_tier == 0 && tier == 4),
+                        9 => settings.material == p.material() && tier < 5,
+                        _ => false,
+                    };
+                    let enabled = match row {
+                        0 | 7 => true,
+                        1 => matches!(tier, 1 | 5),
+                        2 => matches!(tier, 1 | 4),
+                        3 => matches!(tier, 1 | 4),
+                        9 => tier < 5,
+                        _ => false,
+                    };
+                    let title = if row == 0 {
+                        ["Near", "Medium", "Far", "Epic", "Cinematic"][p as usize]
+                    } else {
+                        p.label()
+                    };
+                    if ui
+                        .add_enabled(enabled, egui::Button::new(title).selected(active))
+                        .clicked()
+                    {
+                        match row {
+                            0 => settings.draw_distance = preset_distance(p),
+                            1 => settings.temporal_aa = tier == 5,
+                            2 => settings.post = tier != 1,
+                            3 => settings.shadow_tier = tier,
+                            7 => settings.fx_tier = tier,
+                            9 => settings.material = p.material(),
+                            _ => {}
+                        }
+                    }
+                }
+                ui.end_row();
+            }
+        });
+    ui.checkbox(&mut settings.monitor, "Monitor Editor Performance");
+    if settings.monitor {
+        let ms = 1000. * ui.input(|i| i.stable_dt);
+        ui.weak(format!("UI frame interval: {ms:.1} ms (not GPU timing)"));
+    }
+    ui.separator();
+    ui.heading("Viewport 3D Resolution");
+    let mut percent = settings.percent();
+    if ui
+        .add(
+            egui::Slider::new(&mut percent, 25..=150)
+                .text("Screen Percentage")
+                .suffix("%"),
+        )
+        .changed()
+    {
+        settings.override_percent = Some(percent);
+    }
+    ui.horizontal_wrapped(|ui| {
+        for (name, value) in [
+            ("Default", None),
+            ("Performance", Some(50)),
+            ("Balanced", Some(67)),
+            ("Quality", Some(85)),
+            ("Native", Some(100)),
+        ] {
+            if ui.button(name).clicked() {
+                settings.override_percent = value;
+            }
+        }
+    });
+    ui.weak("Preview only. Play-In-Editor and Unreal-only tiers are unavailable.");
+}
+
+impl Editor {
+    fn viewport_show_menu(&mut self, ui: &mut egui::Ui) {
+        ui.set_min_width(216.);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.chrome.show_query)
+                .hint_text("Start typing to search"),
+        );
+        if ui.button("Use Defaults").clicked() {
+            self.chrome.show = Default::default();
+            self.chrome.performance.temporal_aa = false;
+            self.settings.show_grid = None;
+            self.show_actor_icons = true;
+            self.show_actor_guides = true;
+            self.chrome.show_query.clear();
+        }
+        let query = self.chrome.show_query.trim().to_lowercase();
+        let matches = |name: &str| name.to_lowercase().contains(&query);
+        egui::ScrollArea::vertical()
+            .id_salt("viewport-show-scroll")
+            .max_height(500.)
+            .show(ui, |ui| {
+                if matches("Viewport Stats") {
+                    ui.checkbox(&mut self.chrome.show.stats, "Viewport Stats");
+                }
+                ui.weak("COMMON SHOW FLAGS");
+                let flags = &mut self.chrome.show;
+                let mut grid = self.settings.show_grid.unwrap_or(!self.project.outdoor);
+                let mut grid_changed = false;
+                for (name, value) in [
+                    (
+                        "Anti-aliasing",
+                        Some(&mut self.chrome.performance.temporal_aa),
+                    ),
+                    ("Atmosphere", Some(&mut flags.atmosphere)),
+                    ("BSP", None),
+                    ("Cameras", Some(&mut flags.cameras)),
+                    ("Cloud", Some(&mut flags.cloud)),
+                    ("Collision", None),
+                    ("Decals", None),
+                    ("Fog", Some(&mut flags.fog)),
+                    ("Grid", Some(&mut grid)),
+                    ("Hair", None),
+                    ("Landscape", Some(&mut flags.landscape)),
+                    ("Media Planes", None),
+                    ("Navigation", None),
+                    ("Particle Sprites", Some(&mut flags.particles)),
+                    ("Skeletal Meshes", Some(&mut flags.skeletal)),
+                    ("Static Meshes", Some(&mut flags.static_meshes)),
+                    ("Translucency", None),
+                    ("Widget Components", None),
+                ] {
+                    if !matches(name) {
+                        continue;
+                    }
+                    if let Some(value) = value {
+                        let r = ui.checkbox(value, name);
+                        if name == "Grid" {
+                            record(ui, "test-viewport-show-grid", &r);
+                            if r.changed() {
+                                grid_changed = true;
+                                ui.close_menu();
+                            }
+                        }
+                    } else {
+                        ui.add_enabled(false, egui::Checkbox::new(&mut false, name));
+                    }
+                }
+                if grid_changed {
+                    self.settings.show_grid = Some(grid);
+                }
+                ui.weak("ALL SHOW FLAGS");
+                if matches("Foliage") {
+                    ui.add_enabled(false, egui::Button::new("Foliage"));
+                }
+                if matches("Sprites") || matches("Actor Icons") || matches("Selected Actor Guides")
+                {
+                    ui.menu_button("Sprites", |ui| {
+                        ui.checkbox(&mut self.show_actor_icons, "Actor Icons");
+                        ui.checkbox(&mut self.show_actor_guides, "Selected Actor Guides");
+                    });
+                }
+                if matches("Volumes") {
+                    ui.add_enabled(false, egui::Button::new("Volumes"));
+                }
+            });
+    }
+}
+
+#[test]
+fn outliner_folders_round_trip_without_reindexing_actors() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut project = Project::create(dir.path(), "Folder persistence")?;
+    let index = project.create_terrain()?;
+    let pose = project.actors[index].transform();
+    project
+        .outliner_folders
+        .push(crate::project::OutlinerFolder {
+            id: 2,
+            parent: 0,
+            name: "Shots".into(),
+            order: 4,
+        });
+    project
+        .outliner_folders
+        .push(crate::project::OutlinerFolder {
+            id: 3,
+            parent: 2,
+            name: "Foreground".into(),
+            order: 0,
+        });
+    project.actors[index].outliner_folder = Some(3);
+    project.actors[index].outliner_order = Some(7);
+    project.save()?;
+    let restored = Project::open(&project.root)?;
+    assert_eq!(restored.terrain_actor(), Some(index));
+    assert_eq!(restored.actors[index].transform(), pose);
+    assert_eq!(outliner_parent(&restored.actors[index]), 3);
+    assert_eq!(restored.actors[index].outliner_order, Some(7));
+    assert_eq!(restored.outliner_folders[1].parent, 2);
+    assert_eq!(restored.outliner_folders[1].name, "Foreground");
+    Ok(())
+}
+
+pub(super) fn viewport_cells(area: Rect, layout: u8) -> Vec<Rect> {
+    let specs: &[[f32; 4]] = match layout {
+        1 => &[[0., 0., 0.5, 1.], [0.5, 0., 1., 1.]],
+        2 => &[[0., 0., 1., 0.5], [0., 0.5, 1., 1.]],
+        3 => &[[0., 0., 0.64, 1.], [0.64, 0., 1., 0.5], [0.64, 0.5, 1., 1.]],
+        4 => &[[0.36, 0., 1., 1.], [0., 0., 0.36, 0.5], [0., 0.5, 0.36, 1.]],
+        5 => &[[0., 0., 1., 0.64], [0., 0.64, 0.5, 1.], [0.5, 0.64, 1., 1.]],
+        6 => &[[0., 0.36, 1., 1.], [0., 0., 0.5, 0.36], [0.5, 0., 1., 0.36]],
+        7 => &[
+            [0., 0., 0.5, 0.5],
+            [0.5, 0., 1., 0.5],
+            [0., 0.5, 0.5, 1.],
+            [0.5, 0.5, 1., 1.],
+        ],
+        8 => &[
+            [0., 0., 0.64, 1.],
+            [0.64, 0., 1., 1. / 3.],
+            [0.64, 1. / 3., 1., 2. / 3.],
+            [0.64, 2. / 3., 1., 1.],
+        ],
+        9 => &[
+            [0.36, 0., 1., 1.],
+            [0., 0., 0.36, 1. / 3.],
+            [0., 1. / 3., 0.36, 2. / 3.],
+            [0., 2. / 3., 0.36, 1.],
+        ],
+        10 => &[
+            [0., 0., 1., 0.64],
+            [0., 0.64, 1. / 3., 1.],
+            [1. / 3., 0.64, 2. / 3., 1.],
+            [2. / 3., 0.64, 1., 1.],
+        ],
+        11 => &[
+            [0., 0.36, 1., 1.],
+            [0., 0., 1. / 3., 0.36],
+            [1. / 3., 0., 2. / 3., 0.36],
+            [2. / 3., 0., 1., 0.36],
+        ],
+        _ => return vec![area],
+    };
+    let pos = |x, y| area.min + egui::vec2(x * area.width(), y * area.height());
+    specs
+        .iter()
+        .map(|&[x, y, r, b]| Rect::from_min_max(pos(x, y), pos(r, b)).shrink(1.5))
+        .collect()
+}
+
+impl Editor {
+    pub(super) fn persist_layout_settings(&mut self) {
+        if let Err(err) = self
+            .settings
+            .save(&self.project.root.join("editor-preferences.json"))
+        {
+            self.status = (false, format!("Layout not saved: {err:#}"));
+        }
+    }
+
+    fn viewport_sizing_menu(&mut self, ui: &mut egui::Ui) {
+        pict_menu(ui, Icon::Scene, "", TEXT, |ui| {
+            ui.set_min_width(247.);
+            let names = [
+                "Single",
+                "Side by Side",
+                "Stacked",
+                "Large Left",
+                "Large Right",
+                "Large Top",
+                "Large Bottom",
+                "Quadrants",
+                "Large Left + Three",
+                "Large Right + Three",
+                "Large Top + Three",
+                "Large Bottom + Three",
+            ];
+            for (label, range) in [
+                ("ONE PANE", 0..1),
+                ("TWO PANES", 1..3),
+                ("THREE PANES", 3..7),
+                ("FOUR PANES", 7..12),
+            ] {
+                ui.weak(label);
+                ui.horizontal(|ui| {
+                    for i in range {
+                        let (space, response) =
+                            ui.allocate_exact_size(egui::vec2(40., 30.), Sense::click());
+                        ui.painter().rect_filled(
+                            space,
+                            4.,
+                            if self.settings.viewport_layout == i {
+                                C::from_rgb(0, 103, 207)
+                            } else {
+                                C::from_gray(45)
+                            },
+                        );
+                        for r in viewport_cells(space.shrink(6.), i) {
+                            ui.painter().rect_stroke(
+                                r,
+                                1.,
+                                Stroke::new(1_f32, TEXT),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        if response.on_hover_text(names[i as usize]).clicked() {
+                            self.settings.viewport_layout = i;
+                            self.chrome.immersive = false;
+                            self.chrome.aux_zoom = [1.; 3];
+                            ui.close_menu();
+                        }
+                    }
+                });
+                ui.add_space(6.);
+            }
+            ui.separator();
+            ui.checkbox(&mut self.chrome.immersive, "Immersive View   F11");
+            if ui.button("Restore All Viewports").clicked() {
+                self.settings.viewport_layout = 0;
+                self.chrome.immersive = false;
+                self.chrome.aux_zoom = [1.; 3];
+                self.set_projection(Projection::Perspective);
+                ui.close_menu();
+            }
+        })
+        .response
+        .on_hover_text("Viewport-sizing settings");
+    }
+
+    pub(super) fn layout_window_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("Layout", |ui| {
+            let mut sidebar = !self.chrome.hide_sidebar;
+            if ui.checkbox(&mut sidebar, "Outliner and Details").changed() {
+                self.chrome.hide_sidebar = !sidebar;
+            }
+            if ui.button("Float Content Browser").clicked() {
+                self.show_content = true;
+                self.drawer_open = false;
+                self.set_browser_dock(3);
+                ui.close_menu();
+            }
+            if ui.button("Reset to Default Layout").clicked() {
+                self.chrome.outliner_fraction = None;
+                self.chrome.hide_sidebar = false;
+                self.chrome.immersive = false;
+                self.chrome.aux_zoom = [1.; 3];
+                self.chrome.browser_float = None;
+                self.chrome.browser_dragging = false;
+                self.show_content = false;
+                self.drawer_open = false;
+                self.settings.viewport_layout = 0;
+                self.settings.browser_dock = 0;
+                self.set_projection(Projection::Perspective);
+                self.persist_layout_settings();
+                ui.close_menu();
+            }
+        });
+    }
+}
+
+#[test]
+fn split_layouts_are_bounded_nonoverlapping_and_ordered() {
+    let area = Rect::from_min_size(Pos2::new(10., 20.), egui::vec2(1024., 768.));
+    for (layout, count) in [1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4].into_iter().enumerate() {
+        let regions = viewport_cells(area, layout as u8);
+        assert_eq!(regions.len(), count);
+        for (i, r) in regions.iter().copied().enumerate() {
+            assert!(area.contains_rect(r) && r.width() > 0. && r.height() > 0.);
+            assert!(!regions[..i].iter().any(|old| old.intersects(r)));
+        }
+    }
+}
+
+fn rotation_increment_menu(ui: &mut egui::Ui, enabled: &mut bool, step: &mut f32) {
+    pict_menu(
+        ui,
+        Icon::Rotate,
+        &format!("{step}°"),
+        if *enabled { ACCENT } else { DIM },
+        |ui| {
+            ui.checkbox(enabled, "Rotation snapping");
+            ui.separator();
+            ui.columns(2, |columns| {
+                for (col, title, items) in [
+                    (
+                        0,
+                        "ROTATION INCREMENT",
+                        &[5., 10., 15., 30., 45., 60., 90., 120.][..],
+                    ),
+                    (1, "DIVISIONS OF 360°", &[2.8125, 5.625, 11.25, 22.5][..]),
+                ] {
+                    columns[col].set_min_width(135.);
+                    columns[col].weak(title);
+                    for &value in items {
+                        if columns[col]
+                            .radio_value(step, value, format!("{value}°"))
+                            .clicked()
+                        {
+                            columns[col].close_menu();
+                        }
+                    }
+                }
+            });
+        },
+    )
+    .response
+    .on_hover_text("Rotation increment");
+}
+
+impl Editor {
+    fn transform_tools_menu(&mut self, ui: &mut egui::Ui) {
+        pict_menu(ui, Icon::Cursor, "", TEXT, |ui| {
+            ui.set_min_width(260.);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.chrome.transform_query)
+                    .hint_text("Start typing to search"),
+            );
+            let query = self.chrome.transform_query.to_lowercase();
+            let show = |s: &str| s.to_lowercase().contains(&query);
+            ui.weak("TRANSFORM TOOLS");
+            for ((mode, _, _, key), title) in gizmo::Mode::TOOLS.into_iter().zip([
+                "Select Mode",
+                "Translate Mode",
+                "Rotate Mode",
+                "Scale Mode",
+            ]) {
+                if show(title)
+                    && ui
+                        .radio_value(
+                            &mut self.gizmo.mode,
+                            mode,
+                            format!("{title}    {}", key.name()),
+                        )
+                        .clicked()
+                {
+                    ui.close_menu();
+                }
+            }
+            if show("Coordinate System") {
+                ui.menu_button("Coordinate System", |ui| {
+                    ui.label("● World");
+                    ui.add_enabled(false, egui::Button::new("Local"));
+                });
+            }
+            ui.weak("GIZMO");
+            if show("Show Transform Gizmo") {
+                let mut visible = !self.chrome.gizmo_hidden;
+                if ui.checkbox(&mut visible, "Show Transform Gizmo").changed() {
+                    self.chrome.gizmo_hidden = !visible;
+                }
+            }
+            if show("Gizmo Scale") {
+                ui.horizontal(|ui| {
+                    ui.label("Gizmo Scale");
+                    let mut scale = self.chrome.gizmo_scale.unwrap_or(1.);
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut scale)
+                                .range(0.5..=2.5)
+                                .speed(0.05),
+                        )
+                        .changed()
+                    {
+                        self.chrome.gizmo_scale = Some(scale);
+                    }
+                });
+            }
+            for label in [
+                "Preserve Non-Uniform Scale",
+                "Enable Arcball Rotation",
+                "Enable Screenspace Rotation",
+            ] {
+                if show(label) {
+                    ui.add_enabled(false, egui::Checkbox::new(&mut false, label));
+                }
+            }
+            ui.weak("SELECTION");
+            for label in [
+                "Allow Translucent Selection",
+                "Allow Group Selection",
+                "Marquee Selection",
+                "Box Select Occluded Objects",
+                "Show Subcomponents",
+                "Preselection Highlight",
+            ] {
+                if show(label) {
+                    ui.add_enabled(false, egui::Checkbox::new(&mut false, label));
+                }
+            }
+        })
+        .response
+        .on_hover_text("Viewport transform tools");
+    }
+
+    fn snapping_tools_menu(&mut self, ui: &mut egui::Ui) {
+        pict_menu(ui, Icon::Rotate, "", TEXT, |ui| {
+            ui.weak("SNAPPING");
+            ui.add_enabled(false, egui::Checkbox::new(&mut false, "Surface"));
+            ui.checkbox(&mut self.settings.translation_snap, "Location");
+            ui.checkbox(&mut self.settings.rotation_snap, "Rotation");
+            ui.checkbox(&mut self.settings.scale_snap, "Scale");
+            for label in ["Actor", "Socket", "Vertex", "Planar"] {
+                ui.add_enabled(false, egui::Checkbox::new(&mut false, label));
+            }
+        })
+        .response
+        .on_hover_text("Viewport snapping settings");
+    }
 }

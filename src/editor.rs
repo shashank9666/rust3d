@@ -6,8 +6,11 @@ mod autosave;
 mod baked_lighting;
 mod blueprint_ui;
 mod camera_menu;
+mod details_panel;
 mod gizmo;
+mod landscape_weights;
 mod media_plate;
+mod mesh_terrain_mode;
 mod modes;
 mod placement;
 mod project_settings;
@@ -876,6 +879,21 @@ impl Editor {
     }
 
     fn frame_selected(&mut self) {
+        if let Some((actor, [x, z])) = self.selected_landscape_proxy() {
+            if let Some(record) = self.project.terrain_record() {
+                let [lo, hi] = record.component_bounds(x, z);
+                let p = record.component_center(x, z);
+                let y = self.project.terrain_local_height(p.x, p.y).unwrap_or(0.);
+                let instance = &self.project.actors[actor];
+                self.camera.frame(
+                    instance
+                        .transform()
+                        .transform_point3(Vec3::new(p.x, y, p.y)),
+                    lo.distance(hi) * 0.5 * instance.scale.abs(),
+                );
+                return;
+            }
+        }
         if let Some((index, actor)) = self
             .selected_actor
             .and_then(|i| self.project.actors.get(i).map(|a| (i, a)))
@@ -926,7 +944,7 @@ impl Editor {
                 ui.separator();
                 menu_section(ui, "SAVE");
                 if ui
-                    .add(egui::Button::new("Save Project").shortcut_text("Ctrl+S"))
+                    .add(egui::Button::new("Save Level").shortcut_text("Ctrl+S"))
                     .clicked()
                 {
                     self.save();
@@ -1030,6 +1048,7 @@ impl Editor {
                         ui.close_menu();
                     }
                 });
+                self.layout_window_menu(ui);
                 self.asset_editor_menu(ui);
                 ui.menu_button("Content Browser", |ui| {
                     if ui
@@ -1052,6 +1071,10 @@ impl Editor {
     }
 
     fn duplicate_selected(&mut self) {
+        if self.selected_landscape_proxy().is_some() {
+            self.status = (false, "Select the parent Landscape to duplicate it.".into());
+            return;
+        }
         let Some(actor) = self
             .selected_actor
             .and_then(|index| self.project.actors.get(index))
@@ -1255,6 +1278,13 @@ impl Editor {
     }
 
     fn actor_details(&mut self, ui: &mut egui::Ui) {
+        if self.hlod_details(ui) {
+            return;
+        }
+        if let Some((actor, cell)) = self.selected_landscape_proxy() {
+            self.landscape_proxy_details(ui, actor, cell);
+            return;
+        }
         let Some(index) = self.selected_actor else {
             ui.add_space(26.);
             ui.vertical_centered(|ui| {
@@ -1275,6 +1305,7 @@ impl Editor {
         if let Some(pose) = self.gizmo_pose(index).or(animated) {
             pose.apply(&mut actor);
         }
+        let (detail_page, detail_filter) = self.detail_chrome(ui, index);
         let initial_pose = Pose::capture(&actor);
         let mut changed = false;
         let mut delete = false;
@@ -1282,7 +1313,32 @@ impl Editor {
         egui::ScrollArea::vertical()
             .id_salt("object_details")
             .show(ui, |ui| {
-                ui.label(RichText::new(&actor.name).strong().size(16.));
+                use details_panel::DetailPage;
+                let transform_query = detail_filter.is_empty() ||
+                    ["transform","location","rotation","scale"].iter().any(|field|field.contains(&detail_filter));
+                if !matches!(detail_page,DetailPage::General|DetailPage::All) || !transform_query {
+                    let view = if detail_page == details_panel::DetailPage::General {
+                        details_panel::DetailPage::All
+                    } else { detail_page };
+                    self.show_detail_category(ui,&mut actor,view,&detail_filter);
+                    return;
+                }
+                if matches!(actor.scene, None | Some(crate::project::SceneActor::DirectionalLight(_))) {
+                    use crate::project::Mobility;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.small("Mobility");
+                        ui.selectable_value(&mut actor.mobility, Mobility::Static, "Static")
+                            .on_hover_text("Include in directional shadow baking when visible and unanimated.");
+                        let movable = ui.selectable_value(&mut actor.mobility, Mobility::Movable, "Movable")
+                            .on_hover_text("Exclude from directional shadow baking. Meshes can still receive baked shadows.");
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|data| {
+                            data.insert_temp(egui::Id::new("test-mobility-movable"), movable.rect)
+                        });
+                        #[cfg(not(test))]
+                        let _ = movable;
+                    });
+                }
                 if actor.scene.is_none() {
                     ui.add(egui::Label::new(&self.project.assets[actor.asset].name).truncate());
                     if ui
@@ -1354,23 +1410,7 @@ impl Editor {
                         changed = true;
                     }
                 });
-                if matches!(actor.scene, None | Some(crate::project::SceneActor::DirectionalLight(_))) {
-                    use crate::project::Mobility;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.small("Mobility");
-                        ui.selectable_value(&mut actor.mobility, Mobility::Static, "Static")
-                            .on_hover_text("Include in directional shadow baking when visible and unanimated.");
-                        let movable = ui.selectable_value(&mut actor.mobility, Mobility::Movable, "Movable")
-                            .on_hover_text("Exclude from directional shadow baking. Meshes can still receive baked shadows.");
-                        #[cfg(test)]
-                        ui.ctx().data_mut(|data| {
-                            data.insert_temp(egui::Id::new("test-mobility-movable"), movable.rect)
-                        });
-                        #[cfg(not(test))]
-                        let _ = movable;
-                    });
-                }
-                if actor.scene.is_none() && self.project.assets[actor.asset].builtin.is_none() {
+                if detail_page != DetailPage::All && actor.scene.is_none() && self.project.assets[actor.asset].builtin.is_none() {
                     self.physics_controls(ui, &mut actor);
                 }
                 if let Some(rig) = self.project.assets[actor.asset].mesh.rig.as_ref() {
@@ -1402,10 +1442,17 @@ impl Editor {
                 }
                 ui.separator();
                 delete = ui.button("Remove from Scene").clicked();
+                if detail_page == DetailPage::All {
+                    self.show_detail_category(ui,&mut actor,detail_page,&detail_filter);
+                }
             });
         if delete {
             self.remove_selected();
             return;
+        }
+        if actor.visible != self.project.actors[index].visible {
+            self.project.actors[index].visible = actor.visible;
+            self.dirty = true;
         }
         if actor.mobility != self.project.actors[index].mobility {
             self.project.actors[index].mobility = actor.mobility;
@@ -1546,6 +1593,14 @@ impl Editor {
     }
 
     fn remove_selected(&mut self) {
+        if self.selected_landscape_proxy().is_some() {
+            self.status = (
+                false,
+                "Use Landscape > Manage > Delete to remove a terrain block.".into(),
+            );
+            return;
+        }
+        self.chrome.clear_group_selection();
         if let Some(i) = self.selected_actor.take() {
             let removed = self.project.actors.remove(i);
             self.focus_pick_camera = None;
@@ -1572,12 +1627,132 @@ impl Editor {
     }
 
     fn content(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("content_browser")
+        let panel = match self.settings.browser_dock {
+            1 => egui::TopBottomPanel::top("content_browser_top"),
+            2 => egui::TopBottomPanel::bottom("content_browser"),
+            _ => egui::TopBottomPanel::bottom("content_browser"),
+        };
+        panel
             .resizable(true)
             .default_height(221.)
             .height_range(155. ..=340.)
             .frame(surface(PANEL, 5))
-            .show(ctx, |ui| self.content_ui(ui, false));
+            .show(ctx, |ui| {
+                let grab = ui
+                    .add(egui::Label::new("Content Browser").sense(Sense::drag()))
+                    .on_hover_cursor(egui::CursorIcon::Grab)
+                    .on_hover_text("Drag to float. Drop near the top or bottom edge to dock.");
+                if grab.drag_started() {
+                    self.chrome.browser_float = Some(
+                        grab.interact_pointer_pos().unwrap_or(grab.rect.min) - egui::vec2(60., 9.),
+                    );
+                    self.chrome.browser_dragging = true;
+                    self.set_browser_dock(3);
+                }
+                self.content_ui(ui, false);
+            });
+    }
+
+    fn set_browser_dock(&mut self, dock: u8) {
+        self.settings.browser_dock = dock;
+        self.persist_layout_settings();
+    }
+
+    fn floating_content_browser(&mut self, ctx: &egui::Context) {
+        let screen = ctx.screen_rect();
+        let width = (screen.width() * 0.56)
+            .clamp(390., 880.)
+            .min(screen.width());
+        let height = (screen.height() * 0.47)
+            .clamp(220., 480.)
+            .min(screen.height());
+        let mut pos = self
+            .chrome
+            .browser_float
+            .unwrap_or(screen.center() - egui::vec2(width, height) * 0.5);
+        if self.chrome.browser_dragging {
+            let (down, at, delta) = ctx.input(|i| {
+                (
+                    i.pointer.primary_down(),
+                    i.pointer.interact_pos(),
+                    i.pointer.delta(),
+                )
+            });
+            if down {
+                pos += delta;
+            } else {
+                self.chrome.browser_dragging = false;
+                if let Some(at) = at {
+                    if at.y < screen.top() + 88. {
+                        self.set_browser_dock(1);
+                        return;
+                    }
+                    if at.y > screen.bottom() - 60. {
+                        self.set_browser_dock(0);
+                        return;
+                    }
+                }
+            }
+        }
+        pos.x = pos
+            .x
+            .clamp(screen.left(), (screen.right() - width).max(screen.left()));
+        pos.y = pos
+            .y
+            .clamp(screen.top(), (screen.bottom() - height).max(screen.top()));
+        self.chrome.browser_float = Some(pos);
+        egui::Area::new(egui::Id::new("floating-content-browser"))
+            .fixed_pos(pos)
+            .order(egui::Order::Foreground)
+            .movable(false)
+            .show(ctx, |ui| {
+                surface(PANEL, 6).show(ui, |ui| {
+                    ui.set_min_size(egui::vec2((width - 12.).max(1.), (height - 12.).max(1.)));
+                    ui.set_max_size(ui.min_size());
+                    ui.horizontal(|ui| {
+                        let grab = ui
+                            .add(
+                                egui::Label::new(RichText::new("Content Browser").strong())
+                                    .sense(Sense::drag()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::Grab);
+                        self.chrome.browser_dragging |= grab.drag_started();
+                        if ui.small_button("Dock Top").clicked() {
+                            self.set_browser_dock(1);
+                        }
+                        if ui.small_button("Dock Bottom").clicked() {
+                            self.set_browser_dock(0);
+                        }
+                    });
+                    ui.separator();
+                    self.content_ui(ui, false);
+                });
+            });
+        if self.chrome.browser_dragging {
+            if let Some(at) = ctx.input(|i| i.pointer.interact_pos()) {
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Tooltip,
+                    egui::Id::new("dock-preview"),
+                ));
+                let drop_y = if at.y < screen.top() + 88. {
+                    Some(screen.top() + 72.)
+                } else if at.y > screen.bottom() - 60. {
+                    Some(screen.bottom() - 42.)
+                } else {
+                    None
+                };
+                if let Some(y) = drop_y {
+                    painter.rect_filled(
+                        Rect::from_min_size(
+                            egui::pos2(screen.left() + 4., y),
+                            egui::vec2(screen.width() - 8., 8.),
+                        ),
+                        2.,
+                        C::from_rgb(0, 112, 220),
+                    );
+                }
+            }
+        }
     }
 
     fn drawer_rect(ctx: &egui::Context, edge: f32) -> Rect {
@@ -2261,7 +2436,25 @@ impl Editor {
             .show(ctx, |ui| {
                 self.viewport_tools(ui);
                 let size = ui.available_size();
-                let (rect, res) = ui.allocate_exact_size(size, Sense::click_and_drag());
+                let (area, res) = ui.allocate_exact_size(size, Sense::click_and_drag());
+                let cells = workspace::viewport_cells(
+                    area,
+                    if self.chrome.immersive {
+                        0
+                    } else {
+                        self.settings.viewport_layout
+                    },
+                );
+                let rect = cells[0];
+                let res = if cells.len() == 1 {
+                    res
+                } else {
+                    ui.interact(
+                        rect,
+                        egui::Id::new("main-split-view"),
+                        Sense::click_and_drag(),
+                    )
+                };
                 #[cfg(test)]
                 ctx.data_mut(|d| d.insert_temp(egui::Id::new("test-viewport-rect"), rect));
                 let mut drop_highlight = false;
@@ -2381,6 +2574,11 @@ impl Editor {
                     None
                 };
                 let brush_point = self.update_terrain_brush(ctx, rect, &res, terrain_pointer);
+                let component_handled = !modal_blocks_view
+                    && !drop_highlight
+                    && !piloting
+                    && res.clicked_by(egui::PointerButton::Primary)
+                    && pointer.is_some_and(|p| self.terrain_component_click(rect, p));
                 if foliage_tool
                     && !modal_blocks_view
                     && !drop_highlight
@@ -2395,6 +2593,7 @@ impl Editor {
                         self.navigate_viewport(ctx, rect, &res, paint_tool);
                     }
                     if !paint_tool
+                        && !component_handled
                         && res.clicked_by(egui::PointerButton::Primary)
                         && !drop_highlight
                         && !self.show_import
@@ -2441,7 +2640,14 @@ impl Editor {
                     .actors
                     .iter()
                     .enumerate()
-                    .filter(|(_, a)| a.visible)
+                    .filter(|(_, a)| {
+                        a.visible
+                            && (self.chrome.show.particles
+                                || !matches!(
+                                    a.scene,
+                                    Some(crate::project::SceneActor::ParticleEmitter(_))
+                                ))
+                    })
                     .filter_map(|(i, a)| {
                         a.scene
                             .as_ref()
@@ -2459,8 +2665,19 @@ impl Editor {
                     self.free_cloud_time
                 };
                 self.gpu.set_scene_effects(effects.iter().copied());
+                self.gpu.apply_editor_show_flags(
+                    self.chrome.show.atmosphere,
+                    self.chrome.show.cloud,
+                    self.chrome.show.fog,
+                    performance.fx_tier,
+                    performance.shadow_tier,
+                );
                 let shadow = self.active_baked_shadow();
-                self.gpu.set_baked_shadow(shadow.clone());
+                self.gpu.set_baked_shadow(if performance.shadow_tier == 1 {
+                    None
+                } else {
+                    shadow.clone()
+                });
                 self.gpu.sensor_aspect = self
                     .active_camera_index()
                     .and_then(|i| self.project.actors[i].scene.as_ref()?.cine_lens())
@@ -2490,13 +2707,20 @@ impl Editor {
                 self.gpu.near_clip = config.near_clip;
                 self.gpu.far_clip = config.far_clip;
                 self.gpu.exposure_ev = self.viewport_exposure_ev();
-                self.gpu.display_grade = self.display_grade();
+                self.gpu.display_grade = if performance.post {
+                    self.display_grade()
+                } else {
+                    Default::default()
+                };
                 self.gpu.finish_frame = self.transport.frame();
-                self.gpu.focus_blur = self.active_camera_index().and_then(|i| {
-                    self.project.actors[i]
-                        .scene_at(self.transport.frame as f32)?
-                        .cine_focus_blur()
-                });
+                self.gpu.focus_blur = self
+                    .active_camera_index()
+                    .filter(|_| performance.post)
+                    .and_then(|i| {
+                        self.project.actors[i]
+                            .scene_at(self.transport.frame as f32)?
+                            .cine_focus_blur()
+                    });
                 self.gpu.show_grid = !piloting
                     && !cinematic
                     && self.settings.show_grid.unwrap_or(
@@ -2511,7 +2735,18 @@ impl Editor {
                     .actors
                     .iter()
                     .enumerate()
-                    .filter(|(_, a)| a.visible && a.scene.is_none())
+                    .filter(|(_, a)| {
+                        let asset = &self.project.assets[a.asset];
+                        a.visible
+                            && a.scene.is_none()
+                            && if asset.builtin == Some(crate::project::Builtin::Landscape) {
+                                self.chrome.show.landscape
+                            } else if asset.mesh.rig.is_some() {
+                                self.chrome.show.skeletal
+                            } else {
+                                self.chrome.show.static_meshes
+                            }
+                    })
                     .map(|(i, a)| {
                         let transform = self.actor_visual_transform(i, a);
                         Instance {
@@ -2523,7 +2758,10 @@ impl Editor {
                                 })
                                 .unwrap_or(&meshes[a.asset]),
                             transform,
-                            selected: !piloting && !cinematic && self.selected_actor == Some(i),
+                            selected: !piloting
+                                && !cinematic
+                                && self.selected_actor == Some(i)
+                                && self.selected_landscape_proxy().is_none(),
                         }
                     })
                     .collect();
@@ -2538,8 +2776,93 @@ impl Editor {
                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
                     C::WHITE,
                 );
+                if !cinematic && !piloting && self.chrome.show.stats {
+                    let fps = 1. / ctx.input(|i| i.stable_dt).max(0.001);
+                    painter.text(
+                        rect.min + egui::vec2(8., 8.),
+                        egui::Align2::LEFT_TOP,
+                        format!(
+                            "{fps:.0} UI FPS  |  {} x {}  |  {} mesh instances",
+                            px[0],
+                            px[1],
+                            instances.len()
+                        ),
+                        egui::FontId::monospace(12.),
+                        C::WHITE,
+                    );
+                }
                 if !cinematic && !piloting {
                     self.paint_scene_markers(ui, rect);
+                    self.paint_new_landscape_preview(ui, rect);
+                    self.paint_selected_landscape_component(ui, rect);
+                    if self.chrome.show.landscape {
+                        self.paint_landscape_proxy_outline(ui, rect);
+                    }
+                }
+                self.chrome.aux_views.truncate(cells.len() - 1);
+                let mut promote = None;
+                for (i, pane) in cells.iter().copied().skip(1).enumerate() {
+                    if pane.width() < 25. || pane.height() < 25. {
+                        continue;
+                    }
+                    let (projection, label) = [
+                        (Projection::Top, "Top"),
+                        (Projection::Front, "Front"),
+                        (Projection::Right, "Right"),
+                    ][i];
+                    if self.chrome.aux_views.len() <= i {
+                        self.chrome
+                            .aux_views
+                            .resize_with(i + 1, || Viewport::new(&self.gpu.render_state()));
+                    }
+                    let response =
+                        ui.interact(pane, egui::Id::new(("aux-view", i)), Sense::click());
+                    if response.double_clicked() {
+                        promote = Some(projection);
+                    }
+                    let zoom = &mut self.chrome.aux_zoom[i];
+                    if *zoom <= 0. {
+                        *zoom = 1.;
+                    }
+                    if response.hovered() {
+                        let scroll = ctx.input(|input| input.raw_scroll_delta.y);
+                        *zoom = (*zoom * (-scroll * 0.003).exp()).clamp(0.05, 20.);
+                    }
+                    let view = &mut self.chrome.aux_views[i];
+                    view.outdoor = self.project.outdoor;
+                    view.projection = projection;
+                    view.show_grid = self.settings.show_grid.unwrap_or(true);
+                    view.realtime = false;
+                    view.unlit = true;
+                    let mut camera = self.camera;
+                    camera.distance = (camera.distance * *zoom).clamp(0.25, 5000.);
+                    let image = view.draw(
+                        [
+                            (pane.width() * scale * 0.75).round() as u32,
+                            (pane.height() * scale * 0.75).round() as u32,
+                        ],
+                        &camera,
+                        &instances,
+                    );
+                    painter.image(
+                        image,
+                        pane,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
+                        C::WHITE,
+                    );
+                    painter.rect_stroke(pane, 0., Stroke::new(1_f32, LINE), StrokeKind::Inside);
+                    let caption =
+                        Rect::from_min_size(pane.min + egui::vec2(6., 5.), egui::vec2(53., 18.));
+                    painter.rect_filled(caption, 2., PANEL);
+                    painter.text(
+                        caption.center(),
+                        egui::Align2::CENTER_CENTER,
+                        label,
+                        egui::FontId::proportional(12.),
+                        TEXT,
+                    );
+                    response
+                        .on_hover_text("Scroll to zoom. Double-click to edit in this projection.");
                 }
                 if let Some((name, (camera, fov), lens_settings)) = inset {
                     let preview = self
@@ -2627,6 +2950,9 @@ impl Editor {
                         egui::FontId::proportional(16.),
                         DIM,
                     );
+                }
+                if let Some(projection) = promote {
+                    self.set_projection(projection);
                 }
                 if drop_highlight {
                     painter.rect_stroke(rect, 0., Stroke::new(2_f32, BLUE), StrokeKind::Inside);
@@ -2803,15 +3129,29 @@ impl Editor {
         {
             self.toggle_drawer();
         }
-        self.toolbar(ctx);
-        let status = self.status_bar(ctx);
-        self.sidebars(ctx);
-        self.draw_modes(ctx);
-        self.draw_place_actors(ctx);
-        if self.show_content {
-            self.content(ctx);
+        if !ctx.wants_keyboard_input()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11))
+        {
+            self.chrome.immersive = !self.chrome.immersive;
+            self.drawer_open = false;
         }
-        if self.show_sequencer {
+        let status = if self.chrome.immersive {
+            ctx.screen_rect()
+        } else {
+            self.toolbar(ctx);
+            self.status_bar(ctx)
+        };
+        if !self.chrome.immersive && !self.chrome.hide_sidebar {
+            self.sidebars(ctx);
+        }
+        if !self.chrome.immersive {
+            self.draw_modes(ctx);
+            self.draw_place_actors(ctx);
+            if self.show_content && self.settings.browser_dock != 3 {
+                self.content(ctx);
+            }
+        }
+        if self.show_sequencer && !self.chrome.immersive {
             if self.transport.playing
                 && !self.exit_prompt
                 && !self.show_import
@@ -2831,8 +3171,11 @@ impl Editor {
             self.drawer_open
                 .then(|| Self::drawer_rect(ctx, status.top())),
         );
-        if self.drawer_open {
+        if self.drawer_open && !self.chrome.immersive {
             self.content_drawer(ctx, status.top());
+        }
+        if self.show_content && !self.chrome.immersive && self.settings.browser_dock == 3 {
+            self.floating_content_browser(ctx);
         }
         if self.show_import {
             self.import_dialog(ctx);

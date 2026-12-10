@@ -638,65 +638,106 @@ fn sky_air(d: vec3<f32>) -> vec3<f32> {
         + vec3<f32>(1.,0.73,0.41)*disk*2.0;
     return mix(legacy, air, strength);
 }
+// A spherical shell is intersected analytically: no dome mesh, texture seam,
+// or flat-plane division by the view elevation. The local ground is tangent
+// to the sphere at the world origin; the radius is an artistic world scale.
+const CLOUD_PLANET_RADIUS = 2400.;
+
+fn cloud_sphere_span(eye: vec3<f32>, d: vec3<f32>, r: f32) -> vec2<f32> {
+    let radial = eye + vec3<f32>(0., CLOUD_PLANET_RADIUS, 0.);
+    let b = dot(radial, d);
+    let c = dot(radial, radial) - r*r;
+    let discriminant = b*b-c;
+    if discriminant < 0. { return vec2<f32>(1., -1.); }
+    let root = sqrt(discriminant);
+    // Compute the small root without subtracting two nearly equal numbers.
+    let far_root = -b - select(-root, root, b >= 0.);
+    if abs(far_root) < 0.00001 { return vec2<f32>(-b); }
+    let other_root = c/far_root;
+    return vec2<f32>(min(far_root, other_root), max(far_root, other_root));
+}
+
 fn sky_radiance(d: vec3<f32>) -> vec3<f32> {
     let air = sky_air(d);
     let authored = scene.cloud_motion.w > 0.5;
-    if (!authored && scene.atmosphere.w > 0.) || abs(d.y) < 0.001 { return air; }
+    if !authored && scene.atmosphere.w > 0. { return air; }
     let cfg = select(vec4<f32>(0.56, 0.9, 110., 55.), scene.clouds, authored);
-    if cfg.x <= 0. || cfg.y <= 0. { return air; }
+    if cfg.x <= 0. || cfg.y <= 0. || cfg.w <= 0. { return air; }
     let eye = camera.eye.xyz;
-    let lo = (cfg.z-eye.y) / d.y;
-    let hi = (cfg.z+cfg.w-eye.y) / d.y;
-    let entry = max(min(lo,hi), 0.);
-    let trace_limit = max(1600., cfg.z*12.);
-    let exit = min(max(lo,hi), trace_limit);
+    let base_radius = CLOUD_PLANET_RADIUS + cfg.z;
+    let outer = cloud_sphere_span(eye, d, base_radius + cfg.w);
+    let inner = cloud_sphere_span(eye, d, base_radius);
+    var entry = max(outer.x, 0.);
+    var exit = outer.y;
+    // Use the first visible interval of the shell, whether the camera
+    // is under, inside, or above it. Never trace behind the ground.
+    if inner.x <= inner.y {
+        if entry >= inner.x && entry < inner.y {
+            entry = inner.y;
+        } else if inner.x > entry {
+            exit = min(exit, inner.x);
+        }
+    }
+    let ground = cloud_sphere_span(eye, d, CLOUD_PLANET_RADIUS);
+    if ground.x >= 0. && ground.x <= ground.y {
+        exit = min(exit, ground.x);
+    } else if ground.x < 0. && ground.y > 0. && d.y < 0. {
+        return air;
+    }
+    let trace_limit = max(1500., cfg.z*5. + cfg.w*3.);
+    exit = min(exit, trace_limit);
     if exit <= entry { return air; }
-    let near_air = 1.-smoothstep(trace_limit*0.325, trace_limit*0.98, entry);
-    if near_air < 0.001 { return air; }
     let wind = select(vec2<f32>(7.63,4.77), scene.cloud_motion.xy, authored) * scene.cloud_motion.z;
-    let steps = select(10u, 6u, camera.view_settings.w >= 1.5);
-    let path = exit - entry;
+    let path = exit-entry;
+    // Keep neighboring rays on a continuous sampling pattern. Changing
+    // the sample count with path length produces visible contour bands.
+    let fx_tier = u32(scene.display.w) & 7u;
+    let steps = select(select(14u, 8u, camera.view_settings.w >= 1.5),
+        6u + fx_tier * 2u, fx_tier != 0u);
     let step_length = path/f32(steps);
-    let threshold = mix(0.82,0.37,cfg.x);
+    let threshold = mix(0.80,0.36,cfg.x);
     let toward_sun = select(normalize(vec3<f32>(0.58,0.72,-0.37)), scene.sun.xyz, scene.sun.w > 0.5);
     let day = select(1., sky_daylight(), scene.atmosphere.w > 0.);
     let sunward = pow(max(dot(d,toward_sun),0.), 4.);
-    let bottom = mix(vec3<f32>(0.36,0.22,0.34), vec3<f32>(0.49,0.58,0.70), day);
-    let top = mix(vec3<f32>(1.03,0.50,0.32), vec3<f32>(1.05,1.02,0.96), day);
-    // Far rays through the layer span hundreds of metres. Approximate the
-    // integrated silhouette with a soft low-frequency footprint rather than
-    // undersampling discrete slices into horizontal stripes.
-    let far_blend = smoothstep(108.,165.,path);
-    let mid = eye + d * (entry + path*0.42);
-    let planar = (mid.xz - wind)*0.014;
-    let coarse = cloud_noise(vec3<f32>(planar.x,7.47,planar.y)+vec3<f32>(15.17,0.,24.32));
-    let micro = cloud_noise(vec3<f32>(planar.x*2.15,14.82,planar.y*2.15)+vec3<f32>(6.81,0.,12.39));
-    let far_density = smoothstep(threshold-0.065,threshold+0.115,coarse*0.84+micro*0.16);
-    let far_light = mix(bottom,top,0.63+sunward*0.13);
-    let distance_mask = 1.-smoothstep(0.,trace_limit,entry)*0.35;
-    let far_cloud = mix(air, far_light, far_density*cfg.y*distance_mask);
-    if far_blend >= 0.999 { return mix(air, far_cloud, near_air); }
+    let bottom = mix(vec3<f32>(0.36,0.22,0.34), vec3<f32>(0.49,0.57,0.69), day);
+    let top = mix(vec3<f32>(1.03,0.50,0.32), vec3<f32>(1.09,1.05,0.98), day);
+    // Prefilter the high frequency field as steps get wider. Distant
+    // clouds still use the same volume rather than switching to a flat card.
+    let detail_weight = 0.24*(1.-smoothstep(6.,26.,step_length));
+    let fine_weight = 0.135*(1.-smoothstep(3.,14.,step_length));
     var light = vec3<f32>(0.);
     var transmittance = 1.;
     for (var i = 0u; i < steps; i += 1u) {
         let t = entry + (f32(i)+0.5)*step_length;
         let world = eye + d*t;
-        let h = (world.y-cfg.z)/cfg.w;
-        let envelope = smoothstep(0.,0.23,h) * (1.-smoothstep(0.48,1.,h));
-        let horizontal = (world.xz-wind)*0.0165;
-        let q = vec3<f32>(horizontal.x, h*0.80, horizontal.y)+vec3<f32>(15.17,7.11,24.32);
+        let altitude = length(world+vec3<f32>(0.,CLOUD_PLANET_RADIUS,0.))-base_radius;
+        let h = clamp(altitude/cfg.w, 0., 1.);
+        let envelope = smoothstep(0.,0.30,h) * (1.-smoothstep(0.64,1.,h));
+        let horizontal = (world.xz-wind)*0.012;
+        let q = vec3<f32>(horizontal.x, h*1.13, horizontal.y)+vec3<f32>(15.17,7.11,24.32);
         let shape = cloud_noise(q);
-        if shape * 0.78 + 0.22 > threshold - 0.035 {
-            let detail = cloud_noise(q*2.83+vec3<f32>(9.43,25.15,1.43));
-            let density = smoothstep(threshold-0.035,threshold+0.14,shape*0.78+detail*0.22) * envelope;
-            let scatter = 1.-exp(-density * step_length * cfg.y * 0.090);
-            let lighting = clamp(0.20 + h*0.75 + (0.48-density)*0.31 + sunward*0.10, 0., 1.);
-            light += mix(bottom,top,lighting) * scatter * transmittance;
-            transmittance *= 1.-scatter;
-            if transmittance < 0.018 { break; }
+        // Shape this as a rounded core with a quieter base and tapered top.
+        let edge = threshold + 0.10*smoothstep(0.47,1.,h);
+        if shape*(1.-detail_weight)+detail_weight < edge-0.055 { continue; }
+        var field = shape;
+        if detail_weight > 0.005 {
+            let detail = cloud_noise(q*2.91+vec3<f32>(9.43,25.15,1.43));
+            field = mix(shape,detail,detail_weight);
+            if fine_weight > 0.004 && field < edge + 0.18 {
+                let fine = cloud_noise(q*6.31+vec3<f32>(31.07,11.4,4.73));
+                field += (fine-0.56)*fine_weight;
+            }
         }
+        let density = smoothstep(edge-0.055,edge+0.13,field)*envelope;
+        let scatter = 1.-exp(-density*step_length*cfg.y*0.094);
+        let shade = clamp(0.20+h*0.69+(0.48-density)*0.34+sunward*0.15,0.,1.);
+        let distance_haze = smoothstep(trace_limit*0.12,trace_limit*0.92,t);
+        let cloud_light = mix(mix(bottom,top,shade),air,distance_haze);
+        light += cloud_light*scatter*transmittance;
+        transmittance *= 1.-scatter;
+        if transmittance < 0.018 { break; }
     }
-    return mix(air, mix(light + air*transmittance, far_cloud, far_blend), near_air);
+    return light + air*transmittance;
 }
 
 @fragment

@@ -33,6 +33,13 @@ pub enum NodeKind {
     Add,
     Multiply,
     Sine,
+    LoopPhase {
+        period: f32,
+    },
+    ActionProgress {
+        start: f32,
+        duration: f32,
+    },
     Output {
         actor: Option<usize>,
         channel: Channel,
@@ -47,13 +54,18 @@ impl NodeKind {
             Self::Add => "Add",
             Self::Multiply => "Multiply",
             Self::Sine => "Sine Wave",
+            Self::LoopPhase { .. } => "Loop Phase",
+            Self::ActionProgress { .. } => "Action Progress",
             Self::Output { .. } => "Actor Output",
         }
     }
 
     pub fn inputs(self) -> &'static [&'static str] {
         match self {
-            Self::Time | Self::Number { .. } => &[],
+            Self::Time
+            | Self::Number { .. }
+            | Self::LoopPhase { .. }
+            | Self::ActionProgress { .. } => &[],
             Self::Add | Self::Multiply => &["A", "B"],
             Self::Sine => &["Cycles"],
             Self::Output { .. } => &["Value"],
@@ -284,6 +296,13 @@ impl Blueprint {
                 "Invalid blueprint node position"
             );
             match node.kind {
+                NodeKind::LoopPhase { period } => {
+                    ensure!((0.01..=3600.).contains(&period), "Invalid loop period")
+                }
+                NodeKind::ActionProgress { start, duration } => ensure!(
+                    (0. ..=3600.).contains(&start) && (0.01..=3600.).contains(&duration),
+                    "Invalid action time"
+                ),
                 NodeKind::Number { value } => ensure!(
                     (-100_000. ..=100_000.).contains(&value),
                     "Invalid blueprint number"
@@ -430,6 +449,11 @@ impl Blueprint {
             NodeKind::Add => input(0) + input(1),
             NodeKind::Multiply => input(0) * input(1),
             NodeKind::Sine => (input(0).fract() * std::f32::consts::TAU).sin(),
+            NodeKind::LoopPhase { period } => seconds.rem_euclid(period) / period,
+            NodeKind::ActionProgress { start, duration } => {
+                let t = ((seconds - start) / duration).clamp(0., 1.);
+                t * t * (3. - 2. * t)
+            }
             NodeKind::Output { .. } => 0.,
         }
         .clamp(-100_000., 100_000.);
@@ -531,4 +555,27 @@ mod tests {
         graph.validate(0)?;
         Ok(())
     }
+}
+
+#[test]
+fn loop_and_action_follow_absolute_sequence_time() -> Result<()> {
+    let mut graph = Blueprint::default();
+    let cycle = graph.add(NodeKind::LoopPhase { period: 2. }, [0., 0.])?;
+    let action = graph.add(
+        NodeKind::ActionProgress {
+            start: 1.,
+            duration: 2.,
+        },
+        [0., 0.],
+    )?;
+    let payload = serde_json::to_vec(&graph)?;
+    let graph: Blueprint = serde_json::from_slice(&payload)?;
+    graph.validate(0)?;
+    assert_eq!(graph.preview(cycle, 60, 24), Some(0.25));
+    assert_eq!(graph.preview(cycle, 48, 24), Some(0.));
+    assert_eq!(graph.preview(cycle, 12, 24), Some(0.25));
+    assert_eq!(graph.preview(action, 96, 24), Some(1.));
+    assert_eq!(graph.preview(action, 0, 24), Some(0.));
+    assert_eq!(graph.preview(action, 48, 24), Some(0.5));
+    Ok(())
 }

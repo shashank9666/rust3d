@@ -6,6 +6,7 @@ mod landscape;
 mod launcher;
 mod light_bake;
 mod mesh;
+mod mesh_terrain;
 mod model_export;
 mod modeling;
 mod mouth;
@@ -40,9 +41,9 @@ fn main() -> eframe::Result {
         eframe::NativeOptions {
             renderer: eframe::Renderer::Wgpu,
             viewport: eframe::egui::ViewportBuilder::default()
-                .with_inner_size([1136., 680.])
-                .with_position([32., 32.])
-                .with_min_inner_size([800., 570.]),
+                .with_inner_size([720., 370.])
+                .with_decorations(false)
+                .with_resizable(false),
             ..Default::default()
         },
         Box::new(move |cc| {

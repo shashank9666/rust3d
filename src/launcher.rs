@@ -9,7 +9,10 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        mpsc, Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -717,77 +720,152 @@ fn mark(ui: &mut egui::Ui, size: f32, color: C) {
     p.line_segment([at(0.5, 0.5), at(0.5, 0.94)], pen);
 }
 
-fn splash(ctx: &egui::Context, status: &str) {
+fn splash(ctx: &egui::Context, status: &str, completed: usize, steps: usize) {
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(BG))
         .show(ctx, |ui| {
-            use egui::{vec2, Align2, FontId, Rect, Stroke};
-            let card = Rect::from_center_size(ui.max_rect().center(), vec2(520., 290.));
-            let hero = Rect::from_min_size(card.min, vec2(card.width(), card.height() - 66.));
+            use egui::{vec2, Align2, FontId, Rect, Shape, Stroke};
+            let available = ui.max_rect();
+            let size = vec2(available.width().min(720.), available.height().min(370.));
+            let card = Rect::from_center_size(available.center(), size);
+            let hero = Rect::from_min_max(card.min, card.right_bottom() - vec2(0., 70.));
             let p = ui.painter().with_clip_rect(hero);
-            p.rect_filled(hero, 0., C::from_rgb(12, 26, 47));
-            for i in 0..22 {
-                let x = i as f32 * 30.;
-                p.line_segment(
-                    [
-                        hero.left_bottom() + vec2(x - 150., 0.),
-                        hero.left_top() + vec2(x + 100., 0.),
-                    ],
-                    Stroke::new(1_f32, C::from_rgb(28, 58, 105)),
+            let at = |x: f32, y: f32| hero.min + vec2(hero.width() * x, hero.height() * y);
+            for i in 0..128 {
+                let y = i as f32 / 128.;
+                let glow = (-((y - 0.67) / 0.24).powi(2)).exp();
+                let color = C::from_rgb(
+                    (12. + 57. * glow) as u8,
+                    (13. + 22. * glow) as u8,
+                    (31. + 27. * glow) as u8,
+                );
+                p.rect_filled(
+                    Rect::from_min_max(at(0., y), at(1., y + 1.01 / 128.)),
+                    0.,
+                    color,
                 );
             }
-            p.text(
-                hero.left_bottom() + vec2(24., -23.),
-                Align2::LEFT_BOTTOM,
-                "Rust3D",
-                FontId::proportional(39.),
-                C::WHITE,
+            let center = at(0.5, 0.48);
+            let radius = hero.height() * 0.335;
+            for (extra, width, alpha) in
+                [(12., 10_f32, 15), (8., 7., 35), (4., 6., 75), (0., 4., 225)]
+            {
+                p.circle_stroke(
+                    center,
+                    radius + extra,
+                    Stroke::new(width, C::from_rgba_unmultiplied(43, 139, 255, alpha)),
+                );
+            }
+            p.circle_stroke(
+                center,
+                radius,
+                Stroke::new(1.3_f32, C::from_rgb(177, 239, 255)),
             );
-            let footer = Rect::from_min_max(hero.left_bottom(), card.max);
+            p.circle_stroke(
+                center,
+                radius * 0.84,
+                Stroke::new(1_f32, C::from_rgb(53, 78, 137)),
+            );
+            let v = |x: f32, y: f32| center + vec2(x, y) * radius;
+            for points in [
+                [(-0.43, -0.24), (0., -0.46), (0.43, -0.24), (0., 0.)],
+                [(0., 0.), (0.43, -0.24), (0.43, 0.25), (0., 0.48)],
+                [(-0.43, -0.24), (0., 0.), (0., 0.48), (-0.43, 0.25)],
+            ] {
+                let fill = if points[0].0 == 0. {
+                    C::from_rgb(24, 67, 115)
+                } else {
+                    C::from_rgb(27, 40, 79)
+                };
+                p.add(Shape::convex_polygon(
+                    points.into_iter().map(|(x, y)| v(x, y)).collect(),
+                    fill,
+                    Stroke::new(1.5_f32, C::from_rgb(113, 192, 255)),
+                ));
+            }
+            // Silhouettes use original procedural geometry, not a copied splash asset.
+            for (layer, base, color) in [
+                (0., 0.78, C::from_rgb(27, 34, 62)),
+                (1., 0.91, C::from_rgb(12, 19, 40)),
+                (2., 0.98, C::from_rgb(8, 11, 25)),
+            ] {
+                let ridge = |x: f32| {
+                    let edge = (x - 0.5).abs() * 2.;
+                    let detail = (x * 58. + layer * 3.).sin() * 0.032
+                        + (x * 123. + layer * 2.).cos() * 0.015;
+                    base - edge.powf(1.8) * (0.17 + 0.035 * layer) + detail * edge
+                };
+                for i in 0..72 {
+                    let a = i as f32 / 72.;
+                    let b = (i + 1) as f32 / 72.;
+                    p.add(Shape::convex_polygon(
+                        vec![at(a, ridge(a)), at(b, ridge(b)), at(b, 1.), at(a, 1.)],
+                        color,
+                        Stroke::NONE,
+                    ));
+                }
+            }
             let p = ui.painter();
-            p.rect_filled(footer, 0., PANEL);
-            p.rect_filled(
-                Rect::from_min_size(footer.min, vec2(footer.width(), 2.)),
-                0.,
-                BLUE,
-            );
+            let footer = Rect::from_min_max(hero.left_bottom(), card.max);
+            p.rect_filled(footer, 0., C::from_rgb(9, 10, 13));
             p.rect_stroke(card, 0., Stroke::new(1_f32, TILE), egui::StrokeKind::Inside);
             p.text(
-                footer.min + vec2(17., 20.),
-                Align2::LEFT_CENTER,
-                concat!("Rust3D  •  ", env!("CARGO_PKG_VERSION")),
-                FontId::proportional(15.),
+                footer.min + vec2(14., 12.),
+                Align2::LEFT_TOP,
+                "Rust3D",
+                FontId::proportional(16.),
                 C::WHITE,
             );
-            let origin = footer.min + vec2(22., 44.);
-            let time = ctx.input(|input| input.time);
-            let start = (time * 5.).rem_euclid(std::f64::consts::TAU) as f32;
-            let arc = (0..14)
-                .map(|i| {
-                    let angle = start + i as f32 * 0.32;
-                    origin + vec2(angle.cos(), angle.sin()) * 5.
-                })
-                .collect();
-            p.add(egui::Shape::line(arc, Stroke::new(1.5_f32, MUTED)));
             p.text(
-                footer.min + vec2(36., 44.),
-                Align2::LEFT_CENTER,
-                status,
-                FontId::proportional(13.),
+                footer.min + vec2(14., 32.),
+                Align2::LEFT_TOP,
+                concat!("Version ", env!("CARGO_PKG_VERSION")),
+                FontId::proportional(11.),
                 MUTED,
             );
+            p.text(
+                footer.min + vec2(14., 49.),
+                Align2::LEFT_TOP,
+                status,
+                FontId::proportional(12.),
+                C::from_rgb(189, 199, 219),
+            );
+            let track = Rect::from_min_max(
+                footer.left_bottom() + vec2(1., -3.),
+                footer.right_bottom() + vec2(-1., -1.),
+            );
+            let fraction = completed.min(steps) as f32 / steps.max(1) as f32;
+            let end = track.left() + track.width() * fraction;
+            p.rect_filled(track, 0., C::from_rgb(31, 37, 52));
+            if fraction > 0. {
+                p.rect_filled(
+                    Rect::from_min_max(track.min, egui::pos2(end, track.bottom())),
+                    0.,
+                    C::from_rgb(45, 134, 238),
+                );
+            }
+            if completed < steps {
+                let phase = (ctx.input(|input| input.time) * 0.85).fract() as f32;
+                let sweep = (track.right() - end).min(76.);
+                let x = end + (track.right() - end - sweep) * phase;
+                p.rect_filled(
+                    Rect::from_min_size(egui::pos2(x, track.top()), vec2(sweep, track.height())),
+                    0.,
+                    C::from_rgb(137, 207, 255),
+                );
+            }
         });
 }
-
 struct Load {
-    result: mpsc::Receiver<(Result<Project>, std::time::Duration)>,
+    result: mpsc::Receiver<Result<(editor::Editor, PathBuf)>>,
+    stage: Arc<AtomicU8>,
     started: Instant,
-    recovering: bool,
 }
 
 struct Warmup {
     shown_at: Instant,
     result: Option<mpsc::Receiver<Viewport>>,
+    stage: Arc<AtomicU8>,
 }
 
 pub struct Launcher {
@@ -870,19 +948,46 @@ impl Launcher {
         let (tx, rx) = mpsc::channel();
         let repaint = ctx.clone();
         let started = Instant::now();
+        let renderer = self.gpu.clone();
+        let viewport = self.prepared_viewport.take();
+        let stage = Arc::new(AtomicU8::new(0));
+        let job_stage = stage.clone();
+        let timing = self.timing;
         match std::thread::Builder::new()
             .name("project-loader".into())
             .spawn(move || {
-                let read = Instant::now();
-                let result = request.load();
-                let _ = tx.send((result, read.elapsed()));
+                let result = (|| {
+                    let project = request.load()?;
+                    if timing {
+                        eprintln!(
+                            "[startup] Project read and import: {:.1} ms",
+                            started.elapsed().as_secs_f64() * 1000.
+                        );
+                    }
+                    let root = project.root.clone();
+                    job_stage.store(1, Ordering::Relaxed);
+                    repaint.request_repaint();
+                    let viewport = viewport.unwrap_or_else(|| Viewport::new(&renderer));
+                    let mut editor = editor::Editor::from_project(viewport, project)?;
+                    if recovering {
+                        editor.resume_recovery();
+                    }
+                    job_stage.store(2, Ordering::Relaxed);
+                    repaint.request_repaint();
+                    let submitted = renderer.queue.submit([]);
+                    let _ = renderer
+                        .device
+                        .poll(wgpu::Maintain::WaitForSubmissionIndex(submitted));
+                    Ok((editor, root))
+                })();
+                let _ = tx.send(result);
                 repaint.request_repaint();
             }) {
             Ok(_) => {
                 self.load = Some(Load {
                     result: rx,
+                    stage,
                     started,
-                    recovering,
                 });
                 ctx.request_repaint();
             }
@@ -952,11 +1057,12 @@ impl Launcher {
     fn frame(&mut self, ctx: &egui::Context) {
         if self.starting {
             self.log("Splash UI frame", self.launch_time);
-            splash(ctx, "Preparing renderer...");
+            splash(ctx, "Starting the renderer...", 0, 3);
             self.starting = false;
             self.warmup = Some(Warmup {
                 shown_at: Instant::now(),
                 result: None,
+                stage: Arc::new(AtomicU8::new(0)),
             });
             ctx.request_repaint_after(Duration::from_millis(32));
             return;
@@ -966,7 +1072,7 @@ impl Launcher {
             let first_frame = Duration::from_millis(32);
             if elapsed < first_frame {
                 self.warmup = Some(warmup);
-                splash(ctx, "Preparing renderer...");
+                splash(ctx, "Starting the renderer...", 0, 3);
                 ctx.request_repaint_after(first_frame - elapsed);
                 return;
             }
@@ -974,10 +1080,20 @@ impl Launcher {
                 let (tx, rx) = mpsc::channel();
                 let gpu = self.gpu.clone();
                 let repaint = ctx.clone();
+                let stage = warmup.stage.clone();
                 match std::thread::Builder::new()
                     .name("viewport-warmup".into())
                     .spawn(move || {
-                        let viewport = Viewport::new(&gpu);
+                        let mut viewport = Viewport::new(&gpu);
+                        stage.store(1, Ordering::Relaxed);
+                        repaint.request_repaint();
+                        viewport.outdoor = true;
+                        viewport.render([192, 108], &crate::viewport::OrbitCamera::outdoor(), &[]);
+                        let submitted = gpu.queue.submit([]);
+                        let _ = gpu
+                            .device
+                            .poll(wgpu::Maintain::WaitForSubmissionIndex(submitted));
+                        viewport.outdoor = false;
                         let _ = tx.send(viewport);
                         repaint.request_repaint();
                     }) {
@@ -995,8 +1111,13 @@ impl Launcher {
                         self.log("Viewport shaders and pipelines ready", warmup.shown_at);
                     }
                     Err(mpsc::TryRecvError::Empty) => {
+                        let warming = warmup.stage.load(Ordering::Relaxed) == 1;
                         self.warmup = Some(warmup);
-                        splash(ctx, "Compiling viewport shaders...");
+                        if warming {
+                            splash(ctx, "Warming up GPU passes...", 2, 3);
+                        } else {
+                            splash(ctx, "Compiling shaders and pipelines...", 1, 3);
+                        }
                         ctx.request_repaint_after(Duration::from_millis(32));
                         return;
                     }
@@ -1007,10 +1128,15 @@ impl Launcher {
             }
             if self.prepared_viewport.is_some() && elapsed < MIN_SPLASH_TIME {
                 self.warmup = Some(warmup);
-                splash(ctx, "Viewport shaders ready");
+                splash(ctx, "Renderer ready", 3, 3);
                 ctx.request_repaint_after(MIN_SPLASH_TIME - elapsed);
                 return;
             }
+            use egui::ViewportCommand::{Decorations, InnerSize, MinInnerSize, Resizable};
+            ctx.send_viewport_cmd(MinInnerSize(egui::vec2(800., 570.)));
+            ctx.send_viewport_cmd(InnerSize(egui::vec2(1136., 680.)));
+            ctx.send_viewport_cmd(Decorations(true));
+            ctx.send_viewport_cmd(Resizable(true));
         }
         if self.load_profile {
             self.recents = Recents::load(profile_path());
@@ -1024,36 +1150,22 @@ impl Launcher {
             return;
         }
         if let Some(load) = &self.load {
-            splash(ctx, "Loading project…");
+            let stage = load.stage.load(Ordering::Relaxed);
+            let label = match stage {
+                0 => "Reading project and importing assets...",
+                1 => "Preparing scene and uploading assets...",
+                _ => "Waiting for GPU uploads...",
+            };
+            splash(ctx, label, usize::from(stage), 3);
             let started = load.started;
-            let recovering = load.recovering;
             match load.result.try_recv() {
-                Ok((result, io)) => {
-                    if self.timing {
-                        eprintln!(
-                            "[startup] Project read and import: {:.1} ms",
-                            io.as_secs_f64() * 1000.
-                        );
-                    }
+                Ok(result) => {
                     self.load = None;
-                    match result.and_then(|project| {
-                        let viewport_start = Instant::now();
-                        let root = project.root.clone();
-                        let viewport = self
-                            .prepared_viewport
-                            .take()
-                            .unwrap_or_else(|| Viewport::new(&self.gpu));
-                        let mut editor = editor::Editor::from_project(viewport, project)?;
-                        if recovering {
-                            editor.resume_recovery();
-                        }
-                        self.log("Viewport creation and mesh upload", viewport_start);
-                        if let Err(err) = self.recents.record(&root) {
-                            eprintln!("Could not save recent projects: {err:#}");
-                        }
-                        Ok(editor)
-                    }) {
-                        Ok(editor) => {
+                    match result {
+                        Ok((editor, root)) => {
+                            if let Err(err) = self.recents.record(&root) {
+                                eprintln!("Could not save recent projects: {err:#}");
+                            }
                             self.editor = Some(editor);
                             self.draw_editor = true;
                             self.log("Project ready", started);
@@ -1068,7 +1180,7 @@ impl Launcher {
                     ctx.request_repaint();
                 }
                 Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(80))
+                    ctx.request_repaint_after(std::time::Duration::from_millis(32))
                 }
             }
             return;
@@ -1275,7 +1387,7 @@ mod tests {
 
         let first = frame(&mut app, vec![]);
         assert!(app.editor.is_none() && app.load.is_none() && !app.starting);
-        if let Some(path) = std::env::var_os("RE5_SPLASH_CAPTURE") {
+        if let Some(path) = std::env::var_os("RUST3D_SPLASH_CAPTURE") {
             // First frame must actually paint the art, not show a blank window.
             snapshot(
                 &state,

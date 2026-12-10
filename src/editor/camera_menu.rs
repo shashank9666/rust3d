@@ -224,7 +224,7 @@ impl Editor {
         }
     }
 
-    fn set_projection(&mut self, projection: Projection) {
+    pub(super) fn set_projection(&mut self, projection: Projection) {
         self.follow_camera_cuts = false;
         self.pilot_camera = None;
         self.camera_menu.config.projection = projection;

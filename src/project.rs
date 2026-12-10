@@ -66,6 +66,7 @@ impl SceneActorKind {
             width: 5.,
             height: 3.,
             atmosphere_sun: false,
+            temperature_kelvin: None,
         };
         match self {
             K::Empty => SceneActor::Empty,
@@ -351,6 +352,29 @@ pub struct LightSettings {
     pub height: f32,
     #[serde(default, skip_serializing_if = "is_false")]
     pub atmosphere_sun: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_kelvin: Option<f32>,
+}
+
+impl LightSettings {
+    pub fn effective_color(self) -> [f32; 3] {
+        let Some(k) = self.temperature_kelvin else {
+            return self.color;
+        };
+        let neutral = Vec3::ONE;
+        let tint = if k < 6500. {
+            neutral.lerp(
+                Vec3::new(1., 0.30, 0.045),
+                ((6500. - k) / 5000.).clamp(0., 1.),
+            )
+        } else {
+            neutral.lerp(
+                Vec3::new(0.50, 0.69, 1.),
+                ((k - 6500.) / 13500.).clamp(0., 1.),
+            )
+        };
+        (Vec3::from_array(self.color) * tint).to_array()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -474,6 +498,8 @@ impl SceneActor {
             | Self::SkyLight(l) => {
                 (0.0..=1000.).contains(&l.intensity)
                     && color(l.color)
+                    && l.temperature_kelvin
+                        .is_none_or(|k| (1500. ..=20_000.).contains(&k))
                     && (0.05..=10_000.).contains(&l.range)
                     && (1.0..=89.).contains(&l.cone_deg)
                     && (0.01..=10_000.).contains(&l.width)
@@ -528,6 +554,10 @@ pub struct Actor {
     pub visible: bool,
     #[serde(default, skip_serializing_if = "Mobility::is_static")]
     pub mobility: Mobility,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) outliner_folder: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) outliner_order: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material_tint: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -656,6 +686,8 @@ struct Manifest {
     version: u32,
     assets: Vec<AssetRef>,
     actors: Vec<Actor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    outliner_folders: Vec<OutlinerFolder>,
     #[serde(default)]
     sequence: Sequence,
     #[serde(default, skip_serializing_if = "Blueprint::is_empty")]
@@ -688,6 +720,15 @@ const OUTDOOR_ACTORS: [(SceneActorKind, &str); 5] = [
     (SceneActorKind::VolumetricCloud, "VolumetricCloud"),
 ];
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OutlinerFolder {
+    pub id: u32,
+    pub parent: u32,
+    pub name: String,
+    pub order: i32,
+}
+
 pub struct Project {
     pub root: PathBuf,
     pub assets: Vec<Asset>,
@@ -696,6 +737,7 @@ pub struct Project {
         std::collections::BTreeMap<usize, crate::mesh::MaterialParams>,
     >,
     pub actors: Vec<Actor>,
+    pub(crate) outliner_folders: Vec<OutlinerFolder>,
     pub sequence: Sequence,
     pub blueprint: Blueprint,
     pub outdoor: bool,
@@ -899,6 +941,7 @@ impl Project {
             assets: vec![],
             material_overrides: Default::default(),
             actors: vec![],
+            outliner_folders: vec![],
             sequence: Sequence::default(),
             blueprint: Blueprint::default(),
             outdoor: false,
@@ -922,6 +965,30 @@ impl Project {
             bail!("unsupported manifest version or scene size");
         }
         project.outdoor = manifest.outdoor;
+        ensure!(
+            manifest.outliner_folders.len() <= 128,
+            "too many Outliner folders"
+        );
+        let mut ids = std::collections::BTreeSet::from([0, 1]);
+        for folder in &manifest.outliner_folders {
+            ensure!(
+                folder.id > 1
+                    && ids.contains(&folder.parent)
+                    && ids.insert(folder.id)
+                    && !folder.name.trim().is_empty()
+                    && folder.name.len() <= 120
+                    && !folder.name.chars().any(char::is_control),
+                "invalid Outliner folder"
+            );
+        }
+        ensure!(
+            manifest
+                .actors
+                .iter()
+                .all(|actor| actor.outliner_folder.is_none_or(|id| ids.contains(&id))),
+            "invalid Outliner actor folder"
+        );
+        project.outliner_folders = manifest.outliner_folders;
         let mut terrain_record = Some(manifest.terrain);
         let mut builtins_seen = std::collections::HashSet::new();
         for item in manifest.assets {
@@ -1249,6 +1316,8 @@ impl Project {
             scale: 1.,
             visible: true,
             mobility: Mobility::Static,
+            outliner_folder: None,
+            outliner_order: None,
             material_tint: None,
             physics: None,
             playback: None,
@@ -1276,6 +1345,13 @@ impl Project {
     }
 
     pub fn create_terrain(&mut self) -> Result<usize> {
+        self.create_terrain_with_record(None)
+    }
+
+    pub(crate) fn create_terrain_with_record(
+        &mut self,
+        record: Option<landscape::TerrainRecord>,
+    ) -> Result<usize> {
         if let Some(actor) = self.terrain_actor() {
             return Ok(actor);
         }
@@ -1284,13 +1360,17 @@ impl Project {
             "this prototype supports up to 1024 objects"
         );
         let asset = if let Some(asset) = self.terrain_asset() {
+            if let Some(record) = record {
+                self.restore_terrain(record)?;
+            }
             asset
         } else {
             ensure!(
                 self.assets.len() < 256,
                 "this prototype supports up to 256 assets"
             );
-            let terrain = landscape::Terrain::new(landscape::TerrainRecord::flat())?;
+            let terrain =
+                landscape::Terrain::new(record.unwrap_or_else(landscape::TerrainRecord::flat))?;
             self.assets
                 .push(Builtin::Landscape.asset("Landscape".to_owned(), Some(&terrain)));
             self.terrain = Some(terrain);
@@ -1411,6 +1491,21 @@ impl Project {
         Ok(changed)
     }
 
+    pub(crate) fn landscape_heightmap_pixels(&self, z_scale: f32, flip: bool) -> Result<Vec<u16>> {
+        self.terrain
+            .as_ref()
+            .context("Create a landscape first")?
+            .heightmap_pixels(z_scale, flip)
+    }
+
+    pub(crate) fn terrain_record(&self) -> Option<&landscape::TerrainRecord> {
+        self.terrain.as_ref().map(|t| &t.record)
+    }
+
+    pub(crate) fn terrain_weight_layers(&self) -> Option<&landscape::weightmap::WeightLayers> {
+        self.terrain_record().map(|r| &r.weights)
+    }
+
     pub fn terrain_edits(&self) -> Option<landscape::TerrainRecord> {
         Some(self.terrain.as_ref()?.record.clone())
     }
@@ -1474,6 +1569,7 @@ impl Project {
                 })
                 .collect(),
             actors: self.actors.clone(),
+            outliner_folders: self.outliner_folders.clone(),
             sequence: self.sequence.clone(),
             blueprint: self.blueprint.clone(),
             outdoor: self.outdoor,

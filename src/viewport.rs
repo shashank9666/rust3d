@@ -1313,13 +1313,14 @@ impl SceneEffects {
                 continue;
             }
             result.control[0] += 1.0;
+            let color = settings.effective_color();
             result.lights[index] = PreviewLight {
                 position_kind: origin.extend(kind).to_array(),
                 direction_range: direction.extend(settings.range.max(0.01)).to_array(),
                 color_power: [
-                    settings.color[0],
-                    settings.color[1],
-                    settings.color[2],
+                    color[0],
+                    color[1],
+                    color[2],
                     settings.intensity.clamp(0.0, 10_000.0),
                 ],
                 shape: [
@@ -2178,6 +2179,27 @@ impl Viewport {
             }));
     }
 
+    pub(crate) fn apply_editor_show_flags(
+        &mut self,
+        atmosphere: bool,
+        cloud: bool,
+        fog: bool,
+        fx_tier: u8,
+        shadow_tier: u8,
+    ) {
+        if !atmosphere {
+            self.scene_effects.atmosphere[3] = 0.;
+        }
+        if !cloud {
+            self.scene_effects.cloud_motion[3] = 1.;
+            self.scene_effects.clouds[0] = 0.;
+        }
+        if !fog {
+            self.scene_effects.fog[3] = 0.;
+        }
+        self.scene_effects.display[3] = f32::from(fx_tier | (shadow_tier << 3));
+    }
+
     #[cfg(test)]
     pub(crate) fn active_particle_meshes(&self) -> usize {
         self.particle_meshes.len()
@@ -2535,7 +2557,9 @@ impl Viewport {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("viewport passes"),
         });
-        let live_projection = (!self.unlit && !mode.diagnostic())
+        let live_projection = (!self.unlit
+            && !mode.diagnostic()
+            && ((self.scene_effects.display[3] as u32) >> 3) != 1)
             .then(|| {
                 let slot = self
                     .scene_effects
@@ -3254,6 +3278,77 @@ mod tests {
                 > 80
         );
         assert_eq!(first, pose(&mut view, 0.));
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter; optionally set RUST3D_CLOUD_CAPTURE to a PNG path"]
+    fn curved_cloud_shell_has_no_horizontal_gap() {
+        use crate::project::{CloudSettings, SceneActor};
+        let state = gpu_fixture();
+        let mut viewport = Viewport::new(&state);
+        viewport.outdoor = true;
+        viewport.show_grid = false;
+        viewport.fov_deg = 5.;
+        let camera = OrbitCamera {
+            target: Vec3::new(0., 135., -15.),
+            distance: 20.,
+            yaw: 0.,
+            pitch: 0.,
+        };
+        let mut settings = CloudSettings {
+            coverage: 1.,
+            wind_speed: 0.,
+            opacity: 0.,
+            ..CloudSettings::default()
+        };
+        let clear = SceneActor::VolumetricCloud(settings);
+        viewport.set_scene_effects([(&clear, Mat4::IDENTITY)]);
+        viewport.draw([64, 64], &camera, &[]);
+        let clear = read64(&state, &viewport);
+
+        settings.opacity = 0.9;
+        let cloud = SceneActor::VolumetricCloud(settings);
+        viewport.set_scene_effects([(&cloud, Mat4::IDENTITY)]);
+        viewport.draw([64, 64], &camera, &[]);
+        let cloudy = read64(&state, &viewport);
+        for y in [31, 32] {
+            // These rays are within 0.001 of horizontal. The old plane
+            // implementation skipped them entirely, leaving a gap.
+            let row = y * 64 * 4;
+            let end = row + 64 * 4;
+            let cloud_pixels = cloudy[row..end]
+                .chunks_exact(4)
+                .zip(clear[row..end].chunks_exact(4))
+                .filter(|(a, b)| a[0].abs_diff(b[0]) > 8)
+                .count();
+            assert!(cloud_pixels > 16, "missing clouds in horizon row {y}");
+        }
+
+        if let Some(path) = std::env::var_os("RUST3D_CLOUD_CAPTURE") {
+            let cloud = SceneActor::VolumetricCloud(CloudSettings::default());
+            viewport.set_scene_effects([(&cloud, Mat4::IDENTITY)]);
+            viewport.fov_deg = 65.;
+            let camera = OrbitCamera {
+                target: Vec3::new(0., 8., -15.),
+                ..camera
+            };
+            let terrain =
+                crate::landscape::Terrain::new(crate::landscape::TerrainRecord::flat()).unwrap();
+            let mesh = viewport.upload_landscape(&terrain.mesh(), false);
+            let size = [960, 540];
+            viewport.draw(
+                size,
+                &camera,
+                &[Instance {
+                    mesh: &mesh,
+                    transform: Mat4::IDENTITY,
+                    selected: false,
+                }],
+            );
+            let mut rgba = Vec::new();
+            viewport.read_rgba(size, &mut None, &mut rgba).unwrap();
+            image::save_buffer(path, &rgba, size[0], size[1], image::ColorType::Rgba8).unwrap();
+        }
     }
 
     #[test]
@@ -4061,6 +4156,7 @@ mod tests {
             width: 1.,
             height: 1.,
             atmosphere_sun: true,
+            temperature_kelvin: None,
         });
         let rotation = Mat4::from_rotation_x(-0.45);
         let camera = OrbitCamera {
@@ -4168,6 +4264,7 @@ mod tests {
                 width: 1.,
                 height: 1.,
                 atmosphere_sun: false,
+                temperature_kelvin: None,
             })
         };
         viewport.set_scene_effects([
@@ -4272,6 +4369,7 @@ mod tests {
             width: 5.,
             height: 3.,
             atmosphere_sun: false,
+            temperature_kelvin: None,
         };
         let front = Mat4::from_translation(Vec3::Z * 3.);
         for (name, light) in [

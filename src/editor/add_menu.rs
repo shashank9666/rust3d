@@ -394,9 +394,20 @@ impl Editor {
                     .id_salt(("add-submenu", category.label()))
                     .max_height(330.)
                     .show(ui, |ui| {
-                        items
-                            .into_iter()
-                            .find(|&item| self.paint_item(ui, item, false).clicked())
+                        if category==AddCategory::Volumes {
+                            ui.set_min_width(304.);
+                            for &(label,native) in VOLUME_REFERENCE {
+                                if let Some(item)=native {
+                                    if self.paint_item(ui,item,false).clicked() { return Some(item); }
+                                } else {
+                                    ui.add_enabled(false,egui::Button::new(label).frame(false))
+                                        .on_disabled_hover_text("Reference only. This volume is not implemented in Rust3D.");
+                                }
+                            }
+                            None
+                        } else {
+                            items.into_iter().find(|&item| self.paint_item(ui, item, false).clicked())
+                        }
                     })
                     .inner;
                 if let Some(item) = chosen {
@@ -581,6 +592,36 @@ fn matches_words(text: &str, words: &[String]) -> bool {
     let text = text.to_lowercase();
     words.iter().all(|word| text.contains(word))
 }
+
+const VOLUME_REFERENCE: &[(&str, Option<AddItem>)] = &[
+    ("Nav Mesh Bounds Volume", None),
+    ("Nav Modifier Volume", None),
+    ("Hierarchical LOD Volume", None),
+    ("Precomputed Visibility Override Volume", None),
+    ("Audio Volume", None),
+    ("Blocking Volume", Some(AddItem::BlockingVolume)),
+    ("Camera Blocking Volume", None),
+    ("Cull Distance Volume", None),
+    ("Physics Volume", None),
+    ("Kill Z Volume", None),
+    ("Level Streaming Volume", None),
+    ("Lightmass Character Indirect Detail Volume", None),
+    ("Lightmass Importance Volume", None),
+    ("Location Volume", None),
+    ("Mesh Merge Culling Volume", None),
+    ("Pain Causing Volume", None),
+    ("Post Process Volume", Some(AddItem::PostProcessVolume)),
+    ("Precomputed Visibility Volume", None),
+    ("Trigger Volume", None),
+    ("Visual Logger Filter Volume", None),
+    ("Volumetric Lightmap Density Volume", None),
+    ("World Partition Mini Map Volume", None),
+    ("Water Body Exclusion Volume", None),
+    ("PCG Builder Volume", None),
+    ("PCG Volume", None),
+    ("Bounds Volume", Some(AddItem::BoundsVolume)),
+    ("Local Fog Volume", Some(AddItem::LocalFogVolume)),
+];
 
 fn filtered_items(category: AddCategory, words: &[String]) -> Vec<AddItem> {
     let mut out = Vec::new();

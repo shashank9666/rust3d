@@ -375,6 +375,9 @@ impl Editor {
             .filter(|(_, a)| a.visible)
         {
             let Some(scene) = &actor.scene else { continue };
+            if actor.is_camera() && !self.chrome.show.cameras {
+                continue;
+            }
             let matrix = self.actor_visual_transform(i, actor);
             let selected = self.selected_actor == Some(i);
             let color = if selected {
@@ -620,6 +623,16 @@ impl Editor {
                 }
                 changed |= number(ui, "Intensity", &mut light.intensity, 0. ..=64., 0.05);
                 changed |= color(ui, "Light Color", &mut light.color);
+                if kind == SceneActorKind::DirectionalLight {
+                    let mut enabled = light.temperature_kelvin.is_some();
+                    if ui.checkbox(&mut enabled, "Use Temperature").changed() {
+                        light.temperature_kelvin = enabled.then_some(6500.);
+                        changed = true;
+                    }
+                    if let Some(k) = &mut light.temperature_kelvin {
+                        changed |= number(ui, "Temperature (K)", k, 1500. ..=20_000., 25.);
+                    }
+                }
             }
             SceneActor::PointLight(light)
             | SceneActor::SpotLight(light)

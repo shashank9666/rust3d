@@ -1,0 +1,882 @@
+use super::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Action {
+    New,
+    Open,
+    Save,
+    Import,
+    ExportModel,
+    Undo,
+    Redo,
+    History,
+    Cut,
+    Copy,
+    Paste,
+    Duplicate,
+    Delete,
+    Preferences,
+    Shortcuts,
+    ProjectSettings,
+    Drawer,
+    Frame,
+    Immersive,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Binding {
+    key: String,
+    command: bool,
+    alt: bool,
+    shift: bool,
+}
+impl Binding {
+    fn new(key: egui::Key, command: bool, alt: bool, shift: bool) -> Self {
+        Self {
+            key: key.name().into(),
+            command,
+            alt,
+            shift,
+        }
+    }
+    fn pattern(&self) -> egui::Modifiers {
+        let mut m = if self.command {
+            egui::Modifiers::COMMAND
+        } else {
+            egui::Modifiers::NONE
+        };
+        m.alt = self.alt;
+        m.shift = self.shift;
+        m
+    }
+    fn label(&self) -> String {
+        format!(
+            "{}{}{}{}",
+            if self.command {
+                if cfg!(target_os = "macos") {
+                    "Cmd+"
+                } else {
+                    "Ctrl+"
+                }
+            } else {
+                ""
+            },
+            if self.alt { "Alt+" } else { "" },
+            if self.shift { "Shift+" } else { "" },
+            self.key
+        )
+    }
+    fn allowable_custom(&self) -> bool {
+        use egui::Key::*;
+        let Some(key) = egui::Key::from_name(&self.key) else {
+            return false;
+        };
+        if self.command {
+            !matches!(key, C | V | X)
+                && key.name().len() == 1
+                && key.name().as_bytes()[0].is_ascii_uppercase()
+        } else {
+            !self.alt
+                && !self.shift
+                && matches!(
+                    key,
+                    F2 | F3 | F4 | F5 | F6 | F7 | F8 | F9 | F10 | F11 | F12 | Delete
+                )
+        }
+    }
+}
+impl Action {
+    const ALL: [Self; 19] = [
+        Self::New,
+        Self::Open,
+        Self::Save,
+        Self::Import,
+        Self::ExportModel,
+        Self::Undo,
+        Self::Redo,
+        Self::History,
+        Self::Cut,
+        Self::Copy,
+        Self::Paste,
+        Self::Duplicate,
+        Self::Delete,
+        Self::Preferences,
+        Self::Shortcuts,
+        Self::ProjectSettings,
+        Self::Drawer,
+        Self::Frame,
+        Self::Immersive,
+    ];
+    fn label(self) -> &'static str {
+        match self {
+            Self::New => "New Project…",
+            Self::Open => "Open Project…",
+            Self::Save => "Save Level",
+            Self::Import => "Import Into Level…",
+            Self::ExportModel => "Export Selected Model…",
+            Self::Undo => "Undo",
+            Self::Redo => "Redo",
+            Self::History => "Undo History",
+            Self::Cut => "Cut",
+            Self::Copy => "Copy",
+            Self::Paste => "Paste",
+            Self::Duplicate => "Duplicate",
+            Self::Delete => "Delete",
+            Self::Preferences => "Editor Preferences…",
+            Self::Shortcuts => "Keyboard Shortcuts…",
+            Self::ProjectSettings => "Project Settings…",
+            Self::Drawer => "Toggle Content Drawer",
+            Self::Frame => "Frame Selected",
+            Self::Immersive => "Immersive View",
+        }
+    }
+    fn default_key(self) -> Option<Binding> {
+        use egui::Key::*;
+        let (key, cmd, alt) = match self {
+            Self::New => (N, true, false),
+            Self::Open => (O, true, false),
+            Self::Save => (S, true, false),
+            Self::Undo => (Z, true, false),
+            Self::Redo => (Y, true, false),
+            Self::Cut => (X, true, false),
+            Self::Copy => (C, true, false),
+            Self::Paste => (V, true, false),
+            Self::Duplicate => (D, true, false),
+            Self::Delete => (Delete, false, false),
+            Self::Preferences => (E, true, true),
+            Self::Shortcuts => (K, true, true),
+            Self::ProjectSettings => (P, true, true),
+            Self::Drawer => (Space, true, false),
+            Self::Frame => (F, false, false),
+            Self::Immersive => (F11, false, false),
+            _ => return None,
+        };
+        Some(Binding::new(key, cmd, alt, false))
+    }
+}
+
+pub(crate) fn valid_bindings(bindings: &BTreeMap<Action, Binding>) -> bool {
+    let mut used = Vec::new();
+    for action in Action::ALL {
+        if let Some(binding) = bindings
+            .get(&action)
+            .cloned()
+            .or_else(|| action.default_key())
+        {
+            if (bindings.contains_key(&action) && !binding.allowable_custom())
+                || binding == Binding::new(egui::Key::Z, true, false, true)
+                || used.contains(&binding)
+            {
+                return false;
+            }
+            used.push(binding);
+        }
+    }
+    true
+}
+
+const MAX_SNAPSHOT: usize = 1024 * 1024;
+const MAX_EDITS: usize = 16;
+#[derive(PartialEq, Eq)]
+pub(super) struct Snapshot {
+    data: Vec<u8>,
+    selected: Option<usize>,
+}
+struct EditEntry {
+    title: &'static str,
+    before: Snapshot,
+    after: Snapshot,
+}
+#[derive(Default)]
+pub(super) struct CommandUi {
+    file_query: String,
+    edit_query: String,
+    shortcut_query: String,
+    shortcuts_open: bool,
+    capture: Option<Action>,
+    shortcut_error: Option<String>,
+    history_open: bool,
+    clipboard: Option<crate::project::Actor>,
+    clipboard_marker: String,
+    undo: VecDeque<EditEntry>,
+    redo: Vec<EditEntry>,
+}
+fn section_matches(query: &str, actions: &[Action]) -> bool {
+    actions
+        .iter()
+        .any(|a| a.label().to_lowercase().contains(query))
+}
+
+impl Editor {
+    pub(super) fn history_snapshot(&self) -> Option<Snapshot> {
+        let data = serde_json::to_vec(&(
+            &self.project.actors,
+            &self.project.sequence,
+            &self.project.blueprint,
+            &self.project.outliner_folders,
+        ))
+        .ok()?;
+        (data.len() <= MAX_SNAPSHOT).then_some(Snapshot {
+            data,
+            selected: self.selected_actor,
+        })
+    }
+    pub(super) fn record_edit(&mut self, title: &'static str, before: Option<Snapshot>) {
+        let Some((before, after)) = before.zip(self.history_snapshot()) else {
+            self.command_ui.undo.clear();
+            self.command_ui.redo.clear();
+            return;
+        };
+        if before.data == after.data {
+            return;
+        }
+        if self
+            .command_ui
+            .undo
+            .back()
+            .is_some_and(|e| e.after.data != before.data)
+        {
+            self.command_ui.undo.clear();
+        }
+        self.command_ui.redo.clear();
+        self.command_ui.undo.push_back(EditEntry {
+            title,
+            before,
+            after,
+        });
+        if self.command_ui.undo.len() > MAX_EDITS {
+            self.command_ui.undo.pop_front();
+        }
+    }
+    fn scene_history(&mut self, redo: bool) {
+        let item = if redo {
+            self.command_ui.redo.last()
+        } else {
+            self.command_ui.undo.back()
+        };
+        let Some(item) = item else {
+            return;
+        };
+        let (expected, goal) = if redo {
+            (&item.before, &item.after)
+        } else {
+            (&item.after, &item.before)
+        };
+        if self
+            .history_snapshot()
+            .is_none_or(|s| s.data != expected.data)
+        {
+            self.command_ui.undo.clear();
+            self.command_ui.redo.clear();
+            self.status = (
+                false,
+                "Scene changed outside this history. Nothing was overwritten.".into(),
+            );
+            return;
+        }
+        let Ok((actors, sequence, blueprint, folders)) = serde_json::from_slice(&goal.data) else {
+            return;
+        };
+        let title = item.title;
+        let selected = goal.selected;
+        self.project.actors = actors;
+        self.project.sequence = sequence;
+        self.project.blueprint = blueprint;
+        self.project.outliner_folders = folders;
+        self.selected_actor = None;
+        self.selected_asset = None;
+        self.pilot_camera = None;
+        self.focus_pick_camera = None;
+        self.pose_draft = None;
+        self.follow_camera_cuts = false;
+        self.reveal_outliner = None;
+        self.chrome.clear_group_selection();
+        self.posed_meshes.clear();
+        self.physics_preview = Default::default();
+        if let Some(index) = selected.filter(|&i| i < self.project.actors.len()) {
+            self.select_actor(index);
+        }
+        if redo {
+            self.command_ui
+                .undo
+                .push_back(self.command_ui.redo.pop().unwrap());
+        } else {
+            self.command_ui
+                .redo
+                .push(self.command_ui.undo.pop_back().unwrap());
+        }
+        self.dirty = true;
+        self.status = (
+            true,
+            format!("{} {title}", if redo { "Redid" } else { "Undid" }),
+        );
+    }
+    fn active_actor(&self) -> Option<&crate::project::Actor> {
+        self.selected_actor
+            .filter(|_| self.selected_landscape_proxy().is_none())
+            .and_then(|i| self.project.actors.get(i))
+    }
+    fn can_copy(&self) -> bool {
+        self.active_actor().is_some_and(|a| {
+            self.project
+                .assets
+                .get(a.asset)
+                .is_some_and(|asset| asset.builtin != Some(crate::project::Builtin::Landscape))
+        })
+    }
+    fn copy_actor(&mut self, ctx: &egui::Context) {
+        if !self.can_copy() {
+            return;
+        }
+        let mut actor = self.active_actor().unwrap().clone();
+        use crate::project::SceneActor::*;
+        if let Some(Camera(ref mut c) | CineCamera(ref mut c)) = actor.scene {
+            c.look_at = None;
+        }
+        self.status = (
+            true,
+            format!("Copied {} to the scene clipboard", actor.name),
+        );
+        self.command_ui.clipboard = Some(actor);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        self.command_ui.clipboard_marker = format!(
+            "Rust3D actor clipboard {}-{}",
+            std::process::id(),
+            now.as_nanos()
+        );
+        ctx.copy_text(self.command_ui.clipboard_marker.clone());
+    }
+    fn paste_actor(&mut self) {
+        let Some(actor) = self.command_ui.clipboard.clone() else {
+            return;
+        };
+        let before = self.history_snapshot();
+        if self.insert_actor_copy(actor) {
+            self.record_edit("Paste Actor", before);
+        }
+    }
+    fn command_export_asset(&self) -> Option<usize> {
+        self.selected_asset
+            .or_else(|| {
+                self.active_actor()
+                    .filter(|a| a.scene.is_none())
+                    .map(|a| a.asset)
+            })
+            .filter(|&i| {
+                self.project
+                    .assets
+                    .get(i)
+                    .is_some_and(|a| !a.mesh.vertices.is_empty())
+            })
+    }
+
+    fn command_enabled(&self, action: Action) -> bool {
+        match action {
+            Action::ExportModel => self.command_export_asset().is_some(),
+            Action::Copy | Action::Cut | Action::Duplicate => self.can_copy(),
+            Action::Delete => self.active_actor().is_some(),
+            Action::Paste => self.command_ui.clipboard.is_some(),
+            Action::Undo | Action::Redo if self.modes.active == modes::EditorMode::Landscape => {
+                self.terrain_history_available(action == Action::Redo)
+            }
+            Action::Undo => !self.command_ui.undo.is_empty(),
+            Action::Redo => !self.command_ui.redo.is_empty(),
+            _ => true,
+        }
+    }
+
+    fn run_command(&mut self, ctx: &egui::Context, action: Action) {
+        if !self.command_enabled(action) {
+            return;
+        }
+        match action {
+            Action::New => self.leave_for(Page::New),
+            Action::Open => self.leave_for(Page::Recent),
+            Action::Save => {
+                self.save();
+            }
+            Action::Import => self.open_import(true),
+            Action::ExportModel => {
+                if let Some(i) = self.command_export_asset() {
+                    self.open_model_export(i);
+                }
+            }
+            Action::Undo | Action::Redo => {
+                if self.modes.active == modes::EditorMode::Landscape {
+                    self.terrain_history(action == Action::Redo);
+                } else {
+                    self.scene_history(action == Action::Redo);
+                }
+            }
+            Action::History => self.command_ui.history_open = true,
+            Action::Cut => {
+                self.copy_actor(ctx);
+                self.remove_selected_as("Cut Actor");
+            }
+            Action::Copy => self.copy_actor(ctx),
+            Action::Paste => self.paste_actor(),
+            Action::Duplicate => self.duplicate_selected(),
+            Action::Delete => self.remove_selected(),
+            Action::Preferences => self.open_preferences(),
+            Action::Shortcuts => self.command_ui.shortcuts_open = true,
+            Action::ProjectSettings => self.open_project_settings(),
+            Action::Drawer => self.toggle_drawer(),
+            Action::Frame => {
+                if !ctx.input(|i| i.pointer.secondary_down()) {
+                    self.frame_selected();
+                }
+            }
+            Action::Immersive => {
+                self.chrome.immersive = !self.chrome.immersive;
+                self.drawer_open = false;
+            }
+        }
+    }
+
+    pub(super) fn shortcut_display(&self, a: Action) -> String {
+        self.binding(a).map_or_else(String::new, |b| b.label())
+    }
+
+    fn binding(&self, a: Action) -> Option<Binding> {
+        self.settings
+            .shortcuts
+            .get(&a)
+            .cloned()
+            .or_else(|| a.default_key())
+    }
+
+    pub(super) fn command_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.command_ui.shortcuts_open {
+            return;
+        }
+        let mut bindings: Vec<_> = Action::ALL
+            .into_iter()
+            .filter_map(|action| {
+                self.binding(action).and_then(|bind| {
+                    egui::Key::from_name(&bind.key).map(|key| (action, bind.pattern(), key))
+                })
+            })
+            .collect();
+        if !self.settings.shortcuts.contains_key(&Action::Redo) {
+            bindings.push((
+                Action::Redo,
+                egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+                egui::Key::Z,
+            ));
+        }
+        let marker = self.command_ui.clipboard_marker.clone();
+        let standard = |a| !self.settings.shortcuts.contains_key(&a);
+        let mut actions = Vec::new();
+        ctx.input_mut(|i| {
+            i.events.retain(|event| {
+                // egui-winit consumes the native Ctrl+X/C/V keypress before it
+                // reaches the app. Respect text field focus at the caller.
+                let clipboard_action = match event {
+                    egui::Event::Copy if standard(Action::Copy) => Some(Action::Copy),
+                    egui::Event::Cut if standard(Action::Cut) => Some(Action::Cut),
+                    egui::Event::Paste(text)
+                        if standard(Action::Paste) && !marker.is_empty() && *text == marker =>
+                    {
+                        Some(Action::Paste)
+                    }
+                    _ => None,
+                };
+                if let Some(action) = clipboard_action {
+                    actions.push(action);
+                    return false;
+                }
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                let Some((action, _, _)) = bindings
+                    .iter()
+                    .find(|(_, pattern, k)| k == key && modifiers.matches_exact(*pattern))
+                else {
+                    return true;
+                };
+                actions.push(*action);
+                false
+            })
+        });
+        for action in actions {
+            self.run_command(ctx, action);
+        }
+    }
+
+    fn menu_action(&mut self, ui: &mut egui::Ui, action: Action) {
+        let mut title = action.label().to_owned();
+        if self.modes.active != modes::EditorMode::Landscape {
+            let previous = match action {
+                Action::Undo => self.command_ui.undo.back(),
+                Action::Redo => self.command_ui.redo.last(),
+                _ => None,
+            };
+            if let Some(e) = previous {
+                title.push(' ');
+                title.push_str(e.title);
+            }
+        }
+        let mut button = egui::Button::new(title);
+        if let Some(binding) = self.binding(action) {
+            button = button.shortcut_text(binding.label());
+        }
+        let response = ui.add_enabled(self.command_enabled(action), button);
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(egui::Id::new(("command-menu", action as u8)), response.rect)
+        });
+        if response.clicked() {
+            ui.close_menu();
+            self.run_command(ui.ctx(), action);
+        }
+    }
+
+    pub(super) fn file_edit_menus(&mut self, ui: &mut egui::Ui) {
+        let file = ui.menu_button("File", |ui| {
+            ui.set_min_width(280.);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.command_ui.file_query)
+                    .hint_text("Start typing to search")
+                    .desired_width(270.),
+            );
+            let q = self.command_ui.file_query.trim().to_lowercase();
+            for (section, actions) in [
+                ("PROJECT", &[Action::New, Action::Open][..]),
+                ("SAVE", &[Action::Save]),
+                ("IMPORT / EXPORT", &[Action::Import, Action::ExportModel]),
+            ] {
+                if !section_matches(&q, actions) {
+                    continue;
+                }
+                menu_section(ui, section);
+                for &action in actions {
+                    if action.label().to_lowercase().contains(&q) {
+                        self.menu_action(ui, action);
+                    }
+                }
+            }
+            if "exit".contains(&q) && ui.button("Exit").clicked() {
+                ui.close_menu();
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
+        let edit = ui.menu_button("Edit", |ui| {
+            ui.set_min_width(300.);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.command_ui.edit_query)
+                    .hint_text("Start typing to search")
+                    .desired_width(290.),
+            );
+            let q = self.command_ui.edit_query.trim().to_lowercase();
+            for (section, actions) in [
+                (
+                    "HISTORY",
+                    &[Action::Undo, Action::Redo, Action::History][..],
+                ),
+                (
+                    "EDIT",
+                    &[
+                        Action::Cut,
+                        Action::Copy,
+                        Action::Paste,
+                        Action::Duplicate,
+                        Action::Delete,
+                    ],
+                ),
+                (
+                    "CONFIGURATION",
+                    &[
+                        Action::Preferences,
+                        Action::Shortcuts,
+                        Action::ProjectSettings,
+                    ],
+                ),
+            ] {
+                if !section_matches(&q, actions) {
+                    continue;
+                }
+                menu_section(ui, section);
+                for &action in actions {
+                    if action.label().to_lowercase().contains(&q) {
+                        self.menu_action(ui, action);
+                    }
+                }
+            }
+        });
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(egui::Id::new("file-command-menu"), file.response.rect);
+            d.insert_temp(egui::Id::new("edit-command-menu"), edit.response.rect);
+        });
+        #[cfg(not(test))]
+        let _ = (file, edit);
+    }
+
+    fn save_shortcuts(&mut self, bindings: BTreeMap<Action, Binding>) {
+        let mut draft = self.settings.clone();
+        draft.shortcuts = bindings;
+        match draft.save(&self.project.root.join("editor-preferences.json")) {
+            Ok(()) => {
+                self.settings = draft;
+                self.command_ui.shortcut_error = None;
+            }
+            Err(err) => self.command_ui.shortcut_error = Some(format!("{err:#}")),
+        }
+    }
+
+    pub(super) fn command_windows(&mut self, ctx: &egui::Context) {
+        if self.command_ui.shortcuts_open {
+            if let Some(action) = self.command_ui.capture {
+                let mut chosen = None;
+                ctx.input_mut(|i| {
+                    i.events.retain(|e| {
+                        if let egui::Event::Key {
+                            key,
+                            pressed: true,
+                            repeat: false,
+                            modifiers,
+                            ..
+                        } = e
+                        {
+                            if chosen.is_none() {
+                                chosen = Some((*key, *modifiers));
+                            }
+                            return false;
+                        }
+                        true
+                    })
+                });
+                if let Some((key, modifiers)) = chosen {
+                    self.command_ui.capture = None;
+                    if key != egui::Key::Escape {
+                        let mut draft = self.settings.shortcuts.clone();
+                        let binding = Binding::new(
+                            key,
+                            modifiers.command || modifiers.ctrl,
+                            modifiers.alt,
+                            modifiers.shift,
+                        );
+                        if Some(binding.clone()) == action.default_key() {
+                            draft.remove(&action);
+                        } else {
+                            draft.insert(action, binding);
+                        }
+                        if valid_bindings(&draft) {
+                            self.save_shortcuts(draft);
+                        } else {
+                            self.command_ui.shortcut_error=Some("Reserved or already assigned. Try Ctrl + a letter, optionally with Shift/Alt, or an unused F2–F12.".into());
+                        }
+                    }
+                }
+            }
+            let mut open = true;
+            egui::Window::new("Keyboard Shortcuts").id(egui::Id::new("command-shortcuts")).open(&mut open)
+                .default_width(475.).show(ctx,|ui|{
+                ui.add(egui::TextEdit::singleline(&mut self.command_ui.shortcut_query).hint_text("Search shortcuts"));
+                let q=self.command_ui.shortcut_query.to_lowercase();
+                if let Some(a)=self.command_ui.capture{ui.strong(format!("Press a shortcut for {} (Esc cancels)",a.label()));}
+                if let Some(err)=&self.command_ui.shortcut_error{ui.colored_label(ERROR,err);}
+                if ui.button("Restore All Defaults").clicked(){self.command_ui.capture=None; self.save_shortcuts(BTreeMap::new());}
+                egui::ScrollArea::vertical().max_height(380.).show(ui,|ui|{
+                    egui::Grid::new("command-shortcuts-grid").num_columns(3).striped(true).show(ui,|ui|{
+                        for a in Action::ALL {
+                            if !a.label().to_lowercase().contains(&q){continue;}
+                            ui.label(a.label());
+                            let key=self.binding(a).map_or_else(||"Unassigned".into(),|b|b.label());
+                            let edit=ui.button(key);
+                            #[cfg(test)]
+                            ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new(("command-bind",a as u8)),edit.rect));
+                            if edit.clicked(){self.command_ui.capture=Some(a);self.command_ui.shortcut_error=None;}
+                            if ui.add_enabled(self.settings.shortcuts.contains_key(&a),egui::Button::new("Reset")).clicked(){
+                                let mut draft=self.settings.shortcuts.clone();draft.remove(&a);self.save_shortcuts(draft);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+                ui.small("These bindings are saved per project. Tool-specific keys such as fly movement remain fixed.");
+            });
+            self.command_ui.shortcuts_open = open;
+            if !open {
+                self.command_ui.capture = None;
+            }
+        }
+        if self.command_ui.history_open {
+            let mut open = true;
+            egui::Window::new("Undo History")
+                .id(egui::Id::new("actor-edit-history"))
+                .open(&mut open)
+                .default_width(320.)
+                .show(ctx, |ui| {
+                    ui.weak("Actor edits recorded this session. Landscape has its own history.");
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !self.command_ui.undo.is_empty(),
+                                egui::Button::new("Undo Actor Edit"),
+                            )
+                            .clicked()
+                        {
+                            self.scene_history(false);
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.command_ui.redo.is_empty(),
+                                egui::Button::new("Redo Actor Edit"),
+                            )
+                            .clicked()
+                        {
+                            self.scene_history(true);
+                        }
+                    });
+                    egui::ScrollArea::vertical()
+                        .max_height(250.)
+                        .show(ui, |ui| {
+                            for e in self.command_ui.redo.iter().rev() {
+                                ui.weak(format!("Redo: {}", e.title));
+                            }
+                            for e in self.command_ui.undo.iter().rev() {
+                                ui.label(e.title);
+                            }
+                        });
+                });
+            self.command_ui.history_open = open;
+        }
+    }
+}
+
+#[test]
+fn shortcut_conflicts_rejected_and_binding_persists() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("prefs.json");
+    let mut prefs = EditorSettings::default();
+    prefs
+        .shortcuts
+        .insert(Action::Save, Action::Copy.default_key().unwrap());
+    assert!(prefs.save(&path).is_err());
+    let chord = Binding::new(egui::Key::J, true, true, false);
+    prefs.shortcuts.insert(Action::Save, chord.clone());
+    prefs.save(&path)?;
+    assert_eq!(EditorSettings::load(&path)?.shortcuts[&Action::Save], chord);
+    Ok(())
+}
+
+#[test]
+#[ignore = "native GPU verifies window/menu and shortcuts"]
+fn edit_menu_clipboard_history_and_rebound_save_share_dispatch() -> anyhow::Result<()> {
+    let state = tests::offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let project = Project::create(dir.path(), "Command Studio")?;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let mut editor = Editor::from_project(Viewport::new(&state), project)?;
+    let actor = editor
+        .project
+        .place_scene_actor(crate::project::SceneActorKind::Empty, Vec3::new(2., 3., 4.))?;
+    editor.select_actor(actor);
+    let draw = |editor: &mut Editor, events| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1400., 820.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| editor.draw(ctx),
+        );
+    };
+    let click = |editor: &mut Editor, id: egui::Id| {
+        let p = ctx
+            .data(|d| d.get_temp::<Rect>(id))
+            .expect("menu item")
+            .center();
+        for pressed in [true, false] {
+            draw(
+                editor,
+                vec![
+                    egui::Event::PointerMoved(p),
+                    egui::Event::PointerButton {
+                        pos: p,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    };
+    let key = |editor: &mut Editor, key, modifiers| {
+        draw(
+            editor,
+            [true, false]
+                .into_iter()
+                .map(|pressed| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                })
+                .collect(),
+        );
+    };
+    draw(&mut editor, vec![]);
+    draw(&mut editor, vec![]);
+    click(&mut editor, egui::Id::new("edit-command-menu"));
+    draw(&mut editor, vec![]);
+    click(
+        &mut editor,
+        egui::Id::new(("command-menu", Action::Copy as u8)),
+    );
+    assert!(editor.command_ui.clipboard.is_some());
+    let c = egui::Modifiers::COMMAND;
+    draw(
+        &mut editor,
+        vec![egui::Event::Paste("ordinary text".into())],
+    );
+    assert_eq!(editor.project.actors.len(), 1);
+    let marker = editor.command_ui.clipboard_marker.clone();
+    draw(&mut editor, vec![egui::Event::Paste(marker)]);
+    assert_eq!(editor.project.actors.len(), 2);
+    assert_eq!(editor.project.actors[1].position, Vec3::new(2., 3., 4.));
+    key(&mut editor, egui::Key::Z, c);
+    assert_eq!(editor.project.actors.len(), 1);
+    key(&mut editor, egui::Key::Z, c.plus(egui::Modifiers::SHIFT));
+    assert_eq!(editor.project.actors.len(), 2);
+    draw(&mut editor, vec![egui::Event::Cut]);
+    assert_eq!(editor.project.actors.len(), 1);
+    key(&mut editor, egui::Key::Z, c);
+    assert_eq!(editor.project.actors.len(), 2);
+    key(&mut editor, egui::Key::K, c.plus(egui::Modifiers::ALT));
+    assert!(editor.command_ui.shortcuts_open);
+    draw(&mut editor, vec![]);
+    click(
+        &mut editor,
+        egui::Id::new(("command-bind", Action::Save as u8)),
+    );
+    assert_eq!(editor.command_ui.capture, Some(Action::Save));
+    key(&mut editor, egui::Key::J, c.plus(egui::Modifiers::ALT));
+    assert_eq!(
+        editor.settings.shortcuts.get(&Action::Save),
+        Some(&Binding::new(egui::Key::J, true, true, false))
+    );
+    editor.command_ui.shortcuts_open = false;
+    key(&mut editor, egui::Key::S, c);
+    assert!(editor.dirty);
+    key(&mut editor, egui::Key::J, c.plus(egui::Modifiers::ALT));
+    assert!(!editor.dirty);
+    assert_eq!(Project::open(&editor.project.root)?.actors.len(), 2);
+    Ok(())
+}

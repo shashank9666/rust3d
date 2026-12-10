@@ -486,7 +486,9 @@ impl Editor {
             if !down {
                 let drag = self.gizmo.drag.take().unwrap();
                 if !drag.is_preview && drag.preview != Pose::capture(&drag.initial) {
+                    let before = self.history_snapshot();
                     drag.preview.apply(&mut self.project.actors[drag.index]);
+                    self.record_edit("Transform Actor", before);
                     self.dirty = true;
                 }
             }

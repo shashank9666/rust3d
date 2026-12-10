@@ -20,6 +20,10 @@ const SCALE_RANGE: std::ops::RangeInclusive<f32> = 0.001..=100.0;
 #[serde(default)]
 pub struct EditorSettings {
     pub show_grid: Option<bool>,
+    pub(crate) shortcuts: std::collections::BTreeMap<
+        crate::editor::commands::Action,
+        crate::editor::commands::Binding,
+    >,
     pub viewport_layout: u8,
     pub browser_dock: u8,
     pub show_landscape_streaming_proxies: bool,
@@ -35,6 +39,7 @@ impl Default for EditorSettings {
     fn default() -> Self {
         Self {
             show_grid: None,
+            shortcuts: Default::default(),
             viewport_layout: 0,
             browser_dock: 0,
             show_landscape_streaming_proxies: true,
@@ -50,6 +55,10 @@ impl Default for EditorSettings {
 
 impl EditorSettings {
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            crate::editor::commands::valid_bindings(&self.shortcuts),
+            "invalid or conflicting editor shortcuts"
+        );
         step("Translation", self.translation_step, TRANSLATION_RANGE)?;
         step("Rotation", self.rotation_step, ROTATION_RANGE)?;
         step("Scale", self.scale_step, SCALE_RANGE)?;

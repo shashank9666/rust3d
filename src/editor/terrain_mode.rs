@@ -189,15 +189,6 @@ impl Editor {
         if self.modes.active != modes::EditorMode::Landscape || self.terrain_mode.stroke_recorded {
             return;
         }
-        let command = egui::Modifiers::COMMAND;
-        if ctx.input_mut(|i| {
-            i.consume_key(command.plus(egui::Modifiers::SHIFT), egui::Key::Z)
-                || i.consume_key(command, egui::Key::Y)
-        }) {
-            self.terrain_history(true);
-        } else if ctx.input_mut(|i| i.consume_key(command, egui::Key::Z)) {
-            self.terrain_history(false);
-        }
         if !self.uses_terrain_brush() {
             return;
         }
@@ -1014,7 +1005,16 @@ impl Editor {
         }
     }
 
-    fn terrain_history(&mut self, redo: bool) {
+    pub(super) fn terrain_history_available(&self, redo: bool) -> bool {
+        !self.terrain_mode.stroke_recorded
+            && if redo {
+                !self.terrain_mode.redo.is_empty()
+            } else {
+                !self.terrain_mode.undo.is_empty()
+            }
+    }
+
+    pub(super) fn terrain_history(&mut self, redo: bool) {
         let Some(actor) = self.project.terrain_actor() else {
             return;
         };

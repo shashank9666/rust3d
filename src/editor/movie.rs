@@ -653,6 +653,11 @@ fn export_movie(
 ) -> Result<PathBuf> {
     check_cancel(progress)?;
     ensure!(
+        crate::water::supported(state.adapter.get_info().backend)
+            || !scene.actors.iter().any(|a| a.visible && matches!(a.scene,Some(crate::project::SceneActor::WaterLake(_)))),
+        "The scene contains water, but this graphics backend cannot render it. On Windows, restart with DirectX 12."
+    );
+    ensure!(
         SAMPLE_COUNTS.contains(&opts.shutter.samples)
             && (0.0..=360.0).contains(&opts.shutter.angle),
         "Invalid shutter angle or temporal sample count"

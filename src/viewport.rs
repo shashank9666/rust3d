@@ -1235,6 +1235,76 @@ struct SceneEffects {
     // View mode, outdoors flag, authored atmosphere present, reserved.
     display: [f32; 4],
     lights: [PreviewLight; MAX_PREVIEW_LIGHTS],
+    lake_frame: [f32; 4],
+    lakes: [crate::water::LakeGpu; crate::water::MAX_LAKES],
+}
+
+struct LakePass {
+    depth_layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+}
+
+impl LakePass {
+    fn new(device: &wgpu::Device, camera_layout: &wgpu::BindGroupLayout) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("dedicated lake shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("shaders/viewport.wgsl"),
+                    include_str!("shaders/lake.wgsl")
+                )
+                .into(),
+            ),
+        });
+        let lake_depth_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lake opaque depth input"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 11,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                count: None,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+            }],
+        });
+        let lake_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("lake composite layout"),
+            bind_group_layouts: &[camera_layout, &lake_depth_layout],
+            push_constant_ranges: &[],
+        });
+        let lake_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("lake surface"),
+            layout: Some(&lake_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("lake_vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("lake_fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        Self {
+            depth_layout: lake_depth_layout,
+            pipeline: lake_pipeline,
+        }
+    }
 }
 
 impl SceneEffects {
@@ -1284,6 +1354,14 @@ impl SceneEffects {
                     ];
                     atmosphere_seen = true;
                     result.display[2] = 1.;
+                    continue;
+                }
+                SceneActor::WaterLake(lake) => {
+                    let index = result.lake_frame[0] as usize;
+                    if index < crate::water::MAX_LAKES {
+                        result.lakes[index] = lake.gpu(transform);
+                        result.lake_frame[0] += 1.;
+                    }
                     continue;
                 }
                 SceneActor::VolumetricCloud(c) if result.cloud_motion[3] == 0.0 => {
@@ -1594,6 +1672,8 @@ pub struct Viewport {
     live_sun: LiveSunShadow,
     baked_shadow: Option<std::sync::Arc<crate::light_bake::Shadow>>,
     scene_effects: SceneEffects,
+    lake_camera_layout: wgpu::BindGroupLayout,
+    lake_pass: Option<LakePass>,
     pub(crate) particle_time: f32,
     pub(crate) cloud_time: f32,
     emitters: Vec<(crate::particles::Emitter, Mat4)>,
@@ -1628,6 +1708,10 @@ impl Viewport {
 
     pub(crate) fn new_capture(state: &egui_wgpu::RenderState) -> Self {
         Self::with_target(state, false)
+    }
+
+    pub(crate) fn supports_lakes(&self) -> bool {
+        crate::water::supported(self.state.adapter.get_info().backend)
     }
 
     pub(crate) fn render_state(&self) -> egui_wgpu::RenderState {
@@ -1712,7 +1796,7 @@ impl Viewport {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -2085,6 +2169,8 @@ impl Viewport {
             live_sun,
             baked_shadow: None,
             scene_effects: SceneEffects::zeroed(),
+            lake_camera_layout: camera_layout,
+            lake_pass: None,
             particle_time: 0.,
             cloud_time: 0.,
             emitters: Vec::new(),
@@ -2362,7 +2448,24 @@ impl Viewport {
         };
         self.scene_effects.display[0] = mode as u8 as f32;
         self.scene_effects.display[1] = f32::from(self.outdoor);
-        self.prepare_particles(camera.basis(config).eye);
+        let camera_basis = camera.basis(config);
+        let lake_count = if self.supports_lakes() {
+            self.scene_effects.lake_frame[0] as usize
+        } else {
+            0
+        };
+        if lake_count > 0 {
+            self.scene_effects.lake_frame[1] = self.cloud_time.max(0.);
+            self.scene_effects.lake_frame[2] = camera_basis.near;
+            self.scene_effects.lake_frame[3] = camera_basis.far;
+            let distance = |lake: &crate::water::LakeGpu| {
+                let [x, y, z, _] = lake.center_ripple;
+                (Vec3::new(x, y, z) - camera_basis.eye).dot(-camera_basis.back)
+            };
+            self.scene_effects.lakes[..lake_count]
+                .sort_by(|a, b| distance(b).total_cmp(&distance(a)));
+        }
+        self.prepare_particles(camera_basis.eye);
         let moving_clouds = if self.scene_effects.cloud_motion[3] > 0. {
             self.scene_effects.clouds[0] > 0.
                 && self.scene_effects.clouds[1] > 0.
@@ -2706,6 +2809,39 @@ impl Viewport {
                 }
             }
         }
+        if lake_count > 0 && !mode.diagnostic() {
+            let camera_layout = &self.lake_camera_layout;
+            let lake_pass = self
+                .lake_pass
+                .get_or_insert_with(|| LakePass::new(device, camera_layout));
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("lake scene depth"),
+                layout: &lake_pass.depth_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: wgpu::BindingResource::TextureView(&self.target.depth_view),
+                }],
+            });
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("lake composite"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.target.hdr_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_viewport(gate[0], gate[1], gate[2], gate[3], 0., 1.);
+            pass.set_pipeline(&lake_pass.pipeline);
+            pass.set_bind_group(0, &self.camera_group, &[]);
+            pass.set_bind_group(1, &group, &[]);
+            pass.draw(0..6, 0..lake_count as u32);
+        }
         let focus = self.focus_blur.filter(|_| !ortho && !mode.diagnostic());
         let display_values = [
             [
@@ -2987,6 +3123,96 @@ mod tests {
         camera.zoom(120.0);
         assert!(camera.distance < distance);
         assert_eq!(limit_size([3840, 2160], 2048), [2048, 1152]);
+    }
+
+    #[test]
+    #[ignore = "native GPU readback for lake shading and depth"]
+    fn lake_surface_animates_and_respects_opaque_scene_depth() {
+        use crate::project::SceneActor;
+        let state = gpu_fixture();
+        let mut viewport = Viewport::new_capture(&state);
+        viewport.show_grid = false;
+        let camera = OrbitCamera {
+            target: Vec3::ZERO,
+            pitch: 0.85,
+            distance: 9.,
+            ..Default::default()
+        };
+        let actor = SceneActor::WaterLake(crate::water::Lake {
+            width: 12.,
+            length: 12.,
+            ripple: 0.8,
+            ..Default::default()
+        });
+        let floor = Mesh {
+            vertices: [
+                (-16., -16.),
+                (16., -16.),
+                (16., 16.),
+                (-16., -16.),
+                (16., 16.),
+                (-16., 16.),
+            ]
+            .map(|(x, z)| Vertex {
+                position: [x, 0., z],
+                normal: [0., 1., 0.],
+                color: [0.60, 0.60, 0.52],
+            })
+            .to_vec(),
+            ..Default::default()
+        };
+        let gpu_floor = viewport.upload(&floor);
+        let floor_at = |y| {
+            [Instance {
+                mesh: &gpu_floor,
+                transform: Mat4::from_translation(Vec3::Y * y),
+                selected: false,
+            }]
+        };
+        let below = floor_at(-1.5);
+        viewport.render([64, 64], &camera, &below);
+        let dry = read64(&state, &viewport);
+        viewport.set_scene_effects([(&actor, Mat4::IDENTITY)]);
+        viewport.render([64, 64], &camera, &below);
+        let wet = read64(&state, &viewport);
+        if !viewport.supports_lakes() {
+            assert_eq!(
+                dry, wet,
+                "unsupported backends must keep rendering the opaque scene"
+            );
+            assert!(
+                viewport.lake_pass.is_none(),
+                "unsupported backends must not compile the lake pipeline"
+            );
+            return;
+        }
+        let changed = |a: &[u8], b: &[u8]| {
+            a.chunks_exact(4)
+                .zip(b.chunks_exact(4))
+                .filter(|(a, b)| a != b)
+                .count()
+        };
+        assert!(
+            changed(&dry, &wet) > 250,
+            "visible water should alter the floor's color"
+        );
+        viewport.cloud_time = 0.7;
+        viewport.render([64, 64], &camera, &below);
+        let moving = read64(&state, &viewport);
+        assert!(
+            changed(&wet, &moving) > 40,
+            "water must animate in the capture renderer"
+        );
+        let above = floor_at(0.5);
+        viewport.render([64, 64], &camera, &above);
+        let occluded = read64(&state, &viewport);
+        viewport.set_scene_effects([]);
+        viewport.render([64, 64], &camera, &above);
+        assert_eq!(
+            occluded,
+            read64(&state, &viewport),
+            "water must never composite over nearer terrain"
+        );
     }
 
     fn gpu_fixture() -> egui_wgpu::RenderState {

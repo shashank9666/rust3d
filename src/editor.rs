@@ -6,6 +6,7 @@ mod autosave;
 mod baked_lighting;
 mod blueprint_ui;
 mod camera_menu;
+pub(crate) mod commands;
 mod details_panel;
 mod gizmo;
 mod landscape_weights;
@@ -220,6 +221,7 @@ pub struct Editor {
     import_path: String,
     import_into_level: bool,
     settings: EditorSettings,
+    command_ui: commands::CommandUi,
     preferences: Option<EditorSettings>,
     preferences_error: Option<String>,
     project_settings: project_settings::ProjectSettingsUi,
@@ -330,6 +332,7 @@ fn scene_icon(kind: crate::project::SceneActorKind) -> Icon {
         K::HeightFog => Icon::Fog,
         K::SkyAtmosphere => Icon::Atmosphere,
         K::VolumetricCloud => Icon::Cloud,
+        K::WaterLake => Icon::Volume,
         K::Volume => Icon::Volume,
         K::ParticleEmitter => Icon::Particle,
         K::LevelSequence => Icon::Slate,
@@ -734,6 +737,7 @@ impl Editor {
             import_path: String::new(),
             import_into_level: false,
             settings,
+            command_ui: Default::default(),
             preferences: None,
             preferences_error: None,
             project_settings: Default::default(),
@@ -850,6 +854,7 @@ impl Editor {
     }
 
     fn place_asset(&mut self, asset: usize, point: Option<Vec3>) {
+        let before = self.history_snapshot();
         match self.project.place(asset) {
             Ok(index) => {
                 if let Some(point) = point {
@@ -864,6 +869,7 @@ impl Editor {
                 self.selected_asset = Some(asset);
                 self.selected_actor = Some(index);
                 self.add_menu.record_placed_asset(asset);
+                self.record_edit("Place Actor", before);
                 self.actors_search.clear();
                 self.dirty = true;
                 self.status = (
@@ -930,101 +936,7 @@ impl Editor {
 
     fn editor_menus(&mut self, ui: &mut egui::Ui) {
         {
-            ui.menu_button("File", |ui| {
-                ui.set_min_width(218.);
-                menu_section(ui, "PROJECT");
-                if ui.button("New Project…").clicked() {
-                    self.leave_for(Page::New);
-                    ui.close_menu();
-                }
-                if ui.button("Open Project…").clicked() {
-                    self.leave_for(Page::Recent);
-                    ui.close_menu();
-                }
-                ui.separator();
-                menu_section(ui, "SAVE");
-                if ui
-                    .add(egui::Button::new("Save Level").shortcut_text("Ctrl+S"))
-                    .clicked()
-                {
-                    self.save();
-                    ui.close_menu();
-                }
-                ui.separator();
-                menu_section(ui, "IMPORT");
-                if ui.button("Import Into Level…").clicked() {
-                    ui.close_menu();
-                    self.open_import(true);
-                }
-                let asset = self
-                    .selected_asset
-                    .or_else(|| {
-                        self.selected_actor.and_then(|i| {
-                            let actor = self.project.actors.get(i)?;
-                            actor.scene.is_none().then_some(actor.asset)
-                        })
-                    })
-                    .filter(|&i| {
-                        self.project
-                            .assets
-                            .get(i)
-                            .is_some_and(|a| !a.mesh.vertices.is_empty())
-                    });
-                if ui
-                    .add_enabled(asset.is_some(), egui::Button::new("Export Model..."))
-                    .clicked()
-                {
-                    if let Some(i) = asset {
-                        self.open_model_export(i);
-                    }
-                    ui.close_menu();
-                }
-                ui.separator();
-                if ui.button("Exit").clicked() {
-                    ui.close_menu();
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            });
-            ui.menu_button("Edit", |ui| {
-                ui.set_min_width(218.);
-                menu_section(ui, "EDIT");
-                if ui
-                    .add_enabled(
-                        self.selected_actor.is_some(),
-                        egui::Button::new("Duplicate").shortcut_text("Ctrl+D"),
-                    )
-                    .clicked()
-                {
-                    self.duplicate_selected();
-                    ui.close_menu();
-                }
-                if ui
-                    .add_enabled(
-                        self.selected_actor.is_some(),
-                        egui::Button::new("Delete").shortcut_text("Del"),
-                    )
-                    .clicked()
-                {
-                    self.remove_selected();
-                    ui.close_menu();
-                }
-                ui.separator();
-                menu_section(ui, "CONFIGURATION");
-                if ui
-                    .add(egui::Button::new("Editor Preferences…").shortcut_text("Ctrl+Alt+E"))
-                    .clicked()
-                {
-                    self.open_preferences();
-                    ui.close_menu();
-                }
-                if ui
-                    .add(egui::Button::new("Project Settings...").shortcut_text("Ctrl+Alt+P"))
-                    .clicked()
-                {
-                    self.open_project_settings();
-                    ui.close_menu();
-                }
-            });
+            self.file_edit_menus(ui);
             ui.menu_button("Window", |ui| {
                 menu_section(ui, "LEVEL EDITOR");
                 ui.menu_button("Cinematics", |ui| {
@@ -1082,6 +994,16 @@ impl Editor {
         else {
             return;
         };
+        if self.project.assets[actor.asset].builtin == Some(crate::project::Builtin::Landscape) {
+            return;
+        }
+        let before = self.history_snapshot();
+        if self.insert_actor_copy(actor) {
+            self.record_edit("Duplicate Actor", before);
+        }
+    }
+
+    fn insert_actor_copy(&mut self, actor: crate::project::Actor) -> bool {
         if actor.physics.is_some()
             && self
                 .project
@@ -1092,7 +1014,7 @@ impl Editor {
                 >= Project::MAX_PHYSICS_BODIES
         {
             self.status = (false, "Physics body limit reached".into());
-            return;
+            return false;
         }
         let placed = if let Some(scene) = actor.scene {
             self.project.place_scene_actor(scene.kind(), actor.position)
@@ -1101,22 +1023,30 @@ impl Editor {
         };
         match placed {
             Ok(index) => {
-                let dup = &mut self.project.actors[index];
-                dup.position = actor.position;
-                dup.rotation = actor.rotation;
-                dup.scale = actor.scale;
-                dup.visible = actor.visible;
-                dup.mobility = actor.mobility;
-                dup.material_tint = actor.material_tint;
-                dup.physics = actor.physics;
-                dup.scene = actor.scene;
-                self.selected_actor = Some(index);
-                self.selected_asset = actor.scene.is_none().then_some(actor.asset);
+                let name = self.project.actors[index].name.clone();
+                let asset = self.project.actors[index].asset;
+                let source = actor.name.clone();
+                let mut dup = actor;
+                dup.name = name;
+                dup.asset = asset;
+                dup.outliner_order = None;
+                if dup
+                    .outliner_folder
+                    .is_some_and(|id| !self.project.outliner_folders.iter().any(|f| f.id == id))
+                {
+                    dup.outliner_folder = None;
+                }
+                self.project.actors[index] = dup;
+                self.select_actor(index);
                 self.actors_search.clear();
                 self.dirty = true;
-                self.status = (true, format!("Duplicated {}", actor.name));
+                self.status = (true, format!("Copied {source} into the scene"));
+                true
             }
-            Err(err) => self.status = (false, format!("{err:#}")),
+            Err(err) => {
+                self.status = (false, format!("{err:#}"));
+                false
+            }
         }
     }
 
@@ -1450,6 +1380,14 @@ impl Editor {
             self.remove_selected();
             return;
         }
+        let old = &self.project.actors[index];
+        let actor_edit = (changed && animated.is_none() && Pose::capture(&actor) != initial_pose)
+            || scene_changed
+            || actor.visible != old.visible
+            || actor.mobility != old.mobility
+            || actor.physics != old.physics
+            || actor.playback != old.playback;
+        let before = actor_edit.then(|| self.history_snapshot()).flatten();
         if actor.visible != self.project.actors[index].visible {
             self.project.actors[index].visible = actor.visible;
             self.dirty = true;
@@ -1486,6 +1424,9 @@ impl Editor {
                     self.dirty = true;
                 }
             }
+        }
+        if actor_edit {
+            self.record_edit("Edit Actor Details", before);
         }
     }
 
@@ -1593,6 +1534,10 @@ impl Editor {
     }
 
     fn remove_selected(&mut self) {
+        self.remove_selected_as("Delete Actor");
+    }
+
+    fn remove_selected_as(&mut self, title: &'static str) {
         if self.selected_landscape_proxy().is_some() {
             self.status = (
                 false,
@@ -1600,6 +1545,7 @@ impl Editor {
             );
             return;
         }
+        let before = self.history_snapshot();
         self.chrome.clear_group_selection();
         if let Some(i) = self.selected_actor.take() {
             let removed = self.project.actors.remove(i);
@@ -1619,6 +1565,7 @@ impl Editor {
             self.pose_draft = None;
             self.dirty = true;
             self.status = (true, format!("Removed {} from the scene", removed.name));
+            self.record_edit(title, before);
         }
     }
 
@@ -3041,17 +2988,6 @@ impl Editor {
                     .contains(&layer.id)
                 });
         if !self.exit_prompt && self.project_prompt.is_none() && !self.movie.is_open() {
-            if !self.show_import
-                && self.preferences.is_none()
-                && ctx.input_mut(|i| {
-                    i.consume_key(
-                        egui::Modifiers::COMMAND.plus(egui::Modifiers::ALT),
-                        egui::Key::P,
-                    )
-                })
-            {
-                self.open_project_settings();
-            }
             if self.project_settings.open
                 && !ctx.wants_keyboard_input()
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -3089,51 +3025,10 @@ impl Editor {
                 if !ctx.input(|i| i.pointer.secondary_down()) {
                     self.transform_shortcuts(ctx);
                 }
-                if !self.gizmo_active()
-                    && ctx.input(|i| !i.pointer.secondary_down() && i.key_pressed(egui::Key::F))
-                {
-                    self.frame_selected();
-                }
-                if !self.gizmo_active() && ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
-                    self.remove_selected();
-                }
-                if !self.gizmo_active()
-                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::D))
-                {
-                    self.duplicate_selected();
-                }
-                if !self.gizmo_active()
-                    && ctx.input_mut(|i| {
-                        i.consume_key(
-                            egui::Modifiers::COMMAND.plus(egui::Modifiers::ALT),
-                            egui::Key::E,
-                        )
-                    })
-                {
-                    self.open_preferences();
+                if !self.gizmo_active() && drawer_shortcuts {
+                    self.command_shortcuts(ctx);
                 }
             }
-            if self.preferences.is_none()
-                && !self.project_settings.open
-                && !self.show_import
-                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
-            {
-                self.save();
-            }
-        }
-        if drawer_shortcuts
-            && !self.exit_prompt
-            && !self.project_settings.open
-            && !over_dedicated_editor
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Space))
-        {
-            self.toggle_drawer();
-        }
-        if !ctx.wants_keyboard_input()
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11))
-        {
-            self.chrome.immersive = !self.chrome.immersive;
-            self.drawer_open = false;
         }
         let status = if self.chrome.immersive {
             ctx.screen_rect()
@@ -3203,6 +3098,7 @@ impl Editor {
         self.movie_export_ui(ctx);
         self.model_export_ui(ctx);
         self.blueprint_window(ctx);
+        self.command_windows(ctx);
         self.tick_autosave(ctx, std::time::Instant::now());
     }
 

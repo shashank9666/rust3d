@@ -18,6 +18,7 @@ mod rig;
 mod sequence;
 mod settings;
 mod viewport;
+mod water;
 
 fn main() -> eframe::Result {
     let launch_time = std::time::Instant::now();
@@ -40,6 +41,7 @@ fn main() -> eframe::Result {
         "Rust3D",
         eframe::NativeOptions {
             renderer: eframe::Renderer::Wgpu,
+            wgpu_options: native_graphics(),
             viewport: eframe::egui::ViewportBuilder::default()
                 .with_inner_size([720., 370.])
                 .with_decorations(false)
@@ -55,4 +57,42 @@ fn main() -> eframe::Result {
             )?))
         }),
     )
+}
+
+fn native_graphics() -> egui_wgpu::WgpuConfiguration {
+    #[cfg(windows)]
+    {
+        let mut config = egui_wgpu::WgpuConfiguration::default();
+        if wgpu::Backends::from_env().is_none() {
+            if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut config.wgpu_setup {
+                // Prefer DX12 hardware for a Windows scene that may contain water.
+                // Preserve Vulkan fallback and explicit WGPU_BACKEND overrides.
+                setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| {
+                    adapters
+                        .iter()
+                        .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
+                        .max_by_key(|adapter| {
+                            let info = adapter.get_info();
+                            let hardware = match info.device_type {
+                                wgpu::DeviceType::DiscreteGpu => 3,
+                                wgpu::DeviceType::IntegratedGpu => 2,
+                                wgpu::DeviceType::VirtualGpu | wgpu::DeviceType::Other => 1,
+                                wgpu::DeviceType::Cpu => 0,
+                            };
+                            hardware
+                                + if hardware > 0 && info.backend == wgpu::Backend::Dx12 {
+                                    4
+                                } else {
+                                    0
+                                }
+                        })
+                        .cloned()
+                        .ok_or_else(|| "No graphics adapter supports this window".to_string())
+                }));
+            }
+        }
+        config
+    }
+    #[cfg(not(windows))]
+    egui_wgpu::WgpuConfiguration::default()
 }

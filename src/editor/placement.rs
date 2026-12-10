@@ -6,6 +6,9 @@ use glam::{Mat4, Quat};
 impl Editor {
     pub(super) fn add_item_available(&self, item: AddItem) -> bool {
         use AddItem::*;
+        if item == WaterLake {
+            return self.gpu.supports_lakes();
+        }
         !matches!(
             item,
             PlayerStart
@@ -81,6 +84,7 @@ impl Editor {
             ExponentialHeightFog => SceneActorKind::HeightFog,
             SkyAtmosphere => SceneActorKind::SkyAtmosphere,
             VolumetricCloud => SceneActorKind::VolumetricCloud,
+            WaterLake => SceneActorKind::WaterLake,
             BoundsVolume => SceneActorKind::Volume,
             ParticleEmitter => SceneActorKind::ParticleEmitter,
             _ => return false,
@@ -103,9 +107,11 @@ impl Editor {
             SceneActorKind::PointLight | SceneActorKind::SpotLight | SceneActorKind::RectLight => {
                 Vec3::Y * 3.
             }
+            SceneActorKind::WaterLake => Vec3::Y * 0.4,
             SceneActorKind::Camera | SceneActorKind::CineCamera if at.is_some() => Vec3::Y * 1.6,
             _ => Vec3::ZERO,
         };
+        let before = self.history_snapshot();
         match self.project.place_scene_actor(kind, position) {
             Ok(index) => {
                 let actor = &mut self.project.actors[index];
@@ -136,6 +142,7 @@ impl Editor {
                     self.toggle_sequencer();
                 }
                 self.status = (true, format!("Added {}", self.project.actors[index].name));
+                self.record_edit("Place Actor", before);
                 true
             }
             Err(err) => {
@@ -662,6 +669,20 @@ impl Editor {
             SceneActor::SkyAtmosphere(sky) => {
                 changed |= number(ui, "Strength", &mut sky.strength, 0. ..=4., 0.03);
                 changed |= color(ui, "Sky Color", &mut sky.color);
+            }
+            SceneActor::WaterLake(lake) => {
+                ui.strong("Water Surface");
+                if !self.gpu.supports_lakes() {
+                    ui.colored_label(ERROR,"Water rendering is disabled on this backend. On Windows, restart Rust3D with DirectX 12.");
+                }
+                changed |= number(ui, "Width", &mut lake.width, 0.5..=4000., 0.2);
+                changed |= number(ui, "Length", &mut lake.length, 0.5..=4000., 0.2);
+                changed |= number(ui, "Ripple Strength", &mut lake.ripple, 0. ..=1., 0.01);
+                changed |= number(ui, "Wave Speed", &mut lake.speed, 0. ..=6., 0.05);
+                changed |= number(ui, "Depth / Clarity", &mut lake.clarity, 0.1..=30., 0.05);
+                changed |= color(ui, "Shallow Color", &mut lake.shallow);
+                changed |= color(ui, "Deep Color", &mut lake.deep);
+                ui.small("Move vertically to set water level. Yaw rotates the lake; it stays horizontal.");
             }
             SceneActor::VolumetricCloud(cloud) => {
                 changed |= number(ui, "Coverage", &mut cloud.coverage, 0. ..=1., 0.01);

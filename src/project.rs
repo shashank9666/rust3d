@@ -23,6 +23,7 @@ pub enum SceneActorKind {
     HeightFog,
     SkyAtmosphere,
     VolumetricCloud,
+    WaterLake,
     ParticleEmitter,
     Volume,
     LevelSequence,
@@ -42,6 +43,7 @@ impl SceneActorKind {
             Self::HeightFog => "Exponential Height Fog",
             Self::SkyAtmosphere => "Sky Atmosphere",
             Self::VolumetricCloud => "Volumetric Cloud",
+            Self::WaterLake => "Water Body Lake",
             Self::ParticleEmitter => "Particle Emitter",
             Self::Volume => "Bounds Volume",
             Self::LevelSequence => "Level Sequence Actor",
@@ -103,6 +105,7 @@ impl SceneActorKind {
                 strength: 1.,
             }),
             K::VolumetricCloud => SceneActor::VolumetricCloud(CloudSettings::default()),
+            K::WaterLake => SceneActor::WaterLake(crate::water::Lake::default()),
             K::LevelSequence => SceneActor::LevelSequence,
             K::ParticleEmitter => SceneActor::ParticleEmitter(crate::particles::Emitter::default()),
             K::Volume => SceneActor::Volume(VolumeSettings {
@@ -442,6 +445,7 @@ pub enum SceneActor {
     HeightFog(FogSettings),
     SkyAtmosphere(AtmosphereSettings),
     VolumetricCloud(CloudSettings),
+    WaterLake(crate::water::Lake),
     ParticleEmitter(crate::particles::Emitter),
     Volume(VolumeSettings),
     LevelSequence,
@@ -461,6 +465,7 @@ impl SceneActor {
             Self::HeightFog(_) => SceneActorKind::HeightFog,
             Self::SkyAtmosphere(_) => SceneActorKind::SkyAtmosphere,
             Self::VolumetricCloud(_) => SceneActorKind::VolumetricCloud,
+            Self::WaterLake(_) => SceneActorKind::WaterLake,
             Self::ParticleEmitter(_) => SceneActorKind::ParticleEmitter,
             Self::Volume(_) => SceneActorKind::Volume,
             Self::LevelSequence => SceneActorKind::LevelSequence,
@@ -519,6 +524,7 @@ impl SceneActor {
                     && (0. ..=150.).contains(&c.wind_speed)
                     && (-360. ..=360.).contains(&c.wind_heading_deg)
             }
+            Self::WaterLake(lake) => lake.valid(),
             Self::ParticleEmitter(e) => e.valid(),
             Self::Volume(v) => {
                 v.size.is_finite()
@@ -1159,6 +1165,15 @@ impl Project {
 
     fn validate_simulation_budget(actors: &[Actor]) -> Result<()> {
         ensure!(
+            actors
+                .iter()
+                .filter(|actor| matches!(actor.scene, Some(SceneActor::WaterLake(_))))
+                .count()
+                <= crate::water::MAX_LAKES,
+            "Scene exceeds the supported lake count"
+        );
+
+        ensure!(
             actors.iter().filter(|a| a.physics.is_some()).count() <= Self::MAX_PHYSICS_BODIES,
             "A scene can contain up to {} physics bodies",
             Self::MAX_PHYSICS_BODIES
@@ -1258,6 +1273,16 @@ impl Project {
             self.actors.len() < 1024,
             "this prototype supports up to 1024 objects"
         );
+        if kind == SceneActorKind::WaterLake {
+            ensure!(
+                self.actors
+                    .iter()
+                    .filter(|actor| matches!(actor.scene, Some(SceneActor::WaterLake(_))))
+                    .count()
+                    < crate::water::MAX_LAKES,
+                "Lake limit reached"
+            );
+        }
         if kind == SceneActorKind::ParticleEmitter {
             ensure!(
                 self.actors

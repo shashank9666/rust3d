@@ -10,6 +10,12 @@ struct PreviewLight {
     color_power: vec4<f32>,
     shape: vec4<f32>,
 };
+struct Lake {
+    center_ripple: vec4<f32>,
+    extents_axis: vec4<f32>,
+    shallow_clarity: vec4<f32>,
+    deep_speed: vec4<f32>,
+};
 struct SceneEffects {
     control: vec4<f32>,
     sky_ambient: vec4<f32>,
@@ -20,6 +26,8 @@ struct SceneEffects {
     cloud_motion: vec4<f32>,
     display: vec4<f32>,
     lights: array<PreviewLight, 8>,
+    lake_frame: vec4<f32>,
+    lakes: array<Lake,8>,
 };
 @group(0) @binding(1) var<uniform> scene: SceneEffects;
 struct BakedShadow { world_to_atlas: mat4x4<f32>, params: vec4<f32> };

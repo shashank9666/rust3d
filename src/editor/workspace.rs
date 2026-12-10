@@ -431,7 +431,10 @@ impl Editor {
                         });
                 });
                 strip(ui, TOOL, 37., |ui| {
-                    if icon_action(ui, Icon::Save, "Save Project (Ctrl+S)", true).clicked() {
+                    let shortcut = self.shortcut_display(super::commands::Action::Save);
+                    if icon_action(ui, Icon::Save, &format!("Save Project ({shortcut})"), true)
+                        .clicked()
+                    {
                         self.save();
                     }
                     if icon_action(ui, Icon::Folder, "Browse project assets", true).clicked() {
@@ -1340,8 +1343,8 @@ impl Editor {
             .frame(egui::Frame::new().fill(TOOL))
             .show(ctx, |ui| {
                 strip(ui, TOOL, 29., |ui| {
-                    let drawer =
-                        tool(ui, Icon::Folder, "Content Drawer", true).on_hover_text("Ctrl+Space");
+                    let drawer = tool(ui, Icon::Folder, "Content Drawer", true)
+                        .on_hover_text(self.shortcut_display(super::commands::Action::Drawer));
                     record(ui, "test-toggle-drawer", &drawer);
                     if drawer.clicked() {
                         self.toggle_drawer();
@@ -2574,7 +2577,11 @@ impl Editor {
                 ui.add_space(6.);
             }
             ui.separator();
-            ui.checkbox(&mut self.chrome.immersive, "Immersive View   F11");
+            let shortcut = self.shortcut_display(super::commands::Action::Immersive);
+            ui.checkbox(
+                &mut self.chrome.immersive,
+                format!("Immersive View   {shortcut}"),
+            );
             if ui.button("Restore All Viewports").clicked() {
                 self.settings.viewport_layout = 0;
                 self.chrome.immersive = false;

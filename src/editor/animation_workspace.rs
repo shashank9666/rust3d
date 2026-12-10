@@ -103,6 +103,7 @@ impl Editor {
         ui.painter().rect_filled(panel, 0., BG);
         let shadow = self.active_baked_shadow();
         let exposure = self.viewport_exposure_ev();
+        let grade = self.display_grade();
         // Evaluate actor data once before borrowing the preview renderer.
         let transforms: Vec<_> = self
             .project
@@ -143,9 +144,16 @@ impl Editor {
         preview.show_grid = false;
         preview.projection = config.projection;
         preview.fov_deg = config.fov_deg;
+        preview.sensor_aspect = shot
+            .and_then(|i| project.actors[i].scene.as_ref()?.cine_lens())
+            .and_then(crate::project::CineLens::gate_aspect);
         preview.near_clip = config.near_clip;
         preview.far_clip = config.far_clip;
         preview.exposure_ev = exposure;
+        preview.display_grade = grade;
+        preview.focus_blur =
+            shot.and_then(|i| project.actors.get(i)?.scene.as_ref()?.cine_focus_blur());
+        preview.particle_time = self.transport.frame() as f32 / project.sequence.fps.max(1) as f32;
         preview.set_scene_effects(effects);
         preview.set_baked_shadow(shadow);
         let dpr = ui.ctx().pixels_per_point();

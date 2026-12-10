@@ -18,7 +18,7 @@ The editor separates its menu and level tab from the compact action strip and th
 
 - Open **Content Drawer** with the status bar or **Ctrl+Space**. It overlays the existing editor layout and closes on outside click or Escape. **Dock in Layout** makes it a resizable Content Browser panel, also available under **Window → Content Browser → Content Browser 1**.
 - **Show → Grid** toggles an editor-only ground grid without changing snapping. Lines are world-aligned and fade toward the horizon; tenfold spacing changes blend smoothly as you zoom. Blank projects start with the grid on and Landscape projects start with it off. This follows the separate visibility and snapping controls documented in [Unreal Engine Viewport Show Flags](https://dev.epicgames.com/documentation/en-us/unreal-engine/viewport-show-flags-in-unreal-engine) and [Viewport Settings](https://dev.epicgames.com/documentation/unreal-engine/API/Editor/UnrealEd/ULevelEditorViewportSettings?application_version=5.8).
-- In the **Viewport**, left-drag to orbit, right-drag to pan, scroll to zoom, and press **F** to frame the selected object. Click a mesh to select it. Use **Q** (Select), **W** (Move), **E** (Rotate), or **R** (Uniform Scale), then drag the appropriate gizmo handle. **Esc** cancels an in-progress gizmo drag. Switch **Lit / Unlit** to preview lighting or show material colors without lighting.
+- In the **Viewport**, right-drag to look around, **Alt+left-drag** to orbit, middle-drag to pan, and press **F** to frame the selected object. Click a mesh to select it. Use **Q** (Select), **W** (Move), **E** (Rotate), or **R** (Uniform Scale), then drag the appropriate gizmo handle. **Esc** cancels an in-progress gizmo drag. Switch **Lit / Unlit** to preview lighting or show material colors without lighting.
 - In the **Outliner**, select an object, filter the list, or toggle visibility. The **Details** panel edits its translation, rotation, and uniform scale.
 - **Edit → Editor Preferences** (Ctrl+Alt+E) lets you set location, rotation and uniform-scale snap increments. **Apply** saves the settings for this project. Fields take inspiration from [Epic’s actor snapping documentation](https://dev.epicgames.com/documentation/unreal-engine/actor-snapping-in-unreal-engine).
 - **File → Save Project** (Ctrl+S) writes `scene.re5.json` to the project folder. Source meshes are copied into its `Content/` folder. Launch with the same project directory to reopen. The editor prompts before closing over unsaved scene edits.
@@ -34,12 +34,38 @@ Use the cube-plus menu next to the mode selector. Type to search or hover a cate
 
 - **Get Content** opens the importer, Content Browser, or the external Fab website. No Fab marketplace plugin is embedded.
 - **Basic, Shapes, Geometry** create empty actors and editable meshes or brush primitives.
-- **Lights** affect GPU preview: Directional, Point, Spot, Rect and Sky Light. Edit intensity and color in Details; local lights also have attenuation, spot angle, or rectangular size controls as applicable. Rectangular emission is approximated, not ray-traced. The viewport supports up to eight direct lights; see the static directional shadow bake below. There are no dynamic cast shadows. See [Epic’s light type reference](https://dev.epicgames.com/documentation/unreal-engine/light-types-and-their-mobility-in-unreal-engine).
-- **Cinematic** supplies Camera Actor and Cine Camera Actor (select **Pilot Camera** in Details and press **Esc** to exit), and a Level Sequence Actor linked to the project Sequencer. Camera FOV affects preview; aperture and focal distance are stored, not rendered as depth of field.
+- **Lights** affect GPU preview: Directional, Point, Spot, Rect and Sky Light. Edit intensity and color in Details; local lights also have attenuation, spot angle, or rectangular size controls as applicable. Rectangular emission is approximated, not ray-traced. The viewport supports up to eight direct lights; see the static directional shadow bake below. A designated atmosphere sun casts live shadows; other direct lights use the static directional bake where eligible. See [Epic’s light type reference](https://dev.epicgames.com/documentation/unreal-engine/light-types-and-their-mobility-in-unreal-engine).
+- **Cinematic** supplies Camera Actor and Cine Camera Actor (select **Pilot Camera** in Details and press **Esc** to exit), and a Level Sequence Actor linked to the project Sequencer. Camera FOV affects preview; Cine Camera aperture and focal distance drive the optional depth-of-field pass.
 - **Media Plate** imports an upright still-image plate from PNG/JPEG with the original aspect ratio and embedded image. No video playback.
 - **Visual Effects** supplies Exponential Height Fog and Sky Atmosphere preview controls. **Volumes** supplies a visible editable Bounds Volume, not a gameplay collision volume.
 
 Gameplay triggers, camera rigs, volumetric cloud actors, and unsupported Unreal-only effects are shown disabled rather than silently creating placeholder actors.
+
+## Organized imports and large scenes
+
+The Content Browser groups each imported model under its source name, with StaticMeshes and, when present, Materials and Textures inside it. Select a folder in the tree or click its tile; Content returns to the root. Search and type filters find assets across folders from the root. These are virtual folders: the original project copy and its embedded maps stay intact. Existing projects get the same organization without a migration.
+
+Landscape assets have a separate Landscapes folder. The viewport and export skip offscreen landscape sections and offscreen mesh instances using conservative bounds. This does not add landscape LOD, streaming, or automatic mesh simplification.
+
+References: [Unreal Interchange folder settings](https://dev.epicgames.com/documentation/en-us/unreal-engine/python-api/class/InterchangeGenericAssetsPipeline?application_version=5.7) and the [Unreal Landscape Technical Guide](https://dev.epicgames.com/documentation/unreal-engine/landscape-technical-guide-in-unreal-engine). In existing scenes with a baked Landscape, rebake once after upgrading: the sectioned vertex layout changes the terrain's bake fingerprint.
+
+## Imported material shading
+
+Self-contained glTF binary assets also retain emissive factor and color texture, ambient-occlusion strength and linear red-channel texture, and the original Opaque, Mask or Blend alpha mode. Masked surfaces keep depth and cutout shadows; blended primitives are drawn back to front against opaque depth and do not cast live sun shadows. This is ordinary alpha compositing, not light transmission or refraction; intersecting transparent surfaces can still sort imperfectly. Emission does not cast light onto neighboring meshes. The material preview and MP4 capture use the same shader path.
+
+## Outdoor lighting
+
+New Landscape projects start with editable DirectionalLight, ExponentialHeightFog, SkyAtmosphere, SkyLight and VolumetricCloud actors under the Outliner's Lighting folder. On older outdoor projects, **+ Lighting** adds missing actors without replacing existing settings. In the sun's Details panel, choose Daylight or Sunset or edit its rotation manually. **Atmosphere Sun Light** links that directional light to the sky and cloud color. Distant terrain blends into the same atmospheric colors as the sky, not a screen-space blur.
+
+This is a native approximation using a procedural cloud layer, not Unreal's volumetric transport or shadow renderer. SkySphere, HLOD and World Partition placeholders are not duplicated. The five starter actors follow Epic's [Open World Default Map](https://dev.epicgames.com/documentation/unreal-engine/world-partition-in-unreal-engine) and [environment lighting overview](https://dev.epicgames.com/documentation/unreal-engine/environmental-light-with-fog-clouds-sky-and-atmosphere-in-unreal-engine). The native procedural terrain retains its own dimensions and shape.
+
+## Imported material shading
+
+Self-contained glTF binary assets also retain emissive factor and color texture, ambient-occlusion strength and linear red-channel texture, and the original Opaque, Mask or Blend alpha mode. Masked surfaces keep depth and cutout shadows; blended primitives are drawn back to front against opaque depth and do not cast live sun shadows. This is ordinary alpha compositing, not light transmission or refraction; intersecting transparent surfaces can still sort imperfectly. Emission does not cast light onto neighboring meshes. The material preview and MP4 capture use the same shader path.
+
+## Outdoor lighting
+
+The first visible **Directional Light** with **Atmosphere Sun Light** enabled drives the sky and casts soft shadows from terrain and moving meshes. It uses a single fixed-size, camera-local GPU depth map, not a virtual or cascaded shadow system. Its shadows fade near the map edge. The live map takes precedence over a static bake for that sun; other eligible baked directional lights keep working. The viewport and MP4 capture share the same lighting path. Rough or metallic materials also pick up an approximation of the rendered sky when both Sky Light and Sky Atmosphere are present. This is not a scene reflection capture. Height fog and aerial haze blend the distant landscape into the horizon.
 
 ## Bake directional shadows
 
@@ -73,11 +99,36 @@ The **Sculpt** palette has Sculpt, Erase, Smooth, Flatten, Ramp, Erosion, Hydro,
 
 This version supports one fixed-resolution heightfield with height and tint editing. Thermal and hydraulic erosion are local approximations, not Unreal's solvers. Texture-layer materials, Blueprint brushes, and external heightmap import are not implemented. See [Epic’s Landscape Sculpt Mode](https://dev.epicgames.com/documentation/unreal-engine/landscape-sculpt-mode-in-unreal-engine).
 
+## Editor visibility and anti-aliasing
+
+Open **Performance > Visibility & Anti-Aliasing**. The optional draw-distance limit skips objects and terrain sections fully behind a view-relative distance plane. It does not alter the projection's Far View Plane or MP4 export. Free View FOV also stays independent of Cine Camera lens settings. **Temporal AA (stationary)** combines four jittered frames once the view stops moving. Changing the camera, scene or grade resets the history to avoid trails. It does not yet provide motion-vector reprojection during camera or object motion. **Occlusion Culling (stationary)** asynchronously reduces opaque GPU depth into tiles and skips fully hidden bounds only while the view and all draw inputs remain unchanged. Moving the view or scene immediately invalidates the tiles. It is disabled in Temporal AA, gated Cine Camera views, and MP4 capture.
+
+## Modeling, model export, and simulation
+
+- **Modeling Mode** (Shift+5) offers a tool rail for primitive creation, transforms, topology, normals and UVs. Choose a tool and click **Apply to Copy** to create a new GLB asset and use it on the selected actor without editing its original or other instances. Built-in assets are protected. Planar UV tools edit the base UV stream only.
+- **File > Export Model** exports the selected static mesh in local coordinates. GLB preserves supported materials, embedded maps, normals, colors and UVs; OBJ is a mesh, normals and base UV export with no materials. Existing files are not overwritten. This does not export scene animation or rigging.
+- **Add > Visual Effects > Particle Emitter** creates seeded, soft billboards. Set rate, lifetime, spread, velocity, size and color in Details, then scrub or play the Sequencer. Preview and MP4 compute the same timeline-driven effect; moving an emitter moves the front of this first implementation with it, rather than leaving world-space trails. Up to 16 emitters and 192 live particles per emitter.
+- **Details > Physics** on an editable scene mesh offers a static collider or simulation. Simulated bodies move and bounce from their authored starting pose at frame zero, using deterministic 120 Hz axis-aligned bounds and a flat floor. Preview and MP4 share it. Up to 32 bodies; does not simulate contact torque, cloth, or arbitrary terrain colliders.
+
+## Motion blur in MP4 exports
+
+In **Sequencer > Export MP4**, set **Temporal Samples** to 2, 4 or 8 and choose a **Shutter** angle. Start with **4 samples at 180°**; more samples improve smoothness but take longer. Off (one sample) or a zero-degree shutter retains sharp frames. Subframes sample camera and actor keyframes and Blueprint-driven motion, resolve depth of field separately, and accumulate on the GPU in linear HDR before applying the display grade. The exposure interval is clipped at Camera Cuts and sequence ends so adjacent shots never mix. This is an export effect, not a real-time viewport effect.
+
+## HDR and color grading
+
+The viewport composites sky, lighting and translucency into a linear 16-bit float GPU target before converting to display sRGB. Open **Perspective > Exposure** to adjust exposure, enable **Filmic Tonemapping** for a soft highlight rolloff, or tune contrast and saturation. The main camera viewport, selected-camera preview and MP4 capture use the same display grade. These are session controls; the exported MP4 is SDR, not HDR video. The default display mode preserves the previous look.
+
+## Cine Camera Actor
+
+Select a Cine Camera to see a live bottom-right inset, or select **Pilot Camera** to view through it. The **Current Camera Settings** groups include filmback presets, editable sensor dimensions, focal range, focal length, squeeze factor, aperture and manual focus distance. Focal length and sensor height set vertical FOV; sensor width and squeeze set the optional frame gate. The same gate applies to piloted view, the animation preview and MP4 Camera Cuts without changing output dimensions. Legacy scene cameras keep their existing framing. Enable **Depth of Field** under Focus Settings to use focus distance, aperture and focal length in the camera inset, piloted view and MP4. This is bounded screen-space blur based on opaque depth; translucent edges can be approximate. See [Epic's Cine Camera Actor documentation](https://dev.epicgames.com/documentation/en-us/unreal-engine/cinematic-cameras-in-unreal-engine).
+
 ## Viewport camera
+
+Open the gauge dropdown next to **Show** for **Realtime Viewport**, **Preview Platform**, **Viewport Scalability**, **Material Quality Level**, and **Screen Percentage**. With Realtime off, the viewport reuses unchanged frames but still responds to edits, navigation and explicit Sequencer playback. Scalability presets configure preview resolution, material detail and idle refresh rate. The screen percentage override changes the GPU target; overlays stay at native UI resolution. Preview Platform uses the native desktop renderer only; mobile and console emulation are not implemented. None of these settings change MP4 export resolution or material quality. See [Epic's viewport toolbar](https://dev.epicgames.com/documentation/unreal-engine/viewport-toolbar).
 
 Open **Perspective** for six orthographic planes, camera pilot, lens FOV and manual clipping, fixed exposure, Default/Cinematic views, camera creation, and bookmarks. **Alt+G** returns to Perspective; **Alt+J / K / H** select Top / Left / Front, and adding **Shift** selects the opposite view. The orthographic grid, picking, and editing tools share the rendered projection. **Ctrl+0–9** stores a bookmark and **0–9** recalls it during the session.
 
-Use **Camera Speed** to tune navigation. Hold a mouse button over the viewport and scroll to change speed; scroll without a button to zoom. Hold **right mouse** and use **W/A/S/D** to move in Perspective, with **Q/E** to descend or ascend. Distance-based speed scales navigation relative to the camera focus. See [Epic’s viewport toolbar guide](https://dev.epicgames.com/documentation/unreal-engine/viewport-toolbar?lang=en-US).
+In Perspective, hold **right mouse** and move the mouse to look, **W/A/S/D** or arrow keys to fly, **Q/E** or **Page Down/Page Up** to move along world up, and **F/R** to move along camera up. Hold **Z/C** during flight to temporarily widen/narrow the field of view. Hold a mouse button and scroll to change **Camera Speed**. Scroll alone moves forward/back. **Alt+left/middle/right drag** orbits, pans or dollies around the focus; right-drag pans in orthographic views. See [Epic's viewport controls](https://dev.epicgames.com/documentation/unreal-engine/viewport-controls-in-unreal-engine). See [Epic’s viewport toolbar guide](https://dev.epicgames.com/documentation/unreal-engine/viewport-toolbar?lang=en-US).
 
 ## Animate an object in Sequencer
 

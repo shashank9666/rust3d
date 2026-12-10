@@ -20,6 +20,7 @@ struct Bookmark {
 
 pub(super) struct CameraMenu {
     config: ViewConfig,
+    flight_fov_offset: f32,
     speed: f32,
     distance_based: bool,
     speed_preferences: bool,
@@ -27,6 +28,7 @@ pub(super) struct CameraMenu {
     distance_reference: f32,
     cinematic: bool,
     exposure_ev: f32,
+    display_grade: crate::viewport::DisplayGrade,
     bookmarks: [Option<Bookmark>; 10],
     search: String,
 }
@@ -34,6 +36,7 @@ impl Default for CameraMenu {
     fn default() -> Self {
         Self {
             config: ViewConfig::default(),
+            flight_fov_offset: 0.,
             speed: 1.,
             distance_based: false,
             speed_preferences: false,
@@ -41,6 +44,7 @@ impl Default for CameraMenu {
             distance_reference: 6.5,
             cinematic: false,
             exposure_ev: 0.,
+            display_grade: Default::default(),
             bookmarks: [None; 10],
             search: String::new(),
         }
@@ -113,13 +117,35 @@ const DIGITS: [egui::Key; 10] = [
 
 impl Editor {
     pub(super) fn free_view_config(&self) -> ViewConfig {
-        self.camera_menu.config
+        let mut config = self.camera_menu.config;
+        config.fov_deg += self.camera_menu.flight_fov_offset;
+        config
     }
+
+    pub(super) fn clear_flight_fov(&mut self) {
+        self.camera_menu.flight_fov_offset = 0.;
+    }
+
+    pub(super) fn adjust_flight_fov(&mut self, degrees: f32) {
+        let base = self.camera_menu.config.fov_deg;
+        self.camera_menu.flight_fov_offset =
+            (base + self.camera_menu.flight_fov_offset + degrees).clamp(5., 170.) - base;
+    }
+
     pub(super) fn cinematic_viewport(&self) -> bool {
         self.camera_menu.cinematic
     }
     pub(super) fn viewport_exposure_ev(&self) -> f32 {
         self.camera_menu.exposure_ev
+    }
+
+    pub(super) fn set_free_view_fov(&mut self, fov: f32) {
+        self.camera_menu.config.fov_deg = fov.clamp(5., 170.);
+        self.camera_menu.flight_fov_offset = 0.;
+    }
+
+    pub(super) fn display_grade(&self) -> crate::viewport::DisplayGrade {
+        self.camera_menu.display_grade
     }
 
     pub(super) fn camera_speed_multiplier(&self, camera: OrbitCamera) -> f32 {
@@ -431,9 +457,19 @@ impl Editor {
                                 egui::Slider::new(&mut self.camera_menu.exposure_ev, -8.0..=8.0)
                                     .text("EV"),
                             );
-                            ui.small("0 EV leaves exposure unchanged.");
+                            ui.small("The same grade is used for MP4 export.");
+                            let grade = &mut self.camera_menu.display_grade;
+                            ui.checkbox(&mut grade.filmic, "Filmic Tonemapping");
+                            ui.add(
+                                egui::Slider::new(&mut grade.contrast, 0.6..=1.6).text("Contrast"),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut grade.saturation, 0.0..=1.5)
+                                    .text("Saturation"),
+                            );
                             if ui.button("Reset").clicked() {
                                 self.camera_menu.exposure_ev = 0.;
+                                self.camera_menu.display_grade = Default::default();
                             }
                         });
                     }

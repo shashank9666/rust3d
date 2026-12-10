@@ -150,6 +150,8 @@ impl EditorMode {
 pub(super) struct Modes {
     pub(super) active: EditorMode,
     model: ModelForm,
+    modeling_category: ModelingCategory,
+    model_tool: Option<crate::modeling::Tool>,
     brush: BrushForm,
     animation_opened_sequencer: bool,
 }
@@ -167,12 +169,14 @@ pub(super) enum Shape {
 }
 
 impl Shape {
-    const MODEL: [Self; 5] = [
+    const MODEL: [Self; 7] = [
         Self::Box,
         Self::Plane,
         Self::Cylinder,
         Self::Cone,
         Self::Sphere,
+        Self::Ramp,
+        Self::Prism,
     ];
     const BRUSH: [Self; 3] = [Self::Box, Self::Ramp, Self::Prism];
 
@@ -185,6 +189,60 @@ impl Shape {
             Self::Sphere => "Sphere",
             Self::Ramp => "Ramp",
             Self::Prism => "Triangular Prism",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ModelingCategory {
+    Faves,
+    #[default]
+    Create,
+    XForm,
+    Model,
+    Mesh,
+    Uvs,
+}
+
+impl ModelingCategory {
+    const ALL: [Self; 6] = [
+        Self::Faves,
+        Self::Create,
+        Self::XForm,
+        Self::Model,
+        Self::Mesh,
+        Self::Uvs,
+    ];
+    fn label(self) -> &'static str {
+        match self {
+            Self::Faves => "Faves",
+            Self::Create => "Create",
+            Self::XForm => "XForm",
+            Self::Model => "Model",
+            Self::Mesh => "Mesh",
+            Self::Uvs => "UVs",
+        }
+    }
+    fn icon(self) -> Icon {
+        match self {
+            Self::Faves => Icon::Focus,
+            Self::Create => Icon::Add,
+            Self::XForm => Icon::Move,
+            Self::Model | Self::Mesh => Icon::Mesh,
+            Self::Uvs => Icon::Scale,
+        }
+    }
+    fn tools(self) -> &'static [crate::modeling::Tool] {
+        use crate::modeling::Tool::*;
+        match self {
+            Self::Faves => &[CenterPivot, MirrorX, Subdivide, SmoothNormals, PlanarUvY],
+            Self::Create => &[],
+            Self::XForm => &[CenterPivot, GroundPivot, RotateX, RotateY, RotateZ],
+            Self::Model => &[
+                MirrorX, MirrorY, MirrorZ, FlipFaces, PlaneCutX, PlaneCutY, PlaneCutZ,
+            ],
+            Self::Mesh => &[Subdivide, FlatNormals, SmoothNormals, RemoveDegenerates],
+            Self::Uvs => &[PlanarUvX, PlanarUvY, PlanarUvZ],
         }
     }
 }
@@ -371,6 +429,77 @@ impl Editor {
     }
 
     fn modeling_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(63.);
+                for category in ModelingCategory::ALL {
+                    let selected = self.modes.modeling_category == category;
+                    let button = ui.add(
+                        egui::Button::new(format!("  {}", category.label()))
+                            .min_size(egui::vec2(60., 35.))
+                            .fill(if selected { BLUE } else { TOOL }),
+                    );
+                    paint_glyph(
+                        ui.painter(),
+                        Rect::from_center_size(
+                            Pos2::new(button.rect.left() + 8., button.rect.center().y),
+                            Vec2::splat(11.),
+                        ),
+                        category.icon(),
+                        TEXT,
+                    );
+                    if button.clicked() {
+                        self.modes.modeling_category = category;
+                        self.modes.model_tool = None;
+                    }
+                }
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width());
+                self.modeling_category_panel(ui);
+            });
+        });
+    }
+
+    fn modeling_category_panel(&mut self, ui: &mut egui::Ui) {
+        if self.modes.modeling_category != ModelingCategory::Create {
+            let source = self.selected_actor.and_then(|i| {
+                let actor = self.project.actors.get(i)?;
+                let asset = self.project.assets.get(actor.asset)?;
+                (actor.scene.is_none()
+                    && asset.builtin.is_none()
+                    && !asset.mesh.vertices.is_empty())
+                .then_some((i, asset.mesh.vertices.len() / 3))
+            });
+            let Some((index, triangles)) = source else {
+                ui.colored_label(
+                    ERROR,
+                    "Select an editable mesh actor. Built-in scene assets can’t be edited here.",
+                );
+                return;
+            };
+            ui.label(format!("{triangles} triangles"));
+            for &tool in self.modes.modeling_category.tools() {
+                ui.selectable_value(&mut self.modes.model_tool, Some(tool), tool.label());
+            }
+            if let Some(tool) = self.modes.model_tool {
+                ui.add_space(6.);
+                if matches!(
+                    tool,
+                    crate::modeling::Tool::PlaneCutX
+                        | crate::modeling::Tool::PlaneCutY
+                        | crate::modeling::Tool::PlaneCutZ
+                ) {
+                    ui.weak("Keeps the positive half. The cut surface is left open.");
+                }
+                if ui.button("Apply to Copy").clicked() {
+                    self.apply_modeling_tool(index, tool);
+                }
+                ui.weak("Writes a new mesh and switches this actor to it. The source and other actors stay unchanged.");
+            }
+            return;
+        }
         ui.strong("Create primitives");
         let form = &mut self.modes.model;
         shape_buttons(ui, &mut form.shape, &Shape::MODEL);
@@ -396,9 +525,84 @@ impl Editor {
             );
         }
         ui.add_space(6.);
-        ui.small(
-            "Creates editable scene actors. Vertex tools, booleans and remeshing are not included.",
-        );
+        ui.weak("Creates a mesh asset and places an editable actor.");
+    }
+
+    pub(super) fn apply_modeling_tool(&mut self, index: usize, tool: crate::modeling::Tool) {
+        let result = (|| -> anyhow::Result<()> {
+            use anyhow::Context;
+            let actor = self
+                .project
+                .actors
+                .get(index)
+                .context("Select a mesh actor")?;
+            let asset = self
+                .project
+                .assets
+                .get(actor.asset)
+                .context("Mesh asset not found")?;
+            anyhow::ensure!(
+                actor.scene.is_none() && asset.builtin.is_none(),
+                "Built-in meshes cannot be modified"
+            );
+            let derived = crate::modeling::apply(&asset.mesh, tool)?;
+            let delta = if matches!(
+                tool,
+                crate::modeling::Tool::CenterPivot | crate::modeling::Tool::GroundPivot
+            ) && !self.project.sequence.tracks.contains_key(&index)
+                && !self.project.blueprint.affects_actor(index)
+            {
+                actor.transform().transform_vector3(
+                    Vec3::from_array(asset.mesh.vertices[0].position)
+                        - Vec3::from_array(derived.vertices[0].position),
+                )
+            } else {
+                Vec3::ZERO
+            };
+            anyhow::ensure!(
+                (actor.position + delta).abs().max_element() <= 100_000.,
+                "New pivot is outside scene bounds"
+            );
+            let directory = tempfile::tempdir()?;
+            let stem = std::path::Path::new(&asset.name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Mesh");
+            let stem: String = stem
+                .chars()
+                .take(64)
+                .map(|c| {
+                    if c.is_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let path = directory
+                .path()
+                .join(format!("{} - {}.glb", stem, tool.label()));
+            crate::model_export::write(&path, &derived)?;
+            if !self.import_file(path, false) {
+                anyhow::bail!("{}", self.status.1);
+            }
+            let new_asset = self
+                .selected_asset
+                .context("Derived mesh was not selected")?;
+            let actor = &mut self.project.actors[index];
+            actor.asset = new_asset;
+            actor.position += delta;
+            self.selected_actor = Some(index);
+            self.dirty = true;
+            Ok(())
+        })();
+        self.status = match result {
+            Ok(()) => (
+                true,
+                format!("{}: applied to a new mesh copy", tool.label()),
+            ),
+            Err(e) => (false, format!("Modeling tool failed: {e:#}")),
+        };
     }
 
     fn brush_panel(&mut self, ui: &mut egui::Ui) {

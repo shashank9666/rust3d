@@ -428,21 +428,33 @@ impl Terrain {
 
     pub fn mesh(&self) -> Mesh {
         let mut vertices = Vec::with_capacity(N * N * 6);
-        for z in 0..N {
-            for x in 0..N {
-                if self.cell_hidden(x, z) {
-                    continue;
+        let mut draw_sections = Vec::new();
+        const COMPONENT_QUADS: usize = 32;
+        for tile_z in (0..N).step_by(COMPONENT_QUADS) {
+            for tile_x in (0..N).step_by(COMPONENT_QUADS) {
+                let first = vertices.len() as u32;
+                for z in tile_z..(tile_z + COMPONENT_QUADS).min(N) {
+                    for x in tile_x..(tile_x + COMPONENT_QUADS).min(N) {
+                        if self.cell_hidden(x, z) {
+                            continue;
+                        }
+                        let a = index(x, z);
+                        let b = a + WIDTH;
+                        for k in [a, b, a + 1, a + 1, b, b + 1] {
+                            vertices.push(self.grid[k]);
+                        }
+                    }
                 }
-                let a = index(x, z);
-                let b = a + WIDTH;
-                for k in [a, b, a + 1, a + 1, b, b + 1] {
-                    vertices.push(self.grid[k]);
+                let end = vertices.len() as u32;
+                if first != end {
+                    draw_sections.push(first..end);
                 }
             }
         }
         Mesh {
             name: "Landscape".into(),
             vertices,
+            draw_sections,
             ..Mesh::default()
         }
     }

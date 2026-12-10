@@ -103,10 +103,21 @@ impl Sequence {
     }
 
     pub fn sample(&self, actor: usize, frame: u32) -> Option<Pose> {
+        self.sample_subframe(actor, frame as f32)
+    }
+
+    pub(crate) fn sample_subframe(&self, actor: usize, frame: f32) -> Option<Pose> {
+        if !frame.is_finite() {
+            return None;
+        }
+        let frame = frame.clamp(0., LAST_FRAME as f32);
         let keys = self.tracks.get(&actor)?;
-        match (keys.range(..=frame).next_back(), keys.range(frame..).next()) {
+        match (
+            keys.range(..=frame.floor() as u32).next_back(),
+            keys.range(frame.ceil() as u32..).next(),
+        ) {
             (Some((&lo, &a)), Some((&hi, &b))) if hi > lo => {
-                Some(a.lerp(b, (frame - lo) as f32 / (hi - lo) as f32))
+                Some(a.lerp(b, (frame - lo as f32) / (hi - lo) as f32))
             }
             (Some((_, &pose)), _) | (_, Some((_, &pose))) => Some(pose),
             _ => None,

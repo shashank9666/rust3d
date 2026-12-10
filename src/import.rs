@@ -229,6 +229,12 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
                 "vertex accessor exceeds import limits"
             );
             let positions: Vec<_> = positions.map(Vec3::from_array).collect();
+            let vertex_colors = reader.read_colors(0).map(|colors| {
+                colors
+                    .into_rgb_f32()
+                    .map(|color| color.map(|c| if c.is_finite() { c.clamp(0., 1.) } else { 1. }))
+                    .collect::<Vec<_>>()
+            });
             let normals: Vec<_> = if let Some(normals) = reader.read_normals() {
                 ensure!(
                     normals.len() == positions.len(),
@@ -295,9 +301,31 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
                 }
                 Vec::new()
             };
-            let base = selected_uv(descriptor.base_color_texture.as_ref());
+            let base = if descriptor.base_color_texture.is_some() {
+                selected_uv(descriptor.base_color_texture.as_ref())
+            } else {
+                reader
+                    .read_tex_coords(0)
+                    .map(|values| {
+                        values
+                            .into_f32()
+                            .map(|uv| {
+                                uv.map(|v| {
+                                    if v.is_finite() {
+                                        v.clamp(-1.0e6, 1.0e6)
+                                    } else {
+                                        0.
+                                    }
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            };
             let mr = selected_uv(descriptor.metal_rough_texture.as_ref());
             let normal_uv = selected_uv(descriptor.normal_texture.as_ref());
+            let emissive_uv = selected_uv(descriptor.emissive_texture.as_ref());
+            let occlusion_uv = selected_uv(descriptor.occlusion_texture.as_ref());
             let first = out.vertices.len();
             let mut triangle = |mut ids: [u32; 3]| -> Result<()> {
                 if determinant < 0. {
@@ -314,10 +342,17 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
                 let offset = out.vertices.len();
                 emit(&mut out.vertices, p, n, [1.; 3])?;
                 if offset != out.vertices.len() {
+                    if let Some(colors) = &vertex_colors {
+                        for (vertex, index) in out.vertices[offset..].iter_mut().zip(ids) {
+                            vertex.color = colors.get(index).copied().unwrap_or([1.; 3]);
+                        }
+                    }
                     out.uvs.extend(ids.map(|i| TexCoords {
                         base: base.get(i).copied().unwrap_or_default(),
                         metal_rough: mr.get(i).copied().unwrap_or_default(),
                         normal: normal_uv.get(i).copied().unwrap_or_default(),
+                        emissive: emissive_uv.get(i).copied().unwrap_or_default(),
+                        occlusion: occlusion_uv.get(i).copied().unwrap_or_default(),
                     }));
                 }
                 Ok(())
@@ -487,16 +522,16 @@ fn read_material(
         .as_ref()
         .and_then(|t| cache.map(t.texture(), t.tex_coord(), bin, warnings));
     let normal_scale = normal.map_or(1., |t| t.scale()).clamp(-16., 16.);
-    let alpha_cutoff = match material.alpha_mode() {
-        gltf::material::AlphaMode::Opaque => None,
-        gltf::material::AlphaMode::Mask => Some(material.alpha_cutoff().unwrap_or(0.5)),
-        gltf::material::AlphaMode::Blend => {
-            warnings.push(format!(
-                "{name}: alpha blending is approximated as alpha masking in this viewport."
-            ));
-            Some(0.5)
-        }
-    };
+    use gltf::material::AlphaMode;
+    let alpha_cutoff =
+        (material.alpha_mode() == AlphaMode::Mask).then(|| material.alpha_cutoff().unwrap_or(0.5));
+    let emissive_texture = material
+        .emissive_texture()
+        .and_then(|t| cache.map(t.texture(), t.tex_coord(), bin, warnings));
+    let occlusion = material.occlusion_texture();
+    let occlusion_texture = occlusion
+        .as_ref()
+        .and_then(|t| cache.map(t.texture(), t.tex_coord(), bin, warnings));
     Material {
         name,
         base_color: pbr.base_color_factor(),
@@ -507,6 +542,11 @@ fn read_material(
         normal_texture,
         normal_scale,
         alpha_cutoff,
+        alpha_blend: material.alpha_mode() == AlphaMode::Blend,
+        emissive: material.emissive_factor(),
+        emissive_texture,
+        occlusion_strength: occlusion.map_or(0., |t| t.strength().clamp(0., 1.)),
+        occlusion_texture,
         unlit: material.unlit(),
     }
 }
@@ -594,6 +634,28 @@ mod tests {
             .join("fixtures/import")
             .join(file)
     }
+    #[test]
+    fn gltf_reads_emission_and_alpha_blend_without_converting_to_mask() {
+        let input = br#"{"asset":{"version":"2.0"},"materials":[
+            {"name":"Glass","alphaMode":"BLEND","emissiveFactor":[0.15,0.2,0.3],
+             "pbrMetallicRoughness":{"baseColorFactor":[1,1,1,0.4]}},
+            {"alphaMode":"MASK","alphaCutoff":0.7}]}"#;
+        let file = gltf::Gltf::from_slice(input).unwrap();
+        let mut cache = ImageCache::default();
+        let mut warnings = Vec::new();
+        let material: Vec<_> = file
+            .document
+            .materials()
+            .map(|m| read_material(m, &[], &mut cache, &mut warnings))
+            .collect();
+        assert!(material[0].alpha_blend);
+        assert_eq!(material[0].alpha_cutoff, None);
+        assert_eq!(material[0].base_color[3], 0.4);
+        assert_eq!(material[0].emissive, [0.15, 0.2, 0.3]);
+        assert!(!material[1].alpha_blend);
+        assert_eq!(material[1].alpha_cutoff, Some(0.7));
+    }
+
     #[test]
     fn unreadable_embedded_texture_warns_but_keeps_mesh_and_other_maps() {
         let mut bytes = std::fs::read(fixture("material-panels.glb")).unwrap();

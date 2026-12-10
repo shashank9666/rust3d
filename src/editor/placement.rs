@@ -82,6 +82,7 @@ impl Editor {
             ExponentialHeightFog => SceneActorKind::HeightFog,
             SkyAtmosphere => SceneActorKind::SkyAtmosphere,
             BoundsVolume => SceneActorKind::Volume,
+            ParticleEmitter => SceneActorKind::ParticleEmitter,
             _ => return false,
         };
         let camera_kind = matches!(kind, SceneActorKind::Camera | SceneActorKind::CineCamera);
@@ -145,6 +146,11 @@ impl Editor {
     }
 
     pub(super) fn actor_visual_transform(&self, index: usize, actor: &Actor) -> Mat4 {
+        if self.gizmo_pose(index).is_none() {
+            if let Some(matrix) = self.physics_preview.transforms.get(&index) {
+                return *matrix;
+            }
+        }
         let pose = self.gizmo_pose(index).or_else(|| self.animated_pose(index));
         let procedural = self.project.blueprint.adjustment(
             index,
@@ -357,18 +363,109 @@ impl Editor {
         let kind = scene.kind();
         match scene {
             SceneActor::Camera(camera) | SceneActor::CineCamera(camera) => {
-                changed |= number(ui, "Field of View", &mut camera.fov_deg, 5. ..=170., 0.3);
-                changed |= number(ui, "Aperture", &mut camera.aperture, 0.7..=64., 0.1);
+                if kind == SceneActorKind::CineCamera {
+                    let mut lens = camera.lens.unwrap_or_default();
+                    let old = lens;
+                    let mut focal = old.focal_length(camera.fov_deg);
+                    let old_focal = focal;
+                    ui.strong("Current Camera Settings");
+                    egui::CollapsingHeader::new("Filmback")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui.menu_button("Filmback Preset", |ui| {
+                                for (label, width, height) in [
+                                    ("16:9 Digital Film", 23.76, 13.365),
+                                    ("Super 35", 24.89, 18.66),
+                                    ("35mm Full Frame", 36., 24.),
+                                ] {
+                                    if ui.button(label).clicked() {
+                                        lens.sensor_width_mm = width;
+                                        lens.sensor_height_mm = height;
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                            number(
+                                ui,
+                                "Sensor Width (mm)",
+                                &mut lens.sensor_width_mm,
+                                1. ..=100.,
+                                0.05,
+                            );
+                            number(
+                                ui,
+                                "Sensor Height (mm)",
+                                &mut lens.sensor_height_mm,
+                                1. ..=100.,
+                                0.05,
+                            );
+                            ui.small(format!("Sensor Aspect Ratio: {:.3}", lens.aspect()));
+                        });
+                    egui::CollapsingHeader::new("Lens Settings")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            number(
+                                ui,
+                                "Min Focal Length (mm)",
+                                &mut lens.min_focal_mm,
+                                1. ..=lens.max_focal_mm,
+                                0.25,
+                            );
+                            number(
+                                ui,
+                                "Max Focal Length (mm)",
+                                &mut lens.max_focal_mm,
+                                lens.min_focal_mm..=2000.,
+                                0.25,
+                            );
+                            number(ui, "Squeeze Factor", &mut lens.squeeze, 1. ..=3., 0.025);
+                        });
+                    number(
+                        ui,
+                        "Current Focal Length (mm)",
+                        &mut focal,
+                        lens.min_focal_mm..=lens.max_focal_mm,
+                        0.25,
+                    );
+                    let enabled_gate = camera.lens.is_some_and(|l| !l.unconstrained);
+                    let mut gate = enabled_gate;
+                    if ui.checkbox(&mut gate, "Constrain Aspect Ratio").changed() {
+                        lens.unconstrained = !gate;
+                        camera.lens = Some(lens);
+                        changed = true;
+                    }
+                    if lens != old || focal != old_focal {
+                        camera.fov_deg = lens.vertical_fov(focal);
+                        camera.lens = Some(lens);
+                        changed = true;
+                    }
+                    ui.small(format!("Vertical Field of View: {:.2}°", camera.fov_deg));
+                } else {
+                    changed |= number(ui, "Field of View", &mut camera.fov_deg, 5. ..=170., 0.3);
+                }
                 changed |= number(
                     ui,
-                    "Focus Distance",
-                    &mut camera.focus_distance,
-                    0.01..=10000.,
-                    0.5,
+                    "Current Aperture (f-stop)",
+                    &mut camera.aperture,
+                    0.7..=64.,
+                    0.1,
                 );
-                ui.small(
-                    "Aperture and focus are stored; depth-of-field preview is not implemented.",
-                );
+                egui::CollapsingHeader::new("Focus Settings")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        if kind == SceneActorKind::CineCamera {
+                            changed |= ui
+                                .checkbox(&mut camera.depth_of_field, "Enable Depth of Field")
+                                .changed();
+                        }
+                        changed |= number(
+                            ui,
+                            "Manual Focus Distance",
+                            &mut camera.focus_distance,
+                            0.01..=10000.,
+                            0.5,
+                        );
+                    });
                 let active = self.pilot_camera == Some(index);
                 if ui
                     .button(if active {
@@ -388,6 +485,14 @@ impl Editor {
                 }
             }
             SceneActor::DirectionalLight(light) | SceneActor::SkyLight(light) => {
+                if kind == SceneActorKind::DirectionalLight {
+                    changed |= ui
+                        .checkbox(&mut light.atmosphere_sun, "Atmosphere Sun Light")
+                        .on_hover_text(
+                            "Rotation drives the sky, cloud lighting and aerial perspective.",
+                        )
+                        .changed();
+                }
                 changed |= number(ui, "Intensity", &mut light.intensity, 0. ..=64., 0.05);
                 changed |= color(ui, "Light Color", &mut light.color);
             }
@@ -420,9 +525,36 @@ impl Editor {
                 changed |= number(ui, "Strength", &mut sky.strength, 0. ..=4., 0.03);
                 changed |= color(ui, "Sky Color", &mut sky.color);
             }
+            SceneActor::VolumetricCloud(cloud) => {
+                changed |= number(ui, "Coverage", &mut cloud.coverage, 0. ..=1., 0.01);
+                changed |= number(ui, "Opacity", &mut cloud.opacity, 0. ..=1., 0.01);
+                ui.small("Procedural cloud layer; no volumetric shadow maps.");
+            }
             SceneActor::Volume(volume) => {
                 ui.small("Editor bounds only. Does not affect physics or rendering.");
                 changed |= xyz(ui, &mut volume.size, 0.05..=1000., 0.1, None);
+            }
+            SceneActor::ParticleEmitter(emitter) => {
+                ui.strong("Emission");
+                changed |= number(ui, "Rate / sec", &mut emitter.rate, 0.0..=96., 1.);
+                changed |= number(ui, "Lifetime (sec)", &mut emitter.lifetime, 0.05..=8., 0.05);
+                changed |= number(ui, "Speed", &mut emitter.speed, 0.0..=50., 0.1);
+                changed |= number(
+                    ui,
+                    "Spread (degrees)",
+                    &mut emitter.spread_deg,
+                    0.0..=90.,
+                    1.,
+                );
+                changed |= number(ui, "Size", &mut emitter.size, 0.01..=5., 0.02);
+                changed |= number(ui, "Gravity", &mut emitter.gravity, -30.0..=30., 0.1);
+                ui.horizontal(|ui| {
+                    ui.label("Color");
+                    changed |= ui.color_edit_button_rgb(&mut emitter.color).changed();
+                    ui.label("Seed");
+                    changed |= ui.add(egui::DragValue::new(&mut emitter.seed)).changed();
+                });
+                ui.small("Scrub or play Sequencer to preview the effect.");
             }
             SceneActor::Empty => {}
         }

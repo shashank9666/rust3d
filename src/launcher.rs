@@ -1250,7 +1250,7 @@ mod tests {
         let root = temp.path().join("My First Film").canonicalize()?;
         assert!(root.join(Project::MANIFEST).is_file());
         let created = Project::open_existing(&root)?;
-        assert!(created.outdoor && created.actors.len() == 2);
+        assert!(created.outdoor && created.actors.len() == 7);
         assert_eq!(app.recents.entries, [root.clone()]);
         app.leave = Some(Page::Recent);
         app.browser.open_path = root.join(Project::MANIFEST).display().to_string();

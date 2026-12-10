@@ -350,7 +350,7 @@ impl Blueprint {
 
     fn evaluate_with(
         &self,
-        frame: u32,
+        frame: f32,
         fps: u32,
         only: Option<usize>,
     ) -> BTreeMap<usize, Adjustment> {
@@ -375,7 +375,7 @@ impl Blueprint {
             .map(|wire| ((wire.target, wire.input), wire.source))
             .collect();
         let mut cache = BTreeMap::new();
-        let t = frame as f32 / fps.max(1) as f32;
+        let t = frame / fps.max(1) as f32;
         for (id, actor, channel) in driven {
             if let Some(&input) = inputs.get(&(id, 0)) {
                 let value = self.signal(input, &inputs, &mut cache, t, 0);
@@ -386,12 +386,19 @@ impl Blueprint {
     }
 
     pub fn evaluate(&self, frame: u32, fps: u32) -> BTreeMap<usize, Adjustment> {
+        self.evaluate_subframe(frame as f32, fps)
+    }
+
+    pub(crate) fn evaluate_subframe(&self, frame: f32, fps: u32) -> BTreeMap<usize, Adjustment> {
         self.evaluate_with(frame, fps, None)
     }
 
     pub fn adjustment(&self, actor: usize, frame: u32, fps: u32) -> Option<Adjustment> {
         self.affects_actor(actor)
-            .then(|| self.evaluate_with(frame, fps, Some(actor)).remove(&actor))
+            .then(|| {
+                self.evaluate_with(frame as f32, fps, Some(actor))
+                    .remove(&actor)
+            })
             .flatten()
     }
 

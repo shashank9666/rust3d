@@ -89,6 +89,7 @@ impl Editor {
                 if !actor.visible
                     || actor.mobility != Mobility::Static
                     || actor.scene.is_some()
+                    || actor.physics.is_some_and(|s| s.enabled)
                     || animated(index)
                 {
                     return None;
@@ -258,19 +259,19 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        editor::tests::offscreen_gpu,
-        project::{SceneActorKind, Starter},
-    };
+    use crate::{editor::tests::offscreen_gpu, project::Starter};
 
     #[test]
     #[ignore = "requires a wgpu adapter"]
     fn saved_bake_restores_after_reopen_and_rejects_changed_geometry() -> Result<()> {
         let gpu = offscreen_gpu()?;
         let dir = tempfile::tempdir()?;
-        let mut project = Project::create_with_starter(dir.path(), "Cached", Starter::Outdoor)?;
+        let project = Project::create_with_starter(dir.path(), "Cached", Starter::Outdoor)?;
         let terrain = project.terrain_actor().context("missing terrain")?;
-        project.place_scene_actor(SceneActorKind::DirectionalLight, Vec3::ZERO)?;
+        assert!(project
+            .actors
+            .iter()
+            .any(|a| matches!(a.scene, Some(SceneActor::DirectionalLight(_)))));
         project.save()?;
         let root = project.root.clone();
         let path = root.join(light_bake::CACHE_NAME);
@@ -327,10 +328,13 @@ mod tests {
         let ctx = egui::Context::default();
         theme(&ctx);
         let dir = tempfile::tempdir()?;
-        let mut project =
-            Project::create_with_starter(dir.path(), "Light Study", Starter::Outdoor)?;
+        let project = Project::create_with_starter(dir.path(), "Light Study", Starter::Outdoor)?;
         let terrain = project.terrain_actor().context("missing terrain")?;
-        let light = project.place_scene_actor(SceneActorKind::DirectionalLight, Vec3::ZERO)?;
+        let light = project
+            .actors
+            .iter()
+            .position(|a| matches!(a.scene, Some(SceneActor::DirectionalLight(_))))
+            .context("missing starter sunlight")?;
         let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
         let draw = |app: &mut Editor, events| {
             let _ = ctx.run(

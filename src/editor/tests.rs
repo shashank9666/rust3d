@@ -1,4 +1,73 @@
 use super::*;
+
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn organized_import_opens_type_folders_and_survives_reopen() -> anyhow::Result<()> {
+    let gpu = offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("project");
+    let mut app = Editor::from_project(Viewport::new(&gpu), Project::open(&root)?)?;
+    let fixture =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/material-panels.glb");
+    assert!(app.import_file(fixture.clone(), true));
+    assert_eq!(app.content_path, ContentPath::Model(0, ContentKind::All));
+    let ctx = egui::Context::default();
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(950., 380.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.content_ui(ui, false));
+            },
+        );
+    };
+    draw(&mut app, vec![]);
+    for name in ["Materials", "StaticMeshes", "Textures"] {
+        assert!(ctx
+            .data(|d| d.get_temp::<Rect>(egui::Id::new(("test-content-folder", name))))
+            .is_some());
+    }
+    let pos = ctx
+        .data(|d| d.get_temp::<Rect>(egui::Id::new(("test-content-folder", "StaticMeshes"))))
+        .unwrap()
+        .center();
+    for pressed in [true, false] {
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    assert_eq!(app.content_path, ContentPath::Model(0, ContentKind::Meshes));
+    draw(&mut app, vec![]);
+    assert!(ctx
+        .data(|d| d.get_temp::<Rect>(egui::Id::new(("test-asset-tile", 0_usize))))
+        .is_some());
+    app.place_selected();
+    assert_eq!(app.project.actors.len(), 1);
+    assert!(app.import_file(fixture, true));
+    let expected = vec![
+        (0, "material-panels".to_owned()),
+        (1, "material-panels_2".to_owned()),
+    ];
+    assert_eq!(model_folders(&app.project), expected);
+    assert!(app.save());
+    let reopened = Project::open(&root)?;
+    assert_eq!(model_folders(&reopened), expected);
+    assert!(model_subfolders(&reopened.assets[0]).any(|kind| kind == ContentKind::Textures));
+    assert_eq!(reopened.actors[0].asset, 0);
+    Ok(())
+}
 use anyhow::{Context, Result};
 
 #[test]
@@ -134,6 +203,7 @@ fn editor_import_place_save_reopen_and_draw() -> Result<()> {
     frame(&mut app, raw());
     assert!(!app.show_content && !app.drawer_open);
 
+    app.chrome.performance.realtime = false;
     frame(&mut app, raw());
     let before = app.gpu.render_passes;
     for _ in 0..12 {
@@ -425,10 +495,14 @@ pub(crate) fn snapshot(
     anyhow::ensure!(
         pixels
             .chunks_exact(4)
-            .filter(|p| p[2] > 95 && p[2] > p[0].saturating_add(20))
+            .filter(|p| {
+                let high = p[0].max(p[1]).max(p[2]);
+                let low = p[0].min(p[1]).min(p[2]);
+                high > 80 && high - low > 12
+            })
             .count()
             > 300,
-        "expected the editor blue accent or mesh"
+        "expected colored editor controls or viewport geometry"
     );
     let mut png = png::Encoder::new(std::fs::File::create(file)?, w, h);
     png.set_color(png::ColorType::Rgba);
@@ -572,7 +646,14 @@ fn outdoor_workspace_starts_with_the_starter_view() -> Result<()> {
         "Outdoor Stage",
         crate::project::Starter::Outdoor,
     )?;
+
     let mut app = Editor::from_project(Viewport::new(&state), project)?;
+    let sun = app.project.actors.iter().position(|a| matches!(a.scene, Some(crate::project::SceneActor::DirectionalLight(light)) if light.atmosphere_sun))
+        .context("starter sun missing")?;
+    let toward_sun = app.project.actors[sun]
+        .transform()
+        .transform_vector3(Vec3::Z);
+    assert!(toward_sun.y > 0.25 && toward_sun.z < -0.5);
     assert!(app.gpu.outdoor);
     assert!(app.selected_actor.is_none());
     assert!(!app.drawer_open && !app.show_sequencer);
@@ -600,7 +681,38 @@ fn outdoor_workspace_starts_with_the_starter_view() -> Result<()> {
         "outdoor default split was {split}"
     );
     if let Some(file) = std::env::var_os("RE5_LANDSCAPE_CAPTURE") {
-        snapshot(&state, &context, shapes, textures, size, file)?;
+        snapshot(
+            &state,
+            &context,
+            shapes.clone(),
+            textures.clone(),
+            size,
+            file,
+        )?;
+    }
+    assert!(context
+        .data(|d| d.get_temp::<Rect>(egui::Id::new("test-outliner-lighting")))
+        .is_some());
+    app.project.actors[sun].rotation = Vec3::new(4., 150., 0.);
+    assert!((0.01..0.10).contains(
+        &app.project.actors[sun]
+            .transform()
+            .transform_vector3(Vec3::Z)
+            .y
+    ));
+    let before_sunset = app.gpu.render_passes;
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(
+            Pos2::ZERO,
+            egui::vec2(size[0] as f32, size[1] as f32),
+        )),
+        ..Default::default()
+    };
+    let sunset = context.run(raw, |ctx| app.draw(ctx));
+    assert!(app.gpu.render_passes > before_sunset);
+    if let Some(file) = std::env::var_os("RE5_SUNSET_CAPTURE") {
+        textures.append(sunset.textures_delta);
+        snapshot(&state, &context, sunset.shapes, textures, size, file)?;
     }
     let before = app.gpu.render_passes;
     app.camera.orbit(egui::vec2(28., 0.));
@@ -933,6 +1045,11 @@ fn placed_cameras_pilot_and_scene_actor_properties_round_trip() -> Result<()> {
         |ctx| editor.draw(ctx),
     );
     assert_eq!(editor.gpu.fov_deg, 32.);
+    assert!((editor.gpu.sensor_aspect.unwrap() - 16. / 9.).abs() < 0.001);
+    assert!(
+        editor.camera_inset.is_none(),
+        "do not show the inset while piloting"
+    );
     let escape = egui::Event::Key {
         key: egui::Key::Escape,
         physical_key: None,
@@ -951,6 +1068,13 @@ fn placed_cameras_pilot_and_scene_actor_properties_round_trip() -> Result<()> {
     assert!(editor.pilot_camera.is_none());
     assert_eq!(editor.camera, default);
     assert_eq!(editor.gpu.fov_deg, 45.);
+    assert!(editor.gpu.sensor_aspect.is_none());
+    let inset = editor
+        .camera_inset
+        .as_ref()
+        .context("selected Cine Camera did not produce a live inset")?;
+    assert_eq!(inset.fov_deg, 32.);
+    assert!(inset.render_passes > 0);
 
     let position = Vec3::new(7., 2., -3.);
     assert!(editor.execute_add_item(AddItem::PointLight, Some(position)));
@@ -986,6 +1110,193 @@ fn placed_cameras_pilot_and_scene_actor_properties_round_trip() -> Result<()> {
             SceneActorKind::LevelSequence
         ]
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "native wgpu adapter required"]
+fn modeled_copy_preserves_source_and_simulation_reopens() -> Result<()> {
+    use super::add_menu::AddItem;
+    let gpu = offscreen_gpu()?;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let dir = tempfile::tempdir()?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), Project::open(dir.path())?)?;
+    assert!(app.execute_add_item(AddItem::Cube, Some(Vec3::new(0., 5., 0.))));
+    let index = app.selected_actor.unwrap();
+    let source = app.project.actors[index].asset;
+    let source_vertices = app.project.assets[source].mesh.vertices.len();
+    app.apply_modeling_tool(index, crate::modeling::Tool::Subdivide);
+    assert!(app.status.0, "{}", app.status.1);
+    let copy = app.project.actors[index].asset;
+    assert_ne!(source, copy);
+    assert_eq!(
+        app.project.assets[source].mesh.vertices.len(),
+        source_vertices
+    );
+    assert_eq!(
+        app.project.assets[copy].mesh.vertices.len(),
+        source_vertices * 4
+    );
+    let glb = dir.path().join("edited-cube.glb");
+    crate::model_export::write(&glb, &app.project.assets[copy].mesh)?;
+    assert_eq!(
+        crate::import::load(&glb)?.vertices.len(),
+        source_vertices * 4
+    );
+
+    app.project.actors[index].physics = Some(crate::physics::PhysicsSettings {
+        enabled: true,
+        ..Default::default()
+    });
+    let initial = app.project.actors[index].position.y;
+    assert!(app.execute_add_item(AddItem::ParticleEmitter, Some(Vec3::new(0., 2., 0.))));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1160., 780.));
+    let draw = |app: &mut Editor| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx),
+        );
+    };
+    app.transport.seek(12);
+    draw(&mut app);
+    let sampled = app.physics_preview.transforms[&index];
+    assert!(sampled.w_axis.y < initial - 0.5);
+    assert!(app.gpu.active_particle_meshes() > 0);
+    app.transport.seek(24);
+    draw(&mut app);
+    app.transport.seek(12);
+    draw(&mut app);
+    assert_eq!(app.physics_preview.transforms[&index], sampled);
+    assert_eq!(app.project.actors[index].position.y, initial);
+    app.project.save()?;
+    let reopened = Project::open(dir.path())?;
+    assert_eq!(reopened.actors[index].asset, copy);
+    assert!(reopened.actors[index].physics.unwrap().enabled);
+    assert!(reopened.actors.iter().any(|a| matches!(
+        a.scene,
+        Some(crate::project::SceneActor::ParticleEmitter(_))
+    )));
+    Ok(())
+}
+
+#[test]
+#[ignore = "native wgpu adapter required"]
+fn ue_viewport_flight_and_performance_menu() -> Result<()> {
+    use egui::{Event, Key, Modifiers, PointerButton};
+    let state = offscreen_gpu()?;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let dir = tempfile::tempdir()?;
+    let mut app = Editor::from_project(Viewport::new(&state), Project::open(dir.path())?)?;
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1300., 800.));
+    let frame = |app: &mut Editor, events| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx),
+        );
+    };
+    let rect = |id| ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(id))).unwrap();
+    let mouse = |pos, button, pressed| Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let key = |key, pressed| Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let click = |app: &mut Editor, pos| {
+        frame(
+            app,
+            vec![
+                Event::PointerMoved(pos),
+                mouse(pos, PointerButton::Primary, true),
+            ],
+        );
+        frame(app, vec![mouse(pos, PointerButton::Primary, false)]);
+        frame(app, vec![]);
+    };
+
+    frame(&mut app, vec![]);
+    let passes = app.gpu.render_passes;
+    frame(&mut app, vec![]);
+    assert!(
+        app.gpu.render_passes > passes,
+        "Realtime redraws unchanged views"
+    );
+    click(&mut app, rect("test-performance-menu").center());
+    click(&mut app, rect("test-realtime-viewport").center());
+    assert!(!app.chrome.performance.realtime);
+    frame(&mut app, vec![key(Key::Escape, true)]);
+    frame(&mut app, vec![key(Key::Escape, false)]);
+    let passes = app.gpu.render_passes;
+    frame(&mut app, vec![]);
+    assert_eq!(app.gpu.render_passes, passes);
+
+    let full = app.gpu.drawable_extent();
+    app.chrome.performance.override_percent = Some(50);
+    app.chrome.performance.material = workspace::MaterialQuality::Medium;
+    frame(&mut app, vec![]);
+    assert_eq!(app.gpu.drawable_extent(), full.map(|n| n.div_ceil(2)));
+    assert_eq!(app.gpu.material_quality, 2);
+    assert_eq!(Viewport::new_capture(&state).material_quality, 0);
+
+    let at = rect("test-viewport-rect").center();
+    let ray = |cam: OrbitCamera| cam.ray_for(1., glam::Vec2::ZERO, ViewConfig::default());
+    let (eye, forward) = ray(app.camera);
+    let fov = app.free_view_config().fov_deg;
+    frame(
+        &mut app,
+        vec![
+            Event::PointerMoved(at),
+            mouse(at, PointerButton::Secondary, true),
+        ],
+    );
+    frame(
+        &mut app,
+        vec![
+            Event::PointerMoved(at + Vec2::new(20., 8.)),
+            Event::MouseMoved(Vec2::new(20., 8.)),
+        ],
+    );
+    let (same_eye, rotated) = ray(app.camera);
+    assert!((eye - same_eye).length() < 1e-5, "RMB look turns in place");
+    assert!((forward - rotated).length() > 0.025);
+
+    frame(&mut app, vec![key(Key::W, true), key(Key::Z, true)]);
+    let (advanced, _) = ray(app.camera);
+    assert!((advanced - same_eye).dot(rotated) > 0.01);
+    assert!(app.free_view_config().fov_deg > fov);
+    frame(
+        &mut app,
+        vec![key(Key::W, false), key(Key::Z, false), key(Key::E, true)],
+    );
+    let (lifted, _) = ray(app.camera);
+    let lift = lifted - advanced;
+    assert!(
+        lift.y > 0.01 && lift.x.abs() + lift.z.abs() < 1e-5,
+        "E is world up"
+    );
+    frame(
+        &mut app,
+        vec![
+            key(Key::E, false),
+            mouse(at, PointerButton::Secondary, false),
+        ],
+    );
+    assert!((app.free_view_config().fov_deg - fov).abs() < 1e-5);
     Ok(())
 }
 

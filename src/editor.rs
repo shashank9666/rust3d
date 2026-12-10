@@ -38,7 +38,7 @@ const ERROR: C = C::from_rgb(240, 122, 122);
 #[derive(Clone, Copy)]
 struct MeshDrag(usize);
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ContentKind {
     #[default]
     All,
@@ -47,15 +47,159 @@ enum ContentKind {
     Textures,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ContentPath {
+    #[default]
+    Root,
+    Landscape,
+    Model(usize, ContentKind),
+}
+
+impl ContentKind {
+    fn folder(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Meshes => "StaticMeshes",
+            Self::Materials => "Materials",
+            Self::Textures => "Textures",
+        }
+    }
+}
+
+fn model_folders(project: &Project) -> Vec<(usize, String)> {
+    let mut names = std::collections::HashSet::from(["landscapes".to_owned()]);
+    project
+        .assets
+        .iter()
+        .enumerate()
+        .filter_map(|(i, asset)| {
+            if asset.builtin.is_some() {
+                return None;
+            }
+            let base = std::path::Path::new(&asset.name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&asset.name);
+            let mut name = base.to_owned();
+            for suffix in 2.. {
+                if names.insert(name.to_lowercase()) {
+                    break;
+                }
+                name = format!("{base}_{suffix}");
+            }
+            Some((i, name))
+        })
+        .collect()
+}
+
+fn model_subfolders(asset: &crate::project::Asset) -> impl Iterator<Item = ContentKind> {
+    [
+        (!asset.mesh.materials.is_empty(), ContentKind::Materials),
+        (true, ContentKind::Meshes),
+        (
+            asset
+                .mesh
+                .materials
+                .iter()
+                .any(|m| m.textures().next().is_some()),
+            ContentKind::Textures,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(present, kind)| present.then_some(kind))
+}
+
+fn content_folder_tile(ui: &mut egui::Ui, title: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(115., 85.), Sense::click());
+    let painter = ui.painter_at(rect);
+    paint_glyph(
+        &painter,
+        Rect::from_center_size(rect.center_top() + egui::vec2(0., 30.), Vec2::splat(50.)),
+        Icon::Folder,
+        C::from_rgb(203, 164, 98),
+    );
+    painter.text(
+        rect.center_top() + egui::vec2(0., 68.),
+        egui::Align2::CENTER_CENTER,
+        truncate(title, 16),
+        egui::FontId::proportional(12.),
+        TEXT,
+    );
+    response.on_hover_text(title)
+}
+
+#[derive(Default)]
+struct PhysicsPreview {
+    time: f32,
+    inputs: Vec<(usize, crate::physics::Body)>,
+    transforms: std::collections::BTreeMap<usize, glam::Mat4>,
+}
+
+fn physics_inputs<'a>(
+    actors: &[crate::project::Actor],
+    mesh_for: impl Fn(usize, &crate::project::Actor) -> Option<&'a GpuMesh>,
+) -> Vec<(usize, crate::physics::Body)> {
+    if !actors
+        .iter()
+        .any(|a| a.visible && a.physics.is_some_and(|s| s.enabled))
+    {
+        return Vec::new();
+    }
+    actors
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| {
+            let settings = a.physics.filter(|_| a.visible && a.scene.is_none())?;
+            let (bounds_min, bounds_max) = Viewport::local_bounds(mesh_for(i, a)?)?;
+            Some((
+                i,
+                crate::physics::Body {
+                    transform: a.transform(),
+                    bounds_min,
+                    bounds_max,
+                    settings,
+                },
+            ))
+        })
+        .collect()
+}
+
+fn physics_transforms(
+    inputs: &[(usize, crate::physics::Body)],
+    time: f32,
+) -> std::collections::BTreeMap<usize, glam::Mat4> {
+    if inputs.is_empty() {
+        return Default::default();
+    }
+    let bodies: Vec<_> = inputs.iter().map(|(_, b)| *b).collect();
+    inputs
+        .iter()
+        .zip(crate::physics::sample_bodies(&bodies, time))
+        .filter(|((_, b), _)| b.settings.enabled)
+        .map(|((id, _), world)| (*id, world))
+        .collect()
+}
+
+struct ModelExportDialog {
+    asset: usize,
+    output: String,
+    error: Option<String>,
+}
+
 pub struct Editor {
     project: Project,
     gpu: Viewport,
     meshes: Vec<GpuMesh>,
     camera: OrbitCamera,
+    camera_inset: Option<Viewport>,
+    physics_preview: PhysicsPreview,
+    model_export: Option<ModelExportDialog>,
     selected_asset: Option<usize>,
     selected_actor: Option<usize>,
     assets_search: String,
     content_kind: ContentKind,
+    content_path: ContentPath,
     texture_thumbnails: std::collections::HashMap<usize, egui::TextureHandle>,
     actors_search: String,
     import_path: String,
@@ -138,6 +282,7 @@ enum Icon {
     Save,
     Scene,
     Focus,
+    Performance,
     Add,
 }
 
@@ -156,6 +301,11 @@ fn paint_glyph(p: &egui::Painter, rect: Rect, icon: Icon, color: C) {
         ));
     };
     match icon {
+        Icon::Performance => {
+            p.circle_stroke(pt(0.5, 0.59), rect.width() * 0.37, pen);
+            path(&[(0.5, 0.59), (0.79, 0.27)]);
+            p.circle_filled(pt(0.5, 0.59), rect.width() * 0.09, color);
+        }
         Icon::Eye | Icon::Hidden => {
             path(&[
                 (0.06, 0.5),
@@ -395,6 +545,7 @@ impl Editor {
             selected_actor: None,
             assets_search: String::new(),
             content_kind: ContentKind::default(),
+            content_path: ContentPath::Root,
             texture_thumbnails: Default::default(),
             actors_search: String::new(),
             import_path: String::new(),
@@ -406,6 +557,9 @@ impl Editor {
             show_content: false,
             drawer_open: false,
             chrome: Default::default(),
+            camera_inset: None,
+            physics_preview: Default::default(),
+            model_export: None,
             modes: Default::default(),
             add_menu: Default::default(),
             stock_shape_assets: Default::default(),
@@ -472,6 +626,14 @@ impl Editor {
                 self.selected_asset = Some(index);
                 self.assets_search.clear();
                 self.content_kind = ContentKind::All;
+                self.content_path = ContentPath::Model(
+                    index,
+                    if reveal_browser {
+                        ContentKind::All
+                    } else {
+                        ContentKind::Meshes
+                    },
+                );
                 if reveal_browser {
                     self.drawer_open = !self.show_content;
                 }
@@ -584,6 +746,29 @@ impl Editor {
                     ui.close_menu();
                     self.open_import(true);
                 }
+                let asset = self
+                    .selected_asset
+                    .or_else(|| {
+                        self.selected_actor.and_then(|i| {
+                            let actor = self.project.actors.get(i)?;
+                            actor.scene.is_none().then_some(actor.asset)
+                        })
+                    })
+                    .filter(|&i| {
+                        self.project
+                            .assets
+                            .get(i)
+                            .is_some_and(|a| !a.mesh.vertices.is_empty())
+                    });
+                if ui
+                    .add_enabled(asset.is_some(), egui::Button::new("Export Model..."))
+                    .clicked()
+                {
+                    if let Some(i) = asset {
+                        self.open_model_export(i);
+                    }
+                    ui.close_menu();
+                }
                 ui.separator();
                 if ui.button("Exit").clicked() {
                     ui.close_menu();
@@ -675,6 +860,18 @@ impl Editor {
         else {
             return;
         };
+        if actor.physics.is_some()
+            && self
+                .project
+                .actors
+                .iter()
+                .filter(|a| a.physics.is_some())
+                .count()
+                >= Project::MAX_PHYSICS_BODIES
+        {
+            self.status = (false, "Physics body limit reached".into());
+            return;
+        }
         let placed = if let Some(scene) = actor.scene {
             self.project.place_scene_actor(scene.kind(), actor.position)
         } else {
@@ -689,6 +886,7 @@ impl Editor {
                 dup.visible = actor.visible;
                 dup.mobility = actor.mobility;
                 dup.material_tint = actor.material_tint;
+                dup.physics = actor.physics;
                 dup.scene = actor.scene;
                 self.selected_actor = Some(index);
                 self.selected_asset = actor.scene.is_none().then_some(actor.asset);
@@ -850,6 +1048,19 @@ impl Editor {
                 if animated.is_some() {
                     ui.small("Sequence preview · Key Transform to save edits");
                 }
+
+                if matches!(actor.scene, Some(crate::project::SceneActor::DirectionalLight(light)) if light.atmosphere_sun) {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.small_button("Daylight").clicked() {
+                            actor.rotation = Vec3::new(25., 147., 0.);
+                            changed = true;
+                        }
+                        if ui.small_button("Sunset").clicked() {
+                            actor.rotation = Vec3::new(4., 150., 0.);
+                            changed = true;
+                        }
+                    });
+                }
                 ui.small("Location");
                 changed |= xyz(
                     ui,
@@ -907,6 +1118,9 @@ impl Editor {
                         let _ = movable;
                     });
                 }
+                if actor.scene.is_none() && self.project.assets[actor.asset].builtin.is_none() {
+                    self.physics_controls(ui, &mut actor);
+                }
                 if let Some(scene) = actor.scene.as_mut() {
                     scene_changed = self.scene_actor_properties(ui, index, scene);
                 }
@@ -919,6 +1133,15 @@ impl Editor {
         }
         if actor.mobility != self.project.actors[index].mobility {
             self.project.actors[index].mobility = actor.mobility;
+            self.dirty = true;
+        }
+        if actor.physics != self.project.actors[index].physics
+            && actor.physics.is_none_or(|b| b.valid())
+        {
+            self.project.actors[index].physics = actor.physics;
+            if actor.physics.is_some_and(|s| s.enabled) {
+                self.project.actors[index].mobility = crate::project::Mobility::Movable;
+            }
             self.dirty = true;
         }
         if scene_changed && actor.scene.is_some_and(|s| s.valid()) {
@@ -937,6 +1160,109 @@ impl Editor {
                 }
             }
         }
+    }
+
+    fn physics_controls(&self, ui: &mut egui::Ui, actor: &mut crate::project::Actor) {
+        egui::CollapsingHeader::new("Physics").show(ui, |ui| {
+            let room = actor.physics.is_some() || self.project.actors.iter().filter(|a| a.physics.is_some()).count() < Project::MAX_PHYSICS_BODIES;
+            let mut mode = actor.physics.map_or(0, |b| if b.enabled { 2 } else { 1 });
+            let before = mode;
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut mode, 0, "Off");
+                ui.add_enabled_ui(room, |ui| {
+                    ui.selectable_value(&mut mode, 1, "Static Collider");
+                    ui.selectable_value(&mut mode, 2, "Simulate");
+                });
+            });
+            if mode != before {
+                let mut settings = actor.physics.unwrap_or_default();
+                settings.enabled = mode == 2;
+                actor.physics = (mode != 0).then_some(settings);
+            }
+            if !room { ui.weak("Physics body limit reached."); }
+            if let Some(body) = &mut actor.physics {
+                ui.add(egui::Slider::new(&mut body.restitution, 0.0..=1.).text("Bounciness"));
+                if body.enabled {
+                    ui.add(egui::DragValue::new(&mut body.mass).range(0.01..=100_000.).prefix("Mass ").speed(0.1));
+                    ui.add(egui::Slider::new(&mut body.gravity_scale, 0.0..=8.).text("Gravity Scale"));
+                    ui.add(egui::DragValue::new(&mut body.floor_height).range(-100_000.0..=100_000.).prefix("Floor Y ").speed(0.1));
+                    ui.label("Initial velocity (units/sec)");
+                    xyz(ui, &mut body.linear_velocity, -250.0..=250., 0.1, None);
+                    ui.weak("Starts from the authored pose at frame 0. Simulated positions override transform keys.");
+                }
+            }
+        });
+    }
+
+    fn refresh_physics(&mut self) {
+        let inputs = physics_inputs(&self.project.actors, |_, a| self.meshes.get(a.asset));
+        let time = self.transport.frame() as f32 / self.project.sequence.fps.max(1) as f32;
+        if self.physics_preview.time == time && self.physics_preview.inputs == inputs {
+            return;
+        }
+        self.physics_preview.transforms = physics_transforms(&inputs, time);
+        self.physics_preview.inputs = inputs;
+        self.physics_preview.time = time;
+    }
+
+    fn open_model_export(&mut self, asset: usize) {
+        let Some(a) = self.project.assets.get(asset) else {
+            return;
+        };
+        if a.mesh.vertices.is_empty() {
+            return;
+        }
+        let stem = std::path::Path::new(&a.name)
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Model");
+        self.model_export = Some(ModelExportDialog {
+            asset,
+            output: format!("{stem}-export.glb"),
+            error: None,
+        });
+    }
+
+    fn model_export_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.model_export.take() else {
+            return;
+        };
+        let mut save = false;
+        let mut cancel = false;
+        let res = egui::Modal::new(egui::Id::new("export_model")).show(ctx, |ui| {
+            ui.heading("Export Model");
+            ui.label("GLB keeps embedded materials. OBJ writes geometry, normals and UVs.");
+            ui.small("Asset-local coordinates. Does not include animation or the scene.");
+            ui.add(egui::TextEdit::singleline(&mut dialog.output).desired_width(380.));
+            ui.small(format!("Relative to {}", self.project.root.display()));
+            if let Some(error) = &dialog.error {
+                ui.colored_label(ERROR, error);
+            }
+            ui.horizontal(|ui| {
+                save = ui.button("Export").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if cancel || res.should_close() {
+            return;
+        }
+        if save {
+            let path = self.project.root.join(dialog.output.trim());
+            match self
+                .project
+                .assets
+                .get(dialog.asset)
+                .ok_or_else(|| anyhow::anyhow!("The mesh is no longer available"))
+                .and_then(|a| crate::model_export::write(&path, &a.mesh))
+            {
+                Ok(()) => {
+                    self.status = (true, format!("Exported model to {}", path.display()));
+                    return;
+                }
+                Err(error) => dialog.error = Some(format!("{error:#}")),
+            }
+        }
+        self.model_export = Some(dialog);
     }
 
     fn remove_selected(&mut self) {
@@ -1013,7 +1339,19 @@ impl Editor {
         }
     }
 
+    fn navigate_content(&mut self, path: ContentPath) {
+        self.content_path = path;
+        self.content_kind = ContentKind::All;
+        self.assets_search.clear();
+    }
+
     fn content_ui(&mut self, ui: &mut egui::Ui, drawer: bool) {
+        let folders = model_folders(&self.project);
+        let has_landscape = self
+            .project
+            .assets
+            .iter()
+            .any(|a| a.builtin == Some(crate::project::Builtin::Landscape));
         let full = ui.available_size();
         let left = (full.x * 0.155).clamp(112., 185.);
         ui.horizontal_top(|ui| {
@@ -1038,10 +1376,34 @@ impl Editor {
                             glyph(ui, Icon::Folder, 14., C::from_rgb(200, 169, 110));
                             ui.label("All");
                         });
-                        ui.indent("content_root_label", |ui| {
-                            ui.horizontal(|ui| {
-                                glyph(ui, Icon::Folder, 14., C::from_rgb(200, 169, 110));
-                                ui.label("Content");
+
+                        egui::ScrollArea::vertical().id_salt("content_folder_tree")
+                            .max_height((full.y - 75.).max(40.)).show(ui, |ui| {
+                            if ui.selectable_label(self.content_path == ContentPath::Root, "Content").clicked() {
+                                self.navigate_content(ContentPath::Root);
+                            }
+                            ui.indent("content_folders", |ui| {
+                                if has_landscape && ui.selectable_label(self.content_path == ContentPath::Landscape, "Landscapes").clicked() {
+                                    self.navigate_content(ContentPath::Landscape);
+                                }
+                                for (index, name) in &folders {
+                                    let index = *index;
+                                    let selected = matches!(self.content_path, ContentPath::Model(i, _) if i == index);
+                                    if ui.selectable_label(selected, truncate(name, 18)).on_hover_text(name).clicked() {
+                                        self.navigate_content(ContentPath::Model(index, ContentKind::All));
+                                    }
+                                    if selected {
+                                        let kinds = model_subfolders(&self.project.assets[index]).collect::<Vec<_>>();
+                                        ui.indent(("content_kind", index), |ui| {
+                                            for kind in kinds {
+                                                let path = ContentPath::Model(index, kind);
+                                                if ui.selectable_label(self.content_path == path, kind.folder()).clicked() {
+                                                    self.navigate_content(path);
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
                             });
                         });
                     });
@@ -1064,7 +1426,21 @@ impl Editor {
                         self.save();
                     }
                     ui.separator();
-                    ui.label("All  ›  Content");
+
+                    ui.weak("All >");
+                    if ui.small_button("Content").clicked() { self.navigate_content(ContentPath::Root); }
+                    match self.content_path {
+                        ContentPath::Root => {},
+                        ContentPath::Landscape => { ui.label("> Landscapes"); },
+                        ContentPath::Model(index, kind) => {
+                            if let Some((_, name)) = folders.iter().find(|(i, _)| *i == index) {
+                                if ui.small_button(format!("> {}", truncate(name, 23))).on_hover_text(name).clicked() {
+                                    self.navigate_content(ContentPath::Model(index, ContentKind::All));
+                                }
+                                if kind != ContentKind::All { ui.label(format!("> {}", kind.folder())); }
+                            }
+                        }
+                    }
                     if drawer {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let dock = tool(ui, Icon::Scene, "Dock in Layout", true);
@@ -1092,16 +1468,22 @@ impl Editor {
                         (ContentKind::Materials, "Materials"),
                         (ContentKind::Textures, "Textures"),
                     ] {
-                        ui.selectable_value(&mut self.content_kind, kind, label);
+
+                        if ui.selectable_label(self.content_kind == kind, label).clicked() {
+                            if let ContentPath::Model(index, _) = self.content_path {
+                                self.content_path = ContentPath::Model(index, kind);
+                            }
+                            self.content_kind = kind;
+                        }
                     }
                 });
                 ui.separator();
-                self.asset_grid(ui);
+                self.asset_grid(ui, &folders, has_landscape);
             });
         });
     }
 
-    fn asset_grid(&mut self, ui: &mut egui::Ui) {
+    fn asset_grid(&mut self, ui: &mut egui::Ui, folders: &[(usize, String)], has_landscape: bool) {
         if self
             .project
             .assets
@@ -1116,17 +1498,55 @@ impl Editor {
             return;
         }
         let filter = self.assets_search.trim().to_lowercase();
+
+        let path = self.content_path;
+        let kind = match path {
+            ContentPath::Model(_, kind) if kind != ContentKind::All => kind,
+            _ => self.content_kind,
+        };
+        let mut open_folder = None;
         let mut inspect_mesh = None;
         let mut inspect_material = None;
         let mut any = false;
         egui::ScrollArea::vertical().show(ui, |ui| {
+
             ui.horizontal_wrapped(|ui| {
+                if filter.is_empty() && kind == ContentKind::All {
+                    let mut folder_tile = |path: ContentPath, title: &str| {
+                        any = true;
+                        let response = content_folder_tile(ui, title);
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("test-content-folder", title)), response.rect));
+                        if response.clicked() { open_folder = Some(path); }
+                    };
+                    match path {
+                        ContentPath::Model(index, ContentKind::All) => {
+                            for group in model_subfolders(&self.project.assets[index]) {
+                                folder_tile(ContentPath::Model(index, group), group.folder());
+                            }
+                            return;
+                        }
+                        ContentPath::Root => {
+                            if has_landscape { folder_tile(ContentPath::Landscape, "Landscapes"); }
+                            for (index, title) in folders {
+                                folder_tile(ContentPath::Model(*index, ContentKind::All), title);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 for (i, asset) in self.project.assets.iter().enumerate() {
-                    if asset.builtin == Some(crate::project::Builtin::SceneProxy) {
+                    use crate::project::Builtin;
+                    if !match path {
+                        ContentPath::Model(index, _) => index == i,
+                        ContentPath::Landscape => asset.builtin == Some(Builtin::Landscape),
+                        ContentPath::Root if filter.is_empty() && kind == ContentKind::All => asset.builtin == Some(Builtin::Stage),
+                        ContentPath::Root => asset.builtin != Some(Builtin::SceneProxy),
+                    } {
                         continue;
                     }
                     let owner_matches = asset.name.to_lowercase().contains(&filter);
-                    if matches!(self.content_kind, ContentKind::All | ContentKind::Materials) {
+                    if matches!(kind, ContentKind::All | ContentKind::Materials) {
                         for (slot, material) in asset.mesh.materials.iter().enumerate() {
                             if !owner_matches && !material.name.to_lowercase().contains(&filter) {
                                 continue;
@@ -1154,7 +1574,7 @@ impl Editor {
                             if material_hit.double_clicked() { inspect_material=Some((i,slot)); }
                         }
                     }
-                    if matches!(self.content_kind, ContentKind::All | ContentKind::Textures) {
+                    if matches!(kind, ContentKind::All | ContentKind::Textures) {
                         let mut seen = std::collections::HashSet::new();
                         for map in asset.mesh.materials.iter().flat_map(|mat| mat.textures()) {
                             let image = &map.image;
@@ -1200,7 +1620,7 @@ impl Editor {
                             ));
                         }
                     }
-                    if !matches!(self.content_kind, ContentKind::All | ContentKind::Meshes)
+                    if !matches!(kind, ContentKind::All | ContentKind::Meshes)
                         || !owner_matches
                     {
                         continue;
@@ -1248,24 +1668,36 @@ impl Editor {
                         egui::FontId::proportional(11.),
                         DIM,
                     );
-                    res.dnd_set_drag_payload(MeshDrag(i));
+                    if asset.builtin != Some(crate::project::Builtin::Landscape) { res.dnd_set_drag_payload(MeshDrag(i)); }
                     #[cfg(test)]
                     ui.ctx()
                         .data_mut(|d| d.insert_temp(egui::Id::new(("test-asset-tile", i)), r));
-                    let res = res.on_hover_text(format!(
-                        "{}\nDrag into the viewport to place, or double-click to open Static Mesh Editor",
-                        asset.name
-                    ));
+
+                    let landscape = asset.builtin == Some(crate::project::Builtin::Landscape);
+                    let tip = if landscape {
+                        "Select the scene landscape. Use Landscape mode to edit its surface."
+                    } else if asset.builtin.is_some() {
+                        "Drag into the viewport to place."
+                    } else {
+                        "Drag into the viewport to place, or double-click to open Static Mesh Editor."
+                    };
+                    let res = res.on_hover_text(format!("{}\n{tip}", asset.name));
                     if res.clicked() || res.double_clicked() {
-                        self.selected_asset = Some(i);
+                        if landscape {
+                            self.selected_asset = None;
+                            self.selected_actor = self.project.terrain_actor();
+                        } else { self.selected_asset = Some(i); }
                     }
-                    if res.double_clicked() { inspect_mesh=Some(i); }
+                    if res.double_clicked() && asset.builtin.is_none() { inspect_mesh=Some(i); }
                 }
             });
             if !any {
                 ui.label(RichText::new("No matching assets").color(DIM));
             }
         });
+        if let Some(path) = open_folder {
+            self.navigate_content(path);
+        }
         if let Some(i) = inspect_mesh {
             self.open_mesh_editor(i);
         }
@@ -1341,53 +1773,78 @@ impl Editor {
     ) {
         use egui::{Key, PointerButton as Button};
         let config = self.free_view_config();
+        let captured = response.is_pointer_button_down_on();
+        let (primary, secondary, just_pressed, alt, scroll, motion, flight, zoom, dt) =
+            ctx.input(|i| {
+                let axis = |positive: &[Key], negative: &[Key]| {
+                    let held = |keys: &[Key]| keys.iter().any(|&key| i.key_down(key));
+                    f32::from(held(positive)) - f32::from(held(negative))
+                };
+                let keys = i.focused && !i.modifiers.ctrl && !i.modifiers.command;
+                (
+                    i.focused && i.pointer.primary_down(),
+                    i.focused && i.pointer.secondary_down(),
+                    i.pointer.button_pressed(Button::Secondary),
+                    i.modifiers.alt,
+                    i.raw_scroll_delta.y,
+                    i.pointer.motion().unwrap_or_else(|| i.pointer.delta()),
+                    if keys {
+                        [
+                            axis(&[Key::D, Key::ArrowRight], &[Key::A, Key::ArrowLeft]),
+                            axis(&[Key::E, Key::PageUp], &[Key::Q, Key::PageDown]),
+                            axis(&[Key::W, Key::ArrowUp], &[Key::S, Key::ArrowDown]),
+                            axis(&[Key::R], &[Key::F]),
+                        ]
+                    } else {
+                        [0.; 4]
+                    },
+                    if keys { axis(&[Key::Z], &[Key::C]) } else { 0. },
+                    i.stable_dt.clamp(0., 0.05),
+                )
+            });
+        let perspective = !config.projection.is_orthographic();
+        let fly = captured && secondary && !alt && perspective && !ctx.wants_keyboard_input();
+        if !fly {
+            self.clear_flight_fov();
+        }
+        if scroll != 0. && captured && !alt && (secondary || primary && !brush) {
+            self.change_camera_speed_by_scroll(scroll);
+        }
         let speed = self.camera_speed_multiplier(self.camera);
         let delta = response.drag_delta();
-        let captured = response.is_pointer_button_down_on();
-        let (primary, secondary, scroll, flight, dt) = ctx.input(|i| {
-            let axis = |positive, negative| {
-                f32::from(i.key_down(positive)) - f32::from(i.key_down(negative))
-            };
-            (
-                i.pointer.primary_down(),
-                i.pointer.secondary_down(),
-                i.raw_scroll_delta.y,
-                Vec3::new(
-                    axis(Key::D, Key::A),
-                    axis(Key::E, Key::Q),
-                    axis(Key::W, Key::S),
-                ),
-                i.stable_dt.clamp(0., 0.05),
-            )
-        });
-        if scroll.abs() > 0. && captured && (secondary || primary && !brush) {
-            self.change_camera_speed_by_scroll(scroll);
-        } else if response.hovered() && scroll.abs() > 0. {
-            self.camera.zoom(scroll * speed);
-        }
-        if !brush && response.dragged_by(Button::Primary) {
-            if config.projection == Projection::Perspective {
-                self.camera.orbit(delta * speed);
+        if scroll != 0.
+            && response.hovered()
+            && !(captured && !alt && (secondary || primary && !brush))
+        {
+            if perspective && !alt {
+                self.camera.fly([0., 0., 1., 0.], scroll * speed * 0.025);
             } else {
+                self.camera.zoom(scroll * speed);
+            }
+        }
+        if response.dragged_by(Button::Middle) || (fly && primary && !brush) {
+            self.camera.pan_for(delta * speed, rect.height(), config);
+        } else if fly {
+            if !just_pressed {
+                self.camera.look(motion * 0.5);
+            }
+        } else if response.dragged_by(Button::Secondary) && secondary {
+            if perspective && alt {
+                self.camera.zoom((delta.x - delta.y) * 2. * speed);
+            } else if !perspective {
                 self.camera.pan_for(delta * speed, rect.height(), config);
             }
-        }
-        if response.dragged_by(Button::Secondary) || response.dragged_by(Button::Middle) {
-            self.camera.pan_for(delta * speed, rect.height(), config);
-        }
-        if captured && secondary && flight != Vec3::ZERO {
-            if config.projection == Projection::Perspective {
-                let (_, forward) = Self::screen_ray(self.camera, config, rect, rect.center());
-                let right = forward.cross(Vec3::Y).normalize_or_zero();
-                let motion = right * flight.x + Vec3::Y * flight.y + forward * flight.z;
-                self.camera.target += motion.normalize_or_zero() * (6. * speed * dt);
-            } else {
-                self.camera.pan_for(
-                    Vec2::new(-flight.x, flight.z) * (180. * speed * dt),
-                    rect.height(),
-                    config,
-                );
+        } else if !brush && primary && response.dragged_by(Button::Primary) {
+            if perspective && alt {
+                self.camera.orbit(delta);
+            } else if perspective {
+                self.camera.look(egui::vec2(delta.x * 0.5, 0.));
+                self.camera.ground_dolly(-delta.y * 0.06 * speed);
             }
+        }
+        if fly && (flight != [0.; 4] || zoom != 0.) {
+            self.camera.fly(flight, 6. * speed * dt);
+            self.adjust_flight_fov(zoom * dt * 60.);
             ctx.request_repaint();
         }
     }
@@ -1511,7 +1968,8 @@ impl Editor {
                 let foliage_tool = !piloting && self.modes.active == modes::EditorMode::Foliage;
                 let paint_tool = terrain_tool || foliage_tool;
                 let cinematic = self.cinematic_viewport() && !paint_tool;
-                let modal_blocks_view = self.show_import
+                let modal_blocks_view = self.model_export.is_some()
+                    || self.show_import
                     || self.media_plate_request.is_some()
                     || self.preferences.is_some()
                     || self.exit_prompt
@@ -1559,11 +2017,27 @@ impl Editor {
                         }
                     }
                 }
+                if self.gizmo_active() || piloting || modal_blocks_view || drop_highlight {
+                    self.clear_flight_fov();
+                }
                 let scale = ctx.pixels_per_point();
                 let px = [
                     (rect.width() * scale).round().max(1.) as u32,
                     (rect.height() * scale).round().max(1.) as u32,
                 ];
+                self.chrome.performance.display_px = px;
+                let performance = self.chrome.performance;
+                self.gpu.material_quality = performance.material as u8;
+                self.gpu.realtime = performance.realtime;
+                self.gpu.temporal_aa = performance.temporal_aa;
+                self.gpu.occlusion_enabled = performance.occlusion_enabled;
+                self.gpu.draw_distance = performance.draw_distance;
+                if performance.realtime {
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                        1. / f64::from(performance.preset.fps()),
+                    ));
+                }
+                let px = performance.scaled(px);
                 self.prepare_asset_modes(self.modes.active == modes::EditorMode::Fracture);
                 let (view_camera, config) = self.displayed_view();
                 let effects: Vec<_> = self
@@ -1578,14 +2052,42 @@ impl Editor {
                             .map(|scene| (scene, self.actor_visual_transform(i, a)))
                     })
                     .collect();
-                self.gpu.set_scene_effects(effects);
+                self.gpu.particle_time =
+                    self.transport.frame() as f32 / self.project.sequence.fps.max(1) as f32;
+                self.gpu.set_scene_effects(effects.iter().copied());
                 let shadow = self.active_baked_shadow();
-                self.gpu.set_baked_shadow(shadow);
+                self.gpu.set_baked_shadow(shadow.clone());
+                self.gpu.sensor_aspect = self
+                    .active_camera_index()
+                    .and_then(|i| self.project.actors[i].scene.as_ref()?.cine_lens())
+                    .and_then(crate::project::CineLens::gate_aspect);
+                let inset = self
+                    .selected_actor
+                    .filter(|_| {
+                        !piloting
+                            && !cinematic
+                            && !paint_tool
+                            && !self.drawer_open
+                            && !modal_blocks_view
+                            && rect.width() > 380.
+                            && rect.height() > 260.
+                    })
+                    .and_then(|index| {
+                        let actor = self.project.actors.get(index)?;
+                        let crate::project::SceneActor::CineCamera(settings) = actor.scene? else {
+                            return None;
+                        };
+                        Some((actor.name.clone(), self.scene_camera_at(index)?, settings))
+                    });
                 self.gpu.fov_deg = config.fov_deg;
                 self.gpu.projection = config.projection;
                 self.gpu.near_clip = config.near_clip;
                 self.gpu.far_clip = config.far_clip;
                 self.gpu.exposure_ev = self.viewport_exposure_ev();
+                self.gpu.display_grade = self.display_grade();
+                self.gpu.focus_blur = self
+                    .active_camera_index()
+                    .and_then(|i| self.project.actors[i].scene.as_ref()?.cine_focus_blur());
                 self.gpu.show_grid = !piloting
                     && !cinematic
                     && self.settings.show_grid.unwrap_or(
@@ -1612,6 +2114,9 @@ impl Editor {
                     })
                     .collect();
                 let image = self.gpu.draw(px, &view_camera, &instances);
+                if self.gpu.needs_aa_samples() || self.gpu.needs_occlusion_poll() {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                }
                 let painter = ui.painter();
                 painter.image(
                     image,
@@ -1619,6 +2124,82 @@ impl Editor {
                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
                     C::WHITE,
                 );
+                if let Some((name, (camera, fov), lens_settings)) = inset {
+                    let preview = self
+                        .camera_inset
+                        .get_or_insert_with(|| Viewport::new(&self.gpu.render_state()));
+                    let lens = lens_settings.lens.unwrap_or_default();
+                    preview.outdoor = self.project.outdoor;
+                    preview.fov_deg = fov;
+                    preview.exposure_ev = self.gpu.exposure_ev;
+                    preview.display_grade = self.gpu.display_grade;
+                    preview.focus_blur = lens_settings.focus_blur();
+                    preview.sensor_aspect = lens_settings
+                        .lens
+                        .and_then(crate::project::CineLens::gate_aspect);
+                    preview.show_grid = false;
+                    preview.particle_time = self.gpu.particle_time;
+                    preview.set_scene_effects(effects.iter().copied());
+                    preview.set_baked_shadow(shadow);
+                    let clean: Vec<_> = instances
+                        .iter()
+                        .map(|i| Instance {
+                            mesh: i.mesh,
+                            transform: i.transform,
+                            selected: false,
+                        })
+                        .collect();
+                    let width = (rect.width() * 0.28).clamp(180., 330.);
+                    let height = (width / lens.aspect()).min(rect.height() * 0.38);
+                    let bottom = rect.right_bottom() - Vec2::splat(12.);
+                    let frame_rect =
+                        Rect::from_min_max(bottom - Vec2::new(width, height + 41.), bottom);
+                    let picture = Rect::from_min_max(
+                        frame_rect.min + Vec2::new(1., 21.),
+                        frame_rect.max - Vec2::new(1., 21.),
+                    );
+                    let scale = ctx.pixels_per_point().min(2.);
+                    let image = preview.draw(
+                        [
+                            (picture.width() * scale).round().max(1.) as u32,
+                            (picture.height() * scale).round().max(1.) as u32,
+                        ],
+                        &camera,
+                        &clean,
+                    );
+                    painter.rect_filled(frame_rect, 2., PANEL);
+                    painter.rect_stroke(
+                        frame_rect,
+                        2.,
+                        Stroke::new(1_f32, LINE),
+                        StrokeKind::Inside,
+                    );
+                    painter.image(
+                        image,
+                        picture,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
+                        C::WHITE,
+                    );
+                    painter.text(
+                        frame_rect.center_top() + Vec2::new(0., 10.),
+                        egui::Align2::CENTER_CENTER,
+                        name,
+                        egui::FontId::proportional(12.),
+                        TEXT,
+                    );
+                    painter.text(
+                        frame_rect.center_bottom() - Vec2::new(0., 10.),
+                        egui::Align2::CENTER_CENTER,
+                        format!(
+                            "{:.1} mm   f/{:.1}   {:.2}:1",
+                            lens.focal_length(fov),
+                            lens_settings.aperture,
+                            lens.aspect()
+                        ),
+                        egui::FontId::proportional(11.),
+                        DIM,
+                    );
+                }
                 if instances.is_empty() && !self.project.outdoor && !cinematic {
                     painter.text(
                         rect.center(),
@@ -1689,16 +2270,17 @@ impl Editor {
             self.exit_prompt = true;
         }
         // Floating preview controls must not delete or move actors in the level behind them.
-        let over_dedicated_editor = ctx
-            .input(|i| i.pointer.hover_pos())
-            .and_then(|p| ctx.layer_id_at(p))
-            .is_some_and(|layer| {
-                [
-                    egui::Id::new("dedicated_asset_editor"),
-                    egui::Id::new("animation_workspace"),
-                ]
-                .contains(&layer.id)
-            });
+        let over_dedicated_editor = self.model_export.is_some()
+            || ctx
+                .input(|i| i.pointer.hover_pos())
+                .and_then(|p| ctx.layer_id_at(p))
+                .is_some_and(|layer| {
+                    [
+                        egui::Id::new("dedicated_asset_editor"),
+                        egui::Id::new("animation_workspace"),
+                    ]
+                    .contains(&layer.id)
+                });
         if !self.exit_prompt && self.project_prompt.is_none() && !self.movie.is_open() {
             if !ctx.wants_keyboard_input()
                 && !over_dedicated_editor
@@ -1723,7 +2305,9 @@ impl Editor {
                 if !ctx.input(|i| i.pointer.secondary_down()) {
                     self.transform_shortcuts(ctx);
                 }
-                if !self.gizmo_active() && ctx.input(|i| i.key_pressed(egui::Key::F)) {
+                if !self.gizmo_active()
+                    && ctx.input(|i| !i.pointer.secondary_down() && i.key_pressed(egui::Key::F))
+                {
                     self.frame_selected();
                 }
                 if !self.gizmo_active() && ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
@@ -1788,6 +2372,7 @@ impl Editor {
             }
             self.sequencer(ctx);
         }
+        self.refresh_physics();
         self.viewport(
             ctx,
             self.drawer_open
@@ -1813,6 +2398,7 @@ impl Editor {
         }
         self.draw_asset_editors(ctx);
         self.movie_export_ui(ctx);
+        self.model_export_ui(ctx);
         self.blueprint_window(ctx);
         self.tick_autosave(ctx, std::time::Instant::now());
     }

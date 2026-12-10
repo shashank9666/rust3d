@@ -6,10 +6,124 @@ const TAB: C = C::from_rgb(37, 37, 37);
 const COLUMN: C = C::from_rgb(46, 46, 46);
 const ACCENT: C = C::from_rgb(38, 175, 233);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PreviewQuality {
+    Low,
+    Medium,
+    High,
+    Epic,
+    Cinematic,
+}
+
+impl PreviewQuality {
+    const ALL: [Self; 5] = [
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Epic,
+        Self::Cinematic,
+    ];
+    fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::Epic => "Epic",
+            Self::Cinematic => "Cinematic",
+        }
+    }
+    fn percent(self) -> u16 {
+        match self {
+            Self::Low => 50,
+            Self::Medium => 67,
+            Self::High => 85,
+            Self::Epic => 100,
+            Self::Cinematic => 125,
+        }
+    }
+    pub(super) fn fps(self) -> u32 {
+        match self {
+            Self::Low => 24,
+            Self::Medium => 30,
+            _ => 60,
+        }
+    }
+    fn material(self) -> MaterialQuality {
+        match self {
+            Self::Low => MaterialQuality::Low,
+            Self::Medium => MaterialQuality::Medium,
+            Self::High => MaterialQuality::High,
+            _ => MaterialQuality::Epic,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum MaterialQuality {
+    Epic = 0,
+    High = 1,
+    Medium = 2,
+    Low = 3,
+}
+
+impl MaterialQuality {
+    const OPTIONS: [(Self, &'static str); 4] = [
+        (Self::Low, "Low"),
+        (Self::Medium, "Medium"),
+        (Self::High, "High"),
+        (Self::Epic, "Epic"),
+    ];
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Performance {
+    pub(super) realtime: bool,
+    pub(super) temporal_aa: bool,
+    pub(super) occlusion_enabled: bool,
+    pub(super) draw_distance: Option<f32>,
+    pub(super) preset: PreviewQuality,
+    pub(super) material: MaterialQuality,
+    pub(super) override_percent: Option<u16>,
+    pub(super) display_px: [u32; 2],
+}
+
+impl Default for Performance {
+    fn default() -> Self {
+        Self {
+            realtime: true,
+            temporal_aa: false,
+            occlusion_enabled: false,
+            draw_distance: None,
+            preset: PreviewQuality::Epic,
+            material: MaterialQuality::Epic,
+            override_percent: None,
+            display_px: [1; 2],
+        }
+    }
+}
+
+impl Performance {
+    pub(super) fn scaled(self, px: [u32; 2]) -> [u32; 2] {
+        let percent = f64::from(self.percent()) / 100.;
+        px.map(|axis| ((f64::from(axis) * percent).round() as u32).max(1))
+    }
+    fn percent(self) -> u16 {
+        self.override_percent.unwrap_or(self.preset.percent())
+    }
+    fn apply_preset(&mut self, preset: PreviewQuality) {
+        self.preset = preset;
+        self.material = preset.material();
+        self.override_percent = None;
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Workspace {
+    pub(super) performance: Performance,
     pub(super) world: bool,
     collapsed: bool,
+    lighting_collapsed: bool,
     outliner_fraction: Option<f32>,
     pub(super) log_open: bool,
     last: Option<(bool, String)>,
@@ -289,6 +403,129 @@ impl Editor {
             });
     }
 
+    fn performance_menu(&mut self, ui: &mut egui::Ui) {
+        let initial_fov = self.free_view_config().fov_deg;
+        let mut fov = initial_fov;
+        let settings = &mut self.chrome.performance;
+        let popup = pict_menu(ui, Icon::Performance, "", TEXT, |ui| {
+            ui.set_min_width(224.);
+            let realtime = ui.checkbox(&mut settings.realtime, "Realtime Viewport");
+            record(ui, "test-realtime-viewport", &realtime);
+            ui.label(
+                RichText::new("PERFORMANCE & SCALABILITY")
+                    .small()
+                    .strong()
+                    .color(DIM),
+            );
+            ui.menu_button("Preview Platform", |ui| {
+                ui.label("• Native Desktop (wgpu)");
+                ui.separator();
+                ui.add_enabled(false, egui::Button::new("Mobile and console targets"));
+                ui.label(
+                    RichText::new("Platform emulation is not available.")
+                        .small()
+                        .color(DIM),
+                );
+            });
+            ui.separator();
+            ui.menu_button("Viewport Scalability", |ui| {
+                for preset in PreviewQuality::ALL {
+                    if ui
+                        .selectable_label(settings.preset == preset, preset.label())
+                        .clicked()
+                    {
+                        settings.apply_preset(preset);
+                    }
+                }
+                ui.separator();
+                ui.label(
+                    RichText::new("Resolution, material detail and idle refresh rate")
+                        .small()
+                        .color(DIM),
+                );
+            });
+            ui.menu_button("Visibility & Anti-Aliasing", |ui| {
+                ui.checkbox(&mut settings.temporal_aa, "Temporal AA (stationary)");
+                ui.weak("Accumulates four jittered samples while the view is still.");
+                ui.add_enabled(
+                    !settings.temporal_aa,
+                    egui::Checkbox::new(
+                        &mut settings.occlusion_enabled,
+                        "Occlusion Culling (stationary)",
+                    ),
+                )
+                .on_disabled_hover_text("Turn off Temporal AA to view non-jittered occlusion.");
+                ui.weak("Skips fully hidden meshes when the editor view and scene are unchanged.");
+                let mut limited = settings.draw_distance.is_some();
+                if ui.checkbox(&mut limited, "Limit Draw Distance").changed() {
+                    settings.draw_distance = limited.then_some(150.);
+                }
+                if let Some(limit) = settings.draw_distance.as_mut() {
+                    ui.add(
+                        egui::DragValue::new(limit)
+                            .range(1.0..=100_000.)
+                            .prefix("Distance ")
+                            .speed(1.),
+                    );
+                }
+                ui.separator();
+                ui.add(
+                    egui::Slider::new(&mut fov, 5.0..=170.0)
+                        .text("Free View FOV")
+                        .suffix("°"),
+                );
+                ui.weak("Perspective FOV is vertical. Cine Cameras use their own lenses.");
+            });
+            ui.menu_button("Material Quality Level", |ui| {
+                for (tier, label) in MaterialQuality::OPTIONS {
+                    ui.selectable_value(&mut settings.material, tier, label);
+                }
+            });
+            ui.menu_button("Screen Percentage", |ui| {
+                let native = settings.display_px;
+                let [w, h] = self.gpu.drawable_size(settings.scaled(native));
+                ui.label(format!("Render: {w} × {h}"));
+                ui.label(format!("Viewport: {} × {}", native[0], native[1]));
+                let mut enabled = settings.override_percent.is_some();
+                if ui
+                    .checkbox(&mut enabled, "Override Screen Percentage")
+                    .changed()
+                {
+                    settings.override_percent = enabled.then(|| settings.preset.percent());
+                }
+                let mut percent = settings.percent();
+                if ui
+                    .add_enabled(
+                        enabled,
+                        egui::Slider::new(&mut percent, 25..=150).suffix("%"),
+                    )
+                    .changed()
+                {
+                    settings.override_percent = Some(percent);
+                }
+                ui.label(
+                    RichText::new("Preview only. Export resolution is unchanged.")
+                        .small()
+                        .color(DIM),
+                );
+            });
+        })
+        .response
+        .on_hover_text("Performance and scalability tools for this viewport");
+        record(ui, "test-performance-menu", &popup);
+        if !settings.realtime
+            && ui
+                .small_button(RichText::new("!").color(C::YELLOW))
+                .on_hover_text("Realtime is off. Click to restore it.")
+                .clicked()
+        {
+            settings.realtime = true;
+        }
+        if fov != initial_fov {
+            self.set_free_view_fov(fov);
+        }
+    }
+
     pub(super) fn viewport_tools(&mut self, ui: &mut egui::Ui) {
         let before = self.settings.clone();
         strip(ui, STRIP, 30., |ui| {
@@ -348,6 +585,7 @@ impl Editor {
                 );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.performance_menu(ui);
                 let _show = pict_menu(ui, Icon::Eye, "Show", TEXT, |ui| {
                     let mut grid = self.settings.show_grid.unwrap_or(!self.project.outdoor);
                     let control = ui.checkbox(&mut grid, "Grid");
@@ -420,7 +658,19 @@ impl Editor {
                     glyph(ui, Icon::Scene, 14., DIM);
                     ui.label("Outliner");
                 });
+
                 strip(ui, TAB, 31., |ui| {
+                    if self.project.outdoor && !self.project.actors.iter().any(|a| a.scene.is_some_and(|s| matches!(s, crate::project::SceneActor::SkyAtmosphere(_)))) {
+                        if ui.small_button("+ Lighting").on_hover_text("Add the missing outdoor lighting actors without replacing existing actors.").clicked() {
+                            let previous = self.project.actors.len();
+                            let result = self.project.add_outdoor_lighting();
+                            self.dirty |= self.project.actors.len() != previous;
+                            self.status = match result {
+                                Ok(()) => (true, "Outdoor lighting added".into()),
+                                Err(error) => (false, format!("Outdoor lighting: {error:#}")),
+                            };
+                        }
+                    }
                     glyph(ui, Icon::Search, 15., DIM);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.actors_search)
@@ -474,9 +724,36 @@ impl Editor {
                             });
                             r.response.on_hover_text("Current scene");
                             if !self.chrome.collapsed || !filter.is_empty() {
+
                                 let mut select = None;
-                                for (i, a) in self.project.actors.iter_mut().enumerate() {
-                                    if !a.name.to_lowercase().contains(&filter) {
+                                let is_environment = |a: &crate::project::Actor| a.scene.is_some_and(crate::project::SceneActor::environment_member);
+                                let matches_filter = |a: &crate::project::Actor| {
+                                    a.name.to_lowercase().contains(&filter)
+                                        || a.scene.is_some_and(|s| s.kind().label().to_lowercase().contains(&filter))
+                                        || (is_environment(a) && "lighting".contains(&filter))
+                                };
+                                if self.project.actors.iter().filter(|a| is_environment(a)).any(matches_filter) {
+                                    let fold = ui.horizontal(|ui| {
+                                        ui.add_space(9.);
+                                        let fold = ui.add(egui::Button::new("").min_size(egui::vec2(16., 17.)).frame(false));
+                                        triangle(ui, fold.rect.center(), self.chrome.lighting_collapsed, DIM);
+                                        glyph(ui, Icon::Folder, 13., C::from_rgb(202, 167, 106));
+                                        let name = ui.add_sized([label_col - 61., 19.],
+                                            egui::Label::new("Lighting").halign(egui::Align::LEFT).sense(Sense::click()));
+                                        ui.label(RichText::new("Folder").color(DIM));
+                                        fold.clicked() || name.clicked()
+                                    });
+                                    #[cfg(test)]
+                                    ctx.data_mut(|d| d.insert_temp(egui::Id::new("test-outliner-lighting"), fold.response.rect));
+                                    if fold.inner { self.chrome.lighting_collapsed = !self.chrome.lighting_collapsed; }
+                                }
+                                let rows = [true, false].into_iter().flat_map(|lighting| {
+                                    self.project.actors.iter().enumerate().filter_map(move |(index, a)|
+                                        (is_environment(a) == lighting).then_some((index, lighting)))
+                                }).collect::<Vec<_>>();
+                                for (i, lighting) in rows {
+                                    let a = &mut self.project.actors[i];
+                                    if !matches_filter(a) || (lighting && self.chrome.lighting_collapsed && filter.is_empty()) {
                                         continue;
                                     }
                                     let fill = if self.selected_actor == Some(i) {
@@ -509,6 +786,8 @@ impl Editor {
                                                 a.visible = !a.visible;
                                                 self.dirty = true;
                                             }
+
+                                            if lighting { ui.add_space(14.); }
                                             let row_icon = match a.scene.map(|s| s.kind()) {
                                                 Some(crate::project::SceneActorKind::Camera | crate::project::SceneActorKind::CineCamera) => Icon::Camera,
                                                 Some(crate::project::SceneActorKind::DirectionalLight | crate::project::SceneActorKind::PointLight
@@ -518,13 +797,17 @@ impl Editor {
                                                 None => Icon::Mesh,
                                             };
                                             glyph(ui, row_icon, 13., DIM);
-                                            let r = ui.add_sized(
-                                                [label_col - 55., 19.],
-                                                egui::Label::new(&a.name)
-                                                    .halign(egui::Align::LEFT)
-                                                    .truncate()
-                                                    .sense(Sense::click()),
-                                            );
+
+                                            let width = (label_col - if lighting { 69. } else { 55. }).max(25.);
+                                            let r = ui.allocate_ui_with_layout(
+                                                Vec2::new(width, 19.),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.set_min_width(width);
+                                                    ui.set_max_width(width);
+                                                    ui.add(egui::Label::new(&a.name).truncate().sense(Sense::click()))
+                                                }
+                                            ).inner;
                                             if r.clicked() {
                                                 select = Some(i);
                                             }

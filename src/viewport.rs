@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use wgpu::util::DeviceExt;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
 const FOV: f32 = std::f32::consts::FRAC_PI_4;
 const MESH_ATTRIBUTES: [wgpu::VertexAttribute; 3] =
@@ -15,8 +16,7 @@ const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array!
     3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4
 ];
 
-const UV_ATTRIBUTES: [wgpu::VertexAttribute; 3] =
-    wgpu::vertex_attr_array![8 => Float32x2, 9 => Float32x2, 10 => Float32x2];
+const UV_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![8 => Float32x2, 9 => Float32x2, 10 => Float32x2, 11 => Float32x2, 12 => Float32x2];
 
 /// Perspective orbit or one of the six cardinal, world-aligned editor views.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -124,7 +124,7 @@ impl OrbitCamera {
             target: Vec3::new(2.3, 1.6, -52.0),
             distance: 48.0,
             yaw: 0.11,
-            pitch: 0.448,
+            pitch: 0.13,
         }
     }
 
@@ -137,6 +137,25 @@ impl OrbitCamera {
     pub fn orbit(&mut self, delta: Vec2) {
         self.yaw = (self.yaw - delta.x * 0.009).rem_euclid(std::f32::consts::TAU);
         self.pitch = (self.pitch + delta.y * 0.009).clamp(-1.54, 1.54);
+    }
+
+    /// Turn the free editor view without orbiting its pivot.
+    pub fn look(&mut self, delta: Vec2) {
+        let eye = self.target + self.offset_direction() * self.distance;
+        self.orbit(delta);
+        self.target = eye - self.offset_direction() * self.distance;
+    }
+
+    pub fn fly(&mut self, [strafe, vertical, advance, local_up]: [f32; 4], step: f32) {
+        let forward = -self.offset_direction();
+        let right = forward.cross(Vec3::Y).normalize_or_zero();
+        let up = right.cross(forward);
+        let direction = right * strafe + Vec3::Y * vertical + forward * advance + up * local_up;
+        self.target += direction.clamp_length_max(1.) * step;
+    }
+
+    pub fn ground_dolly(&mut self, distance: f32) {
+        self.target -= Vec3::new(self.yaw.sin(), 0., self.yaw.cos()) * distance;
     }
 
     pub fn pan(&mut self, delta: Vec2, height: f32) {
@@ -249,10 +268,55 @@ impl OrbitCamera {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DrawBounds {
+    min: Vec3,
+    max: Vec3,
+}
+
+impl DrawBounds {
+    fn new(vertices: &[Vertex]) -> Option<Self> {
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        for vertex in vertices {
+            let p = Vec3::from_array(vertex.position);
+            if !p.is_finite() {
+                return None;
+            }
+            min = min.min(p);
+            max = max.max(p);
+        }
+        (!vertices.is_empty()).then_some(Self { min, max })
+    }
+
+    fn visible(self, planes: &[glam::Vec4]) -> bool {
+        planes.iter().all(|&plane| self.in_front_of(plane))
+    }
+
+    fn in_front_of(self, plane: glam::Vec4) -> bool {
+        let direction = plane.truncate();
+        let corner = Vec3::select(direction.cmpge(Vec3::ZERO), self.max, self.min);
+        let distance = direction.dot(corner) + plane.w;
+        let tolerance = 1.0e-5 * (direction.abs().dot(corner.abs()) + plane.w.abs()).max(1.);
+        distance >= -tolerance
+    }
+}
+
+fn clip_planes(local_to_clip: Mat4) -> [glam::Vec4; 6] {
+    // GPU clip space: -w <= x,y <= w, 0 <= z <= w.
+    let [x, y, z, w] = local_to_clip
+        .transpose()
+        .to_cols_array_2d()
+        .map(glam::Vec4::from_array);
+    [w + x, w - x, w + y, w - y, z, w - z]
+}
+
 #[derive(Clone)]
 pub struct GpuMesh {
     id: u64,
     shadow_geometry_key: u64,
+    draw_bounds: Option<DrawBounds>,
+    draw_sections: Vec<(std::ops::Range<u32>, DrawBounds)>,
     surface: f32,
     vertices: wgpu::Buffer,
     count: u32,
@@ -263,6 +327,7 @@ pub struct GpuMesh {
 struct TexturedMesh {
     uv: wgpu::Buffer,
     primitives: Vec<Primitive>,
+    blend_centers: Vec<Option<Vec3>>,
     materials: Vec<wgpu::BindGroup>,
 }
 
@@ -278,12 +343,13 @@ struct MaterialResources {
 struct MaterialData {
     base: [f32; 4],
     params: [f32; 4], // metallic, roughness, normal scale, has normal map
-    flags: [f32; 4],  // alpha cutoff (negative when off), unlit, reserved
+    flags: [f32; 4],  // alpha cutoff (negative when off), unlit, alpha blend, AO strength
+    emissive: [f32; 4],
 }
 
 impl MaterialResources {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let pairs = (0..3).flat_map(|i| {
+        let pairs = (0..5).flat_map(|i| {
             [
                 wgpu::BindGroupLayoutEntry {
                     binding: i * 2 + 1,
@@ -360,6 +426,29 @@ impl MaterialResources {
         Some(TexturedMesh {
             uv,
             primitives: mesh.primitives.clone(),
+            blend_centers: mesh
+                .primitives
+                .iter()
+                .map(|p| {
+                    if !mesh.materials.get(p.material)?.alpha_blend {
+                        return None;
+                    }
+                    let vertices = mesh
+                        .vertices
+                        .get(p.first as usize..p.first.saturating_add(p.count) as usize)?;
+                    if vertices.is_empty() {
+                        return None;
+                    }
+                    let (lo, hi) = vertices.iter().fold(
+                        (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+                        |(lo, hi), v| {
+                            let p = Vec3::from_array(v.position);
+                            (lo.min(p), hi.max(p))
+                        },
+                    );
+                    Some(lo * 0.5 + hi * 0.5)
+                })
+                .collect(),
             materials,
         })
     }
@@ -435,6 +524,10 @@ impl MaterialResources {
             &self.flat_normal,
             textures,
         );
+        let (emissive, emissive_sampler, _) =
+            upload_map(mat.emissive_texture.as_ref(), true, &self.white, textures);
+        let (occlusion, occlusion_sampler, has_occlusion) =
+            upload_map(mat.occlusion_texture.as_ref(), false, &self.white, textures);
         let params = MaterialData {
             base: mat.base_color,
             params: [
@@ -446,9 +539,14 @@ impl MaterialResources {
             flags: [
                 mat.alpha_cutoff.unwrap_or(-1.),
                 f32::from(u8::from(mat.unlit)),
-                0.,
-                0.,
+                f32::from(u8::from(mat.alpha_blend)),
+                if has_occlusion {
+                    mat.occlusion_strength
+                } else {
+                    0.
+                },
             ],
+            emissive: Vec3::from_array(mat.emissive).extend(0.).to_array(),
         };
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(&mat.name),
@@ -483,6 +581,22 @@ impl MaterialResources {
             wgpu::BindGroupEntry {
                 binding: 6,
                 resource: wgpu::BindingResource::Sampler(&normal_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(&emissive),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: wgpu::BindingResource::Sampler(&emissive_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: wgpu::BindingResource::TextureView(&occlusion),
+            },
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: wgpu::BindingResource::Sampler(&occlusion_sampler),
             },
         ];
         device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -528,6 +642,7 @@ fn texture_view(
     texture.create_view(&Default::default())
 }
 
+#[derive(Clone, Copy)]
 pub struct Instance<'a> {
     pub mesh: &'a GpuMesh,
     pub transform: Mat4,
@@ -549,7 +664,377 @@ impl InstanceData {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DisplayGrade {
+    pub filmic: bool,
+    pub contrast: f32,
+    pub saturation: f32,
+}
+
+impl Default for DisplayGrade {
+    fn default() -> Self {
+        Self {
+            filmic: false,
+            contrast: 1.,
+            saturation: 1.,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FocusBlur {
+    pub focal_distance: f32,
+    /// Computed lens factor in fractions of sensor height.
+    pub normalized_radius: f32,
+}
+
+const DISPLAY_SHADER: &str = r#"
+@group(0) @binding(0) var scene: texture_2d<f32>;
+struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32> };
+@group(0) @binding(1) var<uniform> display: Display;
+@group(0) @binding(2) var scene_depth: texture_depth_2d;
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32((i << 1u) & 2u) * 2.0 - 1.0, f32(i & 2u) * 2.0 - 1.0, 0.0, 1.0);
+}
+
+fn linear_depth(depth: f32) -> f32 {
+    let near = display.lens.x;
+    let far = display.lens.y;
+    return near / max(1.0 - depth * (1.0 - near / far), near / far);
+}
+
+fn scene_with_focus(pixel: vec2<i32>) -> vec3<f32> {
+    let color = max(textureLoad(scene, pixel, 0).rgb, vec3<f32>(0.0));
+    if display.lens.w <= 0.0 { return color; }
+    let gate_min = vec2<i32>(display.gate.xy);
+    let gate_max = gate_min + vec2<i32>(display.gate.zw) - 1;
+    if any(pixel < gate_min) || any(pixel > gate_max) { return color; }
+    let z = linear_depth(textureLoad(scene_depth, pixel, 0));
+    let focus = display.lens.z;
+    let radius = min(14.0, abs(z - focus) / max(z, 0.0001) * display.lens.w * display.gate.w);
+    if radius < 0.75 { return color; }
+    var color_sum = color * 2.0;
+    var weight_sum = 2.0;
+    let rays = array<vec2<f32>, 12>(
+        vec2<f32>(0.32, 0.0), vec2<f32>(-0.35, 0.08), vec2<f32>(0.02, 0.44),
+        vec2<f32>(-0.08, -0.47), vec2<f32>(0.7, 0.22), vec2<f32>(0.5, 0.65),
+        vec2<f32>(-0.54, 0.66), vec2<f32>(-0.8, 0.29), vec2<f32>(-0.72, -0.57),
+        vec2<f32>(-0.23, -0.88), vec2<f32>(0.62, -0.55), vec2<f32>(0.91, -0.24));
+    for (var i = 0u; i < 12u; i += 1u) {
+        let q = clamp(pixel + vec2<i32>(round(rays[i] * radius)), gate_min, gate_max);
+        let sample_z = linear_depth(textureLoad(scene_depth, q, 0));
+        // Reject much nearer surfaces when gathering far-field bokeh.
+        let weight = select(0.0, 1.0, z <= focus || sample_z >= z * 0.80);
+        color_sum += textureLoad(scene, q, 0).rgb * weight;
+        weight_sum += weight;
+    }
+    return color_sum / weight_sum;
+}
+
+fn apply_grade(source: vec3<f32>) -> vec4<f32> {
+    let grade = display.grade;
+    var rgb = source;
+    if grade.y != 1.0 {
+        rgb = 0.18 * pow(rgb / 0.18, vec3<f32>(grade.y));
+    }
+    let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    rgb = max(mix(vec3<f32>(luma), rgb, grade.z), vec3<f32>(0.0));
+    if grade.x > 0.5 {
+        // Neutral film-style shoulder, using the peak channel to preserve hue.
+        let peak = max(rgb.r, max(rgb.g, rgb.b));
+        let shoulder = max(peak - 0.5, 0.0);
+        let rolled = min(peak, 0.5) + 0.5 * shoulder / (shoulder + 0.5);
+        rgb *= rolled / max(peak, 0.00001);
+    }
+    // The sRGB attachment converts the linear result exactly once.
+    return vec4<f32>(rgb, 1.0);
+}
+
+@fragment
+fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    return apply_grade(scene_with_focus(vec2<i32>(p.xy)));
+}
+
+@fragment
+fn accumulate(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(scene_with_focus(vec2<i32>(p.xy)) * display.grade.w, display.grade.w);
+}
+
+@fragment
+fn resolve_motion(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let accumulated = textureLoad(scene, vec2<i32>(p.xy), 0);
+    return apply_grade(accumulated.rgb / max(accumulated.a, 0.00001));
+}
+"#;
+
+// The GPU reduces opaque depth to 16 x 16 pixel tiles. A tile stores the
+// farthest depth, including clear pixels, so it can prove total occlusion
+// without assuming that the occluder fills its bounding rectangle.
+const OCC_TILE: u32 = 16;
+const OCCLUSION_SHADER: &str = r#"
+@group(0) @binding(0) var opaque_depth: texture_depth_2d;
+@group(0) @binding(1) var<storage, read_write> tile_max: array<f32>;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let dimensions = textureDimensions(opaque_depth);
+    let tiles = (dimensions + vec2<u32>(15)) / 16u;
+    if any(id.xy >= tiles) { return; }
+    let first = id.xy * 16u;
+    let end = min(first + vec2<u32>(16u), dimensions);
+    var farthest = 0.0;
+    for (var y = first.y; y < end.y; y += 1u) {
+        for (var x = first.x; x < end.x; x += 1u) {
+            farthest = max(farthest, textureLoad(opaque_depth, vec2<i32>(i32(x), i32(y)), 0));
+        }
+    }
+    tile_max[id.y * tiles.x + id.x] = farthest;
+}
+"#;
+
+struct OcclusionGrid {
+    size: [u32; 2],
+    tiles_x: usize,
+    depths: Vec<f32>,
+}
+
+impl OcclusionGrid {
+    fn hides(&self, bounds: DrawBounds, local_to_clip: Mat4) -> bool {
+        let mut min_px = glam::Vec2::splat(f32::INFINITY);
+        let mut max_px = glam::Vec2::splat(f32::NEG_INFINITY);
+        let mut closest = 1.0_f32;
+        let size = glam::Vec2::new(self.size[0] as f32, self.size[1] as f32);
+        for x in [bounds.min.x, bounds.max.x] {
+            for y in [bounds.min.y, bounds.max.y] {
+                for z in [bounds.min.z, bounds.max.z] {
+                    let projected = local_to_clip * glam::Vec4::new(x, y, z, 1.);
+                    if !projected.is_finite() || projected.w <= 0. {
+                        return false;
+                    }
+                    let ndc = projected.truncate() / projected.w;
+                    // Bypass clipping/near-plane intersections; the bounds need all corners.
+                    if ndc.x.abs() >= 1. || ndc.y.abs() >= 1. || !(0.0..1.0).contains(&ndc.z) {
+                        return false;
+                    }
+                    let px = (glam::Vec2::new(ndc.x, -ndc.y) * 0.5 + 0.5) * size;
+                    min_px = min_px.min(px);
+                    max_px = max_px.max(px);
+                    closest = closest.min(ndc.z);
+                }
+            }
+        }
+        let lo = (min_px.floor() - glam::Vec2::ONE)
+            .max(glam::Vec2::ZERO)
+            .as_uvec2()
+            / OCC_TILE;
+        let hi = (max_px.ceil() + glam::Vec2::ONE)
+            .min(size - glam::Vec2::ONE)
+            .as_uvec2()
+            / OCC_TILE;
+        (lo.y..=hi.y).all(|y| {
+            (lo.x..=hi.x).all(|x| {
+                let offset = y as usize * self.tiles_x + x as usize;
+                self.depths
+                    .get(offset)
+                    .is_some_and(|&z| z + 0.00002 < closest)
+            })
+        })
+    }
+}
+
+struct PendingOcclusion {
+    read: wgpu::Buffer,
+    done: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    size: [u32; 2],
+    valid: bool,
+}
+
+struct Occlusion {
+    pipeline: wgpu::ComputePipeline,
+    grid: Option<OcclusionGrid>,
+    pending: Option<PendingOcclusion>,
+    failed: bool,
+}
+
+impl Occlusion {
+    fn new(device: &wgpu::Device) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("occlusion depth tiles"),
+            source: wgpu::ShaderSource::Wgsl(OCCLUSION_SHADER.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("occlusion depth tiles"),
+            layout: None,
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        Self {
+            pipeline,
+            grid: None,
+            pending: None,
+            failed: false,
+        }
+    }
+
+    fn poll(&mut self, device: &wgpu::Device, unchanged: bool) {
+        if !unchanged {
+            self.grid = None;
+            if let Some(pending) = &mut self.pending {
+                pending.valid = false;
+            }
+        }
+        let Some(pending) = &self.pending else {
+            return;
+        };
+        let _ = device.poll(wgpu::Maintain::Poll);
+        let status = pending.done.try_recv();
+        if matches!(status, Err(std::sync::mpsc::TryRecvError::Empty)) {
+            return;
+        }
+        let pending = self.pending.take().unwrap();
+        if let Ok(Ok(())) = status {
+            if pending.valid {
+                let slice = pending.read.slice(..);
+                let map = slice.get_mapped_range();
+                self.grid = Some(OcclusionGrid {
+                    size: pending.size,
+                    tiles_x: pending.size[0].div_ceil(OCC_TILE) as usize,
+                    depths: bytemuck::cast_slice(&map).to_vec(),
+                });
+            }
+            pending.read.unmap();
+        } else {
+            self.failed = true;
+        }
+    }
+
+    fn submit(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &Target,
+        encoder: &mut Option<wgpu::CommandEncoder>,
+    ) {
+        let Some(encoder_ref) = encoder.as_mut() else {
+            return;
+        };
+        let [tw, th] = target.size.map(|n| n.div_ceil(OCC_TILE));
+        let bytes = u64::from(tw) * u64::from(th) * 4;
+        let tiles = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("occlusion tile depths"),
+            size: bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let read = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("occlusion readback"),
+            size: bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("occlusion depth source"),
+            layout: &self.pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&target.depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: tiles.as_entire_binding(),
+                },
+            ],
+        });
+        {
+            let mut pass = encoder_ref.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("reduce opaque depth"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(tw.div_ceil(8), th.div_ceil(8), 1);
+        }
+        encoder_ref.copy_buffer_to_buffer(&tiles, 0, &read, 0, bytes);
+        queue.submit([encoder.take().unwrap().finish()]);
+        let (tx, done) = std::sync::mpsc::channel();
+        read.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.pending = Some(PendingOcclusion {
+            read,
+            done,
+            size: target.size,
+            valid: true,
+        });
+    }
+}
+
+struct TemporalTarget {
+    size: [u32; 2],
+    view: wgpu::TextureView,
+    group: wgpu::BindGroup,
+}
+
+impl TemporalTarget {
+    fn new(
+        device: &wgpu::Device,
+        target: &Target,
+        layout: &wgpu::BindGroupLayout,
+        grade: &wgpu::Buffer,
+    ) -> Self {
+        let [width, height] = target.size;
+        let view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("linear shutter accumulation"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shutter resolve source"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: grade.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&target.depth_view),
+                },
+            ],
+        });
+        Self {
+            size: target.size,
+            view,
+            group,
+        }
+    }
+}
+
 struct Target {
+    _hdr: wgpu::Texture,
+    hdr_view: wgpu::TextureView,
+    grade_group: wgpu::BindGroup,
     _color: wgpu::Texture,
     color_view: wgpu::TextureView,
     _depth: wgpu::Texture,
@@ -557,7 +1042,12 @@ struct Target {
     size: [u32; 2],
 }
 impl Target {
-    fn new(device: &wgpu::Device, size: [u32; 2]) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        size: [u32; 2],
+        layout: &wgpu::BindGroupLayout,
+        grade: &wgpu::Buffer,
+    ) -> Self {
         let size_3d = wgpu::Extent3d {
             width: size[0],
             height: size[1],
@@ -576,15 +1066,44 @@ impl Target {
             view_formats: &[],
         };
         let color = device.create_texture(&desc);
+        let hdr = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("linear HDR scene"),
+            format: HDR_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            ..desc
+        });
+        let hdr_view = hdr.create_view(&Default::default());
         let depth = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("viewport depth"),
             format: DEPTH,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             ..desc
         });
+        let depth_view = depth.create_view(&Default::default());
+        let grade_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("display-grade source"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&hdr_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: grade.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&depth_view),
+                },
+            ],
+        });
         Self {
+            _hdr: hdr,
+            hdr_view,
+            grade_group,
             color_view: color.create_view(&Default::default()),
-            depth_view: depth.create_view(&Default::default()),
+            depth_view,
             _color: color,
             _depth: depth,
             size,
@@ -619,6 +1138,8 @@ struct SceneEffects {
     sky_ambient: [f32; 4],
     fog: [f32; 4],
     atmosphere: [f32; 4],
+    sun: [f32; 4],
+    clouds: [f32; 4],
     lights: [PreviewLight; MAX_PREVIEW_LIGHTS],
 }
 
@@ -669,6 +1190,10 @@ impl SceneEffects {
                     atmosphere_seen = true;
                     continue;
                 }
+                SceneActor::VolumetricCloud(c) if result.clouds[3] == 0.0 => {
+                    result.clouds = [c.coverage, c.opacity, 0., 1.];
+                    continue;
+                }
                 _ => continue,
             };
             result.control[1] = 1.0;
@@ -683,6 +1208,11 @@ impl SceneEffects {
                 direction
             };
             let scale = transform.x_axis.truncate().length();
+
+            let use_sun = kind == 1.0 && settings.atmosphere_sun && result.sun[3] == 0.0;
+            if use_sun {
+                result.sun = (-direction).extend(1.).to_array();
+            }
             result.control[0] += 1.0;
             result.lights[index] = PreviewLight {
                 position_kind: origin.extend(kind).to_array(),
@@ -697,11 +1227,219 @@ impl SceneEffects {
                     settings.cone_deg.clamp(1.0, 89.5).to_radians().cos(),
                     (settings.width * scale).max(0.01),
                     (settings.height * scale).max(0.01),
-                    0.0,
+                    f32::from(use_sun),
                 ],
             };
         }
         result
+    }
+}
+
+// One compact, non-virtual directional depth map shared by viewport and capture.
+const LIVE_SHADOW_EDGE: u32 = 1024;
+
+fn live_sun_projection(basis: &ViewBasis, distance: f32, toward_sun: Vec3) -> Mat4 {
+    let radius = (distance * 1.25).clamp(16., 96.);
+    let up = if toward_sun.y.abs() > 0.98 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    };
+    let light_view = Mat4::look_to_rh(Vec3::ZERO, -toward_sun, up);
+    let center = light_view.transform_point3(basis.eye - basis.back * radius * 0.45);
+    let texel = 2. * radius / LIVE_SHADOW_EDGE as f32;
+    let snapped = (center / texel).round() * texel;
+    Mat4::orthographic_rh(-radius, radius, -radius, radius, 0., 384.)
+        * Mat4::from_translation(Vec3::new(-snapped.x, -snapped.y, -snapped.z - 192.))
+        * light_view
+}
+
+struct LiveSunShadow {
+    view: wgpu::TextureView,
+    buffer: wgpu::Buffer,
+    group: wgpu::BindGroup,
+    opaque: wgpu::RenderPipeline,
+    masked: wgpu::RenderPipeline,
+    previous: Option<Mat4>,
+    casters: Vec<(u64, Mat4)>,
+}
+
+impl LiveSunShadow {
+    fn new(
+        device: &wgpu::Device,
+        view: wgpu::TextureView,
+        buffer: wgpu::Buffer,
+        shader: &wgpu::ShaderModule,
+        materials: &wgpu::BindGroupLayout,
+    ) -> Self {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("live sun depth draw"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(144),
+                },
+                count: None,
+            }],
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("live sun depth draw"),
+            layout: &layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }],
+        });
+        let make = |textured| {
+            let mut buffers = vec![
+                wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Vertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &MESH_ATTRIBUTES,
+                },
+                wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<InstanceData>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &INSTANCE_ATTRIBUTES,
+                },
+            ];
+            let mut groups = vec![&layout];
+            if textured {
+                groups.push(materials);
+                buffers.push(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<TexCoords>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &UV_ATTRIBUTES,
+                });
+            }
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("live sun depth layout"),
+                bind_group_layouts: &groups,
+                push_constant_ranges: &[],
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("live sun depth"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: shader,
+                    entry_point: Some(if textured {
+                        "live_depth_textured"
+                    } else {
+                        "live_depth"
+                    }),
+                    compilation_options: Default::default(),
+                    buffers: &buffers,
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::Less,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: textured.then(|| wgpu::FragmentState {
+                    module: shader,
+                    entry_point: Some("live_mask"),
+                    compilation_options: Default::default(),
+                    targets: &[],
+                }),
+                multiview: None,
+                cache: None,
+            })
+        };
+        Self {
+            view,
+            buffer,
+            group,
+            opaque: make(false),
+            masked: make(true),
+            previous: None,
+            casters: Vec::new(),
+        }
+    }
+
+    fn render(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        projection: Option<(usize, Mat4)>,
+        instance_buffer: &wgpu::Buffer,
+        instances: &[Instance<'_>],
+    ) {
+        let mut uniforms = [[0.; 4]; 5];
+        let Some((slot, matrix)) = projection else {
+            if self.previous.take().is_some() {
+                queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&uniforms));
+            }
+            return;
+        };
+        let keys = || instances.iter().map(|i| (i.mesh.id, i.transform));
+        let rebuild = self.previous != Some(matrix) || !self.casters.iter().copied().eq(keys());
+        uniforms[..4].copy_from_slice(&matrix.to_cols_array_2d());
+        uniforms[4][0] = (slot + 1) as f32;
+        queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&uniforms));
+        if !rebuild {
+            return;
+        }
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("live sun occluders"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_bind_group(0, &self.group, &[]);
+        pass.set_vertex_buffer(1, instance_buffer.slice(..));
+        for (idx, item) in instances.iter().enumerate() {
+            if item.mesh.count == 0 {
+                continue;
+            }
+            let planes = clip_planes(matrix * item.transform);
+            if item.mesh.draw_bounds.is_some_and(|b| !b.visible(&planes)) {
+                continue;
+            }
+            let idx = idx as u32 + 1;
+            pass.set_vertex_buffer(0, item.mesh.vertices.slice(..));
+            if let Some(mesh) = &item.mesh.textured {
+                pass.set_pipeline(&self.masked);
+                pass.set_vertex_buffer(2, mesh.uv.slice(..));
+                for (prim, alpha) in mesh.primitives.iter().zip(&mesh.blend_centers) {
+                    if alpha.is_some() {
+                        continue;
+                    }
+                    if let Some(material) = mesh.materials.get(prim.material) {
+                        pass.set_bind_group(1, material, &[]);
+                        pass.draw(prim.first..prim.first + prim.count, idx..idx + 1);
+                    }
+                }
+            } else {
+                pass.set_pipeline(&self.opaque);
+                if item.mesh.draw_sections.is_empty() {
+                    pass.draw(0..item.mesh.count, idx..idx + 1);
+                } else {
+                    for (range, bounds) in &item.mesh.draw_sections {
+                        if bounds.visible(&planes) {
+                            pass.draw(range.clone(), idx..idx + 1);
+                        }
+                    }
+                }
+            }
+        }
+        self.previous = Some(matrix);
+        self.casters.clear();
+        self.casters.extend(keys());
     }
 }
 
@@ -711,14 +1449,36 @@ pub struct Viewport {
     unlit_meshes: wgpu::RenderPipeline,
     textured_meshes: wgpu::RenderPipeline,
     textured_unlit: wgpu::RenderPipeline,
+    blended_meshes: wgpu::RenderPipeline,
+    blended_unlit: wgpu::RenderPipeline,
     materials: MaterialResources,
     pub unlit: bool,
+    pub realtime: bool,
+    pub material_quality: u8,
     pub outdoor: bool,
     pub fov_deg: f32,
     pub projection: Projection,
     pub near_clip: Option<f32>,
     pub far_clip: Option<f32>,
     pub exposure_ev: f32,
+    pub sensor_aspect: Option<f32>,
+    pub display_grade: DisplayGrade,
+    pub(crate) focus_blur: Option<FocusBlur>,
+    pub(crate) temporal_aa: bool,
+    pub(crate) occlusion_enabled: bool,
+    occlusion: Option<Occlusion>,
+    taa_samples: usize,
+    previous_taa: bool,
+    pub(crate) draw_distance: Option<f32>,
+    last_draw_distance: Option<f32>,
+    last_focus_blur: Option<FocusBlur>,
+    grade_buffer: wgpu::Buffer,
+    grade_layout: wgpu::BindGroupLayout,
+    grade_pipeline: wgpu::RenderPipeline,
+    accumulation_pipeline: wgpu::RenderPipeline,
+    resolve_motion_pipeline: wgpu::RenderPipeline,
+    temporal_target: Option<TemporalTarget>,
+    last_grade: Option<DisplayGrade>,
     sky: wgpu::RenderPipeline,
     grid: wgpu::RenderPipeline,
     pub show_grid: bool,
@@ -728,14 +1488,30 @@ pub struct Viewport {
     scene_buffer: wgpu::Buffer,
     shadow_buffer: wgpu::Buffer,
     shadow_texture: wgpu::Texture,
+    live_sun: LiveSunShadow,
     baked_shadow: Option<std::sync::Arc<crate::light_bake::Shadow>>,
     scene_effects: SceneEffects,
+    pub(crate) particle_time: f32,
+    emitters: Vec<(crate::particles::Emitter, Mat4)>,
+    particle_inputs: Vec<(crate::particles::Emitter, Mat4)>,
+    particle_view: Option<(f32, Vec3)>,
+    particle_meshes: Vec<GpuMesh>,
     last_scene_effects: Option<SceneEffects>,
     instance_buffer: wgpu::Buffer,
     instances_allocated: usize,
     target: Target,
     texture: Option<TextureId>,
-    last_view: Option<(OrbitCamera, bool, bool, bool, f32, ViewConfig, f32)>,
+    last_view: Option<(
+        OrbitCamera,
+        bool,
+        bool,
+        bool,
+        f32,
+        ViewConfig,
+        f32,
+        u8,
+        Option<f32>,
+    )>,
     last_instances: Vec<(u64, Mat4, bool)>,
     #[cfg(test)]
     pub render_passes: usize,
@@ -794,6 +1570,29 @@ impl Viewport {
             view_formats: &[],
         });
         let shadow_view = shadow_texture.create_view(&Default::default());
+        let live_view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("live sun depth map"),
+                size: wgpu::Extent3d {
+                    width: LIVE_SHADOW_EDGE,
+                    height: LIVE_SHADOW_EDGE,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let live_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("live sun transform"),
+            size: 144,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("viewport camera layout"),
             entries: &[
@@ -839,6 +1638,26 @@ impl Viewport {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(80),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let camera_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -861,6 +1680,14 @@ impl Viewport {
                     binding: 3,
                     resource: wgpu::BindingResource::TextureView(&shadow_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: live_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&live_view),
+                },
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -869,6 +1696,8 @@ impl Viewport {
             push_constant_ranges: &[],
         });
         let materials = MaterialResources::new(device, &state.queue);
+        let live_sun =
+            LiveSunShadow::new(device, live_view, live_buffer, &shader, &materials.layout);
         let textured_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("textured viewport pipeline layout"),
             bind_group_layouts: &[&camera_layout, &materials.layout],
@@ -934,8 +1763,9 @@ impl Viewport {
                     entry_point: Some(fragment),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: FORMAT,
-                        blend: grid.then_some(wgpu::BlendState::ALPHA_BLENDING),
+                        format: HDR_FORMAT,
+                        blend: (grid || textured && !writes_depth)
+                            .then_some(wgpu::BlendState::ALPHA_BLENDING),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
@@ -943,7 +1773,100 @@ impl Viewport {
                 cache: None,
             })
         };
-        let target = Target::new(device, [1, 1]);
+        let grade_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("display grade"),
+            size: 48,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let grade_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("linear HDR input"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(48),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let grade_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("display grade"),
+            source: wgpu::ShaderSource::Wgsl(DISPLAY_SHADER.into()),
+        });
+        let grade_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("display grade"),
+                bind_group_layouts: &[&grade_layout],
+                push_constant_ranges: &[],
+            });
+        let make_display_pass = |entry, format, blend| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("filmic output transform"),
+                layout: Some(&grade_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &grade_shader,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &grade_shader,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview: None,
+                cache: None,
+            })
+        };
+        let add = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let grade_pipeline = make_display_pass("fs", FORMAT, None);
+        let accumulation_pipeline = make_display_pass(
+            "accumulate",
+            HDR_FORMAT,
+            Some(wgpu::BlendState {
+                color: add,
+                alpha: add,
+            }),
+        );
+        let resolve_motion_pipeline = make_display_pass("resolve_motion", FORMAT, None);
+        let target = Target::new(device, [1, 1], &grade_layout, &grade_buffer);
         let texture = display.then(|| {
             state.renderer.write().register_native_texture(
                 device,
@@ -985,6 +1908,22 @@ impl Viewport {
                 false,
                 true,
             ),
+            blended_meshes: pipeline(
+                "viewport translucent",
+                wgpu::PrimitiveTopology::TriangleList,
+                "mesh_textured",
+                false,
+                false,
+                true,
+            ),
+            blended_unlit: pipeline(
+                "viewport translucent unlit",
+                wgpu::PrimitiveTopology::TriangleList,
+                "mesh_textured_unlit",
+                false,
+                false,
+                true,
+            ),
             sky: pipeline(
                 "viewport sky",
                 wgpu::PrimitiveTopology::TriangleList,
@@ -1002,12 +1941,32 @@ impl Viewport {
                 false,
             ),
             unlit: false,
+            realtime: false,
+            material_quality: 0,
             outdoor: false,
             fov_deg: 45.0,
             projection: Projection::Perspective,
             near_clip: None,
             far_clip: None,
             exposure_ev: 0.0,
+            sensor_aspect: None,
+            display_grade: DisplayGrade::default(),
+            focus_blur: None,
+            last_focus_blur: None,
+            temporal_aa: false,
+            occlusion_enabled: false,
+            occlusion: None,
+            taa_samples: 0,
+            previous_taa: false,
+            draw_distance: None,
+            last_draw_distance: None,
+            grade_buffer,
+            grade_layout,
+            grade_pipeline,
+            accumulation_pipeline,
+            resolve_motion_pipeline,
+            temporal_target: None,
+            last_grade: None,
             materials,
             show_grid: true,
             grid_step: 10.,
@@ -1016,8 +1975,14 @@ impl Viewport {
             scene_buffer,
             shadow_buffer,
             shadow_texture,
+            live_sun,
             baked_shadow: None,
             scene_effects: SceneEffects::zeroed(),
+            particle_time: 0.,
+            emitters: Vec::new(),
+            particle_inputs: Vec::new(),
+            particle_view: None,
+            particle_meshes: Vec::new(),
             last_scene_effects: None,
             instance_buffer: make_instance_buffer(device, 32),
             instances_allocated: 32,
@@ -1032,6 +1997,21 @@ impl Viewport {
 
     pub fn upload(&self, mesh: &Mesh) -> GpuMesh {
         let mut gpu = upload_vertices(&self.state.device, &mesh.vertices, &mesh.name);
+
+        gpu.draw_sections = mesh
+            .draw_sections
+            .iter()
+            .filter_map(|range| {
+                let vertices = mesh
+                    .vertices
+                    .get(range.start as usize..range.end as usize)?;
+                Some((range.clone(), DrawBounds::new(vertices)?))
+            })
+            .collect();
+        // Malformed section metadata must never cause partial draws.
+        if gpu.draw_sections.len() != mesh.draw_sections.len() {
+            gpu.draw_sections.clear();
+        }
         gpu.textured = self
             .materials
             .upload(&self.state.device, &self.state.queue, mesh);
@@ -1064,7 +2044,44 @@ impl Viewport {
         &mut self,
         actors: impl IntoIterator<Item = (&'a crate::project::SceneActor, Mat4)>,
     ) {
-        self.scene_effects = SceneEffects::from_actors(actors);
+        self.emitters.clear();
+        self.scene_effects =
+            SceneEffects::from_actors(actors.into_iter().inspect(|(actor, transform)| {
+                if let crate::project::SceneActor::ParticleEmitter(settings) = actor {
+                    if self.emitters.len() < 16 {
+                        self.emitters.push((*settings, *transform));
+                    }
+                }
+            }));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_particle_meshes(&self) -> usize {
+        self.particle_meshes.len()
+    }
+
+    fn prepare_particles(&mut self, eye: Vec3) {
+        if self.emitters.is_empty() {
+            self.particle_inputs.clear();
+            self.particle_meshes.clear();
+            self.particle_view = None;
+            return;
+        }
+        let view = (self.particle_time, eye);
+        if self.particle_view == Some(view) && self.particle_inputs == self.emitters {
+            return;
+        }
+        self.particle_meshes = self
+            .emitters
+            .iter()
+            .map(|&(settings, transform)| {
+                crate::particles::mesh(settings, self.particle_time, transform, eye)
+            })
+            .filter(|mesh| !mesh.vertices.is_empty())
+            .map(|mesh| self.upload(&mesh))
+            .collect();
+        self.particle_inputs.clone_from(&self.emitters);
+        self.particle_view = Some(view);
     }
 
     /// CPU bake data is uploaded only when the active bake changes, not every frame.
@@ -1106,8 +2123,28 @@ impl Viewport {
         self.last_view = None;
     }
 
+    pub(crate) fn local_bounds(mesh: &GpuMesh) -> Option<(Vec3, Vec3)> {
+        mesh.draw_bounds.map(|b| (b.min, b.max))
+    }
+
     pub(crate) fn shadow_geometry_key(mesh: &GpuMesh) -> u64 {
         mesh.shadow_geometry_key
+    }
+
+    pub(crate) fn drawable_size(&self, size: [u32; 2]) -> [u32; 2] {
+        limit_size(
+            size,
+            self.state
+                .device
+                .limits()
+                .max_texture_dimension_2d
+                .min(2048),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drawable_extent(&self) -> [u32; 2] {
+        self.target.size
     }
 
     pub fn view_config(&self) -> ViewConfig {
@@ -1135,10 +2172,48 @@ impl Viewport {
         camera: &OrbitCamera,
         instances: &[Instance<'_>],
     ) {
+        self.render_temporal(size, camera, instances, None);
+    }
+
+    /// A consecutive run of samples starts at 0 and publishes only at count-1.
+    pub(crate) fn needs_occlusion_poll(&self) -> bool {
+        self.occlusion
+            .as_ref()
+            .is_some_and(|o| !o.failed && o.grid.is_none())
+    }
+
+    pub(crate) fn needs_aa_samples(&self) -> bool {
+        self.temporal_aa && (1..4).contains(&self.taa_samples)
+    }
+
+    pub(crate) fn render_temporal(
+        &mut self,
+        size: [u32; 2],
+        camera: &OrbitCamera,
+        instances: &[Instance<'_>],
+        temporal: Option<(usize, usize)>,
+    ) {
+        debug_assert!(temporal.is_none_or(|(i, count)| count >= 2 && i < count));
+        let size = self.drawable_size(size);
+        let config = self.view_config();
+        self.prepare_particles(camera.basis(config).eye);
+        let combined;
+        let instances = if self.particle_meshes.is_empty() {
+            instances
+        } else {
+            combined = instances
+                .iter()
+                .copied()
+                .chain(self.particle_meshes.iter().map(|mesh| Instance {
+                    mesh,
+                    transform: Mat4::IDENTITY,
+                    selected: false,
+                }))
+                .collect::<Vec<_>>();
+            combined.as_slice()
+        };
         let device = &self.state.device;
         let queue = &self.state.queue;
-        let size = limit_size(size, device.limits().max_texture_dimension_2d.min(2048));
-        let config = self.view_config();
         let exposure = if self.exposure_ev.is_finite() {
             self.exposure_ev.clamp(-12.0, 12.0).exp2()
         } else {
@@ -1152,20 +2227,59 @@ impl Viewport {
             self.grid_step,
             config,
             exposure,
+            self.material_quality,
+            self.sensor_aspect,
         );
-        if size == self.target.size
+        let unchanged = size == self.target.size
             && self.last_view == Some(view)
+            && self.last_grade == Some(self.display_grade)
+            && self.last_focus_blur == self.focus_blur
             && self.last_scene_effects == Some(self.scene_effects)
             && self
                 .last_instances
                 .iter()
                 .copied()
                 .eq(instances.iter().map(instance_key))
+            && self.draw_distance == self.last_draw_distance;
+        let taa = self.temporal_aa && self.texture.is_some() && temporal.is_none();
+        let use_occlusion = self.occlusion_enabled
+            && !taa
+            && temporal.is_none()
+            && self.sensor_aspect.is_none()
+            && self.texture.is_some();
+        if use_occlusion {
+            self.occlusion
+                .get_or_insert_with(|| Occlusion::new(device))
+                .poll(device, unchanged);
+        } else {
+            self.occlusion = None;
+        }
+        let reduce_depth = unchanged
+            && self
+                .occlusion
+                .as_ref()
+                .is_some_and(|o| !o.failed && o.grid.is_none() && o.pending.is_none());
+        if !taa || !self.previous_taa || !unchanged {
+            self.taa_samples = 0;
+        }
+        if taa && self.taa_samples == 4
+            || !taa
+                && !self.previous_taa
+                && temporal.is_none()
+                && !self.realtime
+                && unchanged
+                && !reduce_depth
         {
             return;
         }
+        self.previous_taa = taa;
+        let temporal = if taa {
+            Some((self.taa_samples, 4))
+        } else {
+            temporal
+        };
         if size != self.target.size {
-            let target = Target::new(device, size);
+            let target = Target::new(device, size, &self.grade_layout, &self.grade_buffer);
             if let Some(texture) = self.texture {
                 self.state
                     .renderer
@@ -1178,6 +2292,15 @@ impl Viewport {
                     );
             }
             self.target = target;
+            self.temporal_target = None;
+        }
+        if temporal.is_some() && self.temporal_target.as_ref().is_none_or(|t| t.size != size) {
+            self.temporal_target = Some(TemporalTarget::new(
+                device,
+                &self.target,
+                &self.grade_layout,
+                &self.grade_buffer,
+            ));
         }
 
         let payload: Vec<_> = std::iter::once(InstanceData::new(Mat4::IDENTITY, false))
@@ -1192,10 +2315,30 @@ impl Viewport {
             self.instance_buffer = make_instance_buffer(device, self.instances_allocated);
         }
         queue.write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&payload));
-        let aspect = size[0] as f32 / size[1] as f32;
+        let [width, height] = size.map(|n| n as f32);
+        let mut gate = [0., 0., width, height];
+        if let Some(aspect) = self.sensor_aspect.filter(|a| a.is_finite() && *a > 0.) {
+            if width > height * aspect {
+                let fit = (height * aspect).round().clamp(1., width);
+                gate = [((width - fit) * 0.5).floor(), 0., fit, height];
+            } else {
+                let fit = (width / aspect).round().clamp(1., height);
+                gate = [0., ((height - fit) * 0.5).floor(), width, fit];
+            }
+        }
+        let aspect = gate[2] / gate[3];
         let basis = camera.basis(config);
         let ortho = config.projection.is_orthographic();
-        let vp = basis.view_projection(aspect, config).to_cols_array_2d();
+        let mut view_projection = basis.view_projection(aspect, config);
+        if taa {
+            // Stationary history only; screen-space jitter is reset on any scene or view shift.
+            let [x, y] =
+                [[0., 0.], [-0.375, -0.250], [0.375, -0.125], [0., 0.375]][self.taa_samples];
+            view_projection =
+                Mat4::from_translation(Vec3::new(2. * x / gate[2], 2. * y / gate[3], 0.))
+                    * view_projection;
+        }
+        let vp = view_projection.to_cols_array_2d();
         let values = [
             vp[0],
             vp[1],
@@ -1207,7 +2350,12 @@ impl Viewport {
                 .to_array(),
             (basis.up * basis.vertical_half).extend(0.).to_array(),
             (-basis.back).extend(camera.distance).to_array(),
-            [u32::from(ortho) as f32, basis.grid_normal, exposure, 0.0],
+            [
+                u32::from(ortho) as f32,
+                basis.grid_normal,
+                exposure,
+                f32::from(self.material_quality),
+            ],
         ];
         queue.write_buffer(&self.camera, 0, bytemuck::cast_slice(&values));
         if self.last_scene_effects != Some(self.scene_effects) {
@@ -1221,18 +2369,40 @@ impl Viewport {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("viewport passes"),
         });
+        let live_projection = (!self.unlit)
+            .then(|| {
+                let slot = self
+                    .scene_effects
+                    .lights
+                    .iter()
+                    .position(|light| light.shape[3] > 0.5 && light.color_power[3] > 0.)?;
+                let dir = Vec3::from_array(self.scene_effects.sun[..3].try_into().ok()?);
+                Some((slot, live_sun_projection(&basis, camera.distance, dir)))
+            })
+            .flatten();
+        self.live_sun.render(
+            queue,
+            &mut encoder,
+            live_projection,
+            &self.instance_buffer,
+            instances,
+        );
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("viewport scene"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.target.color_view,
+                    view: &self.target.hdr_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.017,
-                            g: 0.023,
-                            b: 0.034,
-                            a: 1.0,
+                        load: wgpu::LoadOp::Clear(if self.sensor_aspect.is_some() {
+                            wgpu::Color::BLACK
+                        } else {
+                            wgpu::Color {
+                                r: 0.017,
+                                g: 0.023,
+                                b: 0.034,
+                                a: 1.0,
+                            }
                         }),
                         store: wgpu::StoreOp::Store,
                     },
@@ -1241,22 +2411,40 @@ impl Viewport {
                     view: &self.target.depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Discard,
+                        store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+            pass.set_viewport(gate[0], gate[1], gate[2], gate[3], 0., 1.);
             pass.set_bind_group(0, &self.camera_group, &[]);
             if !ortho && (self.outdoor || self.scene_effects.atmosphere[3] > 0.0) {
                 pass.set_pipeline(&self.sky);
                 pass.draw(0..3, 0..1);
             }
             pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+            let mut transparent = Vec::new();
 
             for (index, item) in instances.iter().enumerate() {
                 if item.mesh.count == 0 {
+                    continue;
+                }
+
+                let local_to_clip = view_projection * item.transform;
+                let planes = clip_planes(local_to_clip);
+                let occlusion = self.occlusion.as_ref().and_then(|o| o.grid.as_ref());
+                let distance_plane = self.draw_distance.map(|limit| {
+                    let plane = basis.back.extend(limit - basis.back.dot(basis.eye));
+                    item.transform.transpose() * plane
+                });
+                let visible = |bounds: DrawBounds| {
+                    bounds.visible(&planes)
+                        && distance_plane.is_none_or(|plane| bounds.in_front_of(plane))
+                        && occlusion.is_none_or(|grid| !grid.hides(bounds, local_to_clip))
+                };
+                if item.mesh.draw_bounds.is_some_and(|b| !visible(b)) {
                     continue;
                 }
                 let instance_id = index as u32 + 1;
@@ -1268,7 +2456,13 @@ impl Viewport {
                         &self.textured_meshes
                     });
                     pass.set_vertex_buffer(2, mesh.uv.slice(..));
-                    for prim in &mesh.primitives {
+                    for (prim, center) in mesh.primitives.iter().zip(&mesh.blend_centers) {
+                        if let Some(center) = center {
+                            let depth = (item.transform.transform_point3(*center) - basis.eye)
+                                .dot(-basis.back);
+                            transparent.push((depth, instance_id, item, mesh, prim));
+                            continue;
+                        }
                         if let Some(material) = mesh.materials.get(prim.material) {
                             pass.set_bind_group(1, material, &[]);
                             pass.draw(
@@ -1283,16 +2477,128 @@ impl Viewport {
                     } else {
                         &self.meshes
                     });
-                    pass.draw(0..item.mesh.count, instance_id..instance_id + 1);
+
+                    if item.mesh.draw_sections.is_empty() {
+                        pass.draw(0..item.mesh.count, instance_id..instance_id + 1);
+                    } else {
+                        for (range, bounds) in &item.mesh.draw_sections {
+                            if visible(*bounds) {
+                                pass.draw(range.clone(), instance_id..instance_id + 1);
+                            }
+                        }
+                    }
                 }
             }
             if self.show_grid {
                 pass.set_pipeline(&self.grid);
                 pass.draw(0..3, 0..1);
             }
+            if !transparent.is_empty() {
+                transparent.sort_by(|a, b| b.0.total_cmp(&a.0));
+                pass.set_pipeline(if self.unlit {
+                    &self.blended_unlit
+                } else {
+                    &self.blended_meshes
+                });
+                for (_, id, item, mesh, prim) in transparent {
+                    if let Some(material) = mesh.materials.get(prim.material) {
+                        pass.set_vertex_buffer(0, item.mesh.vertices.slice(..));
+                        pass.set_vertex_buffer(2, mesh.uv.slice(..));
+                        pass.set_bind_group(1, material, &[]);
+                        pass.draw(prim.first..prim.first + prim.count, id..id + 1);
+                    }
+                }
+            }
         }
-        queue.submit([encoder.finish()]);
-        self.last_view = Some(view);
+        let grade = self.display_grade;
+        let focus = self.focus_blur.filter(|_| !ortho);
+        let display_values = [
+            [
+                f32::from(grade.filmic),
+                grade.contrast,
+                grade.saturation,
+                temporal.map_or(0., |(_, count)| 1. / count as f32),
+            ],
+            [
+                basis.near,
+                basis.far,
+                focus.map_or(1., |f| f.focal_distance),
+                focus.map_or(0., |f| f.normalized_radius),
+            ],
+            gate,
+        ];
+        queue.write_buffer(&self.grade_buffer, 0, bytemuck::cast_slice(&display_values));
+        if let Some((i, _)) = temporal {
+            let target = self.temporal_target.as_ref().expect("temporal target");
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("accumulate shutter sample"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target.view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: if i == 0 {
+                            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                        } else {
+                            wgpu::LoadOp::Load
+                        },
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.accumulation_pipeline);
+            pass.set_bind_group(0, &self.target.grade_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        if taa || temporal.is_none_or(|(i, count)| i + 1 == count) {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("HDR to display"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.target.color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            if temporal.is_some() {
+                pass.set_pipeline(&self.resolve_motion_pipeline);
+                pass.set_bind_group(
+                    0,
+                    &self
+                        .temporal_target
+                        .as_ref()
+                        .expect("temporal target")
+                        .group,
+                    &[],
+                );
+            } else {
+                pass.set_pipeline(&self.grade_pipeline);
+                pass.set_bind_group(0, &self.target.grade_group, &[]);
+            }
+            pass.draw(0..3, 0..1);
+        }
+        let mut encoder = Some(encoder);
+        if reduce_depth {
+            self.occlusion
+                .as_mut()
+                .unwrap()
+                .submit(device, queue, &self.target, &mut encoder);
+        }
+        if let Some(encoder) = encoder {
+            queue.submit([encoder.finish()]);
+        }
+        self.last_grade = Some(self.display_grade);
+        self.last_focus_blur = self.focus_blur;
+        self.last_view = (taa || temporal.is_none()).then_some(view);
+        self.last_draw_distance = self.draw_distance;
+        self.taa_samples += usize::from(taa);
         self.last_scene_effects = Some(self.scene_effects);
         self.last_instances.clear();
         self.last_instances
@@ -1421,6 +2727,8 @@ fn upload_vertices(device: &wgpu::Device, vertices: &[Vertex], label: &str) -> G
     }
     GpuMesh {
         shadow_geometry_key: shadow_key.finish(),
+        draw_bounds: DrawBounds::new(vertices),
+        draw_sections: Vec::new(),
         surface: 0.0,
         textured: None,
         id: NEXT_MESH.fetch_add(1, Ordering::Relaxed),
@@ -1436,6 +2744,29 @@ fn upload_vertices(device: &wgpu::Device, vertices: &[Vertex], label: &str) -> G
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+
+    fn terrain_components_cover_every_vertex_and_cull_conservatively() {
+        let mesh = crate::landscape::terrain();
+        assert!(mesh.draw_sections.len() > 1);
+        let mut end = 0;
+        for range in &mesh.draw_sections {
+            assert_eq!(range.start, end);
+            assert!(range.len() <= 32 * 32 * 6 && range.len() % 3 == 0);
+            end = range.end;
+        }
+        assert_eq!(end as usize, mesh.vertices.len());
+        let bounds = DrawBounds {
+            min: Vec3::new(-0.5, -0.5, 0.25),
+            max: Vec3::new(0.5, 0.5, 0.75),
+        };
+        assert!(bounds.visible(&clip_planes(Mat4::IDENTITY)));
+        assert!(bounds.visible(&clip_planes(Mat4::from_translation(Vec3::new(1.5, 0., 0.)))));
+        assert!(!bounds.visible(&clip_planes(Mat4::from_translation(Vec3::new(1.6, 0., 0.)))));
+        assert!(!bounds.visible(&clip_planes(Mat4::from_translation(-Vec3::Z))));
+        assert!(!bounds.visible(&clip_planes(Mat4::from_translation(Vec3::Z))));
+    }
 
     #[test]
     fn orbit_pan_and_frame_keep_camera_in_valid_range() {
@@ -1764,6 +3095,527 @@ mod tests {
 
     #[test]
     #[ignore = "requires a wgpu adapter"]
+    fn emissive_ao_and_sorted_translucency_reach_the_gpu() {
+        let asset = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/import/material-panels.glb");
+        let source = crate::import::load(&asset).unwrap();
+        let state = gpu_fixture();
+        let mut viewport = Viewport::new_capture(&state);
+        viewport.show_grid = false;
+        let camera = OrbitCamera {
+            target: Vec3::ZERO,
+            distance: 4.,
+            yaw: 0.,
+            pitch: 0.,
+        };
+        let plane = |rgba, unlit, alpha_blend| {
+            let mut material = source.materials[0].clone();
+            material.base_color = rgba;
+            material.base_color_texture = None;
+            material.normal_texture = None;
+            material.metal_rough_texture = None;
+            material.metallic = 0.;
+            material.roughness = 1.;
+            material.alpha_cutoff = None;
+            material.alpha_blend = alpha_blend;
+            material.unlit = unlit;
+            let vertices = [
+                [-2., -2., 0.],
+                [2., -2., 0.],
+                [2., 2., 0.],
+                [-2., -2., 0.],
+                [2., 2., 0.],
+                [-2., 2., 0.],
+            ]
+            .into_iter()
+            .map(|position| Vertex {
+                position,
+                normal: [0., 0., 1.],
+                color: [1.; 3],
+            })
+            .collect();
+            Mesh {
+                vertices,
+                materials: vec![material],
+                uvs: vec![TexCoords::default(); 6],
+                primitives: vec![Primitive {
+                    first: 0,
+                    count: 6,
+                    material: 0,
+                }],
+                ..Mesh::default()
+            }
+        };
+        let pick = |viewport: &mut Viewport, layers: &[(&GpuMesh, f32)]| {
+            let draws: Vec<_> = layers
+                .iter()
+                .map(|(mesh, z)| Instance {
+                    mesh,
+                    transform: Mat4::from_translation(Vec3::Z * *z),
+                    selected: false,
+                })
+                .collect();
+            viewport.render([64, 64], &camera, &draws);
+            let pixels = read64(&state, viewport);
+            let offset = (32 * 64 + 32) * 4;
+            [pixels[offset], pixels[offset + 1], pixels[offset + 2]]
+        };
+        let base = viewport.upload(&plane([0., 0., 1., 1.], true, false));
+        let red = viewport.upload(&plane([1., 0., 0., 0.5], true, true));
+        let green = viewport.upload(&plane([0., 1., 0., 0.5], true, true));
+        let layered = pick(&mut viewport, &[(&red, 1.), (&green, 0.5), (&base, 0.)]);
+        assert!(
+            layered[0] > layered[1] && layered[1].abs_diff(layered[2]) < 4,
+            "{layered:?}"
+        );
+        assert_eq!(
+            layered,
+            pick(&mut viewport, &[(&base, 0.), (&green, 0.5), (&red, 1.)])
+        );
+        assert_eq!(pick(&mut viewport, &[(&base, 2.), (&red, 0.)]), [0, 0, 255]);
+
+        let mut glowing = plane([0., 0., 0., 1.], false, false);
+        glowing.materials[0].emissive = [0.0, 0.65, 0.0];
+        let glow = viewport.upload(&glowing);
+        let p = pick(&mut viewport, &[(&glow, 0.)]);
+        assert!(p[1] > 190 && p[0] < 20 && p[2] < 20, "{p:?}");
+
+        let mut material = plane([0.7, 0.7, 0.7, 1.], false, false);
+        let plain = viewport.upload(&material);
+        let co = &mut material.materials[0];
+        co.occlusion_strength = 1.;
+        co.occlusion_texture = Some(TextureMap {
+            image: std::sync::Arc::new(ImportedImage {
+                name: "black".into(),
+                width: 1,
+                height: 1,
+                rgba: vec![0, 0, 0, 255],
+            }),
+            tex_coord: 0,
+            wrap_u: Wrap::Clamp,
+            wrap_v: Wrap::Clamp,
+            min_linear: false,
+            mag_linear: false,
+        });
+        let with_ao = viewport.upload(&material);
+        let p = pick(&mut viewport, &[(&plain, 0.)]);
+        let q = pick(&mut viewport, &[(&with_ao, 0.)]);
+        assert!(q[0] > 30 && p[0] > q[0] + 15, "{p:?} -> {q:?}");
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn focus_blur_keeps_the_focal_plane_sharp() {
+        let state = gpu_fixture();
+        let mut v = Viewport::new_capture(&state);
+        v.show_grid = false;
+        v.unlit = true;
+        let camera = OrbitCamera {
+            target: Vec3::ZERO,
+            distance: 4.,
+            yaw: 0.,
+            pitch: 0.,
+        };
+        let mesh = v.upload(&Mesh {
+            vertices: [
+                [-2., -2., 0.],
+                [0., -2., 0.],
+                [0., 2., 0.],
+                [-2., -2., 0.],
+                [0., 2., 0.],
+                [-2., 2., 0.],
+            ]
+            .into_iter()
+            .map(|position| Vertex {
+                position,
+                normal: [0., 0., 1.],
+                color: [1., 0., 0.],
+            })
+            .collect(),
+            ..Mesh::default()
+        });
+        let sample = |v: &mut Viewport, focus_blur| {
+            v.focus_blur = focus_blur;
+            v.render(
+                [64, 64],
+                &camera,
+                &[Instance {
+                    mesh: &mesh,
+                    transform: Mat4::IDENTITY,
+                    selected: false,
+                }],
+            );
+            read64(&state, v)[(32 * 64 + 30) * 4]
+        };
+        let sharp = sample(&mut v, None);
+        let focused = sample(
+            &mut v,
+            Some(FocusBlur {
+                focal_distance: 4.,
+                normalized_radius: 0.1,
+            }),
+        );
+        let blurred = sample(
+            &mut v,
+            Some(FocusBlur {
+                focal_distance: 20.,
+                normalized_radius: 0.1,
+            }),
+        );
+        assert_eq!(focused, sharp);
+        assert!(
+            blurred < sharp.saturating_sub(5),
+            "out-of-focus edge should soften: {sharp} -> {blurred}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn opaque_depth_tiles_cull_only_proven_hidden_bounds() {
+        let state = gpu_fixture();
+        let mut v = Viewport::new(&state);
+        v.show_grid = false;
+        v.unlit = true;
+        v.occlusion_enabled = true;
+        let camera = OrbitCamera {
+            target: Vec3::ZERO,
+            distance: 4.,
+            yaw: 0.,
+            pitch: 0.,
+        };
+        let plane = |r: f32, color| Mesh {
+            vertices: [
+                [-r, -r, 0.],
+                [r, -r, 0.],
+                [r, r, 0.],
+                [-r, -r, 0.],
+                [r, r, 0.],
+                [-r, r, 0.],
+            ]
+            .into_iter()
+            .map(|position| Vertex {
+                position,
+                normal: [0., 0., 1.],
+                color,
+            })
+            .collect(),
+            ..Mesh::default()
+        };
+        let front = v.upload(&plane(1.15, [0., 0., 1.]));
+        let hidden = v.upload(&plane(0.16, [1., 0., 0.]));
+        let cover = Mat4::from_translation(Vec3::Z);
+        let behind = Instance {
+            mesh: &hidden,
+            transform: Mat4::IDENTITY,
+            selected: false,
+        };
+        let draws = [
+            Instance {
+                mesh: &front,
+                transform: cover,
+                selected: false,
+            },
+            behind,
+        ];
+        v.render([64, 64], &camera, &draws);
+        assert!(
+            !v.occlusion.as_ref().unwrap().pending.is_some(),
+            "skip readback while changing"
+        );
+        v.render([64, 64], &camera, &draws);
+        let _ = state.device.poll(wgpu::Maintain::Wait);
+        v.render([64, 64], &camera, &draws);
+        let grid = v
+            .occlusion
+            .as_ref()
+            .and_then(|o| o.grid.as_ref())
+            .expect("depth tiles ready");
+        assert!(grid.hides(hidden.draw_bounds.unwrap(), camera.matrix(1.)));
+        assert!(!grid.hides(front.draw_bounds.unwrap(), camera.matrix(1.) * cover));
+        let pixel = |v: &Viewport| {
+            let bytes = read64(&state, v);
+            let i = (32 * 64 + 32) * 4;
+            [bytes[i], bytes[i + 1], bytes[i + 2]]
+        };
+        assert_eq!(pixel(&v), [0, 0, 255]);
+        v.render([64, 64], &camera, &draws[1..]);
+        assert!(
+            v.occlusion.as_ref().unwrap().grid.is_none(),
+            "removing the occluder invalidates the tiles"
+        );
+        assert_eq!(pixel(&v), [255, 0, 0]);
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn stationary_temporal_history_and_draw_distance_are_viewport_only() {
+        let state = gpu_fixture();
+        let mut viewport = Viewport::new(&state);
+        viewport.show_grid = false;
+        viewport.unlit = true;
+        viewport.temporal_aa = true;
+        let mut camera = OrbitCamera {
+            target: Vec3::ZERO,
+            distance: 4.,
+            yaw: 0.,
+            pitch: 0.,
+        };
+        let dot = viewport.upload(&Mesh {
+            vertices: [[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]]
+                .into_iter()
+                .map(|position| Vertex {
+                    position,
+                    normal: [0., 0., 1.],
+                    color: [1., 0., 0.],
+                })
+                .collect(),
+            ..Mesh::default()
+        });
+        let draw = |view: &mut Viewport, cam: &OrbitCamera| {
+            view.render(
+                [64, 64],
+                cam,
+                &[Instance {
+                    mesh: &dot,
+                    transform: Mat4::IDENTITY,
+                    selected: false,
+                }],
+            );
+        };
+        for n in 1..=4 {
+            draw(&mut viewport, &camera);
+            assert_eq!(viewport.taa_samples, n);
+            assert_eq!(viewport.needs_aa_samples(), n != 4);
+        }
+        let done = viewport.render_passes;
+        draw(&mut viewport, &camera);
+        assert_eq!(viewport.render_passes, done);
+        camera.distance = 6.;
+        draw(&mut viewport, &camera);
+        assert_eq!(viewport.taa_samples, 1);
+        let center = |view: &Viewport| read64(&state, view)[(32 * 64 + 32) * 4];
+        assert!(center(&viewport) > 240);
+        viewport.draw_distance = Some(4.);
+        draw(&mut viewport, &camera);
+        assert_eq!(viewport.taa_samples, 1);
+        assert!(center(&viewport) < 70, "far triangle must be culled");
+        let mut movie = Viewport::new_capture(&state);
+        movie.unlit = true;
+        movie.show_grid = false;
+        draw(&mut movie, &camera);
+        assert!(
+            center(&movie) > 240,
+            "preview limit must not be applied to capture"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn shutter_samples_accumulate_linearly_before_grading() {
+        let state = gpu_fixture();
+        let mut viewport = Viewport::new_capture(&state);
+        viewport.show_grid = false;
+        viewport.unlit = true;
+        viewport.exposure_ev = 2.;
+        viewport.display_grade.filmic = true;
+        let camera = OrbitCamera {
+            target: Vec3::ZERO,
+            distance: 4.,
+            yaw: 0.,
+            pitch: 0.,
+        };
+        let dot = viewport.upload(&Mesh {
+            vertices: [
+                [-0.2, -1., 0.],
+                [0.2, -1., 0.],
+                [0.2, 1., 0.],
+                [-0.2, -1., 0.],
+                [0.2, 1., 0.],
+                [-0.2, 1., 0.],
+            ]
+            .into_iter()
+            .map(|position| Vertex {
+                position,
+                normal: [0., 0., 1.],
+                color: [1., 0., 0.],
+            })
+            .collect(),
+            ..Mesh::default()
+        });
+        let draw = |viewport: &mut Viewport, index, x| {
+            viewport.render_temporal(
+                [64, 64],
+                &camera,
+                &[Instance {
+                    mesh: &dot,
+                    transform: Mat4::from_translation(Vec3::X * x),
+                    selected: false,
+                }],
+                Some((index, 2)),
+            );
+        };
+        draw(&mut viewport, 0, -0.5);
+        draw(&mut viewport, 1, 0.5);
+        let motion = read64(&state, &viewport);
+        let red = |bytes: &[u8], x: usize| bytes[(32 * 64 + x) * 4];
+        assert!(
+            red(&motion, 22) > 228 && red(&motion, 41) > 228,
+            "both HDR samples must contribute before tonemapping"
+        );
+        assert!(
+            red(&motion, 32) < 70,
+            "samples are evaluated at different scene positions"
+        );
+        viewport.render_temporal([64, 64], &camera, &[], Some((0, 2)));
+        viewport.render_temporal([64, 64], &camera, &[], Some((1, 2)));
+        let blank = read64(&state, &viewport);
+        assert!(
+            red(&blank, 22) < 70 && red(&blank, 41) < 70,
+            "a new frame must not inherit the previous shutter accumulation"
+        );
+        draw(&mut viewport, 0, -0.5);
+        draw(&mut viewport, 1, 0.5);
+        assert_eq!(read64(&state, &viewport), motion);
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn filmic_rolloff_preserves_overbright_highlight_detail() {
+        let state = gpu_fixture();
+        let mut v = Viewport::new_capture(&state);
+        v.show_grid = false;
+        v.unlit = true;
+        let camera = OrbitCamera {
+            target: Vec3::ZERO,
+            distance: 4.,
+            yaw: 0.,
+            pitch: 0.,
+        };
+        let mesh = v.upload(&Mesh {
+            vertices: [
+                [-2., -2., 0.],
+                [2., -2., 0.],
+                [2., 2., 0.],
+                [-2., -2., 0.],
+                [2., 2., 0.],
+                [-2., 2., 0.],
+            ]
+            .into_iter()
+            .map(|position| Vertex {
+                position,
+                normal: [0., 0., 1.],
+                color: [1., 0.5, 0.2],
+            })
+            .collect(),
+            ..Mesh::default()
+        });
+        let sample = |v: &mut Viewport, ev| {
+            v.exposure_ev = ev;
+            v.render(
+                [64, 64],
+                &camera,
+                &[Instance {
+                    mesh: &mesh,
+                    transform: Mat4::IDENTITY,
+                    selected: false,
+                }],
+            );
+            let pixels = read64(&state, v);
+            let i = (32 * 64 + 32) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2]]
+        };
+        assert_eq!(sample(&mut v, 1.)[0], 255);
+        assert_eq!(sample(&mut v, 2.)[0], 255);
+        v.display_grade.filmic = true;
+        let a = sample(&mut v, 1.);
+        let b = sample(&mut v, 2.);
+        assert!(a[0] < b[0] && b[0] < 255, "{a:?} -> {b:?}");
+        v.display_grade.saturation = 0.;
+        let mono = sample(&mut v, 2.);
+        assert_eq!(mono[0], mono[1]);
+        assert_eq!(mono[1], mono[2]);
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn live_sun_moves_with_the_caster_in_preview_and_export() {
+        use crate::project::{LightSettings, SceneActor};
+        let state = gpu_fixture();
+        let sun = SceneActor::DirectionalLight(LightSettings {
+            color: [1.; 3],
+            intensity: 1.1,
+            range: 10.,
+            cone_deg: 45.,
+            width: 1.,
+            height: 1.,
+            atmosphere_sun: true,
+        });
+        let rotation = Mat4::from_rotation_x(-0.45);
+        let camera = OrbitCamera {
+            target: Vec3::new(0., -0.483, 0.),
+            distance: 4.,
+            yaw: 0.,
+            pitch: 0.,
+        };
+        let mut viewport = Viewport::new(&state);
+        let mut export = Viewport::new_capture(&state);
+        for target in [&mut viewport, &mut export] {
+            target.show_grid = false;
+            target.set_scene_effects([(&sun, rotation)]);
+        }
+        let plane = |r: f32| Mesh {
+            vertices: [
+                [-r, -r, 0.],
+                [r, -r, 0.],
+                [r, r, 0.],
+                [-r, -r, 0.],
+                [r, r, 0.],
+                [-r, r, 0.],
+            ]
+            .into_iter()
+            .map(|position| Vertex {
+                position,
+                normal: [0., 0., 1.],
+                color: [0.55; 3],
+            })
+            .collect(),
+            ..Mesh::default()
+        };
+        let ground = viewport.upload(&plane(2.));
+        let caster = viewport.upload(&plane(0.28));
+        let sample = |v: &mut Viewport, x| {
+            v.render(
+                [64, 64],
+                &camera,
+                &[
+                    Instance {
+                        mesh: &ground,
+                        transform: Mat4::IDENTITY,
+                        selected: false,
+                    },
+                    Instance {
+                        mesh: &caster,
+                        transform: Mat4::from_translation(Vec3::new(x, 0., 1.)),
+                        selected: false,
+                    },
+                ],
+            );
+            let pixels = read64(&state, v);
+            pixels[(32 * 64 + 32) * 4]
+        };
+        let shadow = sample(&mut viewport, 0.);
+        let lit = sample(&mut viewport, 1.25);
+        assert!(
+            lit > shadow + 40,
+            "moving the caster should reveal sunlight: {shadow} -> {lit}"
+        );
+        assert_eq!(sample(&mut export, 0.), shadow);
+        assert_eq!(sample(&mut export, 1.25), lit);
+        assert_eq!(sample(&mut viewport, 0.), shadow);
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
     fn baked_depth_darkens_only_the_matching_directional_light() -> anyhow::Result<()> {
         use crate::project::{LightSettings, SceneActor};
         let state = gpu_fixture();
@@ -1803,6 +3655,7 @@ mod tests {
                 cone_deg: 45.,
                 width: 1.,
                 height: 1.,
+                atmosphere_sun: false,
             })
         };
         viewport.set_scene_effects([
@@ -1906,6 +3759,7 @@ mod tests {
             cone_deg: 45.,
             width: 5.,
             height: 3.,
+            atmosphere_sun: false,
         };
         let front = Mat4::from_translation(Vec3::Z * 3.);
         for (name, light) in [

@@ -361,6 +361,7 @@ impl Editor {
             } else {
                 ContentKind::Meshes
             };
+            self.content_path = ContentPath::Model(index, self.content_kind);
             self.drawer_open = !self.show_content;
         }
         if let Some(target) = next {
@@ -533,6 +534,13 @@ fn material_inspector(ui: &mut egui::Ui, material: &Material, state: &mut AssetE
     ui.strong("Material Details");
     ui.separator();
     ui.label(&material.name);
+    ui.small(if material.alpha_blend {
+        "Blend Mode: Translucent"
+    } else if material.alpha_cutoff.is_some() {
+        "Blend Mode: Masked"
+    } else {
+        "Blend Mode: Opaque"
+    });
     if let Some(draft) = state.draft.as_mut() {
         let before = draft.value;
         ui.horizontal(|ui| {
@@ -557,6 +565,8 @@ fn material_inspector(ui: &mut egui::Ui, material: &Material, state: &mut AssetE
         ("Base Color", &material.base_color_texture),
         ("Metallic / Roughness", &material.metal_rough_texture),
         ("Normal", &material.normal_texture),
+        ("Emissive", &material.emissive_texture),
+        ("Ambient Occlusion", &material.occlusion_texture),
     ] {
         if let Some(map) = map {
             ui.small(format!(
@@ -591,6 +601,8 @@ fn material_sphere(material: Material) -> Mesh {
                 base: uv,
                 metal_rough: uv,
                 normal: uv,
+                emissive: uv,
+                occlusion: uv,
             },
         )
     };

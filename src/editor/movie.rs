@@ -18,6 +18,55 @@ use std::{
     time::Duration,
 };
 
+const SAMPLE_COUNTS: [u32; 4] = [1, 2, 4, 8];
+
+#[derive(Clone, Copy, Debug)]
+struct Shutter {
+    angle: f32,
+    samples: u32,
+}
+
+impl Default for Shutter {
+    fn default() -> Self {
+        Self {
+            angle: 180.,
+            samples: 1,
+        }
+    }
+}
+
+impl Shutter {
+    fn times(self, sequence: &Sequence, frame: u32) -> ([f32; 8], usize) {
+        let mut times = [frame as f32; 8];
+        let n = self.samples as usize;
+        if self.angle == 0. || n == 1 {
+            return (times, 1);
+        }
+        let start = sequence
+            .camera_cuts()
+            .range(..=frame)
+            .next_back()
+            .map_or(0, |(&f, _)| f);
+        let end = sequence
+            .camera_cuts()
+            .range((frame + 1)..)
+            .next()
+            .map_or(LAST_FRAME, |(&f, _)| f);
+        // Centered shutter, restricted to this shot and sequence. Exporting a smaller
+        // frame range doesn't change the exposure window for the remaining frames.
+        let half = self.angle / 720.;
+        let open = (frame as f32 - half).max(start as f32);
+        let close = (frame as f32 + half).min(end as f32);
+        if close <= open {
+            return (times, 1);
+        }
+        for (i, t) in times[..n].iter_mut().enumerate() {
+            *t = open + (close - open) * (i as f32 + 0.5) / n as f32;
+        }
+        (times, n)
+    }
+}
+
 const SIZES: [([u32; 2], &str); 2] = [
     ([1280, 720], "1280 × 720 (HD)"),
     ([1920, 1080], "1920 × 1080 (Full HD)"),
@@ -29,6 +78,7 @@ pub(in crate::editor) struct MovieUi {
     size: usize,
     first: u32,
     last: u32,
+    shutter: Shutter,
     error: Option<String>,
     job: Option<MovieJob>,
 }
@@ -47,6 +97,7 @@ impl Default for MovieUi {
             size: 1,
             first: 0,
             last: LAST_FRAME,
+            shutter: Shutter::default(),
             error: None,
             job: None,
         }
@@ -77,6 +128,7 @@ struct Options {
     size: [u32; 2],
     first: u32,
     last: u32,
+    shutter: Shutter,
 }
 
 impl Options {
@@ -101,6 +153,7 @@ impl Options {
             size,
             first,
             last,
+            shutter: Shutter::default(),
         })
     }
 
@@ -117,20 +170,22 @@ struct MovieScene {
     camera: OrbitCamera,
     view: ViewConfig,
     exposure_ev: f32,
+    display_grade: crate::viewport::DisplayGrade,
     outdoor: bool,
     unlit: bool,
     baked_shadow: Option<Arc<crate::light_bake::Shadow>>,
+    physics: Vec<(usize, crate::physics::Body)>,
 }
 
 impl MovieScene {
     fn transform(
         &self,
         index: usize,
-        frame: u32,
+        frame: f32,
         procedural: Option<&crate::blueprint::Adjustment>,
     ) -> Mat4 {
         let actor = &self.actors[index];
-        let pose = self.sequence.sample(index, frame);
+        let pose = self.sequence.sample_subframe(index, frame);
         if pose.is_some() || procedural.is_some() {
             let mut animated = actor.clone();
             if let Some(pose) = pose {
@@ -183,13 +238,34 @@ impl MovieScene {
         )
     }
 
-    fn render(&self, viewport: &mut Viewport, size: [u32; 2], frame: u32) {
-        let adjustments = self.blueprint.evaluate(frame, self.sequence.fps);
+    fn render(
+        &self,
+        viewport: &mut Viewport,
+        size: [u32; 2],
+        frame: u32,
+        subframe: f32,
+        temporal: Option<(usize, usize)>,
+    ) {
+        let adjustments = self
+            .blueprint
+            .evaluate_subframe(subframe, self.sequence.fps);
+        let time = subframe / self.sequence.fps.max(1) as f32;
+        let physics = super::physics_transforms(&self.physics, time);
         let transforms: Vec<_> = (0..self.actors.len())
-            .map(|index| self.transform(index, frame, adjustments.get(&index)))
+            .map(|index| {
+                physics
+                    .get(&index)
+                    .copied()
+                    .unwrap_or_else(|| self.transform(index, subframe, adjustments.get(&index)))
+            })
             .collect();
         let (camera, config) = self.view_at(frame, &transforms);
         viewport.fov_deg = config.fov_deg;
+        viewport.sensor_aspect = self
+            .sequence
+            .cut_at(frame)
+            .and_then(|i| self.actors.get(i)?.scene.as_ref()?.cine_lens())
+            .and_then(crate::project::CineLens::gate_aspect);
         viewport.projection = config.projection;
         viewport.near_clip = config.near_clip;
         viewport.far_clip = config.far_clip;
@@ -197,6 +273,12 @@ impl MovieScene {
         viewport.unlit = self.unlit;
         viewport.outdoor = self.outdoor;
         viewport.exposure_ev = self.exposure_ev;
+        viewport.display_grade = self.display_grade;
+        viewport.focus_blur = self
+            .sequence
+            .cut_at(frame)
+            .and_then(|i| self.actors.get(i)?.scene.as_ref()?.cine_focus_blur());
+        viewport.particle_time = time;
         viewport.set_scene_effects(self.actors.iter().zip(&transforms).filter_map(
             |(actor, &transform)| {
                 actor
@@ -218,7 +300,7 @@ impl MovieScene {
                 })
             })
             .collect();
-        viewport.render(size, &camera, &instances);
+        viewport.render_temporal(size, &camera, &instances, temporal);
     }
 }
 
@@ -325,6 +407,39 @@ impl Editor {
                     ui.add(egui::DragValue::new(&mut self.movie.last).range(0..=LAST_FRAME));
                     ui.weak("(inclusive)");
                 });
+                ui.separator();
+                ui.strong("Motion Blur");
+                ui.horizontal(|ui| {
+                    ui.label("Temporal Samples");
+                    egui::ComboBox::from_id_salt("movie-temporal-samples")
+                        .selected_text(if self.movie.shutter.samples == 1 {
+                            "Off".into()
+                        } else {
+                            self.movie.shutter.samples.to_string()
+                        })
+                        .show_ui(ui, |ui| {
+                            for samples in SAMPLE_COUNTS {
+                                ui.selectable_value(
+                                    &mut self.movie.shutter.samples,
+                                    samples,
+                                    if samples == 1 {
+                                        "Off".into()
+                                    } else {
+                                        samples.to_string()
+                                    },
+                                );
+                            }
+                        });
+                    ui.add_enabled(
+                        self.movie.shutter.samples > 1,
+                        egui::DragValue::new(&mut self.movie.shutter.angle)
+                            .range(0.0..=360.0)
+                            .prefix("Shutter ")
+                            .suffix("°")
+                            .speed(1.),
+                    );
+                });
+                ui.weak("Export only. 4 samples at 180° is a good starting point.");
             });
             if let Some(error) = &self.movie.error {
                 ui.colored_label(ERROR, error);
@@ -381,7 +496,10 @@ impl Editor {
                 self.movie.first,
                 self.movie.last,
             )
-            .and_then(|opts| self.start_movie(opts, ctx));
+            .and_then(|mut opts| {
+                opts.shutter = self.movie.shutter;
+                self.start_movie(opts, ctx)
+            });
             if let Err(error) = result {
                 self.movie.error = Some(format!("{error:#}"));
             }
@@ -392,6 +510,7 @@ impl Editor {
         ensure!(self.movie.job.is_none(), "An export is already running");
         validate_destination(&opts.path)?;
         self.prepare_asset_modes(false);
+        let physics = super::physics_inputs(&self.project.actors, |_, a| self.meshes.get(a.asset));
         let scene = MovieScene {
             actors: self.project.actors.clone(),
             meshes: self
@@ -414,9 +533,11 @@ impl Editor {
             camera: self.camera,
             view: self.free_view_config(),
             exposure_ev: self.viewport_exposure_ev(),
+            display_grade: self.display_grade(),
             outdoor: self.project.outdoor,
             unlit: self.gpu.unlit,
             baked_shadow: self.active_baked_shadow(),
+            physics,
         };
         let state = self.gpu.render_state();
         let total = opts.total();
@@ -475,6 +596,11 @@ fn export_movie(
     progress: &Progress,
 ) -> Result<PathBuf> {
     check_cancel(progress)?;
+    ensure!(
+        SAMPLE_COUNTS.contains(&opts.shutter.samples)
+            && (0.0..=360.0).contains(&opts.shutter.angle),
+        "Invalid shutter angle or temporal sample count"
+    );
     ensure!(
         RATES.contains(&scene.sequence.fps),
         "Unsupported sequence frame rate"
@@ -555,7 +681,17 @@ fn export_movie(
         let mut staging = None;
         for frame in opts.first..=opts.last {
             check_cancel(progress)?;
-            scene.render(&mut viewport, opts.size, frame);
+            let (times, n) = opts.shutter.times(&scene.sequence, frame);
+            for (i, &time) in times[..n].iter().enumerate() {
+                check_cancel(progress)?;
+                scene.render(
+                    &mut viewport,
+                    opts.size,
+                    frame,
+                    time,
+                    (n > 1).then_some((i, n)),
+                );
+            }
             viewport
                 .read_rgba(opts.size, &mut staging, &mut input)
                 .context("send frame to FFmpeg")?;
@@ -615,6 +751,59 @@ mod tests {
     }
 
     #[test]
+    fn shutter_never_samples_the_adjacent_shot() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut project = Project::open(tmp.path())?;
+        let camera = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::ZERO)?;
+        project.sequence.set_cut(3, camera, &project.actors)?;
+        project.sequence.set_cut(4, camera, &project.actors)?;
+        let shutter = Shutter {
+            angle: 360.,
+            samples: 8,
+        };
+        for (frame, lo, hi) in [
+            (2, 1.5, 2.5),
+            (3, 3., 3.5),
+            (4, 4., 4.5),
+            (LAST_FRAME, 238.5, 239.),
+        ] {
+            let (times, n) = shutter.times(&project.sequence, frame);
+            assert_eq!(n, 8);
+            assert!(times[..n].iter().all(|t| *t > lo && *t < hi), "{times:?}");
+            assert!(times[..n].iter().all(
+                |t| project.sequence.cut_at(t.floor() as u32) == project.sequence.cut_at(frame)
+            ));
+        }
+        assert_eq!(
+            Shutter {
+                angle: 0.,
+                samples: 8
+            }
+            .times(&project.sequence, 4)
+            .1,
+            1
+        );
+        assert_eq!(Shutter::default().times(&project.sequence, 4).1, 1);
+
+        let actor = &mut project.actors[camera];
+        actor.position.x = 2.;
+        project
+            .sequence
+            .key(camera, 3, crate::sequence::Pose::capture(actor))?;
+        actor.position.x = 6.;
+        project
+            .sequence
+            .key(camera, 4, crate::sequence::Pose::capture(actor))?;
+        project
+            .sequence
+            .sample_subframe(camera, 3.25)
+            .unwrap()
+            .apply(actor);
+        assert_eq!(actor.position.x, 3.);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "native wgpu adapter, FFmpeg and ffprobe required; RE5_TEST_EXPORT_MP4 optionally saves the resulting clip"]
     fn sequencer_export_writes_camera_cut_mp4() -> Result<()> {
         let gpu = offscreen_gpu()?;
@@ -646,6 +835,10 @@ mod tests {
         app.movie.destination = output.to_string_lossy().into_owned();
         app.movie.last = 5;
         app.movie.size = 0;
+        app.movie.shutter = Shutter {
+            angle: 180.,
+            samples: 4,
+        };
         let draw = |app: &mut Editor, events| {
             let _ = ctx.run(
                 egui::RawInput {

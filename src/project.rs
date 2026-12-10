@@ -22,6 +22,8 @@ pub enum SceneActorKind {
     SkyLight,
     HeightFog,
     SkyAtmosphere,
+    VolumetricCloud,
+    ParticleEmitter,
     Volume,
     LevelSequence,
 }
@@ -39,6 +41,8 @@ impl SceneActorKind {
             Self::SkyLight => "Sky Light",
             Self::HeightFog => "Exponential Height Fog",
             Self::SkyAtmosphere => "Sky Atmosphere",
+            Self::VolumetricCloud => "Volumetric Cloud",
+            Self::ParticleEmitter => "Particle Emitter",
             Self::Volume => "Bounds Volume",
             Self::LevelSequence => "Level Sequence Actor",
         }
@@ -50,6 +54,8 @@ impl SceneActorKind {
             fov_deg: 45.,
             aperture: 2.8,
             focus_distance: 10.,
+            lens: None,
+            depth_of_field: false,
         };
         let light = LightSettings {
             intensity: 4.,
@@ -58,12 +64,14 @@ impl SceneActorKind {
             cone_deg: 45.,
             width: 5.,
             height: 3.,
+            atmosphere_sun: false,
         };
         match self {
             K::Empty => SceneActor::Empty,
             K::Camera => SceneActor::Camera(camera),
             K::CineCamera => SceneActor::CineCamera(CameraSettings {
                 fov_deg: 39.6,
+                lens: Some(CineLens::default()),
                 ..camera
             }),
             K::DirectionalLight => SceneActor::DirectionalLight(LightSettings {
@@ -92,7 +100,12 @@ impl SceneActorKind {
                 color: [0.41, 0.60, 0.83],
                 strength: 1.,
             }),
+            K::VolumetricCloud => SceneActor::VolumetricCloud(CloudSettings {
+                coverage: 0.56,
+                opacity: 0.9,
+            }),
             K::LevelSequence => SceneActor::LevelSequence,
+            K::ParticleEmitter => SceneActor::ParticleEmitter(crate::particles::Emitter::default()),
             K::Volume => SceneActor::Volume(VolumeSettings {
                 size: Vec3::splat(6.),
             }),
@@ -107,6 +120,93 @@ pub struct CameraSettings {
     pub fov_deg: f32,
     pub aperture: f32,
     pub focus_distance: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lens: Option<CineLens>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub depth_of_field: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CineLens {
+    pub sensor_width_mm: f32,
+    pub sensor_height_mm: f32,
+    pub min_focal_mm: f32,
+    pub max_focal_mm: f32,
+    pub squeeze: f32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unconstrained: bool,
+}
+
+impl Default for CineLens {
+    fn default() -> Self {
+        Self {
+            sensor_width_mm: 23.76,
+            sensor_height_mm: 13.365,
+            min_focal_mm: 4.,
+            max_focal_mm: 1000.,
+            squeeze: 1.,
+            unconstrained: false,
+        }
+    }
+}
+
+impl CineLens {
+    fn valid(self) -> bool {
+        (1. ..=100.).contains(&self.sensor_width_mm)
+            && (1. ..=100.).contains(&self.sensor_height_mm)
+            && (1. ..=2000.).contains(&self.min_focal_mm)
+            && (self.min_focal_mm..=2000.).contains(&self.max_focal_mm)
+            && (1. ..=3.).contains(&self.squeeze)
+    }
+    pub fn aspect(self) -> f32 {
+        self.sensor_width_mm * self.squeeze / self.sensor_height_mm
+    }
+    pub fn gate_aspect(self) -> Option<f32> {
+        (!self.unconstrained).then(|| self.aspect())
+    }
+    pub fn focal_length(self, vfov_deg: f32) -> f32 {
+        self.sensor_height_mm / (2. * (vfov_deg.to_radians() * 0.5).tan())
+    }
+    pub fn vertical_fov(self, focal_mm: f32) -> f32 {
+        let focal = focal_mm.clamp(self.min_focal_mm, self.max_focal_mm);
+        (2. * (self.sensor_height_mm / (2. * focal)).atan())
+            .to_degrees()
+            .clamp(5., 170.)
+    }
+}
+
+impl CameraSettings {
+    pub(crate) fn focus_blur(self) -> Option<crate::viewport::FocusBlur> {
+        if !self.depth_of_field {
+            return None;
+        }
+        let lens = self.lens.unwrap_or_default();
+        let focal = lens.focal_length(self.fov_deg) / 1000.;
+        let sensor_height = lens.sensor_height_mm / 1000.;
+        let normalized_radius = focal * focal
+            / (2. * self.aperture * (self.focus_distance - focal).max(0.001) * sensor_height);
+        Some(crate::viewport::FocusBlur {
+            focal_distance: self.focus_distance,
+            normalized_radius,
+        })
+    }
+}
+
+impl SceneActor {
+    pub(crate) fn cine_focus_blur(&self) -> Option<crate::viewport::FocusBlur> {
+        match self {
+            Self::CineCamera(camera) => camera.focus_blur(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn cine_lens(&self) -> Option<CineLens> {
+        match self {
+            Self::CineCamera(settings) => settings.lens,
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -120,6 +220,15 @@ pub struct LightSettings {
     pub cone_deg: f32,
     pub width: f32,
     pub height: f32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub atmosphere_sun: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloudSettings {
+    pub coverage: f32,
+    pub opacity: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -162,6 +271,8 @@ pub enum SceneActor {
     SkyLight(LightSettings),
     HeightFog(FogSettings),
     SkyAtmosphere(AtmosphereSettings),
+    VolumetricCloud(CloudSettings),
+    ParticleEmitter(crate::particles::Emitter),
     Volume(VolumeSettings),
     LevelSequence,
 }
@@ -179,9 +290,22 @@ impl SceneActor {
             Self::SkyLight(_) => SceneActorKind::SkyLight,
             Self::HeightFog(_) => SceneActorKind::HeightFog,
             Self::SkyAtmosphere(_) => SceneActorKind::SkyAtmosphere,
+            Self::VolumetricCloud(_) => SceneActorKind::VolumetricCloud,
+            Self::ParticleEmitter(_) => SceneActorKind::ParticleEmitter,
             Self::Volume(_) => SceneActorKind::Volume,
             Self::LevelSequence => SceneActorKind::LevelSequence,
         }
+    }
+
+    pub fn environment_member(self) -> bool {
+        matches!(
+            self,
+            Self::DirectionalLight(_)
+                | Self::HeightFog(_)
+                | Self::SkyAtmosphere(_)
+                | Self::SkyLight(_)
+                | Self::VolumetricCloud(_)
+        )
     }
 
     pub fn valid(self) -> bool {
@@ -192,6 +316,7 @@ impl SceneActor {
                 (5.0..=170.).contains(&c.fov_deg)
                     && (0.7..=64.).contains(&c.aperture)
                     && (0.01..=100_000.).contains(&c.focus_distance)
+                    && c.lens.is_none_or(CineLens::valid)
             }
             Self::DirectionalLight(l)
             | Self::PointLight(l)
@@ -211,6 +336,10 @@ impl SceneActor {
                     && (0.0..=10.).contains(&f.falloff)
             }
             Self::SkyAtmosphere(s) => color(s.color) && (0.0..=4.).contains(&s.strength),
+            Self::VolumetricCloud(c) => {
+                (0.0..=1.).contains(&c.coverage) && (0.0..=1.).contains(&c.opacity)
+            }
+            Self::ParticleEmitter(e) => e.valid(),
             Self::Volume(v) => {
                 v.size.is_finite()
                     && v.size.min_element() >= 0.01
@@ -247,6 +376,8 @@ pub struct Actor {
     pub mobility: Mobility,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material_tint: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physics: Option<crate::physics::PhysicsSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<SceneActor>,
 }
@@ -364,6 +495,8 @@ pub struct Project {
 }
 
 impl Project {
+    pub const MAX_PHYSICS_BODIES: usize = 32;
+    pub const MAX_EMITTERS: usize = 16;
     pub const MANIFEST: &'static str = "scene.re5.json";
     const RECOVERY: &'static str = "scene.autosave.re5.json";
     const MAX_MANIFEST: u64 = 8 * 1024 * 1024;
@@ -479,9 +612,50 @@ impl Project {
             ]);
             project.place(0)?;
             project.place(1)?;
+            project.add_outdoor_lighting()?;
         }
         project.save()?;
         Ok(project)
+    }
+
+    pub(crate) fn add_outdoor_lighting(&mut self) -> Result<()> {
+        use SceneActorKind::*;
+        for (kind, label) in [
+            (DirectionalLight, "DirectionalLight"),
+            (HeightFog, "ExponentialHeightFog"),
+            (SkyAtmosphere, "SkyAtmosphere"),
+            (SkyLight, "SkyLight"),
+            (VolumetricCloud, "VolumetricCloud"),
+        ] {
+            if self
+                .actors
+                .iter()
+                .any(|actor| actor.scene.is_some_and(|s| s.kind() == kind))
+            {
+                continue;
+            }
+            let index = self.place_scene_actor(kind, Vec3::ZERO)?;
+            let actor = &mut self.actors[index];
+            actor.name = label.to_owned();
+            match actor.scene.as_mut() {
+                Some(SceneActor::DirectionalLight(sun)) => {
+                    sun.atmosphere_sun = true;
+                    sun.intensity = 2.15;
+                    actor.rotation = Vec3::new(25., 147., 0.);
+                }
+                Some(SceneActor::HeightFog(fog)) => {
+                    fog.density = 0.0045;
+                    fog.falloff = 0.035;
+                    fog.color = [0.52, 0.63, 0.73];
+                }
+                Some(SceneActor::SkyLight(light)) => {
+                    light.intensity = 0.33;
+                    light.color = [0.64, 0.75, 0.96];
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     pub fn open(root: &Path) -> Result<Self> {
@@ -592,6 +766,7 @@ impl Project {
                 .map_or(true, landscape::TerrainRecord::procedural_default),
             "landscape edits require a landscape asset"
         );
+        Self::validate_simulation_budget(&manifest.actors)?;
         for actor in &manifest.actors {
             project.validate_actor(actor)?;
         }
@@ -693,6 +868,24 @@ impl Project {
         bail!("no free asset filename");
     }
 
+    fn validate_simulation_budget(actors: &[Actor]) -> Result<()> {
+        ensure!(
+            actors.iter().filter(|a| a.physics.is_some()).count() <= Self::MAX_PHYSICS_BODIES,
+            "A scene can contain up to {} physics bodies",
+            Self::MAX_PHYSICS_BODIES
+        );
+        ensure!(
+            actors
+                .iter()
+                .filter(|a| matches!(a.scene, Some(SceneActor::ParticleEmitter(_))))
+                .count()
+                <= Self::MAX_EMITTERS,
+            "A scene can contain up to {} emitters",
+            Self::MAX_EMITTERS
+        );
+        Ok(())
+    }
+
     fn validate_actor(&self, actor: &Actor) -> Result<()> {
         let asset = self
             .assets
@@ -712,7 +905,10 @@ impl Project {
         );
         ensure!(
             (asset.builtin == Some(Builtin::SceneProxy)) == actor.scene.is_some()
-                && actor.scene.map_or(true, SceneActor::valid),
+                && actor.scene.map_or(true, SceneActor::valid)
+                && actor
+                    .physics
+                    .is_none_or(|s| actor.scene.is_none() && s.valid()),
             "invalid settings or asset for scene actor"
         );
         Ok(())
@@ -741,6 +937,17 @@ impl Project {
             self.actors.len() < 1024,
             "this prototype supports up to 1024 objects"
         );
+        if kind == SceneActorKind::ParticleEmitter {
+            ensure!(
+                self.actors
+                    .iter()
+                    .filter(|a| matches!(a.scene, Some(SceneActor::ParticleEmitter(_))))
+                    .count()
+                    < Self::MAX_EMITTERS,
+                "A scene can contain up to {} emitters",
+                Self::MAX_EMITTERS
+            );
+        }
         let proxy = Builtin::SceneProxy;
         let asset = if let Some(i) = self.assets.iter().position(|a| a.builtin == Some(proxy)) {
             i
@@ -789,6 +996,7 @@ impl Project {
             visible: true,
             mobility: Mobility::Static,
             material_tint: None,
+            physics: None,
             scene,
         });
         Ok(self.actors.len() - 1)
@@ -965,6 +1173,7 @@ impl Project {
     }
 
     fn write_manifest(&self, name: &str, skip_unchanged: bool) -> Result<bool> {
+        Self::validate_simulation_budget(&self.actors)?;
         for actor in &self.actors {
             self.validate_actor(actor)?;
         }
@@ -1202,11 +1411,21 @@ mod tests {
         let mut project =
             Project::create_with_starter(dir.path(), "Landscape test", Starter::Outdoor)?;
         assert!(project.outdoor);
-        assert_eq!(project.assets.len(), 2);
-        assert_eq!(project.actors.len(), 2);
+        assert_eq!(project.assets.len(), 3);
+        assert_eq!(project.actors.len(), 7);
+        assert_eq!(
+            project
+                .actors
+                .iter()
+                .filter(|a| a.scene.is_some_and(SceneActor::environment_member))
+                .count(),
+            5
+        );
         assert_eq!(project.assets[0].builtin, Some(Builtin::Landscape));
         assert_eq!(project.assets[1].builtin, Some(Builtin::Stage));
-        assert!(project.assets.iter().all(|a| !a.mesh.vertices.is_empty()));
+        assert!(project.assets[..2]
+            .iter()
+            .all(|a| !a.mesh.vertices.is_empty()));
         assert_eq!(fs::read_dir(project.root.join("Content"))?.count(), 0);
         project.actors[0].visible = false;
         project.actors[1].position.x = 3.;

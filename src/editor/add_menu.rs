@@ -35,6 +35,7 @@ pub(super) enum AddItem {
     SkyAtmosphere,
     VolumetricCloud,
     PostProcessVolume,
+    ParticleEmitter,
     BoxBrush,
     CylinderBrush,
     ConeBrush,
@@ -81,6 +82,7 @@ impl AddItem {
             SkyAtmosphere => "Sky Atmosphere",
             VolumetricCloud => "Volumetric Cloud",
             PostProcessVolume => "Post Process Volume",
+            ParticleEmitter => "Particle Emitter",
             BoxBrush => "Box Brush",
             CylinderBrush => "Cylinder Brush",
             ConeBrush => "Cone Brush",
@@ -214,6 +216,7 @@ impl AddCategory {
             ],
             Self::MediaPlate => &[MediaPlate],
             Self::VisualEffects => &[
+                ParticleEmitter,
                 ExponentialHeightFog,
                 LocalFogVolume,
                 SkyAtmosphere,

@@ -10,6 +10,7 @@ pub struct Vertex {
 pub struct Mesh {
     pub name: String,
     pub vertices: Vec<Vertex>,
+    pub draw_sections: Vec<std::ops::Range<u32>>,
     pub uvs: Vec<TexCoords>,
     pub primitives: Vec<Primitive>,
     pub materials: Vec<Material>,
@@ -22,6 +23,8 @@ pub struct TexCoords {
     pub base: [f32; 2],
     pub metal_rough: [f32; 2],
     pub normal: [f32; 2],
+    pub emissive: [f32; 2],
+    pub occlusion: [f32; 2],
 }
 
 #[derive(Clone, Debug)]
@@ -67,6 +70,11 @@ pub struct Material {
     pub normal_texture: Option<TextureMap>,
     pub normal_scale: f32,
     pub alpha_cutoff: Option<f32>,
+    pub alpha_blend: bool,
+    pub emissive: [f32; 3],
+    pub emissive_texture: Option<TextureMap>,
+    pub occlusion_strength: f32,
+    pub occlusion_texture: Option<TextureMap>,
     pub unlit: bool,
 }
 
@@ -116,6 +124,8 @@ impl Material {
             self.base_color_texture.as_ref(),
             self.metal_rough_texture.as_ref(),
             self.normal_texture.as_ref(),
+            self.emissive_texture.as_ref(),
+            self.occlusion_texture.as_ref(),
         ]
         .into_iter()
         .flatten()

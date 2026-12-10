@@ -15,6 +15,8 @@ struct SceneEffects {
     sky_ambient: vec4<f32>,
     fog: vec4<f32>,
     atmosphere: vec4<f32>,
+    sun: vec4<f32>,
+    clouds: vec4<f32>,
     lights: array<PreviewLight, 8>,
 };
 @group(0) @binding(1) var<uniform> scene: SceneEffects;
@@ -23,8 +25,11 @@ struct BakedShadow { world_to_atlas: mat4x4<f32>, params: vec4<f32> };
 @group(0) @binding(3) var shadow_map: texture_2d<f32>;
 
 
+@group(0) @binding(4) var<uniform> live_shadow: BakedShadow;
+@group(0) @binding(5) var live_shadow_map: texture_depth_2d;
+
 struct Material {
-    base: vec4<f32>, params: vec4<f32>, flags: vec4<f32>,
+    base: vec4<f32>, params: vec4<f32>, flags: vec4<f32>, emissive: vec4<f32>,
 };
 @group(1) @binding(0) var<uniform> material: Material;
 @group(1) @binding(1) var base_map: texture_2d<f32>;
@@ -33,6 +38,10 @@ struct Material {
 @group(1) @binding(4) var mr_sampler: sampler;
 @group(1) @binding(5) var normal_map: texture_2d<f32>;
 @group(1) @binding(6) var normal_sampler: sampler;
+@group(1) @binding(7) var emissive_map: texture_2d<f32>;
+@group(1) @binding(8) var emissive_sampler: sampler;
+@group(1) @binding(9) var occlusion_map: texture_2d<f32>;
+@group(1) @binding(10) var occlusion_sampler: sampler;
 
 struct Inputs {
     @location(0) position: vec3<f32>,
@@ -56,6 +65,8 @@ struct Projected {
     @location(7) uv_mr: vec2<f32>,
     @location(8) uv_normal: vec2<f32>,
     @location(9) sun_visibility: f32,
+    @location(10) uv_emissive: vec2<f32>,
+    @location(11) uv_occlusion: vec2<f32>,
 };
 
 fn project(in: Inputs) -> Projected {
@@ -84,16 +95,43 @@ fn vs(in: Inputs) -> Projected {
 
 @vertex
 fn vs_textured(in: Inputs, @location(8) base: vec2<f32>, @location(9) mr: vec2<f32>,
-    @location(10) normal_uv: vec2<f32>) -> Projected {
+    @location(10) normal_uv: vec2<f32>, @location(11) emissive_uv: vec2<f32>,
+    @location(12) occlusion_uv: vec2<f32>) -> Projected {
     var out = project(in);
     out.uv_base = base;
     out.uv_mr = mr;
     out.uv_normal = normal_uv;
+    out.uv_emissive = emissive_uv;
+    out.uv_occlusion = occlusion_uv;
     return out;
 }
 
+@vertex
+fn live_depth(in: Inputs) -> @builtin(position) vec4<f32> {
+    let model = mat4x4<f32>(in.model_x, in.model_y, in.model_z, in.model_w);
+    return camera.view_projection * model * vec4<f32>(in.position, 1.0);
+}
+
+struct DepthMask {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn live_depth_textured(in: Inputs, @location(8) uv: vec2<f32>) -> DepthMask {
+    let model = mat4x4<f32>(in.model_x, in.model_y, in.model_z, in.model_w);
+    return DepthMask(camera.view_projection * model * vec4<f32>(in.position, 1.0), uv);
+}
+
+@fragment
+fn live_mask(in: DepthMask) {
+    if material.flags.x >= 0.0 && textureSample(base_map, base_sampler, in.uv).a * material.base.a < material.flags.x {
+        discard;
+    }
+}
+
 fn exposed(color: vec3<f32>) -> vec4<f32> {
-    return vec4<f32>(color * camera.view_settings.z, 1.0);
+    return vec4<f32>(clamp(color * camera.view_settings.z, vec3<f32>(0.0), vec3<f32>(65500.0)), 1.0);
 }
 
 fn select_color(base: vec3<f32>, amount: f32) -> vec3<f32> {
@@ -106,7 +144,11 @@ fn sample_light(light: PreviewLight, world: vec3<f32>) -> LightSample {
     let kind = light.position_kind.w;
     let forward = light.direction_range.xyz;
     let radiance = light.color_power.rgb * light.color_power.w;
-    if kind == 1.0 { return LightSample(-forward, radiance); }
+
+    if kind == 1.0 {
+        let sunlight = select(vec3<f32>(1.0), sun_filter(-forward.y), light.shape.w > 0.5);
+        return LightSample(-forward, radiance * sunlight);
+    }
 
     let to_light = light.position_kind.xyz - world;
     let distance_squared = dot(to_light, to_light);
@@ -144,37 +186,100 @@ fn baked_visibility(world: vec3<f32>, normal: vec3<f32>) -> f32 {
     return visibility / 9.0;
 }
 
-fn authored_light(normal: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
-    var total = vec3<f32>(0.035) + scene.sky_ambient.rgb * (0.55 + 0.45 * max(normal.y, 0.0));
+
+fn live_visibility(world: vec3<f32>, normal: vec3<f32>, cosine: f32) -> f32 {
+    let p = (live_shadow.world_to_atlas * vec4<f32>(world + normal * 0.045, 1.0)).xyz;
+    if max(abs(p.x), abs(p.y)) >= 1.0 || p.z < 0.0 || p.z >= 1.0 { return 1.0; }
+    let size = vec2<i32>(textureDimensions(live_shadow_map));
+    let pixel = vec2<i32>((p.xy * vec2<f32>(0.5, -0.5) + 0.5) * vec2<f32>(size));
+    let bias = mix(0.00028, 0.00009, cosine);
+    var passes = 0.0;
+    for (var y = -1; y <= 1; y += 1) {
+        for (var x = -1; x <= 1; x += 1) {
+            let q = clamp(pixel + vec2<i32>(x, y), vec2<i32>(0), size - 1);
+            passes += select(0.0, 1.0, p.z - bias <= textureLoad(live_shadow_map, q, 0));
+        }
+    }
+    return mix(passes / 9.0, 1.0, smoothstep(0.83, 1.0, max(abs(p.x), abs(p.y))));
+}
+
+fn sun_filter(elevation: f32) -> vec3<f32> {
+    let daylight = smoothstep(0.015, 0.36, elevation);
+    let visibility = mix(0.12, 1.0, smoothstep(-0.08, 0.08, elevation));
+    return mix(vec3<f32>(1.0, 0.32, 0.13), vec3<f32>(1.0, 0.96, 0.87), daylight) * visibility;
+}
+
+fn sky_daylight() -> f32 {
+    return select(1.0, smoothstep(0.025, 0.35, scene.sun.y), scene.sun.w > 0.5);
+}
+
+fn authored_light(normal: vec3<f32>, world: vec3<f32>, occlusion: f32) -> vec3<f32> {
+    let dusk_ambient = vec3<f32>(0.56, 0.37, 0.55);
+    let ambient = mix(dusk_ambient, vec3<f32>(1.0), sky_daylight());
+    var total = (vec3<f32>(0.035) + scene.sky_ambient.rgb * ambient * (0.55 + 0.45 * max(normal.y, 0.0))) * occlusion;
     for (var i = 0u; i < u32(scene.control.x); i += 1u) {
         let light = sample_light(scene.lights[i], world);
         let cosine = max(dot(normal, light.toward), 0.0);
         var visibility = 1.0;
-        if cosine > 0.0 && u32(shadow.params.x) == i + 1u {
-            visibility = baked_visibility(world, normal);
+        if cosine > 0.0 {
+            if u32(live_shadow.params.x) == i + 1u {
+                visibility = live_visibility(world, normal, cosine);
+            } else if u32(shadow.params.x) == i + 1u {
+                visibility = baked_visibility(world, normal);
+            }
         }
         total += light.radiance * cosine * visibility;
     }
     return total;
 }
 
+
+fn atmosphere_color(direction: vec3<f32>) -> vec3<f32> {
+    let day = sky_daylight();
+    let h = max(direction.y, 0.0);
+    let grad = 1.0 - exp(-h * 4.1);
+    let sun_glow = pow(max(dot(direction, scene.sun.xyz), 0.0), 6.0);
+    let near_horizon = 1.0 - smoothstep(0.025, 0.50, abs(direction.y));
+    let dusk = mix(vec3<f32>(0.50, 0.30, 0.32), vec3<f32>(0.30, 0.33, 0.53), grad)
+        + vec3<f32>(0.65, 0.27, 0.045) * near_horizon * sun_glow;
+    let tint = scene.atmosphere.rgb;
+    let daylight = mix(tint * vec3<f32>(1.42, 1.24, 1.08), tint * vec3<f32>(0.36, 0.60, 0.91), grad);
+    return mix(dusk, daylight, day);
+}
+
 fn authored_fog(color: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
-    if scene.fog.w <= 0.0 { return color; }
-    let eye_y = camera.eye.y;
+    if scene.fog.w <= 0.0 && scene.atmosphere.w <= 0.0 { return color; }
+    let ray = world - camera.eye.xyz;
+    let d = max(length(ray), 0.0001);
     let fog_y = scene.control.z;
     let falloff = scene.control.w;
-    let a = exp(-max(eye_y - fog_y, 0.0) * falloff);
+    let a = exp(-max(camera.eye.y - fog_y, 0.0) * falloff);
     let b = exp(-max(world.y - fog_y, 0.0) * falloff);
-    let mid = exp(-max(0.5 * (eye_y + world.y) - fog_y, 0.0) * falloff);
-    let optical_depth = distance(camera.eye.xyz, world) * scene.fog.w * (a + b + 4.0 * mid) / 6.0;
-    return mix(scene.fog.rgb, color, exp(-optical_depth));
+    let mid = exp(-max(0.5 * (camera.eye.y + world.y) - fog_y, 0.0) * falloff);
+    let height_depth = d * scene.fog.w * (a + b + 4.0 * mid) / 6.0;
+    // Grazing rays stay in the dense lower air longer than steep rays.
+    let view_dir = ray / d;
+    let horizon_band = exp(-abs(view_dir.y) * 6.0);
+    let aerial_depth = max(d - 12.0, 0.0) * mix(0.0017, 0.0041, horizon_band) * scene.atmosphere.w;
+    let fog_color = mix(scene.fog.rgb, atmosphere_color(view_dir),
+        clamp(scene.atmosphere.w * mix(0.82, 0.98, horizon_band), 0.0, 1.0));
+    return mix(fog_color, color, exp(-height_depth - aerial_depth));
+}
+
+fn material_output(color: vec3<f32>, alpha: f32) -> vec4<f32> {
+    return vec4<f32>(exposed(color).rgb, select(1.0, clamp(alpha, 0.0, 1.0), material.flags.z > 0.5));
+}
+
+fn emission(in: Projected) -> vec3<f32> {
+    if dot(material.emissive.rgb, material.emissive.rgb) == 0.0 { return vec3<f32>(0.0); }
+    return material.emissive.rgb * textureSample(emissive_map, emissive_sampler, in.uv_emissive).rgb;
 }
 
 @fragment
 fn mesh_textured_unlit(in: Projected) -> @location(0) vec4<f32> {
     let color = textureSample(base_map, base_sampler, in.uv_base) * material.base;
     if material.flags.x >= 0.0 && color.a < material.flags.x { discard; }
-    return exposed(select_color(color.rgb * in.color, in.selection));
+    return material_output(select_color(color.rgb * in.color + emission(in), in.selection), color.a);
 }
 
 fn mapped_normal(in: Projected, n: vec3<f32>) -> vec3<f32> {
@@ -202,22 +307,44 @@ fn mapped_normal(in: Projected, n: vec3<f32>) -> vec3<f32> {
 @fragment
 fn mesh_textured(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4<f32> {
     let rgba = textureSample(base_map, base_sampler, in.uv_base) * material.base;
-    let mr = textureSample(mr_map, mr_sampler, in.uv_mr);
+    // Main viewport preview tiers. Offscreen capture keeps the defaults (Epic).
+    let quality = camera.view_settings.w;
+    var mr = vec4<f32>(1.0);
+    if quality < 1.5 { mr = textureSample(mr_map, mr_sampler, in.uv_mr); }
     let geometry_normal = in.normal / max(length(in.normal), 1e-6) * select(-1.0, 1.0, facing);
-    let n = mapped_normal(in, geometry_normal);
+    var n = geometry_normal;
+    if quality < 0.5 { n = mapped_normal(in, geometry_normal); }
     if material.flags.x >= 0.0 && rgba.a < material.flags.x { discard; }
     let base = rgba.rgb * in.color;
-    if material.flags.y > 0.5 { return exposed(authored_fog(select_color(base, in.selection), in.world)); }
+    let glow = emission(in);
+    if material.flags.y > 0.5 { return material_output(authored_fog(select_color(base + glow, in.selection), in.world), rgba.a); }
+    var ao = 1.0;
+    if material.flags.w > 0.0 && quality < 2.5 {
+        ao = mix(1.0, textureSample(occlusion_map, occlusion_sampler, in.uv_occlusion).r, material.flags.w);
+    }
+    if quality > 2.5 {
+        var light = vec3<f32>(0.34 + 0.82 * max(dot(n, normalize(vec3<f32>(0.5, 0.9, 0.65))), 0.0));
+        if scene.control.y > 0.5 { light = authored_light(n, in.world, ao); }
+        return material_output(authored_fog(select_color(base * light + glow, in.selection), in.world), rgba.a);
+    }
     let metal = clamp(material.params.x * mr.b, 0.0, 1.0);
     let rough = clamp(material.params.y * mr.g, 0.07, 1.0);
     if scene.control.y > 0.5 {
-        let l = authored_light(n, in.world);
+        let l = authored_light(n, in.world, ao);
         let view_dir = normalize(camera.eye.xyz - in.world);
         let fresnel = pow(1.0 - max(dot(n, view_dir), 0.0), 5.0);
         let diffuse = base * (1.0 - metal * 0.60);
         let gloss = mix(vec3<f32>(0.03), base, metal) * (1.0 - rough) * (0.10 + 0.34 * fresnel);
-        let shaded = (diffuse + gloss) * l;
-        return exposed(authored_fog(select_color(shaded, in.selection), in.world));
+        let reflection = reflect(-view_dir, n);
+        let upper_sky = atmosphere_color(normalize(mix(
+            vec3<f32>(reflection.x, max(reflection.y, 0.015), reflection.z), vec3<f32>(0.0, 1.0, 0.0), rough * rough * 0.72)));
+        let f0 = mix(vec3<f32>(0.04), base, metal);
+        let reflectance = f0 + (1.0 - f0) * fresnel;
+        let analytic_sky = upper_sky * reflectance * scene.sky_ambient.rgb *
+            clamp(scene.atmosphere.w, 0.0, 1.0) * mix(0.82, 0.24, rough) *
+            (0.28 + 0.72 * smoothstep(-0.20, 0.25, reflection.y));
+        let shaded = (diffuse + gloss) * l + analytic_sky * ao + glow;
+        return material_output(authored_fog(select_color(shaded, in.selection), in.world), rgba.a);
     }
     let v = normalize(camera.eye.xyz - in.world);
     let l = normalize(vec3<f32>(0.50, 0.90, 0.65));
@@ -237,8 +364,8 @@ fn mesh_textured(in: Projected, @builtin(front_facing) facing: bool) -> @locatio
     let diffuse = (vec3<f32>(1.0) - fresnel) * (1.0 - metal) * base / 3.14159;
     let specular = fresnel * distribution * vis / max(4.0 * nl * nv, 1e-4);
     let ambient = base * mix(0.36, 0.20, metal);
-    let shaded = ambient + (diffuse + specular) * nl * 1.55;
-    return exposed(authored_fog(select_color(shaded, in.selection), in.world));
+    let shaded = ambient * ao + (diffuse + specular) * nl * 1.55 + glow;
+    return material_output(authored_fog(select_color(shaded, in.selection), in.world), rgba.a);
 }
 
 // Antiderivative of a unit checker wave, integrated over a pixel footprint.
@@ -268,8 +395,19 @@ fn mesh(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4
     let n = (in.normal / magnitude) * select(-1.0, 1.0, facing);
     if scene.control.y > 0.5 {
         let base = select_color(select(in.color, land_base(in), in.surface > 0.5), in.selection);
-        let shaded = base * authored_light(n, in.world);
-        return exposed(authored_fog(shaded, in.world));
+
+        let shaded = base * authored_light(n, in.world, 1.0);
+        var color = authored_fog(shaded, in.world);
+        if in.surface > 0.5 && in.surface < 1.5 && scene.atmosphere.w > 0.0 {
+            // Blend the finite terrain perimeter into the same haze as the background.
+            // This is shading only: terrain geometry, selection, and collision stay intact.
+            let edge = max(abs(in.local.x), abs(in.local.z));
+            let ray = normalize(in.world - camera.eye.xyz);
+            let far_hills = smoothstep(95.0, 240.0, distance(camera.eye.xyz, in.world)) * 0.72;
+            let perimeter = max(far_hills, smoothstep(98.0, 147.0, edge)) * (1.0 - in.selection);
+            color = mix(color, atmosphere_color(ray), perimeter);
+        }
+        return exposed(color);
     }
     if in.surface > 0.5 {
         let sun = normalize(vec3<f32>(0.90,0.305,-0.435));
@@ -409,12 +547,23 @@ fn sky_fs(in:SkyVarying)->@location(0) vec4<f32> {
     let p = d*vec3<f32>(7.5,8.5,7.5)*distance_scale + camera.eye.xyz*0.0028 + vec3<f32>(12.13,4.7,3.81);
     let sky=mix(vec3<f32>(0.085,0.155,0.27),vec3<f32>(0.145,0.30,0.56),1.0-exp(-h*5.0));
     let f=bank(p);
-    let density=smoothstep(0.416,0.565,f);
+
+    let cloud_presence = select(0.0, scene.clouds.y, scene.clouds.w > 0.5);
+    let coverage = select(0.55, scene.clouds.x, scene.clouds.w > 0.5);
+    let cutoff = mix(0.73, 0.30, coverage);
+    let density=smoothstep(cutoff - 0.085, cutoff + 0.067, f);
     let lit=clamp(0.55+2.9*(f-volume(p-vec3<f32>(0.16,0.21,0.08))*0.52-0.23),0.0,1.0);
     let cloud=mix(vec3<f32>(0.48,0.53,0.60),vec3<f32>(0.93,0.89,0.85),lit);
     let alpha=density*(0.06+0.91*smoothstep(-0.11,-0.022,d.y));
-    let painted = mix(sky,cloud,alpha);
-    let strength = scene.atmosphere.w;
-    let atmosphere = scene.atmosphere.rgb * (0.5 + 0.8 * (1.0 - h));
-    return exposed(mix(painted, atmosphere, strength / (1.0 + strength)));
+
+    let legacy = mix(sky, cloud, alpha);
+    let strength = clamp(scene.atmosphere.w, 0.0, 1.0);
+    let day = sky_daylight();
+    let cloud_dusk = mix(vec3<f32>(0.51, 0.24, 0.30), vec3<f32>(0.96, 0.45, 0.27), lit);
+    let sun_facing = max(dot(d, scene.sun.xyz), 0.0);
+    let disk = smoothstep(0.99945, 0.99985, sun_facing) * scene.sun.w * smoothstep(-0.025, 0.005, scene.sun.y);
+    let air = atmosphere_color(d) + vec3<f32>(1.0, 0.67, 0.28) * disk * 2.0;
+    let opacity = cloud_presence * density * smoothstep(0.008, 0.090, d.y);
+    let atmosphere = mix(air, mix(cloud_dusk, cloud, day), opacity);
+    return exposed(mix(legacy, atmosphere, strength));
 }

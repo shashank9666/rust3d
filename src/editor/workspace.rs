@@ -339,7 +339,7 @@ impl Editor {
             ui.label("Q / W / E / R: Select / Move / Rotate / Scale");
             ui.label("F: frame selected actor");
             ui.separator();
-            ui.label(concat!("Rust Engine 5  ", env!("CARGO_PKG_VERSION")));
+            ui.label(concat!("Rust3D  ", env!("CARGO_PKG_VERSION")));
         });
     }
 
@@ -566,7 +566,7 @@ impl Editor {
             "Lumen Visualization",
         ] {
             ui.add_enabled(false, egui::Button::new(label))
-                .on_disabled_hover_text("Not supported by Rust Engine 5.");
+                .on_disabled_hover_text("Not supported by Rust3D.");
         }
         ui.separator();
         let cmd = ui.add(

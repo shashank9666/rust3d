@@ -797,7 +797,7 @@ impl Geometry {
     }
 
     fn write_obj(&self, mut file: impl Write) -> std::io::Result<()> {
-        writeln!(file, "# Rust Engine 5 parametric primitive")?;
+        writeln!(file, "# Rust3D parametric primitive")?;
         for v in &self.v {
             writeln!(file, "v {:.8} {:.8} {:.8}", v.x, v.y, v.z)?;
         }

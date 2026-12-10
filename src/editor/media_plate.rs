@@ -190,7 +190,7 @@ fn write_plate(source: &Path, dest: &mut impl Write) -> Result<()> {
     let image_offset = bin.len();
     bin.extend_from_slice(&encoded);
     let mut json = serde_json::to_vec(&json!({
-        "asset": {"version":"2.0", "generator":"Rust Engine 5 Media Plate"},
+        "asset": {"version":"2.0", "generator":"Rust3D Media Plate"},
         "extensionsUsed": ["KHR_materials_unlit"],
         "scene": 0, "scenes": [{"nodes":[0]}], "nodes":[{"mesh":0}],
         "meshes":[{"name":"Media Plate","primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1},"indices":2,"material":0}]}],

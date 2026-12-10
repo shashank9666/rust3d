@@ -2056,8 +2056,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "rust-engine-5"
-version = "0.48.0"
+name = "rust3d"
+version = "0.49.0"
 dependencies = [
  "anyhow",
  "bytemuck",

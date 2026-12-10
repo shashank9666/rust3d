@@ -118,6 +118,7 @@ fn profile_path() -> Option<PathBuf> {
             .map(PathBuf::from)
             .or_else(|| home().map(|p| p.join(".config")))
     }?;
+    // Keep the existing user-data directory so the rename retains Recent Projects.
     Some(config.join("rust-engine-5").join("recent-projects.json"))
 }
 
@@ -172,7 +173,7 @@ impl Browser {
             .frame(egui::Frame::new().fill(BG).inner_margin(7))
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("Rust Engine 5").color(MUTED).size(13.));
+                    ui.label(RichText::new("Rust3D").color(MUTED).size(13.));
                 });
             });
         egui::SidePanel::left("project_manager_nav")
@@ -183,7 +184,7 @@ impl Browser {
                 ui.vertical_centered(|ui| {
                     ui.add_space(24.);
                     mark(ui, 67., C::WHITE);
-                    ui.label(RichText::new("RUST ENGINE 5").size(19.).strong());
+                    ui.label(RichText::new("Rust3D").size(19.).strong());
                 });
                 ui.add_space(24.);
                 let new = ui.add_sized(
@@ -323,8 +324,8 @@ impl Browser {
                         #[cfg(windows)]
                         if ui.button("Browse…").clicked() {
                             if let Some(p) = rfd::FileDialog::new()
-                                .set_title("Open Rust Engine 5 Project")
-                                .add_filter("Rust Engine 5 project", &["json"])
+                                .set_title("Open Rust3D Project")
+                                .add_filter("Rust3D project", &["json"])
                                 .pick_file()
                             {
                                 self.open_path = p.display().to_string();
@@ -738,7 +739,7 @@ fn splash(ctx: &egui::Context, status: &str) {
             p.text(
                 hero.left_bottom() + vec2(24., -23.),
                 Align2::LEFT_BOTTOM,
-                "RUST ENGINE 5",
+                "Rust3D",
                 FontId::proportional(39.),
                 C::WHITE,
             );
@@ -754,7 +755,7 @@ fn splash(ctx: &egui::Context, status: &str) {
             p.text(
                 footer.min + vec2(17., 20.),
                 Align2::LEFT_CENTER,
-                concat!("Rust Engine 5  •  ", env!("CARGO_PKG_VERSION")),
+                concat!("Rust3D  •  ", env!("CARGO_PKG_VERSION")),
                 FontId::proportional(15.),
                 C::WHITE,
             );

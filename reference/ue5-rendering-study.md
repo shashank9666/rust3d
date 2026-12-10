@@ -1,4 +1,4 @@
-# UE5 rendering study for Rust Engine 5
+# UE5 rendering study for Rust3D
 
 **Goal:** improve the native animation viewport and eventually render the same scene reproducibly to video. Do not add gameplay systems or depend on Unreal Engine at runtime.
 

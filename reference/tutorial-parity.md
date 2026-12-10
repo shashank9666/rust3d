@@ -1,6 +1,6 @@
 # Animation editor: tutorial parity
 
-Coverage is for Rust Engine 5, not a claim of renderer or gameplay parity with Unreal. Keep later tutorial batches in this checklist.
+Coverage is for Rust3D, not a claim of renderer or gameplay parity with Unreal. Keep later tutorial batches in this checklist.
 
 ## Viewport and modeling
 

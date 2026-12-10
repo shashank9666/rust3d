@@ -26,7 +26,7 @@ fn main() -> eframe::Result {
         if arg == "--startup-timing" {
             timing = true;
         } else if arg == "--help" || arg == "-h" {
-            println!("Usage: rust-engine-5 [--startup-timing] [PROJECT_DIRECTORY_OR_SCENE_FILE]");
+            println!("Usage: rust3d [--startup-timing] [PROJECT_DIRECTORY_OR_SCENE_FILE]");
             return Ok(());
         } else if path.is_none() {
             path = Some(std::path::PathBuf::from(arg));
@@ -36,7 +36,7 @@ fn main() -> eframe::Result {
         }
     }
     eframe::run_native(
-        "Rust Engine 5",
+        "Rust3D",
         eframe::NativeOptions {
             renderer: eframe::Renderer::Wgpu,
             viewport: eframe::egui::ViewportBuilder::default()

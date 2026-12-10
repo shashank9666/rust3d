@@ -71,7 +71,7 @@ fn write_obj(mut w: impl Write, mesh: &Mesh) -> Result<()> {
         .collect();
     writeln!(
         w,
-        "# Rust Engine 5\no {}",
+        "# Rust3D\no {}",
         if name.is_empty() { "Mesh" } else { &name }
     )?;
     for [x, y, z] in mesh.vertices.iter().map(|v| v.position) {
@@ -353,7 +353,7 @@ impl Glb {
         let n = self.bin.len();
         self.align();
         let mut root = json!({
-            "asset":{"version":"2.0","generator":"Rust Engine 5"},
+            "asset":{"version":"2.0","generator":"Rust3D"},
             "scene":0, "scenes":[{"nodes":[0]}], "nodes":[{"mesh":0,"name":mesh.name}],
             "meshes":[{"name":mesh.name,"primitives":primitives}],
             "buffers":[{"byteLength":n}], "bufferViews":self.views, "accessors":self.accessors,

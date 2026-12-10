@@ -1,4 +1,4 @@
-# Unreal lighting bake study for Rust Engine 5
+# Unreal lighting bake study for Rust3D
 
 ## What to borrow
 

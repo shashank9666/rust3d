@@ -85,7 +85,7 @@ impl Defaults {
         file.take(LIMIT + 1).read_to_end(&mut bytes)?;
         ensure!(bytes.len() as u64 <= LIMIT, "Settings file exceeds 32 KiB");
         let values: Self =
-            serde_json::from_slice(&bytes).context("Invalid Rust Engine 5 settings JSON")?;
+            serde_json::from_slice(&bytes).context("Invalid Rust3D settings JSON")?;
         values.validate()?;
         Ok(values)
     }
@@ -276,7 +276,7 @@ impl Editor {
                                     .truncate().min_size(egui::vec2(ui.available_width(), 25.))
                                     .fill(if active { BLUE } else { C::TRANSPARENT });
                                 let r = ui.add_enabled(page.is_some(), button);
-                                if page.is_none() { r.clone().on_disabled_hover_text("Not configurable in Rust Engine 5."); }
+                                if page.is_none() { r.clone().on_disabled_hover_text("Not configurable in Rust3D."); }
                                 if r.clicked() {
                                     if let Some(page) = page {
                                         state.page = page;
@@ -353,9 +353,9 @@ impl Editor {
             });
         if let Some((import, page)) = action {
             let dialog = rfd::FileDialog::new()
-                .add_filter("Rust Engine 5 Project Settings", &["json"])
+                .add_filter("Rust3D Project Settings", &["json"])
                 .set_directory(&self.project.root)
-                .set_file_name("rust-engine-5-settings.json");
+                .set_file_name("rust3d-settings.json");
             if let Some(path) = if import {
                 dialog.pick_file()
             } else {

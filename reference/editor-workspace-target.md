@@ -22,7 +22,7 @@ Use the same physical Windows display, scaling, window maximization, a stable fi
 - Open the Content Drawer, dismiss by outside click, open again, and dock the browser.
 - Set two Transform keys in Sequencer, scrub between them, and verify the saved sequence after reopening.
 
-Exact parity additionally needs screenshot checks on Windows at the same viewport and scaling. Features not implemented in Rust Engine 5 must not appear to be functional substitutes.
+Exact parity additionally needs screenshot checks on Windows at the same viewport and scaling. Features not implemented in Rust3D must not appear to be functional substitutes.
 
 ## Default outdoor scene
 

@@ -24,6 +24,24 @@ pub(crate) enum Action {
     Drawer,
     Frame,
     Immersive,
+    SeqToggle,
+    SeqPlay,
+    SeqPause,
+    SeqStart,
+    SeqEnd,
+    SeqPrev,
+    SeqNext,
+    SeqJumpBack,
+    SeqJumpForward,
+    SeqShuttleBack,
+    SeqShuttleForward,
+    SeqPrevEdit,
+    SeqNextEdit,
+    SeqKey,
+    SeqEnterKey,
+    SeqSplit,
+    SeqTrimLeft,
+    SeqTrimRight,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,11 +88,14 @@ impl Binding {
             self.key
         )
     }
-    fn allowable_custom(&self) -> bool {
+    fn allowable_custom(&self, action: Action) -> bool {
         use egui::Key::*;
         let Some(key) = egui::Key::from_name(&self.key) else {
             return false;
         };
+        if action.sequencer() && !self.alt && matches!(key, ArrowUp | ArrowDown | ArrowLeft | ArrowRight | Space | Enter | Comma | Period | Slash) {
+            return true;
+        }
         if self.command {
             !matches!(key, C | V | X)
                 && key.name().len() == 1
@@ -90,7 +111,7 @@ impl Binding {
     }
 }
 impl Action {
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 37] = [
         Self::New,
         Self::Open,
         Self::Save,
@@ -110,7 +131,32 @@ impl Action {
         Self::Drawer,
         Self::Frame,
         Self::Immersive,
+        Self::SeqToggle,
+        Self::SeqPlay,
+        Self::SeqPause,
+        Self::SeqStart,
+        Self::SeqEnd,
+        Self::SeqPrev,
+        Self::SeqNext,
+        Self::SeqJumpBack,
+        Self::SeqJumpForward,
+        Self::SeqShuttleBack,
+        Self::SeqShuttleForward,
+        Self::SeqPrevEdit,
+        Self::SeqNextEdit,
+        Self::SeqKey,
+        Self::SeqEnterKey,
+        Self::SeqSplit,
+        Self::SeqTrimLeft,
+        Self::SeqTrimRight,
     ];
+    pub(super) fn sequencer(self) -> bool {
+        matches!(self,
+            Self::SeqToggle | Self::SeqPlay | Self::SeqPause | Self::SeqStart | Self::SeqEnd | Self::SeqPrev | Self::SeqNext | Self::SeqJumpBack | Self::SeqJumpForward | Self::SeqShuttleBack | Self::SeqShuttleForward | Self::SeqPrevEdit | Self::SeqNextEdit | Self::SeqKey | Self::SeqEnterKey | Self::SeqSplit | Self::SeqTrimLeft | Self::SeqTrimRight)
+    }
+    fn qualified_label(self) -> String {
+        if self.sequencer() { format!("Sequencer: {}", self.label()) } else { self.label().into() }
+    }
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::New => "New Project…",
@@ -132,10 +178,49 @@ impl Action {
             Self::Drawer => "Toggle Content Drawer",
             Self::Frame => "Frame Selected",
             Self::Immersive => "Immersive View",
+            Self::SeqToggle => "Play / Pause",
+            Self::SeqPlay => "Play Forward",
+            Self::SeqPause => "Pause",
+            Self::SeqStart => "Go to Start",
+            Self::SeqEnd => "Go to End",
+            Self::SeqPrev => "Previous Frame",
+            Self::SeqNext => "Next Frame",
+            Self::SeqJumpBack => "Jump Back 10 Frames",
+            Self::SeqJumpForward => "Jump Forward 10 Frames",
+            Self::SeqShuttleBack => "Shuttle Backward",
+            Self::SeqShuttleForward => "Shuttle Forward",
+            Self::SeqPrevEdit => "Previous Key or Section Edge",
+            Self::SeqNextEdit => "Next Key or Section Edge",
+            Self::SeqKey => "Key Selected Transform",
+            Self::SeqEnterKey => "Key Selected Transform (alternate)",
+            Self::SeqSplit => "Split Selected Section at Playhead",
+            Self::SeqTrimLeft => "Trim Left Edge to Playhead",
+            Self::SeqTrimRight => "Trim Right Edge to Playhead",
         }
     }
     fn default_key(self) -> Option<Binding> {
         use egui::Key::*;
+        match self {
+            Self::SeqToggle => return Some(Binding::new(Space, false, false, false)),
+            Self::SeqPlay => return Some(Binding::new(ArrowDown, false, false, false)),
+            Self::SeqPause => return Some(Binding::new(K, false, false, false)),
+            Self::SeqStart => return Some(Binding::new(ArrowUp, false, false, false)),
+            Self::SeqEnd => return Some(Binding::new(ArrowUp, true, false, false)),
+            Self::SeqPrev => return Some(Binding::new(ArrowLeft, false, false, false)),
+            Self::SeqNext => return Some(Binding::new(ArrowRight, false, false, false)),
+            Self::SeqJumpBack => return Some(Binding::new(ArrowLeft, false, false, true)),
+            Self::SeqJumpForward => return Some(Binding::new(ArrowRight, false, false, true)),
+            Self::SeqShuttleBack => return Some(Binding::new(J, false, false, false)),
+            Self::SeqShuttleForward => return Some(Binding::new(L, false, false, false)),
+            Self::SeqPrevEdit => return Some(Binding::new(Comma, false, false, false)),
+            Self::SeqNextEdit => return Some(Binding::new(Period, false, false, false)),
+            Self::SeqKey => return Some(Binding::new(S, false, false, false)),
+            Self::SeqEnterKey => return Some(Binding::new(Enter, false, false, false)),
+            Self::SeqSplit => return Some(Binding::new(Slash, true, false, false)),
+            Self::SeqTrimLeft => return Some(Binding::new(Comma, true, false, false)),
+            Self::SeqTrimRight => return Some(Binding::new(Period, true, false, false)),
+            _ => {}
+        }
         let (key, cmd, alt) = match self {
             Self::New => (N, true, false),
             Self::Open => (O, true, false),
@@ -167,7 +252,7 @@ pub(crate) fn valid_bindings(bindings: &BTreeMap<Action, Binding>) -> bool {
             .cloned()
             .or_else(|| action.default_key())
         {
-            if (bindings.contains_key(&action) && !binding.allowable_custom())
+            if (bindings.contains_key(&action) && !binding.allowable_custom(action))
                 || binding == Binding::new(egui::Key::Z, true, false, true)
                 || used.contains(&binding)
             {
@@ -477,6 +562,7 @@ impl Editor {
                     self.frame_selected();
                 }
             }
+            a @ (Action::SeqToggle | Action::SeqPlay | Action::SeqPause | Action::SeqStart | Action::SeqEnd | Action::SeqPrev | Action::SeqNext | Action::SeqJumpBack | Action::SeqJumpForward | Action::SeqShuttleBack | Action::SeqShuttleForward | Action::SeqPrevEdit | Action::SeqNextEdit | Action::SeqKey | Action::SeqEnterKey | Action::SeqSplit | Action::SeqTrimLeft | Action::SeqTrimRight) => self.run_sequence_shortcut(a),
             Action::Immersive => {
                 self.chrome.immersive = !self.chrome.immersive;
                 self.drawer_open = false;
@@ -496,6 +582,40 @@ impl Editor {
             .or_else(|| a.default_key())
     }
 
+    pub(super) fn sequencer_command_shortcuts(&mut self, ui: &egui::Ui) {
+        let ctx = ui.ctx();
+        let editing_text = ctx.memory(|m| m.focused())
+            .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
+        if self.command_ui.shortcuts_open || self.blueprint_ui.is_open()
+            || self.movie.is_open() || self.show_import || self.exit_prompt
+            || self.project_prompt.is_some() || self.model_export.is_some()
+            || self.project_settings.open || self.preferences.is_some()
+            || editing_text || ctx.memory(|m| m.any_popup_open())
+            || !ui.rect_contains_pointer(ui.max_rect())
+            || ctx.input(|i| i.pointer.secondary_down())
+        {
+            return;
+        }
+        for action in Action::ALL.into_iter().filter(|a| a.sequencer()) {
+            let Some(binding) = self.binding(action) else { continue; };
+            let Some(key) = egui::Key::from_name(&binding.key) else { continue; };
+            if ctx.input_mut(|i| {
+                let mut hit = false;
+                i.events.retain(|event| {
+                    let matches = matches!(event, egui::Event::Key {
+                        key: pressed, pressed: true, repeat, modifiers, ..
+                    } if *pressed == key && modifiers.matches_exact(binding.pattern())
+                        && (!*repeat || matches!(action, Action::SeqPrev | Action::SeqNext | Action::SeqJumpBack | Action::SeqJumpForward)));
+                    hit |= matches;
+                    !matches
+                });
+                hit
+            }) {
+                self.run_sequence_shortcut(action);
+            }
+        }
+    }
+
     pub(super) fn command_shortcuts(&mut self, ctx: &egui::Context) {
         if self.command_ui.shortcuts_open {
             return;
@@ -503,7 +623,7 @@ impl Editor {
         let graph_open = self.blueprint_ui.is_open();
         let mut bindings: Vec<_> = Action::ALL
             .into_iter()
-            .filter(|a| !graph_open || matches!(a, Action::Undo | Action::Redo))
+            .filter(|a| !a.sequencer() && (!graph_open || matches!(a, Action::Undo | Action::Redo)))
             .filter_map(|action| {
                 self.binding(action).and_then(|bind| {
                     egui::Key::from_name(&bind.key).map(|key| (action, bind.pattern(), key))
@@ -740,9 +860,10 @@ impl Editor {
                 egui::ScrollArea::vertical().max_height(380.).show(ui,|ui|{
                     egui::Grid::new("command-shortcuts-grid").num_columns(3).striped(true).show(ui,|ui|{
                         for a in Action::ALL {
-                            if !a.label().to_lowercase().contains(&q){continue;}
-                            ui.label(a.label());
+                            let label = a.qualified_label();
                             let key=self.binding(a).map_or_else(||"Unassigned".into(),|b|b.label());
+                            if !label.to_lowercase().contains(&q) && !key.to_lowercase().contains(&q){continue;}
+                            ui.label(label);
                             let edit=ui.button(key);
                             #[cfg(test)]
                             ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new(("command-bind",a as u8)),edit.rect));
@@ -754,7 +875,7 @@ impl Editor {
                         }
                     });
                 });
-                ui.small("These bindings are saved per project. Tool-specific keys such as fly movement remain fixed.");
+                ui.small("Bindings are saved per project. Sequencer bindings apply when your pointer is over its panel. Tool-specific gestures such as fly movement remain fixed.");
             });
             self.command_ui.shortcuts_open = open;
             if !open {
@@ -818,6 +939,58 @@ fn shortcut_conflicts_rejected_and_binding_persists() -> anyhow::Result<()> {
     prefs.shortcuts.insert(Action::Save, chord.clone());
     prefs.save(&path)?;
     assert_eq!(EditorSettings::load(&path)?.shortcuts[&Action::Save], chord);
+    Ok(())
+}
+
+#[test]
+#[ignore = "native GPU verifies panel context and window shortcuts"]
+fn sequencer_shortcuts_scrub_key_and_respect_context() -> anyhow::Result<()> {
+    let gpu = tests::offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let project = Project::open(dir.path())?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    let actor = app.project.place_scene_actor(crate::project::SceneActorKind::Empty, Vec3::ZERO)?;
+    app.select_actor(actor);
+    app.toggle_sequencer();
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1360., 850.))),
+            events,
+            ..Default::default()
+        }, |ctx| app.draw(ctx));
+    };
+    for _ in 0..3 { draw(&mut app, vec![]); }
+    let ruler = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new("test-seq-ruler"))).unwrap().center();
+    let key = |app: &mut Editor, pointer, key, mods| {
+        draw(app, vec![egui::Event::PointerMoved(pointer), egui::Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers: mods,
+        }]);
+        draw(app, vec![egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: mods }]);
+    };
+    use egui::{Key::*, Modifiers as M};
+    key(&mut app, ruler, ArrowRight, M::NONE);
+    assert_eq!(app.transport.frame(), 1);
+    key(&mut app, ruler, ArrowRight, M::SHIFT);
+    assert_eq!(app.transport.frame(), 11);
+    key(&mut app, ruler, S, M::NONE);
+    assert!(app.project.sequence.tracks[&actor].contains_key(&11));
+    key(&mut app, ruler, ArrowUp, M::NONE);
+    assert_eq!(app.transport.frame(), 0);
+    key(&mut app, ruler, Period, M::NONE);
+    assert_eq!(app.transport.frame(), 11);
+    key(&mut app, ruler, ArrowUp, M::COMMAND);
+    assert_eq!(app.transport.frame(), crate::sequence::LAST_FRAME);
+    key(&mut app, Pos2::new(450., 310.), ArrowLeft, M::NONE);
+    assert_eq!(app.transport.frame(), crate::sequence::LAST_FRAME);
+    let custom = Binding::new(F7, false, false, false);
+    assert!(valid_bindings(&BTreeMap::from([(Action::SeqPrev, custom.clone())])));
+    app.settings.shortcuts.insert(Action::SeqPrev, custom);
+    key(&mut app, ruler, ArrowLeft, M::NONE);
+    assert_eq!(app.transport.frame(), crate::sequence::LAST_FRAME);
+    key(&mut app, ruler, F7, M::NONE);
+    assert_eq!(app.transport.frame(), crate::sequence::LAST_FRAME - 1);
     Ok(())
 }
 

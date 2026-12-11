@@ -473,7 +473,11 @@ impl Editor {
                         {
                             self.transport.seek(0);
                         }
-                        self.transport.playing = !self.transport.playing;
+                        if self.transport.playing {
+                            self.transport.pause();
+                        } else {
+                            self.transport.play();
+                        }
                         self.pose_draft = None;
                     }
                     if ui

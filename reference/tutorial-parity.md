@@ -87,7 +87,7 @@ Suggested next material slice: allow a material slot to take project-owned image
 | Workflow | State |
 |---|---|
 | Create a Level Sequence | A Level Sequence Actor opens the project timeline. Multiple independently saved sequence assets and sequence folders are not implemented. |
-| Add actors and create keys | Select an actor and use Add/Key in Sequencer. No Outliner-to-timeline drag-and-drop, Enter-to-key shortcut, or auto-key workflow. |
+| Add actors and create keys | Select an actor and use Add/Key in Sequencer. S or Enter keys the selected transform when the pointer is over Sequencer. No Outliner-to-timeline drag-and-drop or auto-key workflow. |
 | Transform curves | Expand channels and edit values or Linear/Hold/Ease In Out in Curve Editor. Transform channels share key times; no weighted tangents. |
 | Skeletal animation tracks | Embedded GLB/VRM clips can be added, moved, looped, speed-adjusted, and crossfaded. Separate Mixamo FBX animation files are not supported. |
 | Cameras and shots | Cine Cameras and transform tracks work. Use Camera Cuts for hard cuts and the viewport lock for preview. Look-at tracks a target with an editable relative offset; it does not animate focus. |

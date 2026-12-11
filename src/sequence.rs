@@ -299,6 +299,8 @@ pub struct Transport {
     pub frame: f64,
     pub playing: bool,
     pub looping: bool,
+    /// Zero means normal playback (or paused).
+    shuttle: i8,
 }
 
 impl Transport {
@@ -308,20 +310,50 @@ impl Transport {
 
     pub fn seek(&mut self, frame: u32) {
         self.frame = frame.min(LAST_FRAME) as f64;
+        self.pause();
+    }
+
+    pub(crate) fn play(&mut self) {
+        if self.frame() == LAST_FRAME {
+            self.seek(0);
+        }
+        self.shuttle = 0;
+        self.playing = true;
+    }
+
+    pub(crate) fn pause(&mut self) {
         self.playing = false;
+        self.shuttle = 0;
+    }
+
+    pub(crate) fn shuttle(&mut self, direction: i8) {
+        let rate = if !self.playing { 0 } else if self.shuttle == 0 { 1 } else { self.shuttle };
+        let next = (rate + direction).clamp(-4, 4);
+        if next == 0 {
+            self.pause();
+            return;
+        }
+        if next > 0 && self.frame() == LAST_FRAME {
+            self.seek(0);
+        } else if next < 0 && self.frame == 0. {
+            self.seek(LAST_FRAME);
+        }
+        self.shuttle = next;
+        self.playing = true;
     }
 
     pub fn tick(&mut self, seconds: f32, fps: u32) {
         if !self.playing {
             return;
         }
-        self.frame += seconds.clamp(0., 0.25) as f64 * fps as f64;
+        let rate = if self.shuttle == 0 { 1 } else { self.shuttle };
+        self.frame += seconds.clamp(0., 0.25) as f64 * fps as f64 * f64::from(rate);
         let end = f64::from(LAST_FRAME + 1);
-        if self.frame >= end {
+        if !(0. ..end).contains(&self.frame) {
             if self.looping {
-                self.frame %= end;
+                self.frame = self.frame.rem_euclid(end);
             } else {
-                self.seek(LAST_FRAME);
+                self.seek(if rate < 0 { 0 } else { LAST_FRAME });
             }
         }
     }
@@ -438,6 +470,7 @@ mod tests {
             frame: LAST_FRAME.into(),
             playing: true,
             looping: false,
+            ..Transport::default()
         };
         t.tick(0.125, 24);
         assert_eq!(t.frame(), LAST_FRAME);
@@ -450,5 +483,17 @@ mod tests {
         t.seek(24);
         assert_eq!(t.frame(), 24);
         assert!(!t.playing);
+        t.shuttle(-1);
+        t.tick(0.125, 24);
+        assert_eq!(t.frame(), 21);
+        t.shuttle(-1);
+        t.tick(0.125, 24);
+        assert_eq!(t.frame(), 15);
+        t.shuttle(1);
+        t.shuttle(1);
+        assert!(!t.playing);
+        t.play();
+        t.tick(0.125, 24);
+        assert_eq!(t.frame(), 18);
     }
 }

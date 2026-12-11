@@ -2431,13 +2431,15 @@ impl Viewport {
     }
 
     pub(crate) fn drawable_size(&self, size: [u32; 2]) -> [u32; 2] {
+        // Headless movie targets may supersample; the editing viewport stays capped.
+        let max_edge = if self.texture.is_some() { 2048 } else { 2560 };
         limit_size(
             size,
             self.state
                 .device
                 .limits()
                 .max_texture_dimension_2d
-                .min(2048),
+                .min(max_edge),
         )
     }
 

@@ -19,7 +19,52 @@ fn section_drag(response: &egui::Response) -> Option<(egui::Id, bool)> {
         .then(|| (id, response.ctx.data(|d| d.get_temp::<bool>(id).unwrap_or(false))))
 }
 
+fn edited_sections(
+    rig: &crate::rig::Rig,
+    sections: &[Section],
+    index: usize,
+    frame: u32,
+    action: crate::editor::commands::Action,
+) -> Option<(Vec<Section>, Section)> {
+    use crate::editor::commands::Action::*;
+    let [left, right] = sections.get(index)?.split_at(frame)?;
+    let mut updated = sections.to_vec();
+    let selected = match action {
+        SeqSplit => { updated.splice(index..=index, [left, right]); right }
+        SeqTrimLeft => { updated[index] = right; right }
+        SeqTrimRight => { updated[index] = left; left }
+        _ => return None,
+    };
+    rig.valid_sections(&updated).then_some((updated, selected))
+}
+
 impl Editor {
+    pub(super) fn edit_selected_animation_section(&mut self, action: crate::editor::commands::Action) {
+        let result = (|| {
+            let (actor, section) = self.selected_animation_section?;
+            if self.selected_actor != Some(actor) {
+                return None;
+            }
+            let item = self.project.actors.get(actor)?;
+            let sections = &item.animation_sections;
+            let index = sections.iter().position(|clip| *clip == section)?;
+            let rig = self.project.assets.get(item.asset)?.mesh.rig.as_ref()?;
+            let (updated, selected) = edited_sections(rig, sections, index, self.transport.frame(), action)?;
+            Some((actor, updated, selected))
+        })();
+        if let Some((actor, updated, selected)) = result {
+            let label = if action == crate::editor::commands::Action::SeqSplit {
+                "Split animation at playhead"
+            } else {
+                "Trimmed animation at playhead"
+            };
+            self.apply_skeletal_sections(actor, updated, label, false);
+            self.selected_animation_section = Some((actor, selected));
+        } else {
+            self.status = (false, "Select an animation section and place the playhead inside it, away from any blend boundary.".into());
+        }
+    }
+
     fn set_skeletal_section(&mut self, actor: usize, edit: Option<usize>, value: Option<Section>, merge: bool) -> bool {
         let item = &self.project.actors[actor];
         let mut sections = item.animation_sections.clone();
@@ -34,6 +79,12 @@ impl Editor {
         if !rig.valid_sections(&sections) {
             self.status = (false, "Clip not changed: use distinct starts, increasing ends and at most two overlapping clips.".into());
             return false;
+        }
+        if sections == item.animation_sections {
+            return false;
+        }
+        if edit.is_none() || edit.is_some_and(|i| self.selected_animation_section == Some((actor, item.animation_sections[i]))) {
+            self.selected_animation_section = value.map(|section| (actor, section));
         }
         self.apply_skeletal_sections(actor, sections, "Updated skeletal animation track", merge)
     }
@@ -184,6 +235,7 @@ impl Editor {
         let mut edit_drag = None;
         let mut seek = None;
         let mut split = None;
+        let mut select = None;
         for (i, section) in sections.iter().copied().enumerate() {
             let clip = &rig.clips[section.playback.clip];
             let top = row.top() + 2. + (i % 2) as f32 * 18.;
@@ -208,6 +260,10 @@ impl Editor {
                 .data_mut(|d| d.insert_temp(egui::Id::new(("test-clip-body", i)), hit.rect));
             if hit.clicked() {
                 seek = Some(section.start());
+                select = Some(section);
+            }
+            if hit.secondary_clicked() || hit.drag_started_by(egui::PointerButton::Primary) {
+                select = Some(section);
             }
             if hit.drag_started_by(egui::PointerButton::Primary) {
                 if let Some(origin) = ui.input(|input| input.pointer.press_origin()) {
@@ -238,11 +294,7 @@ impl Editor {
             hit.context_menu(|ui| {
                 ui.strong(&clip.name);
                 let mut change = section;
-                let candidate = section.split_at(frame).and_then(|parts| {
-                    let mut updated = sections.clone();
-                    updated.splice(i..=i, parts);
-                    rig.valid_sections(&updated).then_some(updated)
-                });
+                let candidate = edited_sections(&rig, &sections, i, frame, crate::editor::commands::Action::SeqSplit);
                 let cut = ui
                     .add_enabled(candidate.is_some(), egui::Button::new("Split at Playhead"))
                     .on_disabled_hover_text("Place the playhead inside this section, away from a blend. Tracks support up to 64 sections.");
@@ -327,7 +379,11 @@ impl Editor {
                 }
             });
             let display = rect(drawn);
-            let fill = if frame >= section.start() && frame < section.end {
+            let fill = if self.selected_actor == Some(actor)
+                && self.selected_animation_section == Some((actor, section))
+            {
+                C::from_rgb(32, 107, 174)
+            } else if frame >= section.start() && frame < section.end {
                 C::from_rgb(43, 117, 150)
             } else {
                 C::from_rgb(46, 84, 106)
@@ -364,6 +420,10 @@ impl Editor {
             Stroke::new(1_f32, C::from_rgb(214, 59, 53)),
         );
         drop(rig);
+        if let Some(section) = select {
+            self.select_actor(actor);
+            self.selected_animation_section = Some((actor, section));
+        }
         if let Some((source, clip, hip_motion)) = retarget {
             match self.project.install_retargeted_clip(target, source, clip, hip_motion) {
                 Ok(index) => {
@@ -382,8 +442,9 @@ impl Editor {
         if let Some(section) = add {
             self.set_skeletal_section(actor, None, Some(section), false);
         }
-        if let Some(updated) = split {
+        if let Some((updated, selected)) = split {
             self.apply_skeletal_sections(actor, updated, "Split animation at playhead", false);
+            self.selected_animation_section = Some((actor, selected));
         } else if let Some((i, section)) = edit {
             if self.set_skeletal_section(actor, Some(i), section, edit_drag.is_some_and(|(_, merge)| merge)) {
                 if let Some((id, _)) = edit_drag {
@@ -534,6 +595,25 @@ fn sequencer_adds_and_drags_skeletal_sections() -> anyhow::Result<()> {
     assert_eq!(app.transport.frame(), cut);
     assert_eq!(app.selected_actor, Some(index));
     assert!(app.follow_camera_cuts);
+    click(&mut app, widget(egui::Id::new(("test-clip-body", 2_usize))).center());
+    let split_frame = cut + 2;
+    let ruler_pos = |at| Pos2::new(ruler.left() + 5. + at as f32 * step, ruler.center().y);
+    click(&mut app, ruler_pos(split_frame));
+    shortcut(&mut app, egui::Key::Slash);
+    let [split_left, mut split_right] = right.split_at(split_frame).unwrap();
+    assert_eq!(&app.project.actors[index].animation_sections[2..], &[split_left, split_right]);
+    click(&mut app, ruler_pos(split_frame + 1));
+    shortcut(&mut app, egui::Key::Comma);
+    split_right = split_right.split_at(split_frame + 1).unwrap()[1];
+    assert_eq!(app.project.actors[index].animation_sections[3], split_right);
+    click(&mut app, ruler_pos(split_frame + 3));
+    shortcut(&mut app, egui::Key::Period);
+    split_right.end = split_frame + 3;
+    assert_eq!(app.project.actors[index].animation_sections[3], split_right);
+    shortcut(&mut app, egui::Key::Z);
+    assert_eq!(app.project.actors[index].animation_sections[3].end, right.end);
+    shortcut(&mut app, egui::Key::Y);
+    assert_eq!(app.project.actors[index].animation_sections[3], split_right);
     assert!(app.save());
     assert_eq!(
         Project::open(dir.path())?.actors[index].animation_sections,

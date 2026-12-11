@@ -240,6 +240,7 @@ impl Editor {
     pub(super) fn toggle_sequencer(&mut self) {
         self.show_sequencer = !self.show_sequencer;
         if !self.show_sequencer {
+            self.selected_animation_section = None;
             self.animation_workspace.detached = false;
             self.show_transform_curves = false;
         }
@@ -621,7 +622,63 @@ impl Editor {
         }
     }
 
+    pub(super) fn run_sequence_shortcut(&mut self, action: super::commands::Action) {
+        use super::commands::Action::*;
+        let frame = self.transport.frame();
+        match action {
+            SeqToggle if self.transport.playing => self.transport.pause(),
+            SeqToggle | SeqPlay => { self.pose_draft = None; self.transport.play(); }
+            SeqPause => self.transport.pause(),
+            SeqStart => self.seek_sequence(0),
+            SeqEnd => self.seek_sequence(LAST_FRAME),
+            SeqPrev => self.seek_sequence(frame.saturating_sub(1)),
+            SeqNext => self.seek_sequence(frame + 1),
+            SeqJumpBack => self.seek_sequence(frame.saturating_sub(10)),
+            SeqJumpForward => self.seek_sequence(frame + 10),
+            SeqShuttleBack | SeqShuttleForward => {
+                self.pose_draft = None;
+                self.transport.shuttle(if action == SeqShuttleBack { -1 } else { 1 });
+            }
+            SeqPrevEdit | SeqNextEdit => {
+                let forward = action == SeqNextEdit;
+                let mut candidate = None;
+                let mut check = |at| {
+                    if (forward && at > frame && candidate.is_none_or(|c| at < c))
+                        || (!forward && at < frame && candidate.is_none_or(|c| at > c))
+                    { candidate = Some(at); }
+                };
+                for &at in self.project.sequence.camera_cuts().keys() { check(at); }
+                for keys in self.project.sequence.tracks.values() {
+                    for &at in keys.keys() { check(at); }
+                }
+                for actor in &self.project.actors {
+                    for &at in actor.mouth_keys.keys()
+                        .chain(actor.left_hand_keys.keys())
+                        .chain(actor.lens_keys.focal.keys())
+                        .chain(actor.lens_keys.focus.keys())
+                        .chain(actor.lens_keys.aperture.keys())
+                    { check(at); }
+                    for section in &actor.animation_sections {
+                        check(section.start());
+                        check(section.end.min(LAST_FRAME));
+                    }
+                }
+                if let Some(audio) = &self.project.sequence.dialogue {
+                    check(audio.start);
+                    check(audio.end_frame(self.project.sequence.fps).min(LAST_FRAME));
+                }
+                if let Some(at) = candidate { self.seek_sequence(at); }
+            }
+            SeqSplit | SeqTrimLeft | SeqTrimRight => self.edit_selected_animation_section(action),
+            SeqKey | SeqEnterKey => {
+                if let Some(actor) = self.selected_actor { self.set_transform_key(actor); }
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn sequencer_body(&mut self, ui: &mut egui::Ui) {
+        self.sequencer_command_shortcuts(ui);
         let fps = self.project.sequence.fps;
         let frame = self.transport.frame();
         let selected = self.selected_actor;
@@ -1407,13 +1464,7 @@ impl Editor {
             ui.ctx()
                 .data_mut(|d| d.insert_temp(egui::Id::new("test-seq-play"), play.rect));
             if play.clicked() {
-                if !playing {
-                    if frame == LAST_FRAME {
-                        self.seek_sequence(0);
-                    }
-                    self.pose_draft = None;
-                }
-                self.transport.playing = !playing;
+                self.run_sequence_shortcut(super::commands::Action::SeqToggle);
             }
             if transport_button(ui, "Next frame", true, 1., Marker::Step).clicked() {
                 self.seek_sequence(frame + 1);

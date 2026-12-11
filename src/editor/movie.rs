@@ -83,6 +83,8 @@ const MAX_PRESET_BYTES: u64 = 16 * 1024;
 struct RenderPreset {
     size: [u32; 2],
     shutter: Shutter,
+    #[serde(default)]
+    supersample: bool,
 }
 
 impl RenderPreset {
@@ -152,6 +154,7 @@ pub(in crate::editor) struct MovieUi {
     job: Option<MovieJob>,
     presets: RenderPresets,
     preset_name: String,
+    supersample: bool,
     preset_notice: Option<(bool, String)>,
 }
 
@@ -164,6 +167,7 @@ impl MovieUi {
         if let Some(size) = SIZES.iter().position(|(size, _)| *size == preset.size) {
             self.size = size;
             self.shutter = preset.shutter;
+            self.supersample = preset.supersample;
         }
     }
 
@@ -172,6 +176,7 @@ impl MovieUi {
         let preset = RenderPreset {
             size: SIZES[self.size].0,
             shutter: self.shutter,
+            supersample: self.supersample,
         };
         self.preset_notice = Some(match RenderPresets::store(root, name, preset, replace) {
             Ok(presets) => {
@@ -199,6 +204,7 @@ impl Default for MovieUi {
             job: None,
             presets: RenderPresets::default(),
             preset_name: String::new(),
+            supersample: false,
             preset_notice: None,
         }
     }
@@ -229,6 +235,15 @@ struct Options {
     first: u32,
     last: u32,
     shutter: Shutter,
+    supersample: bool,
+}
+
+fn capture_size(size: [u32; 2], supersample: bool) -> [u32; 2] {
+    if supersample {
+        size.map(|n| (n * 5).div_ceil(8) * 2)
+    } else {
+        size
+    }
 }
 
 impl Options {
@@ -254,6 +269,7 @@ impl Options {
             first,
             last,
             shutter: Shutter::default(),
+            supersample: false,
         })
     }
 
@@ -545,7 +561,7 @@ impl Editor {
                 if let Some((ok, message)) = &self.movie.preset_notice {
                     if *ok { ui.weak(message); } else { ui.colored_label(ERROR, message); }
                 }
-                ui.weak("Presets save resolution and motion blur only.");
+                ui.weak("Presets save resolution, render scale and motion blur.");
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.label("Output");
@@ -572,6 +588,16 @@ impl Editor {
                         });
                     ui.label(format!("{fps} fps"));
                 });
+                let supersample = ui.checkbox(&mut self.movie.supersample, "125% Render Scale")
+                    .on_hover_text("Render about 56% more pixels and downsample to the selected MP4 resolution.");
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-export-supersample"), supersample.rect));
+                #[cfg(not(test))]
+                let _ = supersample;
+                if self.movie.supersample {
+                    let [w, h] = capture_size(SIZES[self.movie.size].0, true);
+                    ui.weak(format!("Capture {w} × {h}; output resolution stays unchanged."));
+                }
                 ui.horizontal(|ui| {
                     ui.label("Frames");
                     ui.add(egui::DragValue::new(&mut self.movie.first).range(0..=LAST_FRAME));
@@ -670,6 +696,7 @@ impl Editor {
             )
             .and_then(|mut opts| {
                 opts.shutter = self.movie.shutter;
+                opts.supersample = self.movie.supersample;
                 self.start_movie(opts, ctx)
             });
             if let Err(error) = result {
@@ -837,6 +864,18 @@ fn export_movie(
     let mut log = tempfile::tempfile()?;
     let ffmpeg = std::env::var_os("RE5_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
     let [width, height] = opts.size;
+    let render_size = capture_size(opts.size, opts.supersample);
+    let [render_width, render_height] = render_size;
+    let mut viewport = Viewport::new_capture(state);
+    ensure!(
+        viewport.drawable_size(render_size) == render_size,
+        "Render scale exceeds this GPU's texture limit; try 100% render scale."
+    );
+    let scale_filter = if opts.supersample {
+        format!("scale={width}:{height}:flags=area:out_color_matrix=bt709,format=yuv420p")
+    } else {
+        "scale=out_color_matrix=bt709,format=yuv420p".into()
+    };
     let mut command = Command::new(ffmpeg);
     #[cfg(target_os = "windows")]
     {
@@ -857,7 +896,7 @@ fn export_movie(
             "rgba",
             "-video_size",
         ])
-        .arg(format!("{width}x{height}"))
+        .arg(format!("{render_width}x{render_height}"))
         .arg("-framerate")
         .arg(scene.sequence.fps.to_string())
         .args(["-i", "pipe:0"]);
@@ -882,7 +921,7 @@ fn export_movie(
             "-filter_threads",
             "1",
             "-vf",
-            "scale=out_color_matrix=bt709,format=yuv420p",
+            &scale_filter,
             "-c:v",
             "libx264",
             "-preset",
@@ -911,7 +950,6 @@ fn export_movie(
 
     let rendering = (|| -> Result<()> {
         let mut input = child.stdin.take().context("FFmpeg input unavailable")?;
-        let mut viewport = Viewport::new_capture(state);
         viewport.set_baked_shadow(scene.baked_shadow.clone());
         let mut staging = None;
         for frame in opts.first..=opts.last {
@@ -921,14 +959,14 @@ fn export_movie(
                 check_cancel(progress)?;
                 scene.render(
                     &mut viewport,
-                    opts.size,
+                    render_size,
                     frame,
                     time,
                     (n > 1).then_some((i, n)),
                 );
             }
             viewport
-                .read_rgba(opts.size, &mut staging, &mut input)
+                .read_rgba(render_size, &mut staging, &mut input)
                 .context("send frame to FFmpeg")?;
             progress.written.fetch_add(1, Relaxed);
         }
@@ -973,6 +1011,7 @@ mod tests {
         let mut movie = MovieUi::default();
         movie.preset_name = "Review".into();
         movie.size = 0;
+        movie.supersample = true;
         movie.shutter = Shutter { angle: 90., samples: 2 };
         movie.save_preset(root, false);
         assert!(movie.preset_notice.as_ref().unwrap().0);
@@ -992,6 +1031,11 @@ mod tests {
         };
         reopened.apply_preset(restored);
         assert_eq!(reopened.size, 0);
+        assert!(reopened.supersample);
+        let old: RenderPreset = serde_json::from_str(r#"{"size":[1920,1080],"shutter":{"angle":180,"samples":4}}"#)?;
+        assert!(!old.supersample);
+        assert_eq!(capture_size([1280, 720], true), [1600, 900]);
+        assert_eq!(capture_size([1920, 1080], true), [2400, 1350]);
         assert_eq!(reopened.shutter, Shutter { angle: 90., samples: 8 });
         assert_eq!((reopened.first, reopened.last), (12, 25));
         assert_eq!(reopened.destination, "Shot 7.mp4");
@@ -1509,6 +1553,8 @@ mod tests {
             app.movie.open,
             "Sequencer export button must open the dialog"
         );
+        click(&mut app, "test-export-supersample");
+        assert!(app.movie.supersample);
         app.movie.preset_name = "Review".into();
         click(&mut app, "test-movie-save-preset");
         assert!(app.movie.preset_notice.as_ref().is_some_and(|n| n.0));
@@ -1516,11 +1562,13 @@ mod tests {
         app.movie.open = false;
         app.movie.presets = RenderPresets::default();
         app.movie.size = 1;
+        app.movie.supersample = false;
         app.movie.shutter = Shutter::default();
         click(&mut app, "test-export-mp4");
         click(&mut app, "test-movie-load-preset");
         click(&mut app, "test-movie-load-preset-option");
         assert_eq!(app.movie.size, 0);
+        assert!(app.movie.supersample);
         assert_eq!(app.movie.shutter.samples, 4);
         assert_eq!((app.movie.first, app.movie.last), (0, 5));
         assert_eq!(Path::new(&app.movie.destination), output);

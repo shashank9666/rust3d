@@ -686,6 +686,8 @@ pub struct DisplayGrade {
     pub saturation: f32,
     pub vignette: f32,
     pub film_grain: f32,
+    pub bloom: f32,
+    pub bloom_threshold: f32,
 }
 
 impl Default for DisplayGrade {
@@ -696,6 +698,8 @@ impl Default for DisplayGrade {
             saturation: 1.,
             vignette: 0.,
             film_grain: 0.,
+            bloom: 0.,
+            bloom_threshold: 1.,
         }
     }
 }
@@ -709,7 +713,7 @@ pub(crate) struct FocusBlur {
 
 const DISPLAY_SHADER: &str = r#"
 @group(0) @binding(0) var scene: texture_2d<f32>;
-struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec4<f32> };
+struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec4<f32>, bloom: vec4<f32> };
 @group(0) @binding(1) var<uniform> display: Display;
 @group(0) @binding(2) var scene_depth: texture_depth_2d;
 
@@ -752,6 +756,37 @@ fn scene_with_focus(pixel: vec2<i32>) -> vec3<f32> {
     return color_sum / weight_sum;
 }
 
+// Two rings gather the HDR highlights before tonemapping. Off costs no
+// extra texture reads; gate clamping keeps the filter out of black bars.
+fn bloom_light(pixel: vec2<i32>, averaged: bool) -> vec3<f32> {
+    if display.bloom.x <= 0.0 { return vec3<f32>(0.0); }
+    let lo = vec2<i32>(display.gate.xy);
+    let hi = lo + vec2<i32>(display.gate.zw) - 1;
+    if any(pixel < lo) || any(pixel > hi) { return vec3<f32>(0.0); }
+    let taps = array<vec2<f32>, 8>(
+        vec2<f32>(1., 0.), vec2<f32>(0.707, 0.707),
+        vec2<f32>(0., 1.), vec2<f32>(-0.707, 0.707),
+        vec2<f32>(-1., 0.), vec2<f32>(-0.707, -0.707),
+        vec2<f32>(0., -1.), vec2<f32>(0.707, -0.707)
+    );
+    var total = vec3<f32>(0.0);
+    for (var ring = 0u; ring < 2u; ring += 1u) {
+        let radius = clamp(display.gate.w * select(0.032, 0.079, ring == 1u), 2.0, 72.0);
+        let weight = select(0.72, 0.28, ring == 1u);
+        for (var i = 0u; i < 8u; i += 1u) {
+            let q = clamp(pixel + vec2<i32>(round(taps[i] * radius)), lo, hi);
+            let sample = textureLoad(scene, q, 0);
+            let rgb = max(sample.rgb / select(1.0, max(sample.a, 0.00001), averaged), vec3<f32>(0.0));
+            let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let threshold = display.bloom.y;
+            let excess = max(luma - threshold, 0.0);
+            let softness = smoothstep(0.0, max(0.05, threshold * 0.5), excess);
+            total += rgb * (excess / max(luma, 0.00001)) * softness * weight;
+        }
+    }
+    return total * (display.bloom.x / 8.0);
+}
+
 fn pixel_noise(pixel: vec2<u32>, frame: u32) -> f32 {
     var n = (pixel.x * 1836311903u) ^ (pixel.y * 2971215073u) ^ (frame * 1597334677u);
     n = (n ^ (n >> 16u)) * 2246822519u;
@@ -792,7 +827,8 @@ fn apply_grade(source: vec3<f32>, pixel: vec2<f32>) -> vec4<f32> {
 
 @fragment
 fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
-    return apply_grade(scene_with_focus(vec2<i32>(p.xy)), p.xy);
+    let pixel = vec2<i32>(p.xy);
+    return apply_grade(scene_with_focus(pixel) + bloom_light(pixel, false), p.xy);
 }
 
 @fragment
@@ -803,7 +839,8 @@ fn accumulate(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
 @fragment
 fn resolve_motion(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let accumulated = textureLoad(scene, vec2<i32>(p.xy), 0);
-    return apply_grade(accumulated.rgb / max(accumulated.a, 0.00001), p.xy);
+    let rgb = accumulated.rgb / max(accumulated.a, 0.00001);
+    return apply_grade(rgb + bloom_light(vec2<i32>(p.xy), true), p.xy);
 }
 "#;
 
@@ -1963,7 +2000,7 @@ impl Viewport {
         };
         let grade_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("display grade"),
-            size: 64,
+            size: 80,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1986,7 +2023,7 @@ impl Viewport {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(64),
+                        min_binding_size: wgpu::BufferSize::new(80),
                     },
                     count: None,
                 },
@@ -2863,6 +2900,7 @@ impl Viewport {
                 self.finish_frame as f32,
                 0.,
             ],
+            [grade.bloom, grade.bloom_threshold, 0., 0.],
         ];
         queue.write_buffer(&self.grade_buffer, 0, bytemuck::cast_slice(&display_values));
         if let Some((i, _)) = temporal {
@@ -4279,6 +4317,46 @@ mod tests {
         draw(&mut viewport, 0, -0.5);
         draw(&mut viewport, 1, 0.5);
         assert_eq!(read64(&state, &viewport), motion);
+    }
+
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn hdr_bloom_spreads_bright_pixels_in_preview_and_shutter_resolve() {
+        let state = gpu_fixture();
+        let mut viewport = Viewport::new_capture(&state);
+        viewport.show_grid = false;
+        viewport.unlit = true;
+        viewport.exposure_ev = 3.;
+        let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0. };
+        let mesh = viewport.upload(&Mesh {
+            vertices: [
+                [-0.2, -0.7, 0.], [0.2, -0.7, 0.], [0.2, 0.7, 0.],
+                [-0.2, -0.7, 0.], [0.2, 0.7, 0.], [-0.2, 0.7, 0.],
+            ].into_iter().map(|position| Vertex { position, normal: [0., 0., 1.], color: [1.; 3] })
+                .collect(),
+            ..Mesh::default()
+        });
+        let draw = |v: &mut Viewport, temporal| {
+            v.render_temporal([64, 64], &camera, &[Instance {
+                mesh: &mesh, transform: Mat4::IDENTITY, selected: false,
+            }], temporal);
+        };
+        draw(&mut viewport, None);
+        let clean = read64(&state, &viewport);
+        viewport.display_grade.bloom = 1.;
+        draw(&mut viewport, None);
+        let glowed = read64(&state, &viewport);
+        let at = |x: usize| (32 * 64 + x) * 4;
+        assert!((24..30).any(|x| glowed[at(x)] > clean[at(x)].saturating_add(20)),
+            "bright source should spread into adjacent pixels");
+        assert_eq!(glowed[at(5)], clean[at(5)]);
+        draw(&mut viewport, Some((0, 2)));
+        draw(&mut viewport, Some((1, 2)));
+        assert_eq!(read64(&state, &viewport), glowed, "capture uses the same bloom");
+        viewport.display_grade.bloom_threshold = 16.;
+        draw(&mut viewport, None);
+        assert_eq!(read64(&state, &viewport), clean, "threshold suppresses sub-threshold scenery");
     }
 
     #[test]

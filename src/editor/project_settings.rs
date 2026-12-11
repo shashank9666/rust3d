@@ -28,7 +28,13 @@ struct Defaults {
     vignette: f32,
     #[serde(default)]
     film_grain: f32,
+    #[serde(default)]
+    bloom: f32,
+    #[serde(default = "default_bloom_threshold")]
+    bloom_threshold: f32,
 }
+
+fn default_bloom_threshold() -> f32 { 1. }
 
 impl Default for Defaults {
     fn default() -> Self {
@@ -45,6 +51,8 @@ impl Default for Defaults {
             saturation: 1.,
             vignette: 0.,
             film_grain: 0.,
+            bloom: 0.,
+            bloom_threshold: default_bloom_threshold(),
         }
     }
 }
@@ -70,7 +78,9 @@ impl Defaults {
                 && (0.6..=1.6).contains(&self.contrast)
                 && (0. ..=1.5).contains(&self.saturation)
                 && (0. ..=1.).contains(&self.vignette)
-                && (0. ..=1.).contains(&self.film_grain),
+                && (0. ..=1.).contains(&self.film_grain)
+                && (0. ..=2.).contains(&self.bloom)
+                && (0. ..=16.).contains(&self.bloom_threshold),
             "Invalid exposure or color grade"
         );
         Ok(())
@@ -210,6 +220,8 @@ impl Editor {
                 saturation: values.saturation,
                 vignette: values.vignette,
                 film_grain: values.film_grain,
+                bloom: values.bloom,
+                bloom_threshold: values.bloom_threshold,
             },
         );
     }
@@ -697,7 +709,9 @@ fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
                     "Contrast",
                     "Saturation",
                     "Vignette",
-                    "Film Grain"
+                    "Film Grain",
+                    "Bloom Intensity",
+                    "Bloom Threshold"
                 ],
                 |ui: &mut egui::Ui| {
                     field!(
@@ -776,6 +790,17 @@ fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
                             );
                         }
                     );
+                    field!(ui, "Default Postprocessing", "Bloom Intensity", "bloom",
+                        |ui: &mut egui::Ui| {
+                            ui.add(egui::DragValue::new(&mut v.bloom).range(0. ..=2.).speed(0.01));
+                        }
+                    );
+                    field!(ui, "Default Postprocessing", "Bloom Threshold", "bloom_threshold",
+                        |ui: &mut egui::Ui| {
+                            ui.add(egui::DragValue::new(&mut v.bloom_threshold).range(0. ..=16.).speed(0.05))
+                                .on_hover_text("Minimum scene brightness for bloom, after exposure and before tonemapping.");
+                        }
+                    );
                 }
             );
         }
@@ -793,6 +818,8 @@ fn settings_file_validation_and_section_merge_do_not_clobber_other_defaults() ->
         filmic: true,
         vignette: 0.5,
         film_grain: 0.2,
+        bloom: 0.65,
+        bloom_threshold: 1.6,
         draw_distance: Some(250.),
         ..Defaults::default()
     };
@@ -807,11 +834,15 @@ fn settings_file_validation_and_section_merge_do_not_clobber_other_defaults() ->
     state.merge(values, PageKind::Rendering);
     assert!(state.filmic);
     assert_eq!((state.vignette, state.film_grain), (0.5, 0.2));
+    assert_eq!((state.bloom, state.bloom_threshold), (0.65, 1.6));
     let mut legacy = serde_json::to_value(values)?;
     legacy.as_object_mut().unwrap().remove("vignette");
     legacy.as_object_mut().unwrap().remove("film_grain");
+    legacy.as_object_mut().unwrap().remove("bloom");
+    legacy.as_object_mut().unwrap().remove("bloom_threshold");
     let legacy: Defaults = serde_json::from_value(legacy)?;
     assert_eq!((legacy.vignette, legacy.film_grain), (0., 0.));
+    assert_eq!((legacy.bloom, legacy.bloom_threshold), (0., 1.));
     assert_eq!(state.draw_distance, Some(99.));
     assert!(!state.realtime);
     state.temporal_aa = true;

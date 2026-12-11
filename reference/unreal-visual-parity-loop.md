@@ -1,0 +1,10 @@
+# Unreal reference loop: viewport and final image
+
+Public Epic references: [Viewport Toolbar](https://dev.epicgames.com/documentation/unreal-engine/viewport-toolbar), [Viewport Show Flags](https://dev.epicgames.com/documentation/unreal-engine/viewport-show-flags-in-unreal-engine), [Post Process Effects](https://dev.epicgames.com/documentation/unreal-engine/post-process-effects-in-unreal-engine), [Environmental Lighting](https://dev.epicgames.com/documentation/en-us/unreal-engine/environmental-light-with-fog-clouds-sky-and-atmosphere-in-unreal-engine).
+
+Cycle: pick one end-to-end Unreal workflow, compare controls and rendered pixels, implement Rust3D behavior without copying Unreal code or assets, test preview and export, then record the remaining gaps.
+
+- Bloom: native optional HDR highlight glow with intensity and threshold, before tonemapping, shared by preview and MP4. This compact two-ring filter is not Unreal's multiscale or convolution bloom. Defaults preserve the existing look and avoid extra reads.
+- Viewport Show: Bloom, Color Grading, Depth of Field, Film Grain, Tonemapper, and Vignette can be isolated without changing the authored grade or MP4. The selected camera inset respects the same flags. Scalability can still disable all viewport post effects.
+- Next candidates: scalable highlight filtering; sun-elevation and cloud lighting checks from fixed matched cameras.
+- Scope: cinematic/animation workflows and mid-range GPU performance. No Lumen, Nanite, MegaLights, or virtual shadow maps.

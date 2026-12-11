@@ -2159,3 +2159,58 @@ fn actor_browse_reveals_the_mesh_and_content_opens_scene_blueprints() -> Result<
     assert!(app.blueprint_ui.is_open());
     Ok(())
 }
+
+#[test]
+#[ignore = "native wgpu adapter required"]
+fn viewport_show_bloom_is_independent_from_the_movie_grade_and_resets() -> Result<()> {
+    let gpu = offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), Project::open(dir.path())?)?;
+    let grade = crate::viewport::DisplayGrade {
+        bloom: 1., vignette: 0.3, film_grain: 0.2, filmic: true, contrast: 1.15, ..Default::default()
+    };
+    app.set_project_display(0.5, grade);
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let frame = |app: &mut Editor, events| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1500., 900.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx),
+        );
+    };
+    let widget = |id| ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(id))).unwrap().center();
+    let click = |app: &mut Editor, id| {
+        let pos = widget(id);
+        for pressed in [true, false] {
+            frame(app, vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        frame(app, vec![]);
+    };
+    frame(&mut app, vec![]);
+    frame(&mut app, vec![]);
+    assert_eq!(app.gpu.display_grade, grade);
+    click(&mut app, "test-viewport-show");
+    click(&mut app, "test-viewport-show-search");
+    frame(&mut app, vec![egui::Event::Text("bloom".into())]);
+    for _ in 0..3 {
+        frame(&mut app, vec![egui::Event::PointerMoved(widget("test-viewport-show-post"))]);
+    }
+    click(&mut app, "test-viewport-show-bloom");
+    assert_eq!(app.gpu.display_grade, crate::viewport::DisplayGrade { bloom: 0., ..grade });
+    assert_eq!(app.display_grade(), grade);
+    assert_eq!(app.gpu.exposure_ev, 0.5);
+    assert!(!app.dirty);
+    click(&mut app, "test-viewport-show-defaults");
+    assert_eq!(app.gpu.display_grade, grade);
+    assert!(!app.dirty);
+    Ok(())
+}

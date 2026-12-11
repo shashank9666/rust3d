@@ -2159,6 +2159,45 @@ pub(super) struct ShowFlags {
     pub(super) cameras: bool,
     pub(super) particles: bool,
     pub(super) stats: bool,
+    pub(super) post: PostShowFlags,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PostShowFlags {
+    bloom: bool,
+    color_grading: bool,
+    pub(super) depth_of_field: bool,
+    film_grain: bool,
+    tonemapper: bool,
+    vignette: bool,
+}
+
+impl Default for PostShowFlags {
+    fn default() -> Self {
+        Self {
+            bloom: true,
+            color_grading: true,
+            depth_of_field: true,
+            film_grain: true,
+            tonemapper: true,
+            vignette: true,
+        }
+    }
+}
+
+impl PostShowFlags {
+    pub(super) fn apply(self, mut grade: crate::viewport::DisplayGrade) -> crate::viewport::DisplayGrade {
+        let default = crate::viewport::DisplayGrade::default();
+        if !self.bloom { grade.bloom = default.bloom; }
+        if !self.color_grading {
+            grade.contrast = default.contrast;
+            grade.saturation = default.saturation;
+        }
+        if !self.film_grain { grade.film_grain = default.film_grain; }
+        if !self.tonemapper { grade.filmic = default.filmic; }
+        if !self.vignette { grade.vignette = default.vignette; }
+        grade
+    }
 }
 
 impl Default for ShowFlags {
@@ -2173,6 +2212,7 @@ impl Default for ShowFlags {
             cameras: true,
             particles: true,
             stats: false,
+            post: PostShowFlags::default(),
         }
     }
 }
@@ -2329,11 +2369,14 @@ fn scalability_panel(ui: &mut egui::Ui, settings: &mut Performance) {
 impl Editor {
     fn viewport_show_menu(&mut self, ui: &mut egui::Ui) {
         ui.set_min_width(216.);
-        ui.add(
+        let search = ui.add(
             egui::TextEdit::singleline(&mut self.chrome.show_query)
                 .hint_text("Start typing to search"),
         );
-        if ui.button("Use Defaults").clicked() {
+        record(ui, "test-viewport-show-search", &search);
+        let defaults = ui.button("Use Defaults");
+        record(ui, "test-viewport-show-defaults", &defaults);
+        if defaults.clicked() {
             self.chrome.show = Default::default();
             self.chrome.performance.temporal_aa = false;
             self.settings.show_grid = None;
@@ -2397,6 +2440,32 @@ impl Editor {
                     self.settings.show_grid = Some(grid);
                 }
                 ui.weak("ALL SHOW FLAGS");
+                let post = &mut self.chrome.show.post;
+                let rows = [
+                    ("Bloom", "test-viewport-show-bloom", &mut post.bloom),
+                    ("Color Grading", "test-viewport-show-color-grading", &mut post.color_grading),
+                    ("Depth of Field", "test-viewport-show-dof", &mut post.depth_of_field),
+                    ("Film Grain", "test-viewport-show-grain", &mut post.film_grain),
+                    ("Tonemapper", "test-viewport-show-tonemapper", &mut post.tonemapper),
+                    ("Vignette", "test-viewport-show-vignette", &mut post.vignette),
+                ];
+                let whole_group = matches("Post Processing");
+                if whole_group || rows.iter().any(|(name, _, _)| matches(name)) {
+                    let menu = ui.menu_button("Post Processing", |ui| {
+                        ui.set_min_width(166.);
+                        if !self.chrome.performance.post {
+                            ui.weak("Hidden by the current scalability preset.");
+                        }
+                        for (name, test_id, enabled) in rows {
+                            if whole_group || matches(name) {
+                                let row = ui.checkbox(enabled, name)
+                                    .on_hover_text("Viewport preview only. Does not change the exported shot.");
+                                record(ui, test_id, &row);
+                            }
+                        }
+                    });
+                    record(ui, "test-viewport-show-post", &menu.response);
+                }
                 if matches("Foliage") {
                     ui.add_enabled(false, egui::Button::new("Foliage"));
                 }

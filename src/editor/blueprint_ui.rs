@@ -17,6 +17,7 @@ pub(super) struct BlueprintUi {
     open: bool,
     selected: Option<NodeId>,
     wire_from: Option<NodeId>,
+    drag_source: Option<NodeId>,
     message: Option<String>,
     merge_pointer_edit: bool,
     node_query: String,
@@ -33,6 +34,7 @@ impl BlueprintUi {
     pub(super) fn reset_after_history(&mut self) {
         self.selected = None;
         self.wire_from = None;
+        self.drag_source = None;
         self.message = None;
         self.merge_pointer_edit = false;
     }
@@ -46,6 +48,7 @@ impl Editor {
     pub(super) fn blueprint_window(&mut self, ctx: &egui::Context) {
         if !self.blueprint_ui.open || self.exit_prompt || self.project_prompt.is_some() {
             self.blueprint_ui.merge_pointer_edit = false;
+            self.blueprint_ui.drag_source = None;
             return;
         }
         let before = self.project.blueprint.clone();
@@ -119,7 +122,7 @@ impl Editor {
             ui.weak(if state.wire_from.is_some() {
                 "Choose an input pin to connect. Click the highlighted output again to cancel."
             } else {
-                "Drag a node by its title. Click an output, then an input. Right-click an input to disconnect."
+                "Drag a node by its title. Drag an output to an input, or click both pins. Right-click an input to disconnect."
             });
             if let Some(message) = &state.message {
                 ui.colored_label(ERROR, message);
@@ -453,7 +456,8 @@ fn board(
                     WIRE,
                 );
             }
-            if let Some(source) = state.wire_from.and_then(|node| graph.nodes.get(&node)) {
+            let wire_source = state.drag_source.or(state.wire_from);
+            if let Some(source) = wire_source.and_then(|node| graph.nodes.get(&node)) {
                 if let Some(position) = ui
                     .input(|i| i.pointer.hover_pos())
                     .filter(|p| visible.contains(*p))
@@ -468,6 +472,14 @@ fn board(
             }
             let mut wire_event = None;
             let mut disconnect = None;
+            let (drag_pos, drag_down, drag_released) = ui.input(|i| (
+                i.pointer.interact_pos(),
+                i.pointer.primary_down(),
+                i.pointer.button_released(egui::PointerButton::Primary),
+            ));
+            let drag_pos = drag_pos.filter(|p| visible.contains(*p)
+                && ui.ctx().layer_id_at(*p) == Some(ui.layer_id()));
+            let mut drag_target = None;
             if response.clicked() {
                 state.selected = None;
             }
@@ -550,14 +562,19 @@ fn board(
                             pin.rect,
                         )
                     });
+                    let over_drop = state.drag_source.is_some()
+                        && drag_pos.is_some_and(|p| pin.rect.contains(p));
+                    if over_drop {
+                        drag_target = Some((id, index as u8));
+                    }
                     let connected = graph
                         .wires
                         .iter()
                         .any(|w| w.target == id && w.input == index as u8);
                     painter.circle_filled(
                         at,
-                        if pin.hovered() { 5. } else { 3.8 },
-                        if connected || pin.hovered() {
+                        if over_drop || pin.hovered() { 5. } else { 3.8 },
+                        if over_drop || connected || pin.hovered() {
                             WIRE
                         } else {
                             DIM
@@ -590,16 +607,16 @@ fn board(
                         .interact(
                             Rect::from_center_size(at, egui::vec2(18., 18.)),
                             ui.id().with(("blueprint_output", id)),
-                            Sense::click(),
+                            Sense::click_and_drag(),
                         )
-                        .on_hover_text("Click, then choose an input pin");
+                        .on_hover_text("Drag to an input, or click then choose an input");
                     #[cfg(test)]
                     ui.ctx().data_mut(|d| {
                         d.insert_temp(egui::Id::new(("test-blueprint-output", id)), pin.rect)
                     });
                     painter.circle_filled(
                         at,
-                        if pin.hovered() || state.wire_from == Some(id) {
+                        if pin.hovered() || wire_source == Some(id) {
                             5.5
                         } else {
                             3.8
@@ -613,6 +630,12 @@ fn board(
                         FontId::proportional(11.),
                         TEXT,
                     );
+                    if pin.drag_started_by(egui::PointerButton::Primary) {
+                        state.drag_source = Some(id);
+                        state.wire_from = None;
+                        state.selected = Some(id);
+                        state.message = None;
+                    }
                     if pin.clicked() {
                         state.wire_from = (state.wire_from != Some(id)).then_some(id);
                         state.selected = Some(id);
@@ -632,6 +655,14 @@ fn board(
                         FontId::monospace(11.),
                         DIM,
                     );
+                }
+            }
+            if !drag_down {
+                if let Some(source) = state.drag_source.take() {
+                    if let Some((target, input)) = drag_target.filter(|_| drag_released) {
+                        state.selected = Some(target);
+                        wire_event = Some(Wire { source, target, input });
+                    }
                 }
             }
             if let Some(wire) = wire_event {
@@ -761,6 +792,28 @@ mod tests {
             app.project.actors[actor].position.y, 0.,
             "authoring position is not baked"
         );
+        click(&mut app, target, egui::PointerButton::Secondary);
+        let drag_wire = |app: &mut Editor, dest: Pos2| {
+            let from = ctx.data(|d| d.get_temp::<Rect>(output)).unwrap().center();
+            let button = egui::PointerButton::Primary;
+            let press = |pos, pressed| vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE },
+            ];
+            draw(app, press(from, true));
+            draw(app, vec![egui::Event::PointerMoved(from + (dest - from) * 0.5)]);
+            assert_eq!(app.blueprint_ui.drag_source, Some(final_wire.source));
+            draw(app, vec![egui::Event::PointerMoved(dest)]);
+            draw(app, press(dest, false));
+            assert!(app.blueprint_ui.drag_source.is_none());
+        };
+        let hit = ctx.data(|d| d.get_temp::<Rect>(target)).unwrap().center();
+        drag_wire(&mut app, hit + egui::vec2(-25., 38.));
+        assert_eq!(current_y(&app), 0., "a missed drop does not add a wire");
+        let hit = ctx.data(|d| d.get_temp::<Rect>(target)).unwrap().center();
+        drag_wire(&mut app, hit);
+        assert!((current_y(&app) - 1.5).abs() < 1e-4, "dragged connection drives the actor");
+
         let id = final_wire.source;
         let before = app.project.blueprint.nodes[&id].position;
         let header = egui::Id::new(("test-blueprint-node", id));

@@ -424,7 +424,7 @@ impl Editor {
                 let fov = visible("View FOV Field of View");
                 let near = visible("View Near View Plane Clip Distance");
                 let far = visible("View Far View Plane Clip Distance");
-                let exposure = visible("View Exposure EV100 Fixed Lighting Vignette Film Grain");
+                let exposure = visible("View Exposure EV100 Fixed Lighting Vignette Film Grain Bloom");
                 if fov || near || far || exposure {
                     ui.separator();
                     menu_section(ui, "VIEW");
@@ -483,6 +483,9 @@ impl Editor {
                                 egui::Slider::new(&mut grade.film_grain, 0. ..=1.)
                                     .text("Film Grain"),
                             );
+                            ui.add(egui::Slider::new(&mut grade.bloom, 0. ..=2.).text("Bloom Intensity"));
+                            ui.add_enabled(grade.bloom > 0.,
+                                egui::Slider::new(&mut grade.bloom_threshold, 0. ..=16.).text("Bloom Threshold"));
                             if ui.button("Reset").clicked() {
                                 self.camera_menu.exposure_ev = 0.;
                                 self.camera_menu.display_grade = Default::default();

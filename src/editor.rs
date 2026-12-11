@@ -2663,15 +2663,17 @@ impl Editor {
                 self.gpu.near_clip = config.near_clip;
                 self.gpu.far_clip = config.far_clip;
                 self.gpu.exposure_ev = self.viewport_exposure_ev();
+                let post_show = self.chrome.show.post;
+                let preview_dof = performance.post && post_show.depth_of_field;
                 self.gpu.display_grade = if performance.post {
-                    self.display_grade()
+                    post_show.apply(self.display_grade())
                 } else {
                     Default::default()
                 };
                 self.gpu.finish_frame = self.transport.frame();
                 self.gpu.focus_blur = self
                     .active_camera_index()
-                    .filter(|_| performance.post)
+                    .filter(|_| preview_dof)
                     .and_then(|i| {
                         self.project.actors[i]
                             .scene_at(self.transport.frame as f32)?
@@ -2830,7 +2832,7 @@ impl Editor {
                     preview.exposure_ev = self.gpu.exposure_ev;
                     preview.display_grade = self.gpu.display_grade;
                     preview.finish_frame = self.gpu.finish_frame;
-                    preview.focus_blur = lens_settings.focus_blur();
+                    preview.focus_blur = preview_dof.then(|| lens_settings.focus_blur()).flatten();
                     preview.sensor_aspect = lens_settings
                         .lens
                         .and_then(crate::project::CineLens::gate_aspect);

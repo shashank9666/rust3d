@@ -21,3 +21,8 @@ A section can also be right-clicked and **Split at Playhead**. Both pieces retai
 their source trim and playback speed, and the second continues from the same
 source phase, including when looping or holding the final pose. Splitting inside
 an existing blend is disabled; split outside the overlap to preserve the blend.
+
+Undo and Redo in the Edit menu (Ctrl+Z / Ctrl+Y by default) now cover animation
+section edits without moving the playhead or unlocking the camera cuts.
+Undoing a retargeted section removes its timeline instance, not the generated
+clip from the asset; the clip remains available to place again.

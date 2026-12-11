@@ -182,6 +182,7 @@ pub(crate) fn valid_bindings(bindings: &BTreeMap<Action, Binding>) -> bool {
 const MAX_SNAPSHOT: usize = 1024 * 1024;
 const MAX_EDITS: usize = 16;
 pub(super) const BLUEPRINT_EDIT: &str = "Edit Scene Blueprint";
+const ANIMATION_SECTION_EDIT: &str = "Edit Animation Section";
 #[derive(PartialEq, Eq)]
 pub(super) struct Snapshot {
     data: Vec<u8>,
@@ -239,6 +240,10 @@ impl Editor {
 
     pub(super) fn record_blueprint_edit(&mut self, before: Option<Snapshot>, merge: bool) -> bool {
         self.record_scene_edit(BLUEPRINT_EDIT, before, merge)
+    }
+
+    pub(super) fn record_animation_section_edit(&mut self, before: Option<Snapshot>, merge: bool) -> bool {
+        self.record_scene_edit(ANIMATION_SECTION_EDIT, before, merge)
     }
 
     fn record_scene_edit(&mut self, title: &'static str, before: Option<Snapshot>, merge: bool) -> bool {
@@ -316,7 +321,10 @@ impl Editor {
         self.project.blueprint = blueprint;
         self.posed_meshes.clear();
         self.physics_preview = Default::default();
-        if title != BLUEPRINT_EDIT {
+        if title == ANIMATION_SECTION_EDIT {
+            self.project.actors = actors;
+            self.transport.playing = false;
+        } else if title != BLUEPRINT_EDIT {
             self.project.actors = actors;
             self.project.sequence = sequence;
             self.project.outliner_folders = folders;

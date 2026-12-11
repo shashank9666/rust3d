@@ -4,6 +4,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct AnimationWorkspace {
     pub(super) detached: bool,
+    pub(super) portrait: bool,
     preview: Option<Viewport>,
 }
 
@@ -49,6 +50,12 @@ impl Editor {
                         self.save();
                     }
                     ui.separator();
+                    let portrait = ui.toggle_value(&mut self.animation_workspace.portrait, "9:16 Preview")
+                        .on_hover_text("Preview native vertical framing without changing the main viewport or export settings.");
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-animation-portrait"), portrait.rect));
+                    #[cfg(not(test))]
+                    let _ = portrait;
                     ui.weak("Shot preview follows Camera Cuts");
                 });
                 ui.separator();
@@ -93,13 +100,16 @@ impl Editor {
             self.project.actors[index].name.as_str()
         });
         ui.weak(format!("{label}   •   Frame {:04}", self.transport.frame()));
-        let aspect = 16. / 9.;
+        let portrait = self.animation_workspace.portrait;
+        let aspect = if portrait { 9. / 16. } else { 16. / 9. };
         let width = ui.available_width();
         let height = (width / aspect)
             .min(260.)
             .min((ui.available_height() - 220.).max(84.));
         let (panel, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
         let rect = Rect::from_center_size(panel.center(), Vec2::new(height * aspect, height));
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-animation-preview-frame"), rect));
         ui.painter().rect_filled(panel, 0., BG);
         let shadow = self.active_baked_shadow();
         let exposure = self.viewport_exposure_ev();
@@ -148,9 +158,13 @@ impl Editor {
         preview.show_grid = false;
         preview.projection = config.projection;
         preview.fov_deg = config.fov_deg;
-        preview.sensor_aspect = shot
-            .and_then(|i| project.actors[i].scene.as_ref()?.cine_lens())
-            .and_then(crate::project::CineLens::gate_aspect);
+        preview.sensor_aspect = if portrait {
+            // Match native vertical export: preserve vertical FOV and use the output aspect.
+            None
+        } else {
+            shot.and_then(|i| project.actors[i].scene.as_ref()?.cine_lens())
+                .and_then(crate::project::CineLens::gate_aspect)
+        };
         preview.near_clip = config.near_clip;
         preview.far_clip = config.far_clip;
         preview.exposure_ev = exposure;
@@ -290,6 +304,7 @@ mod tests {
         project.actors[actor].rotation.x = -15.;
         if let Some(SceneActor::CineCamera(settings)) = project.actors[actor].scene.as_mut() {
             settings.fov_deg = 62.;
+            settings.lens = Some(crate::project::CineLens::default());
         }
         project.sequence.set_cut(12, actor, &project.actors)?;
         let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
@@ -347,6 +362,21 @@ mod tests {
             app.animation_workspace.preview.as_ref().unwrap().fov_deg,
             62.
         );
+        let frame = || ctx.data(|d| d.get_temp::<Rect>(egui::Id::new("test-animation-preview-frame"))).unwrap();
+        assert!((frame().aspect_ratio() - 16. / 9.).abs() < 0.001);
+        let main_gate = app.gpu.sensor_aspect;
+        click(&mut app, "test-animation-portrait");
+        assert!(app.animation_workspace.portrait);
+        assert!((frame().aspect_ratio() - 9. / 16.).abs() < 0.001);
+        let preview = app.animation_workspace.preview.as_ref().unwrap();
+        assert_eq!(preview.fov_deg, 62.);
+        assert!(preview.sensor_aspect.is_none());
+        assert_eq!(app.gpu.sensor_aspect, main_gate);
+        assert!(!app.follow_camera_cuts);
+        assert_eq!(app.transport.frame(), 24);
+        click(&mut app, "test-animation-portrait");
+        assert!((frame().aspect_ratio() - 16. / 9.).abs() < 0.001);
+        assert!(app.animation_workspace.preview.as_ref().unwrap().sensor_aspect.is_some());
         let mut pose = app.project.actors[terrain].clone();
         pose.position.x += 3.;
         app.pose_draft = Some((terrain, 24, Pose::capture(&pose)));

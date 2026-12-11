@@ -507,6 +507,7 @@ impl Editor {
         let locked = self.movie.job.is_some();
         let mut start = false;
         let mut close = false;
+        let mut preview_framing = false;
         #[cfg(target_os = "windows")]
         let mut browse = false;
         let res = egui::Modal::new(egui::Id::new("mp4_export")).show(ctx, |ui| {
@@ -676,6 +677,11 @@ impl Editor {
                         d.insert_temp(egui::Id::new("test-export-start"), submit.rect)
                     });
                     start = submit.clicked();
+                    let preview = ui.button("Preview Framing")
+                        .on_hover_text("Open the Animation Editor with this output aspect at the current frame.");
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-export-preview-framing"), preview.rect));
+                    preview_framing = preview.clicked();
                     close = ui.button("Close").clicked();
                 });
             }
@@ -693,8 +699,13 @@ impl Editor {
             }
         }
 
-        if close || res.should_close() {
+        if close || res.should_close() || preview_framing {
             self.movie.open = false;
+        }
+        if preview_framing {
+            let [width, height] = SIZES[self.movie.size].0;
+            self.animation_workspace.portrait = width < height;
+            self.open_animation_editor();
         }
         if start {
             let result = Options::new(

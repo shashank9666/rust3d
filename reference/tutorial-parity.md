@@ -96,4 +96,4 @@ Suggested next material slice: allow a material slot to take project-owned image
 | Quality and console presets | Project Settings JSON handles native project defaults. There is no saved console-variable preset system or per-light samples-per-pixel control. Viewport screen percentage is independent of optional 125% export supersampling. |
 | Ray-traced workflow | Lumen, hardware ray tracing, ray-traced culling commands, and path tracing are not implemented. The native raster renderer offers temporal shutter samples; they are not path-tracing samples or a promise to eliminate all flicker. |
 
-Next export milestone: a matching portrait composition guide in the viewport and image-sequence export.
+Portrait framing preview: pick a resolution and use Preview Framing in Export MP4, or toggle 9:16 Preview in the undocked Animation Editor. It follows Camera Cuts without changing the main viewport. Next export milestone: image-sequence export.

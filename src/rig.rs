@@ -285,6 +285,52 @@ fn source_trim_loops_holds_and_preserves_legacy_projects() -> Result<()> {
 }
 
 #[test]
+fn splitting_sections_preserves_source_phase_at_subframes() -> Result<()> {
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures/import/two-joint-arm.glb");
+    let dir = tempfile::tempdir()?;
+    let mut project = crate::project::Project::open(dir.path())?;
+    let asset = project.import(&file)?;
+    let rig = project.assets[asset].mesh.rig.as_ref().unwrap();
+    for repeat in [false, true] {
+        let playback = Playback {
+            start_frame: 9,
+            repeat,
+            speed: 1.5,
+            source_in: 0.25,
+            source_out: Some(0.75),
+            ..Playback::new(0)
+        };
+        let original = Section { playback, end: 75 };
+        assert!(original.split_at(9).is_none());
+        assert!(original.split_at(75).is_none());
+        let [left, right] = original.split_at(25).unwrap();
+        let [middle, last] = right.split_at(40).unwrap();
+        assert_eq!(last.playback.phase_frames, 31);
+        let incoming = Section { playback: Playback::new(0), end: 16 };
+        let outgoing = Section {
+            playback: Playback { start_frame: 69, ..Playback::new(0) },
+            end: 90,
+        };
+        let before = [incoming, original, outgoing];
+        let after = [incoming, left, middle, last, outgoing];
+        assert!(rig.valid_sections(&before));
+        assert!(rig.valid_sections(&after));
+        for rate in [24, 30, 60] {
+            for step in 0..360 {
+                let t = step as f32 / 4.;
+                assert_eq!(
+                    rig.sample(None, &before, t, rate),
+                    rig.sample(None, &after, t, rate),
+                    "sample changed at frame {t}, rate {rate}, loop={repeat}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn overlapping_sections_seek_and_roundtrip() -> Result<()> {
     use crate::project::{Project, SceneActorKind};
     let dir = tempfile::tempdir()?;
@@ -480,6 +526,13 @@ pub struct Playback {
     pub source_in: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_out: Option<f32>,
+    /// Elapsed sequence frames already consumed before this section begins.
+    #[serde(default, skip_serializing_if = "phase_is_zero")]
+    pub phase_frames: u32,
+}
+
+fn phase_is_zero(frames: &u32) -> bool {
+    *frames == 0
 }
 
 fn source_starts_at_zero(time: &f32) -> bool { *time == 0. }
@@ -495,6 +548,7 @@ impl Playback {
             repeat: true,
             source_in: 0.,
             source_out: None,
+            phase_frames: 0,
         }
     }
 
@@ -526,6 +580,16 @@ pub struct Section {
 impl Section {
     pub fn start(self) -> u32 {
         self.playback.start_frame
+    }
+
+    pub(crate) fn split_at(self, frame: u32) -> Option<[Self; 2]> {
+        if frame <= self.start() || frame >= self.end {
+            return None;
+        }
+        let mut right = self;
+        right.playback.phase_frames = self.playback.phase_frames.checked_add(frame - self.start())?;
+        right.playback.start_frame = frame;
+        Some([Self { end: frame, ..self }, right])
     }
 }
 
@@ -1155,7 +1219,8 @@ impl Rig {
         }
         let (source_in, source_out) = play.source_range(self.clips[play.clip].duration)?;
         let duration = source_out - source_in;
-        let elapsed = (frame - play.start_frame as f32) * play.speed / fps.max(1) as f32;
+        let origin = i64::from(play.start_frame) - i64::from(play.phase_frames);
+        let elapsed = (frame - origin as f32) * play.speed / fps.max(1) as f32;
         let time = if play.repeat && duration > 1e-6 {
             elapsed.rem_euclid(duration)
         } else {

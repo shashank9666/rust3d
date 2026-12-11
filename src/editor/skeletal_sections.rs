@@ -165,6 +165,7 @@ impl Editor {
         let px_per_frame = ((x(LAST_FRAME) - x(0)) / LAST_FRAME as f32).max(0.001);
         let mut edit = None;
         let mut seek = None;
+        let mut split = None;
         for (i, section) in sections.iter().copied().enumerate() {
             let clip = &rig.clips[section.playback.clip];
             let top = row.top() + 2. + (i % 2) as f32 * 18.;
@@ -219,6 +220,20 @@ impl Editor {
             hit.context_menu(|ui| {
                 ui.strong(&clip.name);
                 let mut change = section;
+                let candidate = section.split_at(frame).and_then(|parts| {
+                    let mut updated = sections.clone();
+                    updated.splice(i..=i, parts);
+                    rig.valid_sections(&updated).then_some(updated)
+                });
+                let cut = ui
+                    .add_enabled(candidate.is_some(), egui::Button::new("Split at Playhead"))
+                    .on_disabled_hover_text("Place the playhead inside this section, away from a blend. Tracks support up to 64 sections.");
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-clip-split"), cut.rect));
+                if cut.clicked() {
+                    split = candidate;
+                    ui.close_menu();
+                }
                 ui.add(
                     egui::DragValue::new(&mut change.playback.start_frame)
                         .range(0..=LAST_FRAME)
@@ -345,7 +360,12 @@ impl Editor {
         if let Some(section) = add {
             self.set_skeletal_section(actor, None, Some(section));
         }
-        if let Some((i, section)) = edit {
+        if let Some(updated) = split {
+            self.project.actors[actor].animation_sections = updated;
+            self.transport.playing = false;
+            self.dirty = true;
+            self.status = (true, "Split animation at playhead".into());
+        } else if let Some((i, section)) = edit {
             self.set_skeletal_section(actor, Some(i), section);
         }
         if let Some(at) = seek {
@@ -461,6 +481,13 @@ fn sequencer_adds_and_drags_skeletal_sections() -> anyhow::Result<()> {
     let trimmed = app.project.actors[index].animation_sections[1];
     assert_eq!(trimmed.playback.source_out, Some(0.75));
     assert_eq!((trimmed.start(), trimmed.end), (base.start(), base.end));
+    let cut = (app.project.actors[index].animation_sections[0].end + 1).max(trimmed.start() + 6);
+    assert!(cut < trimmed.end);
+    trim(&mut app, cut, "test-clip-split");
+    let sections = &app.project.actors[index].animation_sections;
+    let [left, right] = trimmed.split_at(cut).unwrap();
+    assert_eq!(&sections[1..], &[left, right]);
+    assert_eq!(app.transport.frame(), cut);
     assert!(app.save());
     assert_eq!(
         Project::open(dir.path())?.actors[index].animation_sections,

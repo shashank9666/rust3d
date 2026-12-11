@@ -16,3 +16,8 @@ Right-click a Sequencer animation section to set its source in/out times, or set
 ## Decoded MP4 regression
 
 The Windows integration test renders two matching shots from a reopened synthetic VRM scene: in-place and hip-motion retargeting. It decodes both MP4s, checks the frame count, and checks that the subject is farther right at the same frame with hip motion enabled. Use the `RUST3D_RETARGET_PROOF_DIR` environment variable with a new directory to retain the comparison clips and scene. No external character assets are needed.
+
+A section can also be right-clicked and **Split at Playhead**. Both pieces retain
+their source trim and playback speed, and the second continues from the same
+source phase, including when looping or holding the final pose. Splitting inside
+an existing blend is disabled; split outside the overlap to preserve the blend.

@@ -69,9 +69,11 @@ impl Shutter {
     }
 }
 
-const SIZES: [([u32; 2], &str); 2] = [
+const SIZES: [([u32; 2], &str); 4] = [
     ([1280, 720], "1280 × 720 (HD)"),
     ([1920, 1080], "1920 × 1080 (Full HD)"),
+    ([720, 1280], "720 x 1280 (Vertical 9:16)"),
+    ([1080, 1920], "1080 x 1920 (Vertical 9:16)"),
 ];
 
 const PRESET_FILE: &str = ".rust3d-movie-presets.json";
@@ -366,11 +368,15 @@ impl MovieScene {
             .collect();
         let (camera, config) = self.view_at(frame, subframe, &transforms);
         viewport.fov_deg = config.fov_deg;
-        viewport.sensor_aspect = self
-            .sequence
-            .cut_at(frame)
-            .and_then(|i| self.actors.get(i)?.scene_at(subframe)?.cine_lens())
-            .and_then(crate::project::CineLens::gate_aspect);
+        // Keep vertical FOV, but fill portrait output instead of insetting a wide filmback.
+        viewport.sensor_aspect = if size[0] < size[1] {
+            None
+        } else {
+            self.sequence
+                .cut_at(frame)
+                .and_then(|i| self.actors.get(i)?.scene_at(subframe)?.cine_lens())
+                .and_then(crate::project::CineLens::gate_aspect)
+        };
         viewport.projection = config.projection;
         viewport.near_clip = config.near_clip;
         viewport.far_clip = config.far_clip;
@@ -588,6 +594,10 @@ impl Editor {
                         });
                     ui.label(format!("{fps} fps"));
                 });
+                let [width, height] = SIZES[self.movie.size].0;
+                if width < height {
+                    ui.weak("Vertical output fills the frame and keeps the camera's vertical field of view.");
+                }
                 let supersample = ui.checkbox(&mut self.movie.supersample, "125% Render Scale")
                     .on_hover_text("Render about 56% more pixels and downsample to the selected MP4 resolution.");
                 #[cfg(test)]
@@ -1036,12 +1046,68 @@ mod tests {
         assert!(!old.supersample);
         assert_eq!(capture_size([1280, 720], true), [1600, 900]);
         assert_eq!(capture_size([1920, 1080], true), [2400, 1350]);
+        assert_eq!(capture_size([1080, 1920], true), [1350, 2400]);
+        movie.preset_name = "Reel".into();
+        movie.size = 3;
+        movie.save_preset(root, false);
+        reopened.apply_preset(RenderPresets::load(root)?.0["Reel"]);
+        assert_eq!(SIZES[reopened.size].0, [1080, 1920]);
         assert_eq!(reopened.shutter, Shutter { angle: 90., samples: 8 });
         assert_eq!((reopened.first, reopened.last), (12, 25));
         assert_eq!(reopened.destination, "Shot 7.mp4");
         std::fs::write(root.join(PRESET_FILE), "corrupt")?;
         assert!(RenderPresets::store(root, "New", restored, false).is_err());
         assert_eq!(std::fs::read_to_string(root.join(PRESET_FILE))?, "corrupt");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "native wgpu adapter, FFmpeg and ffprobe required"]
+    fn portrait_export_fills_the_frame_at_native_vertical_resolution() -> Result<()> {
+        let gpu = offscreen_gpu()?;
+        let folder = tempfile::tempdir()?;
+        let mut project = Project::create_with_starter(folder.path(), "Vertical", Starter::Outdoor)?;
+        let camera = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::new(0., 22., 35.))?;
+        let Some(SceneActor::CineCamera(settings)) = &mut project.actors[camera].scene else {
+            unreachable!()
+        };
+        let lens = crate::project::CineLens::default();
+        assert!(lens.gate_aspect().unwrap() > 1.);
+        settings.lens = Some(lens);
+        project.sequence.set_cut(0, camera, &project.actors)?;
+        project.sequence.fps = 30;
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let mut opts = Options::new(folder.path(), "vertical.mp4", [1080, 1920], 0, 1)?;
+        opts.supersample = true;
+        app.start_movie(opts.clone(), &ctx)?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while app.movie.job.is_some() && std::time::Instant::now() < deadline {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| app.draw(ctx));
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(app.movie.job.is_none() && app.status.0, "{}", app.status.1);
+        let probe = Command::new("ffprobe")
+            .args(["-v","error","-select_streams","v:0","-show_entries","stream=width,height,r_frame_rate","-of","json"])
+            .arg(&opts.path).output()?;
+        assert!(probe.status.success());
+        let values: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
+        let stream = &values["streams"][0];
+        assert_eq!(stream["width"], 1080);
+        assert_eq!(stream["height"], 1920);
+        assert_eq!(stream["r_frame_rate"], "30/1");
+        let ffmpeg = std::env::var_os("RE5_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
+        let decoded = Command::new(ffmpeg)
+            .args(["-v","error","-i"]).arg(&opts.path)
+            .args(["-map","0:v:0","-frames:v","1","-vf","scale=18:32","-pix_fmt","rgb24","-threads","1","-f","rawvideo","-"])
+            .output()?;
+        assert!(decoded.status.success(), "{}", String::from_utf8_lossy(&decoded.stderr));
+        assert_eq!(decoded.stdout.len(), 18 * 32 * 3);
+        assert!(
+            decoded.stdout[..18 * 3].iter().filter(|&&channel| channel > 24).count() > 18,
+            "the top of the frame should contain sky, not a letterbox"
+        );
         Ok(())
     }
 

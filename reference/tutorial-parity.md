@@ -92,8 +92,8 @@ Suggested next material slice: allow a material slot to take project-owned image
 | Skeletal animation tracks | Embedded GLB/VRM clips can be added, moved, looped, speed-adjusted, and crossfaded. Separate Mixamo FBX animation files are not supported. |
 | Cameras and shots | Cine Cameras and transform tracks work. Use Camera Cuts for hard cuts and the viewport lock for preview. Look-at tracks a target with an editable relative offset; it does not animate focus. |
 | Lens animation | v0.48 adds independent linear tracks for focal length, focus distance, and aperture. Shutter subframes evaluate lens settings without changing which camera the cut uses. No debug focus plane. |
-| Final movie output | Sequencer exports MP4 to a chosen path and frame range, with selectable resolution, shutter angle, and 1/2/4/8 temporal samples. Camera-lock preview exists. Named per-project MP4 presets save resolution and motion blur; there is no multi-job render queue. |
-| Quality and console presets | Project Settings JSON handles native project defaults. There is no saved console-variable preset system or per-light samples-per-pixel control. Viewport screen percentage is not export supersampling. |
+| Final movie output | Sequencer exports MP4 to a chosen path and frame range, with selectable resolution, shutter angle, and 1/2/4/8 temporal samples. Camera-lock preview exists. Named per-project MP4 presets save resolution, export-only 125% render scale, and motion blur. 9:16 output fills the portrait frame using the camera vertical field of view. There is no multi-job render queue. |
+| Quality and console presets | Project Settings JSON handles native project defaults. There is no saved console-variable preset system or per-light samples-per-pixel control. Viewport screen percentage is independent of optional 125% export supersampling. |
 | Ray-traced workflow | Lumen, hardware ray tracing, ray-traced culling commands, and path tracing are not implemented. The native raster renderer offers temporal shutter samples; they are not path-tracing samples or a promise to eliminate all flicker. |
 
-Next export milestone: add export-only supersampling testable on a short scene without changing its encoded dimensions.
+Next export milestone: a matching portrait composition guide in the viewport and image-sequence export.

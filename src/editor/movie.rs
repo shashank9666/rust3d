@@ -1197,7 +1197,7 @@ mod tests {
 
     #[test]
     #[ignore = "native wgpu adapter and FFmpeg required"]
-    fn mouth_keys_render_to_mp4_without_a_body_clip() -> Result<()> {
+    fn imported_dialogue_mouth_cues_render_to_mp4_without_a_body_clip() -> Result<()> {
         use crate::mouth::Shape;
         let gpu = offscreen_gpu()?;
         let dir = tempfile::tempdir()?;
@@ -1206,14 +1206,19 @@ mod tests {
         crate::mouth::test_avatar(&source)?;
         let asset = project.import(&source)?;
         let actor = project.place(asset)?;
-        project.actors[actor].mouth_keys =
-            crate::mouth::Keys::from([(0, Shape::Rest), (5, Shape::A)]);
-        project.save()?;
-        let saved = Project::open(&project.root)?;
-        assert_eq!(
-            saved.actors[actor].mouth_keys,
-            project.actors[actor].mouth_keys
-        );
+        let wav = dir.path().join("speech.wav");
+        std::fs::write(&wav, crate::audio::fixture_wave())?;
+        project.sequence.dialogue = Some(crate::audio::Dialogue::import(&project.root, &wav, 2)?);
+        let cue_file = dir.path().join("cues.json");
+        std::fs::write(&cue_file, r#"{"cues":[{"start":0.04,"end":0.08,"shape":"A"}]}"#)?;
+        let mut draft = Editor::from_project(Viewport::new(&gpu), project)?;
+        assert_eq!(draft.import_mouth_cues(actor, &cue_file)?, 3);
+        let expected = crate::mouth::Keys::from([(2, Shape::Rest), (3, Shape::A), (4, Shape::Rest)]);
+        assert_eq!(draft.project.actors[actor].mouth_keys, expected);
+        assert!(draft.import_mouth_cues(actor, &cue_file).is_err());
+        assert!(draft.save());
+        let saved = Project::open(&draft.project.root)?;
+        assert_eq!(saved.actors[actor].mouth_keys, expected);
         let mut app = Editor::from_project(Viewport::new(&gpu), saved)?;
         app.camera = OrbitCamera {
             target: Vec3::new(0., 0.8, 0.),
@@ -1224,9 +1229,12 @@ mod tests {
         app.transport.seek(0);
         app.refresh_rig_poses(Some(actor));
         let first = app.posed_meshes[&actor].sample;
-        app.transport.seek(5);
+        app.transport.seek(3);
         app.refresh_rig_poses(Some(actor));
         assert_ne!(app.posed_meshes[&actor].sample, first);
+        app.transport.seek(4);
+        app.refresh_rig_poses(Some(actor));
+        assert_eq!(app.posed_meshes[&actor].sample, first);
         let opts = Options::new(dir.path(), "mouth.mp4", [320, 180], 0, 5)?;
         let ctx = egui::Context::default();
         theme(&ctx);
@@ -1252,8 +1260,8 @@ mod tests {
             .collect();
         assert_eq!(frames.len(), 6);
         assert_ne!(
-            frames[0], frames[5],
-            "only vowel morphs can change this shot"
+            frames[0], frames[3],
+            "the sampled vowel must visibly change the middle frame"
         );
         Ok(())
     }

@@ -183,6 +183,7 @@ const MAX_SNAPSHOT: usize = 1024 * 1024;
 const MAX_EDITS: usize = 16;
 pub(super) const BLUEPRINT_EDIT: &str = "Edit Scene Blueprint";
 const ANIMATION_SECTION_EDIT: &str = "Edit Animation Section";
+pub(super) const MOUTH_CUE_IMPORT: &str = "Import Mouth Cues";
 #[derive(PartialEq, Eq)]
 pub(super) struct Snapshot {
     data: Vec<u8>,
@@ -321,7 +322,7 @@ impl Editor {
         self.project.blueprint = blueprint;
         self.posed_meshes.clear();
         self.physics_preview = Default::default();
-        if title == ANIMATION_SECTION_EDIT {
+        if title == ANIMATION_SECTION_EDIT || title == MOUTH_CUE_IMPORT {
             self.project.actors = actors;
             self.transport.playing = false;
         } else if title != BLUEPRINT_EDIT {

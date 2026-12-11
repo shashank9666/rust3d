@@ -279,6 +279,31 @@ impl Editor {
         self.transform_curve_window(ctx);
     }
 
+    fn import_mouth_cues(&mut self, actor: usize, path: &std::path::Path) -> anyhow::Result<usize> {
+        let item = &self.project.actors[actor];
+        let dialogue = self.project.sequence.dialogue.as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Add the dialogue WAV first"))?;
+        let rig = self.project.assets[item.asset].mesh.rig.as_ref()
+            .filter(|rig| rig.supports_mouth(crate::mouth::Shape::Rest))
+            .ok_or_else(|| anyhow::anyhow!("Select a VRM actor with mouth presets"))?;
+        let keys = crate::mouth::read_cue_keys(path, dialogue, self.project.sequence.fps,
+            &item.mouth_keys, |shape| rig.supports_mouth(shape))?;
+        let count = keys.len();
+        let before = self.history_snapshot();
+        self.project.actors[actor].mouth_keys.extend(keys);
+        self.transport.playing = false;
+        self.dirty = true;
+        self.record_edit(super::commands::MOUTH_CUE_IMPORT, before);
+        Ok(count)
+    }
+
+    fn run_mouth_cue_import(&mut self, actor: usize, path: &std::path::Path) {
+        self.status = match self.import_mouth_cues(actor, path) {
+            Ok(count) => (true, format!("Imported {count} editable mouth keys at dialogue timing")),
+            Err(error) => (false, format!("Could not import mouth cues: {error:#}")),
+        };
+    }
+
     fn mouth_keys_menu(&mut self, ui: &mut egui::Ui, actor: usize, frame: u32) {
         use crate::mouth::Shape;
         let item = &self.project.actors[actor];
@@ -315,6 +340,34 @@ impl Editor {
             self.project.actors[actor].mouth_keys.remove(&frame);
             self.dirty = true;
             ui.close_menu();
+            return;
+        }
+        ui.separator();
+        if self.project.sequence.dialogue.is_none() {
+            ui.weak("Add a dialogue WAV to import timed mouth cues.");
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        if ui.button("Import Dialogue Mouth Cues…").clicked() {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("Choose timed mouth-cue JSON")
+                .add_filter("Cue JSON", &["json"])
+                .pick_file()
+            {
+                self.run_mouth_cue_import(actor, &path);
+                ui.close_menu();
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let id = ui.id().with("mouth-cue-path");
+            let mut path = ui.ctx().data(|d| d.get_temp::<String>(id)).unwrap_or_default();
+            ui.text_edit_singleline(&mut path).on_hover_text("Local cue JSON path");
+            ui.ctx().data_mut(|d| d.insert_temp(id, path.clone()));
+            if ui.add_enabled(!path.trim().is_empty(), egui::Button::new("Import Dialogue Mouth Cues")).clicked() {
+                self.run_mouth_cue_import(actor, std::path::Path::new(path.trim()));
+                ui.close_menu();
+            }
         }
     }
 

@@ -34,6 +34,75 @@ impl Shape {
 
 pub type Keys = BTreeMap<u32, Shape>;
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CueFile {
+    cues: Vec<Cue>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cue {
+    start: f64,
+    end: f64,
+    shape: Shape,
+}
+
+/// Import WAV-relative timing into regular, editable mouth keys.
+/// Never replaces keys inside the generated span.
+pub(crate) fn read_cue_keys(
+    path: &std::path::Path,
+    dialogue: &crate::audio::Dialogue,
+    fps: u32,
+    existing: &Keys,
+    supports: impl Fn(Shape) -> bool,
+) -> anyhow::Result<Keys> {
+    use anyhow::ensure;
+    use std::io::Read;
+    const MAX_BYTES: u64 = 32 * 1024;
+    let file = std::fs::File::open(path)?;
+    ensure!(file.metadata()?.is_file(), "Select a JSON cue file");
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= MAX_BYTES, "Cue file exceeds 32 KiB");
+    let file: CueFile = serde_json::from_slice(&bytes)?;
+    ensure!((1..=240).contains(&file.cues.len()), "Provide 1 to 240 cues");
+    dialogue.validate()?;
+    ensure!(crate::sequence::RATES.contains(&fps), "Invalid sequence frame rate");
+    let duration = f64::from(dialogue.samples) / f64::from(dialogue.rate);
+    let frame = |seconds: f64| dialogue.start + (seconds * f64::from(fps)).round() as u32;
+    let mut keys = Keys::from([(dialogue.start, Shape::Rest)]);
+    let mut previous_time = 0.;
+    let mut previous_frame = dialogue.start;
+    for (index, cue) in file.cues.into_iter().enumerate() {
+        let n = index + 1;
+        ensure!(
+            cue.start.is_finite() && cue.end.is_finite()
+                && cue.start >= previous_time && cue.end > cue.start && cue.end <= duration + 1e-9,
+            "Cue {n}: times must be ordered, non-overlapping and inside the WAV"
+        );
+        ensure!(supports(cue.shape), "Cue {n}: this avatar has no {} preset", cue.shape.label());
+        let start = frame(cue.start);
+        let end = frame(cue.end);
+        ensure!(start < end && end <= LAST_FRAME, "Cue {n}: needs at least one frame and a rest key inside the timeline");
+        if start > previous_frame {
+            keys.insert(start - 1, Shape::Rest);
+        }
+        keys.insert(start, cue.shape);
+        keys.insert(end - 1, cue.shape);
+        keys.insert(end, Shape::Rest);
+        previous_time = cue.end;
+        previous_frame = end;
+    }
+    ensure!(
+        existing.range(dialogue.start..=previous_frame).next().is_none(),
+        "Clear the existing mouth keys in frames {}–{} or undo the previous import first",
+        dialogue.start,
+        previous_frame
+    );
+    Ok(keys)
+}
+
 pub fn sample(keys: &Keys, frame: f32) -> [f32; 5] {
     let mut out = [0.; 5];
     if !frame.is_finite() || frame < 0. {
@@ -180,6 +249,28 @@ pub(crate) fn test_avatar(path: &std::path::Path) -> anyhow::Result<()> {
     v["extensions"] = json!({"VRMC_vrm":{"specVersion":"1.0","expressions":{"preset":{"aa":{"morphTargetBinds":[{"node":0,"index":0,"weight":1}]}}}}});
     glb.json = serde_json::to_vec(&v)?.into();
     std::fs::write(path, glb.to_vec()?)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn cue_keys_follow_dialogue_and_reject_collisions() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let wav = dir.path().join("sample.wav");
+    std::fs::write(&wav, crate::audio::fixture_wave())?;
+    let dialogue = crate::audio::Dialogue::import(dir.path(), &wav, 10)?;
+    let path = dir.path().join("cues.json");
+    std::fs::write(&path, r#"{"cues":[{"start":0.02,"end":0.04,"shape":"A"},{"start":0.07,"end":0.1,"shape":"O"}]}"#)?;
+    let keys = read_cue_keys(&path, &dialogue, 60, &Keys::new(), |_| true)?;
+    assert_eq!(sample(&keys, 10.), [0.; 5]);
+    assert_eq!(sample(&keys, 11.), [1., 0., 0., 0., 0.]);
+    assert_eq!(sample(&keys, 13.), [0.; 5]);
+    assert_eq!(sample(&keys, 14.5), [0., 0., 0., 0., 1.]);
+    assert_eq!(sample(&keys, 16.), [0.; 5]);
+    assert!(read_cue_keys(&path, &dialogue, 60, &Keys::from([(13, Shape::U)]), |_| true).is_err());
+    assert!(read_cue_keys(&path, &dialogue, 60, &Keys::new(), |s| s != Shape::O).is_err());
+    std::fs::write(&path, r#"{"cues":[{"start":0,"end":0.07,"shape":"A"},{"start":0.06,"end":0.1,"shape":"O"}]}"#)?;
+    assert!(read_cue_keys(&path, &dialogue, 60, &Keys::new(), |_| true).is_err());
     Ok(())
 }
 

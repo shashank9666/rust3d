@@ -743,6 +743,8 @@ struct RetargetRecipe {
     target: usize,
     source: usize,
     clip: usize,
+    #[serde(default, skip_serializing_if = "is_false")]
+    hip_motion: bool,
 }
 
 pub struct Project {
@@ -1075,7 +1077,7 @@ impl Project {
         );
         for recipe in manifest.retargeted {
             ensure!(!project.retargeted.contains(&recipe), "Duplicate retarget recipe");
-            project.install_retargeted_clip(recipe.target, recipe.source, recipe.clip)
+            project.install_retargeted_clip(recipe.target, recipe.source, recipe.clip, recipe.hip_motion)
                 .context("Restore retargeted animation")?;
         }
         Self::validate_simulation_budget(&manifest.actors)?;
@@ -1118,9 +1120,11 @@ impl Project {
         Ok(())
     }
 
-    pub(crate) fn install_retargeted_clip(&mut self, target: usize, source: usize, clip: usize) -> Result<usize> {
+    pub(crate) fn install_retargeted_clip(
+        &mut self, target: usize, source: usize, clip: usize, hip_motion: bool,
+    ) -> Result<usize> {
         ensure!(target != source, "Choose a different source asset");
-        let recipe = RetargetRecipe { target, source, clip };
+        let recipe = RetargetRecipe { target, source, clip, hip_motion };
         let get_rig = |index: usize| {
             self.assets.get(index).and_then(|asset| asset.mesh.rig.as_ref())
                 .context("Choose a skinned asset")
@@ -1132,7 +1136,7 @@ impl Project {
             return Ok(dst.clips.len() - count + pos);
         }
         ensure!(self.retargeted.len() < 16, "This project already has 16 retargeted clips");
-        let converted = dst.retarget_clip(get_rig(source)?, clip)?;
+        let converted = dst.retarget_clip(get_rig(source)?, clip, hip_motion)?;
         let rig = std::sync::Arc::make_mut(self.assets[target].mesh.rig.as_mut().unwrap());
         let index = rig.clips.len();
         rig.clips.push(converted);

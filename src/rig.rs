@@ -149,9 +149,9 @@ fn retargeted_rotation_clip_deforms_vrm_and_restores_sequencer_section() -> Resu
     let target = project.import(&target)?;
     let source = project.import(&source)?;
     let actor = project.place(target)?;
-    let index = project.install_retargeted_clip(target, source, 0)?;
-    assert_eq!(project.install_retargeted_clip(target, source, 0)?, index);
-    assert!(project.install_retargeted_clip(target, source, 999).is_err());
+    let index = project.install_retargeted_clip(target, source, 0, false)?;
+    assert_eq!(project.install_retargeted_clip(target, source, 0, false)?, index);
+    assert!(project.install_retargeted_clip(target, source, 999, false).is_err());
     let section = Section {
         playback: Playback { start_frame: 12, repeat: false, ..Playback::new(index) },
         end: 60,
@@ -171,6 +171,83 @@ fn retargeted_rotation_clip_deforms_vrm_and_restores_sequencer_section() -> Resu
         Ok(during.iter().map(|vertex| vertex.position).collect())
     };
     assert_eq!(measure(&project)?, measure(&Project::open(&project.root)?)?);
+    Ok(())
+}
+
+
+#[cfg(test)]
+pub(crate) fn test_retarget_pair_with_motion(
+    folder: &std::path::Path,
+) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    use serde_json::json;
+    let (source, target) = test_retarget_pair(folder)?;
+    let bytes = std::fs::read(&source)?;
+    let mut glb = gltf::binary::Glb::from_slice(&bytes)?;
+    let mut metadata: serde_json::Value = serde_json::from_slice(&glb.json)?;
+    metadata["nodes"][1]["name"] = json!("mixamorig:Hips");
+    metadata["nodes"][1]["translation"] = json!([0., 0.1, 0.]);
+    metadata["nodes"].as_array_mut().unwrap().push(json!({"scale":[2.,2.,2.],"children":[1]}));
+    metadata["scenes"][0]["nodes"] = json!([0,3]);
+    let data = glb.bin.as_mut().unwrap().to_mut();
+    let offset = data.len();
+    for x in [0.0_f32, 0.4, 0.8] {
+        for value in [x, 0.1, 0.0] { data.extend(value.to_le_bytes()); }
+    }
+    metadata["buffers"][0]["byteLength"] = json!(data.len());
+    let views = metadata["bufferViews"].as_array_mut().unwrap();
+    let view = views.len();
+    views.push(json!({"buffer":0,"byteOffset":offset,"byteLength":36}));
+    let accessors = metadata["accessors"].as_array_mut().unwrap();
+    let accessor = accessors.len();
+    accessors.push(json!({"bufferView":view,"componentType":5126,"count":3,"type":"VEC3"}));
+    metadata["animations"][0]["channels"].as_array_mut().unwrap().push(
+        json!({"sampler":1,"target":{"node":1,"path":"translation"}}));
+    metadata["animations"][0]["samplers"].as_array_mut().unwrap().push(
+        json!({"input":6,"output":accessor,"interpolation":"LINEAR"}));
+    glb.json = serde_json::to_vec(&metadata)?.into();
+    std::fs::write(&source, glb.to_vec()?)?;
+
+    let bytes = std::fs::read(&target)?;
+    let mut vrm = gltf::binary::Glb::from_slice(&bytes)?;
+    let mut metadata: serde_json::Value = serde_json::from_slice(&vrm.json)?;
+    metadata["nodes"][1]["translation"] = json!([0., 0.35, 0.]);
+    let bones = metadata.pointer_mut("/extensions/VRMC_vrm/humanoid/humanBones")
+        .unwrap().as_object_mut().unwrap();
+    bones.remove("leftUpperArm");
+    bones.insert("hips".into(), json!({"node":1}));
+    vrm.json = serde_json::to_vec(&metadata)?.into();
+    std::fs::write(&target, vrm.to_vec()?)?;
+    Ok((source, target))
+}
+
+#[test]
+fn retargeted_hip_motion_is_optional_and_survives_reopen() -> Result<()> {
+    use crate::project::Project;
+    let dir = tempfile::tempdir()?;
+    let (source, target) = test_retarget_pair_with_motion(dir.path())?;
+    let mut project = Project::create(dir.path(), "Hip Motion")?;
+    let source = project.import(&source)?;
+    let target = project.import(&target)?;
+    let in_place = project.install_retargeted_clip(target, source, 0, false)?;
+    let moving = project.install_retargeted_clip(target, source, 0, true)?;
+    assert_ne!(in_place, moving);
+    assert_eq!(project.install_retargeted_clip(target, source, 0, true)?, moving);
+    let actor = project.place(target)?;
+    let initial = project.actors[actor].position;
+    project.actors[actor].animation_sections.push(Section {
+        playback: Playback { start_frame: 10, repeat: false, ..Playback::new(moving) },
+        end: 58,
+    });
+    project.save()?;
+    let reopened = Project::open(&project.root)?;
+    let rig = reopened.assets[target].mesh.rig.as_ref().unwrap();
+    let hips = rig.humanoid["hips"];
+    let in_place = rig.sample_local(rig.moment(Playback::new(in_place), 24., 24));
+    let section = reopened.actors[actor].animation_sections[0];
+    let moving = rig.sample_local(rig.moment(section.playback, 34., 24));
+    assert!(in_place[hips].location.abs_diff_eq(Vec3::new(0., 0.35, 0.), 1e-5));
+    assert!(moving[hips].location.abs_diff_eq(Vec3::new(0.8, 0.35, 0.), 1e-5));
+    assert_eq!(reopened.actors[actor].position, initial);
     Ok(())
 }
 
@@ -755,24 +832,50 @@ impl Rig {
         }).collect()
     }
 
-    pub(crate) fn retarget_clip(&self, source: &Rig, index: usize) -> Result<Clip> {
+    pub(crate) fn retarget_clip(&self, source: &Rig, index: usize, hip_motion: bool) -> Result<Clip> {
         ensure!(self.retarget_destination(), "Choose a VRM with humanoid joint bindings");
         let clip = source.retarget_sources().get(index).context("No compatible embedded source clip")?;
         let map = clip_retarget::map_joints(&source.humanoid, &self.humanoid,
             &source.retarget_rest_pose(), &self.retarget_rest_pose(), None)?;
+        let hip_scale = if hip_motion {
+            let &s = source.humanoid.get("hips").context("The source rig has no mapped hips")?;
+            let &t = self.humanoid.get("hips").context("The target rig has no mapped hips")?;
+            let parent_scale = |rig: &Rig, joint: usize| -> f32 {
+                let globals = rig.global_poses(&rig.local);
+                rig.parents[joint].map_or(1., |p| globals[p].x_axis.truncate().length())
+            };
+            let ratio = parent_scale(source, s) / parent_scale(self, t);
+            ensure!((0.01..=100.).contains(&ratio), "Unsupported hips parent scale");
+            Some((s, ratio))
+        } else {
+            None
+        };
         let mut channels = Vec::new();
+        let mut has_hip_motion = false;
         let mut budget = 65_536_usize;
         let mut used = std::collections::HashSet::new();
         for channel in &clip.channels {
-            // In-place, rest-relative rotation only. Discard root translation,
-            // scale, and unrelated nodes rather than changing target proportions.
-            if channel.kind != Property::Rotation { continue; }
+            let shift = hip_scale.filter(|(hips, _)| *hips == channel.node
+                && channel.kind == Property::Translation);
+            let rotating = channel.kind == Property::Rotation;
+            if !rotating && shift.is_none() { continue; }
             let Some(joint) = map.get(&channel.node) else { continue; };
-            ensure!(used.insert(joint.target), "Duplicate target rotation channel");
+            ensure!(used.insert((joint.target, rotating)), "Duplicate target animation channel");
+            has_hip_motion |= shift.is_some();
             budget = budget.checked_sub(channel.values.len()).context("Retargeted clip has too many keys")?;
             let values = channel.values.iter().enumerate().map(|(i, &value)| {
                 let tangent = channel.interpolation == Interpolation::CubicSpline && i % 3 != 1;
-                joint.rotation(value, tangent).context("Could not convert a source rotation")
+                if let Some((_, ratio)) = shift {
+                    let translated = joint.translation(value.truncate(), tangent)
+                        .context("Could not convert hips translation")?;
+                    let origin = if tangent { Vec3::ZERO } else { self.local[joint.target].location };
+                    let adjusted = origin + (translated - origin) * ratio;
+                    ensure!(adjusted.is_finite() && adjusted.abs().max_element() < 1.0e8,
+                        "Retargeted hips translation is out of range");
+                    Ok(adjusted.extend(0.))
+                } else {
+                    joint.rotation(value, tangent).context("Could not convert a source rotation")
+                }
             }).collect::<Result<Vec<_>>>()?;
             channels.push(Channel {
                 node: joint.target,
@@ -782,9 +885,12 @@ impl Rig {
                 values,
             });
         }
+        ensure!(!hip_motion || has_hip_motion,
+            "No compatible hips translation; turn off Include Hip Motion for an in-place clip");
         ensure!(!channels.is_empty() && clip.duration.is_finite() && clip.duration > 0.,
-            "Source clip has no compatible animated humanoid rotations");
-        Ok(Clip { name: format!("Retargeted: {}", clip.name), duration: clip.duration, channels })
+            "Source clip has no compatible animated humanoid channels");
+        let tag = if hip_motion { " (Hip Motion)" } else { "" };
+        Ok(Clip { name: format!("Retargeted: {}{tag}", clip.name), duration: clip.duration, channels })
     }
 
     /// Minimal procedural in-place clips for unanimated VRM avatars.

@@ -189,6 +189,7 @@ impl Performance {
 #[derive(Default)]
 pub(super) struct Workspace {
     pub(super) performance: Performance,
+    pub(super) retarget_hip_motion: bool,
     pub(super) immersive: bool,
     pub(super) hide_sidebar: bool,
     pub(super) aux_views: Vec<Viewport>,

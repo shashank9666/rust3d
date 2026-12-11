@@ -95,7 +95,14 @@ impl Editor {
                     if rig.retarget_destination() {
                         ui.separator();
                         let submenu = ui.menu_button("Retarget from imported GLB", |ui| {
-                            ui.weak("Rotation only; root motion and scale are ignored.");
+                            let hip_motion = ui.checkbox(&mut self.chrome.retarget_hip_motion, "Include Hip Motion")
+                                .on_hover_text("Also transfer mapped hips translation. Actor transforms and scale stay unchanged.");
+                            #[cfg(test)]
+                            ui.ctx().data_mut(|d| d.insert_temp(
+                                egui::Id::new("test-retarget-hip-motion"), hip_motion.rect));
+                            #[cfg(not(test))]
+                            let _ = hip_motion;
+                            ui.weak("Off: rotations only (in place).");
                             let mut found = false;
                             for (source, asset) in self.project.assets.iter().enumerate() {
                                 if source == item.asset || !asset.file.ends_with(".glb") {
@@ -108,7 +115,7 @@ impl Editor {
                                     #[cfg(test)]
                                     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("test-retarget-source", source, clip)), row.rect));
                                     if row.clicked() {
-                                        retarget = Some((source, clip));
+                                        retarget = Some((source, clip, self.chrome.retarget_hip_motion));
                                         ui.close_menu();
                                     }
                                 }
@@ -280,8 +287,8 @@ impl Editor {
             Stroke::new(1_f32, C::from_rgb(214, 59, 53)),
         );
         drop(rig);
-        if let Some((source, clip)) = retarget {
-            match self.project.install_retargeted_clip(target, source, clip) {
+        if let Some((source, clip, hip_motion)) = retarget {
+            match self.project.install_retargeted_clip(target, source, clip, hip_motion) {
                 Ok(index) => {
                     let installed = self.project.assets[target].mesh.rig.as_ref().unwrap();
                     self.dirty = true;
@@ -403,7 +410,7 @@ fn sequencer_adds_and_drags_skeletal_sections() -> anyhow::Result<()> {
 fn sequencer_retargets_clip_from_imported_humanoid_glb() -> anyhow::Result<()> {
     let gpu = crate::editor::tests::offscreen_gpu()?;
     let dir = tempfile::tempdir()?;
-    let (glb, vrm) = crate::rig::test_retarget_pair(dir.path())?;
+    let (glb, vrm) = crate::rig::test_retarget_pair_with_motion(dir.path())?;
     let mut app = Editor::from_project(Viewport::new(&gpu), Project::open(dir.path())?)?;
     assert!(app.import_file(glb, false));
     assert!(app.import_file(vrm, false));
@@ -445,9 +452,23 @@ fn sequencer_retargets_clip_from_imported_humanoid_glb() -> anyhow::Result<()> {
     assert_eq!(sections[0].start(), 14);
     assert!(!sections[0].playback.repeat);
     let index = sections[0].playback.clip;
+    app.seek_sequence(72);
+    draw(&mut app, vec![]);
+    click(&mut app, widget(egui::Id::new("test-clip-add")));
+    let submenu = widget(egui::Id::new("test-retarget-menu"));
+    for _ in 0..3 { draw(&mut app, vec![egui::Event::PointerMoved(submenu)]); }
+    click(&mut app, widget(egui::Id::new("test-retarget-hip-motion")));
+    assert!(app.chrome.retarget_hip_motion);
+    click(&mut app, widget(egui::Id::new(("test-retarget-source", 0_usize, 0_usize))));
+    assert_eq!(app.project.actors[actor].animation_sections.len(), 2, "{}", app.status.1);
+    let moved = app.project.actors[actor].animation_sections[1];
+    assert_eq!(moved.start(), 72);
+    assert_ne!(moved.playback.clip, index);
     assert!(app.save());
     let project = Project::open(dir.path())?;
     assert_eq!(project.actors[actor].animation_sections[0].playback.clip, index);
-    assert_eq!(project.assets[1].mesh.rig.as_ref().unwrap().clips[index].name, "Retargeted: Arm Test");
+    let rig = project.assets[1].mesh.rig.as_ref().unwrap();
+    assert_eq!(rig.clips[index].name, "Retargeted: Arm Test");
+    assert_eq!(rig.clips[moved.playback.clip].name, "Retargeted: Arm Test (Hip Motion)");
     Ok(())
 }

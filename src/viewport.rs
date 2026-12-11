@@ -1672,7 +1672,23 @@ impl LiveSunShadow {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ViewportWork {
+    pub(crate) mesh_draws: u32,
+    pub(crate) triangles: u64,
+    pub(crate) bloom_taps: u8,
+    pub(crate) reused: bool,
+}
+
+impl ViewportWork {
+    fn mesh_draw(&mut self, vertices: u32) {
+        self.mesh_draws += 1;
+        self.triangles += u64::from(vertices / 3);
+    }
+}
+
 pub struct Viewport {
+    pub(crate) work: ViewportWork,
     state: egui_wgpu::RenderState,
     meshes: wgpu::RenderPipeline,
     unlit_meshes: wgpu::RenderPipeline,
@@ -2235,6 +2251,7 @@ impl Viewport {
             texture,
             last_view: None,
             last_instances: Vec::new(),
+            work: ViewportWork::default(),
             #[cfg(test)]
             render_passes: 0,
         }
@@ -2424,7 +2441,6 @@ impl Viewport {
         )
     }
 
-    #[cfg(test)]
     pub(crate) fn drawable_extent(&self) -> [u32; 2] {
         self.target.size
     }
@@ -2612,8 +2628,13 @@ impl Viewport {
                 && unchanged
                 && !reduce_depth
         {
+            self.work.reused = true;
             return;
         }
+        let mut work = ViewportWork {
+            bloom_taps: if grade.bloom > 0. { grade.bloom_taps } else { 0 },
+            ..ViewportWork::default()
+        };
         self.previous_taa = taa;
         let temporal = if taa {
             Some((self.taa_samples, 4))
@@ -2809,6 +2830,7 @@ impl Viewport {
                                 prim.first..prim.first + prim.count,
                                 instance_id..instance_id + 1,
                             );
+                            work.mesh_draw(prim.count);
                         }
                     }
                 } else {
@@ -2820,10 +2842,12 @@ impl Viewport {
 
                     if item.mesh.draw_sections.is_empty() {
                         pass.draw(0..item.mesh.count, instance_id..instance_id + 1);
+                        work.mesh_draw(item.mesh.count);
                     } else {
                         for (range, bounds) in &item.mesh.draw_sections {
                             if visible(*bounds) {
                                 pass.draw(range.clone(), instance_id..instance_id + 1);
+                                work.mesh_draw(range.end - range.start);
                             }
                         }
                     }
@@ -2856,6 +2880,7 @@ impl Viewport {
                         pass.set_vertex_buffer(2, mesh.uv.slice(..));
                         pass.set_bind_group(1, material, &[]);
                         pass.draw(prim.first..prim.first + prim.count, id..id + 1);
+                        work.mesh_draw(prim.count);
                     }
                 }
             }
@@ -2983,6 +3008,7 @@ impl Viewport {
         if let Some(encoder) = encoder {
             queue.submit([encoder.finish()]);
         }
+        self.work = work;
         self.last_grade = Some(grade);
         self.last_finish_frame = self.finish_frame;
         self.last_focus_blur = self.focus_blur;
@@ -4302,8 +4328,12 @@ mod tests {
             assert_eq!(viewport.needs_aa_samples(), n != 4);
         }
         let done = viewport.render_passes;
+        assert_eq!((viewport.work.mesh_draws, viewport.work.triangles), (1, 1));
+        assert!(!viewport.work.reused);
         draw(&mut viewport, &camera);
         assert_eq!(viewport.render_passes, done);
+        assert!(viewport.work.reused);
+        assert_eq!((viewport.work.mesh_draws, viewport.work.triangles), (1, 1));
         camera.distance = 6.;
         draw(&mut viewport, &camera);
         assert_eq!(viewport.taa_samples, 1);
@@ -4313,6 +4343,8 @@ mod tests {
         draw(&mut viewport, &camera);
         assert_eq!(viewport.taa_samples, 1);
         assert!(center(&viewport) < 70, "far triangle must be culled");
+        assert_eq!((viewport.work.mesh_draws, viewport.work.triangles), (0, 0));
+        assert!(!viewport.work.reused);
         let mut movie = Viewport::new_capture(&state);
         movie.unlit = true;
         movie.show_grid = false;

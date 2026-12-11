@@ -507,6 +507,7 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
     }
     if let Some(mut rig) = rig.filter(|value| !value.spans.is_empty()) {
         rig.binary_mouth = mouth.binary;
+        rig.read_humanoid(&asset, &container.json);
         if asset
             .extensions_used()
             .any(|e| matches!(e, "VRM" | "VRMC_vrm"))

@@ -1,5 +1,6 @@
 mod audio;
 mod blueprint;
+mod clip_retarget;
 mod editor;
 mod import;
 mod landscape;

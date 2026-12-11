@@ -41,6 +41,7 @@ impl Editor {
         actor: usize,
     ) {
         let item = &self.project.actors[actor];
+        let target = item.asset;
         let rig = self.project.assets[item.asset]
             .mesh
             .rig
@@ -66,6 +67,7 @@ impl Editor {
         ui.painter().rect_filled(right, 0., BG);
 
         let mut add = None;
+        let mut retarget = None;
         let picker = ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(left.shrink2(egui::vec2(3., 2.)))
@@ -90,9 +92,40 @@ impl Editor {
                             ui.close_menu();
                         }
                     }
+                    if rig.retarget_destination() {
+                        ui.separator();
+                        let submenu = ui.menu_button("Retarget from imported GLB", |ui| {
+                            ui.weak("Rotation only; root motion and scale are ignored.");
+                            let mut found = false;
+                            for (source, asset) in self.project.assets.iter().enumerate() {
+                                if source == item.asset || !asset.file.ends_with(".glb") {
+                                    continue;
+                                }
+                                let Some(source_rig) = asset.mesh.rig.as_ref() else { continue; };
+                                for (clip, info) in source_rig.retarget_sources().iter().enumerate() {
+                                    found = true;
+                                    let row = ui.button(format!("{} / {}", asset.name, info.name));
+                                    #[cfg(test)]
+                                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("test-retarget-source", source, clip)), row.rect));
+                                    if row.clicked() {
+                                        retarget = Some((source, clip));
+                                        ui.close_menu();
+                                    }
+                                }
+                            }
+                            if !found {
+                                ui.weak("Import a skinned humanoid GLB with embedded animation first.");
+                            }
+                        });
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d| d.insert_temp(
+                            egui::Id::new("test-retarget-menu"), submenu.response.rect));
+                        #[cfg(not(test))]
+                        let _ = submenu;
+                    }
                 })
                 .response
-                .on_hover_text("Add an embedded animation at the playhead")
+                .on_hover_text("Add a skeletal animation at the playhead")
             },
         );
         #[cfg(test)]
@@ -246,6 +279,22 @@ impl Editor {
             ],
             Stroke::new(1_f32, C::from_rgb(214, 59, 53)),
         );
+        drop(rig);
+        if let Some((source, clip)) = retarget {
+            match self.project.install_retargeted_clip(target, source, clip) {
+                Ok(index) => {
+                    let installed = self.project.assets[target].mesh.rig.as_ref().unwrap();
+                    self.dirty = true;
+                    self.posed_meshes.retain(|i, _| self.project.actors.get(*i).is_some_and(|a| a.asset != target));
+                    let length = (installed.clips[index].duration * rate as f32).ceil().max(1.) as u32;
+                    add = Some(Section {
+                        playback: Playback { start_frame: frame, repeat: false, ..Playback::new(index) },
+                        end: frame.saturating_add(length).min(LAST_FRAME + 1),
+                    });
+                }
+                Err(err) => self.status = (false, format!("Retargeting failed: {err:#}")),
+            }
+        }
         if let Some(section) = add {
             self.set_skeletal_section(actor, None, Some(section));
         }
@@ -346,5 +395,59 @@ fn sequencer_adds_and_drags_skeletal_sections() -> anyhow::Result<()> {
         Project::open(dir.path())?.actors[index].animation_sections,
         app.project.actors[index].animation_sections
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "native wgpu adapter required"]
+fn sequencer_retargets_clip_from_imported_humanoid_glb() -> anyhow::Result<()> {
+    let gpu = crate::editor::tests::offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let (glb, vrm) = crate::rig::test_retarget_pair(dir.path())?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), Project::open(dir.path())?)?;
+    assert!(app.import_file(glb, false));
+    assert!(app.import_file(vrm, false));
+    app.place_selected();
+    let actor = app.selected_actor.unwrap();
+    app.toggle_sequencer();
+    app.seek_sequence(14);
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1360., 850.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx),
+        );
+    };
+    let widget = |id| ctx.data(|d| d.get_temp::<Rect>(id)).expect("visible retarget control").center();
+    let click = |app: &mut Editor, pos| {
+        for pressed in [true, false] {
+            draw(app, vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        draw(app, vec![]);
+    };
+    for _ in 0..3 { draw(&mut app, vec![]); }
+    click(&mut app, widget(egui::Id::new("test-clip-add")));
+    let submenu = widget(egui::Id::new("test-retarget-menu"));
+    for _ in 0..3 { draw(&mut app, vec![egui::Event::PointerMoved(submenu)]); }
+    click(&mut app, widget(egui::Id::new(("test-retarget-source", 0_usize, 0_usize))));
+    let sections = &app.project.actors[actor].animation_sections;
+    assert_eq!(sections.len(), 1, "{}", app.status.1);
+    assert_eq!(sections[0].start(), 14);
+    assert!(!sections[0].playback.repeat);
+    let index = sections[0].playback.clip;
+    assert!(app.save());
+    let project = Project::open(dir.path())?;
+    assert_eq!(project.actors[actor].animation_sections[0].playback.clip, index);
+    assert_eq!(project.assets[1].mesh.rig.as_ref().unwrap().clips[index].name, "Retargeted: Arm Test");
     Ok(())
 }

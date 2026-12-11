@@ -1,5 +1,5 @@
 //! Bounded glTF joint and embedded transform-clip evaluator for animated meshes.
-use crate::mesh::Vertex;
+use crate::{clip_retarget::{self, Bindings, RestJoint}, mesh::Vertex};
 use anyhow::{ensure, Context, Result};
 use glam::{Mat4, Quat, Vec3, Vec4};
 use gltf::animation::{util::ReadOutputs, Interpolation, Property};
@@ -112,6 +112,65 @@ fn imported_clip_poses_skin_and_survives_project_reopen() -> Result<()> {
         reopened.assets[asset].mesh.rig.as_ref().unwrap().clips[0].name,
         "Arm Test"
     );
+    Ok(())
+}
+
+
+#[cfg(test)]
+pub(crate) fn test_retarget_pair(
+    folder: &std::path::Path,
+) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    use serde_json::json;
+    let source = folder.join("source.glb");
+    let mut glb = gltf::binary::Glb::from_slice(include_bytes!("../fixtures/import/two-joint-arm.glb"))?;
+    let mut metadata: serde_json::Value = serde_json::from_slice(&glb.json)?;
+    metadata["nodes"][1]["name"] = json!("mixamorig:LeftArm");
+    metadata["nodes"][2]["name"] = json!("mixamorig:LeftForeArm");
+    glb.json = serde_json::to_vec(&metadata)?.into();
+    std::fs::write(&source, glb.to_vec()?)?;
+    let target = folder.join("target.vrm");
+    test_hand_avatar(&target)?;
+    let bytes = std::fs::read(&target)?;
+    let mut avatar = gltf::binary::Glb::from_slice(&bytes)?;
+    let mut metadata: serde_json::Value = serde_json::from_slice(&avatar.json)?;
+    metadata.as_object_mut().unwrap().remove("animations");
+    metadata["nodes"][2]["rotation"] = json!(Quat::from_rotation_y(0.38).to_array());
+    avatar.json = serde_json::to_vec(&metadata)?.into();
+    std::fs::write(&target, avatar.to_vec()?)?;
+    Ok((source, target))
+}
+
+#[test]
+fn retargeted_rotation_clip_deforms_vrm_and_restores_sequencer_section() -> Result<()> {
+    use crate::project::Project;
+    let dir = tempfile::tempdir()?;
+    let (source, target) = test_retarget_pair(dir.path())?;
+    let mut project = Project::create(dir.path(), "Retargeted")?;
+    let target = project.import(&target)?;
+    let source = project.import(&source)?;
+    let actor = project.place(target)?;
+    let index = project.install_retargeted_clip(target, source, 0)?;
+    assert_eq!(project.install_retargeted_clip(target, source, 0)?, index);
+    assert!(project.install_retargeted_clip(target, source, 999).is_err());
+    let section = Section {
+        playback: Playback { start_frame: 12, repeat: false, ..Playback::new(index) },
+        end: 60,
+    };
+    project.actors[actor].animation_sections.push(section);
+    project.save()?;
+    let measure = |project: &Project| -> Result<Vec<[f32; 3]>> {
+        let rig = project.assets[target].mesh.rig.as_ref().context("missing VRM rig")?;
+        assert_eq!(rig.clips[index].name, "Retargeted: Arm Test");
+        assert_eq!(rig.clips[index].channels[0].node, 2);
+        assert_eq!(rig.clips[index].channels.len(), 1);
+        let sections = &project.actors[actor].animation_sections;
+        assert_eq!(sections, &[section]);
+        let start = rig.pose(None, 0., 24).context("bind pose")?;
+        let during = rig.skin_sample(rig.sample(None, sections, 36., 24)).context("retargeted pose")?;
+        assert!(start.iter().zip(&during).any(|(a,b)| Vec3::from_array(a.position).distance(Vec3::from_array(b.position)) > 0.3));
+        Ok(during.iter().map(|vertex| vertex.position).collect())
+    };
+    assert_eq!(measure(&project)?, measure(&Project::open(&project.root)?)?);
     Ok(())
 }
 
@@ -370,7 +429,7 @@ impl Pose {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Channel {
     node: usize,
     kind: Property,
@@ -407,14 +466,14 @@ impl Channel {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Clip {
     pub name: String,
     pub duration: f32,
     channels: Vec<Channel>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Skin {
     joints: Vec<usize>,
     inverse_bind: Vec<Mat4>,
@@ -428,7 +487,7 @@ pub struct Influence {
     pub weights: [f32; 4],
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Span {
     pub first: usize,
     pub skin: usize,
@@ -436,7 +495,7 @@ pub struct Span {
     pub mouth: [Vec<[Vec3; 2]>; 5],
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Rig {
     local: Vec<Pose>,
     order: Vec<usize>,
@@ -447,6 +506,9 @@ pub struct Rig {
     pub source: Vec<Vertex>,
     pub binary_mouth: [bool; 5],
     left_arm: Option<[usize; 3]>,
+    humanoid: Bindings,
+    vrm_humanoid: bool,
+    embedded_count: usize,
 }
 
 fn similarity_rotation(m: Mat4) -> Option<Quat> {
@@ -647,12 +709,82 @@ impl Rig {
             order,
             parents,
             skins,
+            embedded_count: clips.len(),
             clips,
+            humanoid: Bindings::new(),
+            vrm_humanoid: false,
             spans: Vec::new(),
             source: Vec::new(),
             binary_mouth: [false; 5],
             left_arm: None,
         }))
+    }
+
+    pub(crate) fn read_humanoid(&mut self, document: &gltf::Document, json: &[u8]) {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(json) else { return; };
+        let joints = self.skins.iter().flat_map(|skin| skin.joints.iter().copied())
+            .collect::<std::collections::BTreeSet<_>>();
+        let candidates = document.nodes()
+            .filter(|node| joints.contains(&node.index()))
+            .map(|node| (node.index(), node.name()));
+        if let Ok(bindings) = clip_retarget::bindings(&value, candidates) {
+            self.vrm_humanoid = !bindings.is_empty()
+                && (value.pointer("/extensions/VRMC_vrm/humanoid/humanBones").is_some()
+                || value.pointer("/extensions/VRM/humanoid/humanBones").is_some());
+            self.humanoid = bindings;
+        }
+    }
+
+    pub(crate) fn retarget_destination(&self) -> bool { self.vrm_humanoid }
+
+    pub(crate) fn retarget_sources(&self) -> &[Clip] {
+        if self.humanoid.is_empty() { &[] } else { &self.clips[..self.embedded_count] }
+    }
+
+    fn retarget_rest_pose(&self) -> Vec<Option<RestJoint>> {
+        let globals = self.global_poses(&self.local);
+        self.local.iter().enumerate().map(|(i, pose)| {
+            if pose.matrix.is_some() { return None; }
+            Some(RestJoint {
+                local_rotation: similarity_rotation(pose.matrix())?,
+                common_rotation: similarity_rotation(globals[i])?,
+                common_parent_rotation: self.parents[i]
+                    .map(|parent| similarity_rotation(globals[parent])).unwrap_or(Some(Quat::IDENTITY))?,
+                local_translation: pose.location,
+            })
+        }).collect()
+    }
+
+    pub(crate) fn retarget_clip(&self, source: &Rig, index: usize) -> Result<Clip> {
+        ensure!(self.retarget_destination(), "Choose a VRM with humanoid joint bindings");
+        let clip = source.retarget_sources().get(index).context("No compatible embedded source clip")?;
+        let map = clip_retarget::map_joints(&source.humanoid, &self.humanoid,
+            &source.retarget_rest_pose(), &self.retarget_rest_pose(), None)?;
+        let mut channels = Vec::new();
+        let mut budget = 65_536_usize;
+        let mut used = std::collections::HashSet::new();
+        for channel in &clip.channels {
+            // In-place, rest-relative rotation only. Discard root translation,
+            // scale, and unrelated nodes rather than changing target proportions.
+            if channel.kind != Property::Rotation { continue; }
+            let Some(joint) = map.get(&channel.node) else { continue; };
+            ensure!(used.insert(joint.target), "Duplicate target rotation channel");
+            budget = budget.checked_sub(channel.values.len()).context("Retargeted clip has too many keys")?;
+            let values = channel.values.iter().enumerate().map(|(i, &value)| {
+                let tangent = channel.interpolation == Interpolation::CubicSpline && i % 3 != 1;
+                joint.rotation(value, tangent).context("Could not convert a source rotation")
+            }).collect::<Result<Vec<_>>>()?;
+            channels.push(Channel {
+                node: joint.target,
+                kind: channel.kind,
+                interpolation: channel.interpolation,
+                times: channel.times.clone(),
+                values,
+            });
+        }
+        ensure!(!channels.is_empty() && clip.duration.is_finite() && clip.duration > 0.,
+            "Source clip has no compatible animated humanoid rotations");
+        Ok(Clip { name: format!("Retargeted: {}", clip.name), duration: clip.duration, channels })
     }
 
     /// Minimal procedural in-place clips for unanimated VRM avatars.

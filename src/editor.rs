@@ -1365,7 +1365,7 @@ impl Editor {
                         ui.add(egui::DragValue::new(&mut playback.start_frame).range(0..=crate::sequence::LAST_FRAME).prefix("Start frame "));
                         if ui.button("Start at Playhead").clicked() { playback.start_frame = self.transport.frame(); }
                     } else if rig.clips.is_empty() {
-                        ui.weak("No clip embedded. External retargeting is not supported yet.");
+                        ui.weak("No embedded clip. In Sequencer, use Animation + to retarget an imported humanoid clip.");
                     }
                 }
                 if let Some(scene) = actor.scene.as_mut() {
@@ -2737,18 +2737,21 @@ impl Editor {
                 );
                 if !cinematic && !piloting && self.chrome.show.stats {
                     let fps = 1. / ctx.input(|i| i.stable_dt).max(0.001);
-                    painter.text(
-                        rect.min + egui::vec2(8., 8.),
-                        egui::Align2::LEFT_TOP,
-                        format!(
-                            "{fps:.0} UI FPS  |  {} x {}  |  {} mesh instances",
-                            px[0],
-                            px[1],
-                            instances.len()
-                        ),
-                        egui::FontId::monospace(12.),
-                        C::WHITE,
+                    let [rw, rh] = self.gpu.drawable_extent();
+                    let [dw, dh] = performance.display_px;
+                    let work = self.gpu.work;
+                    let label = if work.reused { "Cached frame" } else { "New frame" };
+                    let bloom = if work.bloom_taps == 0 { "off".into() } else {
+                        format!("{} samples/px", work.bloom_taps)
+                    };
+                    let info = format!(
+                        "{fps:.0} UI FPS | {label}\nRender {rw}x{rh} / Display {dw}x{dh}\n{} geometry draws | {} triangles | Bloom: {bloom}",
+                        work.mesh_draws, work.triangles
                     );
+                    let pos = rect.min + egui::vec2(8., 8.);
+                    let galley = painter.layout_no_wrap(info, egui::FontId::monospace(12.), C::WHITE);
+                    painter.rect_filled(Rect::from_min_size(pos, galley.size()).expand(4.), 3., C::from_black_alpha(192));
+                    painter.galley(pos, galley, C::WHITE);
                 }
                 if !cinematic && !piloting {
                     self.paint_scene_markers(ui, rect);

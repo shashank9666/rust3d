@@ -693,6 +693,8 @@ struct Manifest {
     assets: Vec<AssetRef>,
     actors: Vec<Actor>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retargeted: Vec<RetargetRecipe>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     outliner_folders: Vec<OutlinerFolder>,
     #[serde(default)]
     sequence: Sequence,
@@ -735,8 +737,17 @@ pub(crate) struct OutlinerFolder {
     pub order: i32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetargetRecipe {
+    target: usize,
+    source: usize,
+    clip: usize,
+}
+
 pub struct Project {
     pub root: PathBuf,
+    retargeted: Vec<RetargetRecipe>,
     pub assets: Vec<Asset>,
     material_overrides: std::collections::BTreeMap<
         usize,
@@ -946,6 +957,7 @@ impl Project {
             root,
             assets: vec![],
             material_overrides: Default::default(),
+            retargeted: vec![],
             actors: vec![],
             outliner_folders: vec![],
             sequence: Sequence::default(),
@@ -1061,6 +1073,11 @@ impl Project {
                 .map_or(true, landscape::TerrainRecord::procedural_default),
             "landscape edits require a landscape asset"
         );
+        for recipe in manifest.retargeted {
+            ensure!(!project.retargeted.contains(&recipe), "Duplicate retarget recipe");
+            project.install_retargeted_clip(recipe.target, recipe.source, recipe.clip)
+                .context("Restore retargeted animation")?;
+        }
         Self::validate_simulation_budget(&manifest.actors)?;
         for actor in &manifest.actors {
             project.validate_actor(actor)?;
@@ -1099,6 +1116,28 @@ impl Project {
             .or_default()
             .insert(slot, edits);
         Ok(())
+    }
+
+    pub(crate) fn install_retargeted_clip(&mut self, target: usize, source: usize, clip: usize) -> Result<usize> {
+        ensure!(target != source, "Choose a different source asset");
+        let recipe = RetargetRecipe { target, source, clip };
+        let get_rig = |index: usize| {
+            self.assets.get(index).and_then(|asset| asset.mesh.rig.as_ref())
+                .context("Choose a skinned asset")
+        };
+        let dst = get_rig(target)?;
+        if let Some(pos) = self.retargeted.iter().filter(|r| r.target == target)
+            .position(|r| *r == recipe) {
+            let count = self.retargeted.iter().filter(|r| r.target == target).count();
+            return Ok(dst.clips.len() - count + pos);
+        }
+        ensure!(self.retargeted.len() < 16, "This project already has 16 retargeted clips");
+        let converted = dst.retarget_clip(get_rig(source)?, clip)?;
+        let rig = std::sync::Arc::make_mut(self.assets[target].mesh.rig.as_mut().unwrap());
+        let index = rig.clips.len();
+        rig.clips.push(converted);
+        self.retargeted.push(recipe);
+        Ok(index)
     }
 
     pub fn import(&mut self, source: &Path) -> Result<usize> {
@@ -1594,6 +1633,7 @@ impl Project {
                 })
                 .collect(),
             actors: self.actors.clone(),
+            retargeted: self.retargeted.clone(),
             outliner_folders: self.outliner_folders.clone(),
             sequence: self.sequence.clone(),
             blueprint: self.blueprint.clone(),

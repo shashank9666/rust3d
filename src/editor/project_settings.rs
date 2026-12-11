@@ -222,6 +222,7 @@ impl Editor {
                 film_grain: values.film_grain,
                 bloom: values.bloom,
                 bloom_threshold: values.bloom_threshold,
+                ..Default::default()
             },
         );
     }

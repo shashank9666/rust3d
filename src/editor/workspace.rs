@@ -133,7 +133,7 @@ pub(super) struct Performance {
     pub(super) display_px: [u32; 2],
     pub(super) fx_tier: u8,
     pub(super) shadow_tier: u8,
-    pub(super) post: bool,
+    pub(super) post_quality: PreviewQuality,
     monitor: bool,
 }
 
@@ -150,13 +150,23 @@ impl Default for Performance {
             display_px: [1; 2],
             fx_tier: 0,
             shadow_tier: 0,
-            post: true,
+            post_quality: PreviewQuality::Epic,
             monitor: false,
         }
     }
 }
 
 impl Performance {
+    pub(super) fn bloom_taps(self) -> u8 {
+        match self.post_quality {
+            PreviewQuality::Low => 0,
+            PreviewQuality::Medium => 4,
+            PreviewQuality::High => 8,
+            PreviewQuality::Epic => 16,
+            PreviewQuality::Cinematic => 24,
+        }
+    }
+
     pub(super) fn scaled(self, px: [u32; 2]) -> [u32; 2] {
         let percent = f64::from(self.percent()) / 100.;
         px.map(|axis| ((f64::from(axis) * percent).round() as u32).max(1))
@@ -171,7 +181,7 @@ impl Performance {
         self.temporal_aa = matches!(preset, PreviewQuality::Epic | PreviewQuality::Cinematic);
         self.fx_tier = 1 + preset as u8;
         self.shadow_tier = 1 + preset as u8;
-        self.post = !matches!(preset, PreviewQuality::Low);
+        self.post_quality = preset;
         self.override_percent = None;
     }
 }
@@ -2283,13 +2293,7 @@ fn scalability_panel(ui: &mut egui::Ui, settings: &mut Performance) {
                                 tier == 1
                             }
                         }
-                        2 => {
-                            if settings.post {
-                                tier == 4
-                            } else {
-                                tier == 1
-                            }
-                        }
+                        2 => settings.post_quality == p,
                         3 => {
                             if settings.shadow_tier == 0 {
                                 tier == 4
@@ -2304,7 +2308,7 @@ fn scalability_panel(ui: &mut egui::Ui, settings: &mut Performance) {
                     let enabled = match row {
                         0 | 7 => true,
                         1 => matches!(tier, 1 | 5),
-                        2 => matches!(tier, 1 | 4),
+                        2 => true,
                         3 => matches!(tier, 1 | 4),
                         9 => tier < 5,
                         _ => false,
@@ -2314,14 +2318,20 @@ fn scalability_panel(ui: &mut egui::Ui, settings: &mut Performance) {
                     } else {
                         p.label()
                     };
-                    if ui
-                        .add_enabled(enabled, egui::Button::new(title).selected(active))
-                        .clicked()
-                    {
+                    let button = ui.add_enabled(enabled, egui::Button::new(title).selected(active));
+                    if row == 2 {
+                        let variant = Performance { post_quality: p, ..*settings };
+                        button.clone().on_hover_text(if variant.bloom_taps() == 0 {
+                            "Disable viewport post effects, without changing MP4.".to_owned()
+                        } else {
+                            format!("{} bloom samples per pixel when enabled. MP4 stays unchanged.", variant.bloom_taps())
+                        });
+                    }
+                    if button.clicked() {
                         match row {
                             0 => settings.draw_distance = preset_distance(p),
                             1 => settings.temporal_aa = tier == 5,
-                            2 => settings.post = tier != 1,
+                            2 => settings.post_quality = p,
                             3 => settings.shadow_tier = tier,
                             7 => settings.fx_tier = tier,
                             9 => settings.material = p.material(),
@@ -2453,7 +2463,7 @@ impl Editor {
                 if whole_group || rows.iter().any(|(name, _, _)| matches(name)) {
                     let menu = ui.menu_button("Post Processing", |ui| {
                         ui.set_min_width(166.);
-                        if !self.chrome.performance.post {
+                        if self.chrome.performance.bloom_taps() == 0 {
                             ui.weak("Hidden by the current scalability preset.");
                         }
                         for (name, test_id, enabled) in rows {

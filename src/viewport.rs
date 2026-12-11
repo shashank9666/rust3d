@@ -688,6 +688,7 @@ pub struct DisplayGrade {
     pub film_grain: f32,
     pub bloom: f32,
     pub bloom_threshold: f32,
+    pub bloom_taps: u8,
 }
 
 impl Default for DisplayGrade {
@@ -700,6 +701,7 @@ impl Default for DisplayGrade {
             film_grain: 0.,
             bloom: 0.,
             bloom_threshold: 1.,
+            bloom_taps: 16,
         }
     }
 }
@@ -756,10 +758,10 @@ fn scene_with_focus(pixel: vec2<i32>) -> vec3<f32> {
     return color_sum / weight_sum;
 }
 
-// Two rings gather the HDR highlights before tonemapping. Off costs no
+// A scalable ring filter gathers HDR highlights before tonemapping. Off costs no
 // extra texture reads; gate clamping keeps the filter out of black bars.
 fn bloom_light(pixel: vec2<i32>, averaged: bool) -> vec3<f32> {
-    if display.bloom.x <= 0.0 { return vec3<f32>(0.0); }
+    if display.bloom.x <= 0.0 || display.bloom.z <= 0.0 { return vec3<f32>(0.0); }
     let lo = vec2<i32>(display.gate.xy);
     let hi = lo + vec2<i32>(display.gate.zw) - 1;
     if any(pixel < lo) || any(pixel > hi) { return vec3<f32>(0.0); }
@@ -770,11 +772,18 @@ fn bloom_light(pixel: vec2<i32>, averaged: bool) -> vec3<f32> {
         vec2<f32>(0., -1.), vec2<f32>(0.707, -0.707)
     );
     var total = vec3<f32>(0.0);
-    for (var ring = 0u; ring < 2u; ring += 1u) {
-        let radius = clamp(display.gate.w * select(0.032, 0.079, ring == 1u), 2.0, 72.0);
-        let weight = select(0.72, 0.28, ring == 1u);
-        for (var i = 0u; i < 8u; i += 1u) {
-            let q = clamp(pixel + vec2<i32>(round(taps[i] * radius)), lo, hi);
+    let budget = u32(display.bloom.z);
+    let directions = select(8u, 4u, budget < 8u);
+    let stride = 8u / directions;
+    let rings = clamp(budget / 8u, 1u, 3u);
+    let widths = array<f32, 3>(0.032, 0.079, 0.126);
+    let weights = array<f32, 3>(0.72, 0.28, 0.12);
+    let normalize = select(select(1.0, 1.12, rings == 3u), 0.72, rings == 1u);
+    for (var ring = 0u; ring < rings; ring += 1u) {
+        let radius = clamp(display.gate.w * widths[ring], 2.0, 96.0);
+        let weight = weights[ring];
+        for (var i = 0u; i < directions; i += 1u) {
+            let q = clamp(pixel + vec2<i32>(round(taps[i * stride] * radius)), lo, hi);
             let sample = textureLoad(scene, q, 0);
             let rgb = max(sample.rgb / select(1.0, max(sample.a, 0.00001), averaged), vec3<f32>(0.0));
             let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -784,7 +793,7 @@ fn bloom_light(pixel: vec2<i32>, averaged: bool) -> vec3<f32> {
             total += rgb * (excess / max(luma, 0.00001)) * softness * weight;
         }
     }
-    return total * (display.bloom.x / 8.0);
+    return total * (display.bloom.x / (f32(directions) * normalize));
 }
 
 fn pixel_noise(pixel: vec2<u32>, frame: u32) -> f32 {
@@ -2905,7 +2914,7 @@ impl Viewport {
                 self.finish_frame as f32,
                 0.,
             ],
-            [grade.bloom, grade.bloom_threshold, 0., 0.],
+            [grade.bloom, grade.bloom_threshold, f32::from(grade.bloom_taps), 0.],
         ];
         queue.write_buffer(&self.grade_buffer, 0, bytemuck::cast_slice(&display_values));
         if let Some((i, _)) = temporal {
@@ -4418,6 +4427,16 @@ mod tests {
         draw(&mut viewport, Some((0, 2)));
         draw(&mut viewport, Some((1, 2)));
         assert_eq!(read64(&state, &viewport), glowed, "capture uses the same bloom");
+        viewport.display_grade.bloom_taps = 4;
+        draw(&mut viewport, None);
+        let compact = read64(&state, &viewport);
+        assert!((24..29).any(|x| glowed[at(x)] > compact[at(x)].saturating_add(10)),
+            "wider bloom reaches beyond the cheaper filter");
+        viewport.display_grade.bloom_taps = 24;
+        draw(&mut viewport, None);
+        let wide = read64(&state, &viewport);
+        assert!((20..28).any(|x| wide[at(x)] > glowed[at(x)].saturating_add(5)),
+            "the Cinematic preview budget adds a wider halo");
         viewport.display_grade.bloom_threshold = 16.;
         draw(&mut viewport, None);
         assert_eq!(read64(&state, &viewport), clean, "threshold suppresses sub-threshold scenery");

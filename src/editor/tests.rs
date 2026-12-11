@@ -2212,5 +2212,9 @@ fn viewport_show_bloom_is_independent_from_the_movie_grade_and_resets() -> Resul
     click(&mut app, "test-viewport-show-defaults");
     assert_eq!(app.gpu.display_grade, grade);
     assert!(!app.dirty);
+    app.chrome.performance.post_quality = workspace::PreviewQuality::Medium;
+    frame(&mut app, vec![]);
+    assert_eq!(app.gpu.display_grade.bloom_taps, 4);
+    assert_eq!(app.display_grade(), grade);
     Ok(())
 }

@@ -145,9 +145,18 @@ impl RenderPresets {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ExportFormat {
+    #[default]
+    Mp4,
+    PngSequence,
+}
+
 pub(in crate::editor) struct MovieUi {
     open: bool,
     destination: String,
+    frame_folder: String,
+    format: ExportFormat,
     size: usize,
     first: u32,
     last: u32,
@@ -195,6 +204,8 @@ impl Default for MovieUi {
         Self {
             open: false,
             destination: "Shot_1.mp4".into(),
+            frame_folder: "Shot_1_frames".into(),
+            format: ExportFormat::Mp4,
             size: 1,
             first: 0,
             last: LAST_FRAME,
@@ -233,6 +244,7 @@ struct Progress {
 #[derive(Clone, Debug)]
 struct Options {
     path: PathBuf,
+    format: ExportFormat,
     size: [u32; 2],
     first: u32,
     last: u32,
@@ -250,13 +262,21 @@ fn capture_size(size: [u32; 2], supersample: bool) -> [u32; 2] {
 
 impl Options {
     fn new(root: &Path, output: &str, size: [u32; 2], first: u32, last: u32) -> Result<Self> {
+        Self::for_format(root, output, size, first, last, ExportFormat::Mp4)
+    }
+
+    fn for_format(root: &Path, output: &str, size: [u32; 2], first: u32, last: u32, format: ExportFormat) -> Result<Self> {
         let output = Path::new(output.trim());
-        ensure!(
-            output
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")),
-            "Enter a filename ending in .mp4"
-        );
+        match format {
+            ExportFormat::Mp4 => ensure!(
+                output.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")),
+                "Enter a filename ending in .mp4"
+            ),
+            ExportFormat::PngSequence => ensure!(
+                output.file_name().is_some(),
+                "Enter the path for a new folder"
+            ),
+        }
         ensure!(
             first <= last && last <= LAST_FRAME,
             "Enter a frame range between 0 and {LAST_FRAME}"
@@ -267,6 +287,7 @@ impl Options {
         );
         Ok(Self {
             path: root.join(output),
+            format,
             size,
             first,
             last,
@@ -456,13 +477,13 @@ impl Editor {
 
     pub(super) fn movie_button(&mut self, ui: &mut egui::Ui) {
         let title = if self.movie.job.is_some() {
-            "MP4 Export…"
+            "Render Progress."
         } else {
-            "Export MP4…"
+            "Render Export…"
         };
         let button = ui
             .small_button(title)
-            .on_hover_text("Render camera cuts to a clean H.264 video");
+            .on_hover_text("Render camera cuts to MP4 or a PNG frame sequence");
         #[cfg(test)]
         ui.ctx()
             .data_mut(|d| d.insert_temp(egui::Id::new("test-export-mp4"), button.rect));
@@ -512,15 +533,25 @@ impl Editor {
         let mut browse = false;
         let res = egui::Modal::new(egui::Id::new("mp4_export")).show(ctx, |ui| {
             ui.set_min_width(405.);
-            ui.heading("Export Sequencer to MP4");
+            ui.heading("Export Sequencer");
             ui.label(
                 "Camera cuts are always used. Frames before the first cut use the free viewport.",
             );
-            ui.weak(
-                "H.264 with optional Sequencer dialogue. No editor overlays. FFmpeg must be on PATH or set in RE5_FFMPEG.",
-            );
             ui.add_space(6.);
             ui.add_enabled_ui(!locked, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Format");
+                    ui.selectable_value(&mut self.movie.format, ExportFormat::Mp4, "MP4");
+                    let png = ui.selectable_value(&mut self.movie.format, ExportFormat::PngSequence, "PNG Sequence");
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-export-png"), png.rect));
+                    #[cfg(not(test))]
+                    let _ = png;
+                });
+                match self.movie.format {
+                    ExportFormat::Mp4 => ui.weak("H.264 with optional dialogue. FFmpeg must be available."),
+                    ExportFormat::PngSequence => ui.weak("Lossless PNG frames in a new folder. No audio or FFmpeg required."),
+                };
                 ui.horizontal(|ui| {
                     ui.label("Quality Preset");
                     let mut selection = None;
@@ -571,13 +602,13 @@ impl Editor {
                 ui.weak("Presets save resolution, render scale and motion blur.");
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.label("Output");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.movie.destination).desired_width(255.),
-                    );
+                    let png = self.movie.format == ExportFormat::PngSequence;
+                    ui.label(if png { "New frames folder" } else { "Output" });
+                    let path = if png { &mut self.movie.frame_folder } else { &mut self.movie.destination };
+                    ui.add(egui::TextEdit::singleline(path).desired_width(255.));
                     #[cfg(target_os = "windows")]
-                    {
-                        browse = ui.button("Browse…").clicked();
+                    if !png {
+                        browse = ui.button("Browse.").clicked();
                     }
                 });
                 ui.weak(format!(
@@ -658,7 +689,7 @@ impl Editor {
                 let caption = if job.counts.cancel.load(Relaxed) {
                     "Cancelling…".into()
                 } else if done == job.total {
-                    "Finalizing MP4…".into()
+                    "Finalizing output.".into()
                 } else {
                     format!("Rendering {done} / {} frames", job.total)
                 };
@@ -708,12 +739,16 @@ impl Editor {
             self.open_animation_editor();
         }
         if start {
-            let result = Options::new(
+            let result = Options::for_format(
                 &self.project.root,
-                &self.movie.destination,
+                match self.movie.format {
+                    ExportFormat::Mp4 => &self.movie.destination,
+                    ExportFormat::PngSequence => &self.movie.frame_folder,
+                },
                 SIZES[self.movie.size].0,
                 self.movie.first,
                 self.movie.last,
+                self.movie.format,
             )
             .and_then(|mut opts| {
                 opts.shutter = self.movie.shutter;
@@ -756,11 +791,8 @@ impl Editor {
                 Some(rig)
             })
             .collect();
-        let dialogue = self
-            .project
-            .sequence
-            .dialogue
-            .as_ref()
+        let dialogue = self.project.sequence.dialogue.as_ref()
+            .filter(|_| opts.format == ExportFormat::Mp4)
             .map(|clip| {
                 clip.render_range(
                     &self.project.root,
@@ -813,14 +845,14 @@ impl Editor {
                 let _ = tx.send(export_movie(&scene, &state, &opts, &worker_counts));
                 ctx.request_repaint();
             })
-            .context("start MP4 export worker")?;
+            .context("start Sequencer export worker")?;
         self.movie.error = None;
         self.movie.job = Some(MovieJob {
             counts,
             total,
             finished,
         });
-        self.status = (true, "Rendering Sequencer MP4…".into());
+        self.status = (true, "Rendering Sequencer output…".into());
         Ok(())
     }
 }
@@ -846,9 +878,84 @@ fn validate_destination(path: &Path) -> Result<()> {
 fn check_cancel(progress: &Progress) -> Result<()> {
     ensure!(
         !progress.cancel.load(Relaxed),
-        "Export canceled; no video was written"
+        "Export canceled; no output was published"
     );
     Ok(())
+}
+
+fn render_frames(
+    scene: &MovieScene,
+    viewport: &mut Viewport,
+    opts: &Options,
+    progress: &Progress,
+    size: [u32; 2],
+    mut output: impl FnMut(&Viewport, &mut Option<wgpu::Buffer>, u32) -> Result<()>,
+) -> Result<()> {
+    viewport.set_baked_shadow(scene.baked_shadow.clone());
+    let mut staging = None;
+    for frame in opts.first..=opts.last {
+        check_cancel(progress)?;
+        let (times, n) = opts.shutter.times(&scene.sequence, frame);
+        for (i, &time) in times[..n].iter().enumerate() {
+            check_cancel(progress)?;
+            scene.render(viewport, size, frame, time, (n > 1).then_some((i, n)));
+        }
+        output(viewport, &mut staging, frame)?;
+        progress.written.fetch_add(1, Relaxed);
+    }
+    Ok(())
+}
+
+fn render_png_sequence(
+    scene: &MovieScene,
+    viewport: &mut Viewport,
+    opts: &Options,
+    progress: &Progress,
+    size: [u32; 2],
+) -> Result<PathBuf> {
+    use image::{imageops::FilterType, ExtendedColorType, ImageEncoder, RgbaImage};
+    let parent = opts.path.parent().context("Missing output parent")?;
+    let pending = tempfile::Builder::new().prefix(".rust3d-png-").tempdir_in(parent)?;
+    let mut frames = Vec::new();
+    let mut pixels = Vec::new();
+    render_frames(scene, viewport, opts, progress, size, |viewport, staging, frame| {
+        pixels.clear();
+        viewport.read_rgba(size, staging, &mut pixels)?;
+        let [width, height] = opts.size;
+        let image = if opts.supersample {
+            let large = RgbaImage::from_raw(size[0], size[1], std::mem::take(&mut pixels))
+                .context("Readback size did not match the PNG render dimensions")?;
+            let small = image::imageops::resize(&large, width, height, FilterType::Triangle);
+            pixels = large.into_raw();
+            Some(small)
+        } else {
+            None
+        };
+        let mut file = tempfile::NamedTempFile::new_in(pending.path())?;
+        image::codecs::png::PngEncoder::new(file.as_file_mut()).write_image(
+            image.as_ref().map_or(pixels.as_slice(), |small| small.as_raw().as_slice()),
+            width, height, ExtendedColorType::Rgba8,
+        )?;
+        frames.push((frame, file));
+        Ok(())
+    })?;
+    check_cancel(progress)?;
+    // Claim a brand-new directory only after all frames are encoded. Never reuse
+    // existing folders or files, even if the destination changed during capture.
+    std::fs::create_dir(&opts.path).with_context(|| format!("Create new folder {}", opts.path.display()))?;
+    let mut written = Vec::new();
+    for (frame, file) in frames {
+        let path = opts.path.join(format!("frame_{frame:04}.png"));
+        if let Err(error) = file.persist_noclobber(&path) {
+            for path in written {
+                let _ = std::fs::remove_file(path);
+            }
+            let _ = std::fs::remove_dir(&opts.path);
+            return Err(error).with_context(|| format!("Publish frame {}", path.display()));
+        }
+        written.push(path);
+    }
+    Ok(opts.path.clone())
 }
 
 fn export_movie(
@@ -877,6 +984,16 @@ fn export_movie(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    let render_size = capture_size(opts.size, opts.supersample);
+    let [render_width, render_height] = render_size;
+    let mut viewport = Viewport::new_capture(state);
+    ensure!(
+        viewport.drawable_size(render_size) == render_size,
+        "Render scale exceeds this GPU's texture limit; try 100% render scale."
+    );
+    if opts.format == ExportFormat::PngSequence {
+        return render_png_sequence(scene, &mut viewport, opts, progress, render_size);
+    }
     let temporary = tempfile::Builder::new()
         .prefix(".re5-export-")
         .suffix(".mp4")
@@ -885,13 +1002,6 @@ fn export_movie(
     let mut log = tempfile::tempfile()?;
     let ffmpeg = std::env::var_os("RE5_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
     let [width, height] = opts.size;
-    let render_size = capture_size(opts.size, opts.supersample);
-    let [render_width, render_height] = render_size;
-    let mut viewport = Viewport::new_capture(state);
-    ensure!(
-        viewport.drawable_size(render_size) == render_size,
-        "Render scale exceeds this GPU's texture limit; try 100% render scale."
-    );
     let scale_filter = if opts.supersample {
         format!("scale={width}:{height}:flags=area:out_color_matrix=bt709,format=yuv420p")
     } else {
@@ -971,27 +1081,9 @@ fn export_movie(
 
     let rendering = (|| -> Result<()> {
         let mut input = child.stdin.take().context("FFmpeg input unavailable")?;
-        viewport.set_baked_shadow(scene.baked_shadow.clone());
-        let mut staging = None;
-        for frame in opts.first..=opts.last {
-            check_cancel(progress)?;
-            let (times, n) = opts.shutter.times(&scene.sequence, frame);
-            for (i, &time) in times[..n].iter().enumerate() {
-                check_cancel(progress)?;
-                scene.render(
-                    &mut viewport,
-                    render_size,
-                    frame,
-                    time,
-                    (n > 1).then_some((i, n)),
-                );
-            }
-            viewport
-                .read_rgba(render_size, &mut staging, &mut input)
-                .context("send frame to FFmpeg")?;
-            progress.written.fetch_add(1, Relaxed);
-        }
-        Ok(())
+        render_frames(scene, &mut viewport, opts, progress, render_size, |viewport, staging, _| {
+            viewport.read_rgba(render_size, staging, &mut input).context("send frame to FFmpeg")
+        })
     })();
     if rendering.is_err() {
         let _ = child.kill();
@@ -1024,6 +1116,38 @@ mod tests {
         project::{Project, SceneActorKind, Starter},
     };
     use glam::Vec3;
+
+    #[test]
+    #[ignore = "native wgpu adapter required"]
+    fn png_sequence_writes_numbered_portrait_frames_and_never_overwrites() -> Result<()> {
+        let gpu = offscreen_gpu()?;
+        let folder = tempfile::tempdir()?;
+        let mut project = Project::create_with_starter(folder.path(), "PNG Test", Starter::Outdoor)?;
+        let camera = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::new(0., 22., 35.))?;
+        project.sequence.set_cut(4, camera, &project.actors)?;
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        let ctx = egui::Context::default();
+        let mut opts = Options::for_format(folder.path(), "frames", [180, 320], 4, 6, ExportFormat::PngSequence)?;
+        opts.supersample = true;
+        app.start_movie(opts.clone(), &ctx)?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(45);
+        while app.movie.job.is_some() && std::time::Instant::now() < deadline {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| app.draw(ctx));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(app.movie.job.is_none() && app.status.0, "{}", app.status.1);
+        assert_eq!(std::fs::read_dir(&opts.path)?.count(), 3);
+        let first = opts.path.join("frame_0004.png");
+        for frame in 4..=6 {
+            let im = image::open(opts.path.join(format!("frame_{frame:04}.png")))?.into_rgba8();
+            assert_eq!(im.dimensions(), (180, 320));
+            assert!(im.get_pixel(90, 5).0[..3].iter().any(|&c| c > 24));
+        }
+        let saved = std::fs::read(&first)?;
+        assert!(app.start_movie(opts, &ctx).is_err());
+        assert_eq!(std::fs::read(&first)?, saved);
+        Ok(())
+    }
 
     #[test]
     fn named_movie_presets_round_trip_and_do_not_change_shot_range_or_path() -> Result<()> {

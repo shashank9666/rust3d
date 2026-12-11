@@ -16,6 +16,30 @@ const TRANSLATION_RANGE: std::ops::RangeInclusive<f32> = 0.001..=100_000.0;
 const ROTATION_RANGE: std::ops::RangeInclusive<f32> = 0.1..=360.0;
 const SCALE_RANGE: std::ops::RangeInclusive<f32> = 0.001..=100.0;
 
+pub(crate) const MAX_LAYOUT_PRESETS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LayoutPreset {
+    pub viewport_layout: u8,
+    pub browser_dock: u8,
+    pub browser_visible: bool,
+    pub sidebar_visible: bool,
+    pub outliner_fraction: Option<f32>,
+}
+
+pub(crate) fn valid_layout_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && name == name.trim()
+        && !name.chars().any(char::is_control)
+}
+
+impl LayoutPreset {
+    fn valid(self) -> bool {
+        self.viewport_layout < 12 && self.browser_dock < 6
+            && self.outliner_fraction.is_none_or(|f| (0.30..=0.78).contains(&f))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EditorSettings {
@@ -26,6 +50,8 @@ pub struct EditorSettings {
     >,
     pub viewport_layout: u8,
     pub browser_dock: u8,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) layouts: std::collections::BTreeMap<String, LayoutPreset>,
     pub show_landscape_streaming_proxies: bool,
     pub translation_snap: bool,
     pub rotation_snap: bool,
@@ -42,6 +68,7 @@ impl Default for EditorSettings {
             shortcuts: Default::default(),
             viewport_layout: 0,
             browser_dock: 0,
+            layouts: Default::default(),
             show_landscape_streaming_proxies: true,
             translation_snap: true,
             rotation_snap: true,
@@ -63,8 +90,13 @@ impl EditorSettings {
         step("Rotation", self.rotation_step, ROTATION_RANGE)?;
         step("Scale", self.scale_step, SCALE_RANGE)?;
         ensure!(
-            self.viewport_layout < 12 && self.browser_dock < 4,
+            self.viewport_layout < 12 && self.browser_dock < 6,
             "invalid editor layout setting"
+        );
+        ensure!(
+            self.layouts.len() <= MAX_LAYOUT_PRESETS
+                && self.layouts.iter().all(|(name, preset)| valid_layout_name(name) && preset.valid()),
+            "invalid named layout preset"
         );
         Ok(())
     }
@@ -214,6 +246,7 @@ mod tests {
             translation_step: 0.25,
             show_grid: Some(false),
             rotation_snap: false,
+            browser_dock: 5,
             ..defaults
         };
         expected.save(&path).unwrap();

@@ -20,7 +20,7 @@ fn organized_import_opens_type_folders_and_survives_reopen() -> anyhow::Result<(
                 ..Default::default()
             },
             |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| app.content_ui(ui, false));
+                egui::CentralPanel::default().show(ctx, |ui| app.content_ui(ui, false, false));
             },
         );
     };
@@ -722,6 +722,52 @@ fn landscape_outliner_proxies_follow_preferences_and_real_components() -> Result
     assert!(ctx
         .data(|d| d.get_temp::<Rect>(egui::Id::new(("test-outliner-proxy", actor, [0usize, 1]))))
         .is_some());
+    Ok(())
+}
+
+#[test]
+#[ignore = "native wgpu adapter required"]
+fn content_browser_drags_to_both_side_docks_and_restores_preference() -> Result<()> {
+    let gpu = offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let project = Project::create(dir.path(), "Dock Test")?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    app.show_content = true;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let size = Vec2::new(1460., 880.);
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        }, |ctx| app.draw(ctx));
+    };
+    let widget = |name| ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(name))).unwrap();
+    let press = |pos, pressed| egui::Event::PointerButton {
+        pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+    };
+    let drag = |app: &mut Editor, target| {
+        let start = widget("test-browser-dock-grab").center();
+        draw(app, vec![egui::Event::PointerMoved(start), press(start, true)]);
+        draw(app, vec![egui::Event::PointerMoved(target)]);
+        assert_eq!(app.settings.browser_dock, 3);
+        draw(app, vec![egui::Event::PointerMoved(target), press(target, false)]);
+        for _ in 0..3 { draw(app, vec![]); }
+    };
+    for _ in 0..3 { draw(&mut app, vec![]); }
+    let original = widget("test-viewport-rect");
+    drag(&mut app, Pos2::new(10., 285.));
+    assert_eq!(app.settings.browser_dock, 4);
+    let left = widget("test-viewport-rect");
+    assert!(left.left() > original.left() + 180.);
+    drag(&mut app, Pos2::new(size.x - 10., 285.));
+    assert_eq!(app.settings.browser_dock, 5);
+    let right = widget("test-viewport-rect");
+    assert!(right.right() < original.right() - 180.);
+    assert!(right.width() > 330.);
+    let reopened = Editor::from_project(Viewport::new(&gpu), Project::open(&app.project.root)?)?;
+    assert_eq!(reopened.settings.browser_dock, 5);
     Ok(())
 }
 

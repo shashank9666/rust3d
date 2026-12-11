@@ -221,6 +221,7 @@ pub(super) struct Workspace {
     landscape_expanded: std::collections::BTreeSet<usize>,
     landscape_proxy: Option<(usize, [usize; 2])>,
     outliner_fraction: Option<f32>,
+    layout_name: String,
     pub(super) log_open: bool,
     last: Option<(bool, String)>,
     pub(super) log: std::collections::VecDeque<(bool, String)>,
@@ -2663,11 +2664,92 @@ impl Editor {
         .on_hover_text("Viewport-sizing settings");
     }
 
+    fn save_layout_preset(&mut self, name: &str, replace: bool) -> anyhow::Result<()> {
+        use crate::settings::{valid_layout_name, LayoutPreset, MAX_LAYOUT_PRESETS};
+        anyhow::ensure!(valid_layout_name(name), "Enter a layout name");
+        let mut draft = self.settings.clone();
+        anyhow::ensure!(
+            draft.layouts.contains_key(name) == replace,
+            "Use Update to replace a saved layout"
+        );
+        anyhow::ensure!(replace || draft.layouts.len() < MAX_LAYOUT_PRESETS, "Up to {MAX_LAYOUT_PRESETS} layouts per project");
+        draft.layouts.insert(name.to_owned(), LayoutPreset {
+            viewport_layout: self.settings.viewport_layout,
+            browser_dock: self.settings.browser_dock,
+            browser_visible: self.show_content,
+            sidebar_visible: !self.chrome.hide_sidebar,
+            outliner_fraction: self.chrome.outliner_fraction,
+        });
+        draft.save(&self.project.root.join("editor-preferences.json"))?;
+        self.settings = draft;
+        Ok(())
+    }
+
+    fn recall_layout_preset(&mut self, preset: crate::settings::LayoutPreset) {
+        self.settings.viewport_layout = preset.viewport_layout;
+        self.settings.browser_dock = preset.browser_dock;
+        self.show_content = preset.browser_visible;
+        self.drawer_open = false;
+        self.chrome.hide_sidebar = !preset.sidebar_visible;
+        self.chrome.outliner_fraction = preset.outliner_fraction;
+        self.chrome.browser_float = None;
+        self.chrome.browser_dragging = false;
+        self.chrome.immersive = false;
+        self.persist_layout_settings();
+    }
+
     pub(super) fn layout_window_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("Layout", |ui| {
+        let menu = ui.menu_button("Layout", |ui| {
+            ui.strong("Saved Workspaces");
+            let mut load = None;
+            for (name, &preset) in &self.settings.layouts {
+                let response = ui.button(name);
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("test-layout-recall", name)), response.rect));
+                if response.clicked() {
+                    load = Some((name.clone(), preset));
+                }
+            }
+            if let Some((name, preset)) = load {
+                self.status = (true, format!("Loaded layout: {name}"));
+                self.recall_layout_preset(preset);
+                ui.close_menu();
+            }
+            if self.settings.layouts.is_empty() {
+                ui.weak("No saved workspaces");
+            }
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.chrome.layout_name)
+                    .hint_text("Layout name").desired_width(115.).char_limit(64));
+                let name = self.chrome.layout_name.trim().to_owned();
+                let existing = self.settings.layouts.contains_key(&name);
+                let save = ui.add_enabled(crate::settings::valid_layout_name(&name),
+                    egui::Button::new(if existing { "Update" } else { "Save Current" }));
+                #[cfg(test)]
+                record(ui, "test-layout-save", &save);
+                if save.clicked() {
+                    self.status = match self.save_layout_preset(&name, existing) {
+                        Ok(()) => (true, format!("Saved layout: {name}")),
+                        Err(err) => (false, format!("Layout not saved: {err:#}")),
+                    };
+                    if self.status.0 {
+                        self.chrome.layout_name.clear();
+                        ui.close_menu();
+                    }
+                }
+            });
+            ui.separator();
             let mut sidebar = !self.chrome.hide_sidebar;
             if ui.checkbox(&mut sidebar, "Outliner and Details").changed() {
                 self.chrome.hide_sidebar = !sidebar;
+            }
+            for (label, dock) in [("Dock Content Browser Left", 4), ("Dock Content Browser Right", 5)] {
+                if ui.button(label).clicked() {
+                    self.show_content = true;
+                    self.drawer_open = false;
+                    self.set_browser_dock(dock);
+                    ui.close_menu();
+                }
             }
             if ui.button("Float Content Browser").clicked() {
                 self.show_content = true;
@@ -2675,7 +2757,10 @@ impl Editor {
                 self.set_browser_dock(3);
                 ui.close_menu();
             }
-            if ui.button("Reset to Default Layout").clicked() {
+            let reset = ui.button("Reset to Default Layout");
+            #[cfg(test)]
+            record(ui, "test-layout-reset", &reset);
+            if reset.clicked() {
                 self.chrome.outliner_fraction = None;
                 self.chrome.hide_sidebar = false;
                 self.chrome.immersive = false;
@@ -2691,7 +2776,66 @@ impl Editor {
                 ui.close_menu();
             }
         });
+        #[cfg(test)]
+        record(ui, "test-layout-menu", &menu.response);
+        #[cfg(not(test))]
+        let _ = menu;
     }
+}
+
+#[test]
+#[ignore = "native wgpu adapter required"]
+fn named_workspace_can_be_saved_reset_and_recalled_after_reopen() -> anyhow::Result<()> {
+    let gpu = super::tests::offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let project = Project::create(dir.path(), "Layout Studio")?;
+    let root = project.root.clone();
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200., 780.))),
+            events,
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.layout_window_menu(ui));
+        });
+    };
+    let click = |app: &mut Editor, id| {
+        for _ in 0..3 { draw(app, vec![]); }
+        let pos = ctx.data(|d| d.get_temp::<Rect>(id)).unwrap().center();
+        for pressed in [true, false] {
+            draw(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        draw(app, vec![]);
+    };
+    app.settings.viewport_layout = 7;
+    app.settings.browser_dock = 4;
+    app.show_content = true;
+    app.chrome.hide_sidebar = true;
+    app.chrome.outliner_fraction = Some(0.64);
+    app.chrome.layout_name = "Animation".into();
+    let menu = egui::Id::new("test-layout-menu");
+    click(&mut app, menu);
+    click(&mut app, egui::Id::new("test-layout-save"));
+    assert!(app.settings.layouts.contains_key("Animation"), "{}", app.status.1);
+    click(&mut app, menu);
+    click(&mut app, egui::Id::new("test-layout-reset"));
+    assert_eq!(app.settings.viewport_layout, 0);
+    assert!(!app.show_content && app.settings.layouts.contains_key("Animation"));
+    let mut app = Editor::from_project(Viewport::new(&gpu), Project::open(&root)?)?;
+    click(&mut app, menu);
+    click(&mut app, egui::Id::new(("test-layout-recall", "Animation")));
+    assert_eq!(app.settings.viewport_layout, 7);
+    assert_eq!(app.settings.browser_dock, 4);
+    assert!(app.show_content);
+    assert!(app.chrome.hide_sidebar);
+    assert_eq!(app.chrome.outliner_fraction, Some(0.64));
+    assert!(!app.dirty);
+    Ok(())
 }
 
 #[test]

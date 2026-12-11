@@ -8,9 +8,9 @@
 | 2 | Import and place supported static models | 1 | GLB/FBX/OBJ, not Unreal asset import |
 | 3 | Select, frame and transform actors | 1 | Viewport and Outliner, no claim of every snapping mode |
 | 4 | Outliner folders and grouping | 1 | Create, rename, regroup and change row order |
-| 5 | Viewport layouts and navigation | 1 | Perspective/orthographic, splits, fly and immersive |
+| 5 | Viewport layouts and navigation | 1 | Perspective/orthographic, splits, fly, immersive and named project-local panel layouts |
 | 6 | File/Edit, shortcuts and history | 0.5 | Configurable shortcuts, scene clipboard and bounded scene/clip undo; not editor-wide transactional history |
-| 7 | Content Browser asset workflow | 0.5 | Import, folders and previews; not reusable Blueprint class assets or dependency management |
+| 7 | Content Browser asset workflow | 0.5 | Import, folders, previews and four-edge docking; not reusable Blueprint class assets or dependency management |
 | 8 | Autosave and recovery | 1 | Restore a separate recovery copy |
 | 9 | Inspect and edit scene/actor settings | 1 | Implemented properties and World Settings; reference-only rows do not count |
 | 10 | Data Layers and multi-level authoring | 0 | No full layer or package system |

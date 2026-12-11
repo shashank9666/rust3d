@@ -1582,30 +1582,80 @@ impl Editor {
     }
 
     fn content(&mut self, ctx: &egui::Context) {
-        let panel = match self.settings.browser_dock {
-            1 => egui::TopBottomPanel::top("content_browser_top"),
-            2 => egui::TopBottomPanel::bottom("content_browser"),
-            _ => egui::TopBottomPanel::bottom("content_browser"),
-        };
-        panel
-            .resizable(true)
-            .default_height(221.)
-            .height_range(155. ..=340.)
-            .frame(surface(PANEL, 5))
-            .show(ctx, |ui| {
-                let grab = ui
-                    .add(egui::Label::new("Content Browser").sense(Sense::drag()))
-                    .on_hover_cursor(egui::CursorIcon::Grab)
-                    .on_hover_text("Drag to float. Drop near the top or bottom edge to dock.");
-                if grab.drag_started() {
-                    self.chrome.browser_float = Some(
-                        grab.interact_pointer_pos().unwrap_or(grab.rect.min) - egui::vec2(60., 9.),
-                    );
-                    self.chrome.browser_dragging = true;
-                    self.set_browser_dock(3);
-                }
-                self.content_ui(ui, false);
-            });
+        let dock = self.settings.browser_dock;
+        if dock == 4 || dock == 5 {
+            let panel = if dock == 4 {
+                egui::SidePanel::left("content_browser_left")
+            } else {
+                egui::SidePanel::right("content_browser_right")
+            };
+            let max_width = (ctx.screen_rect().width() * 0.38).clamp(270., 520.);
+            panel.resizable(true)
+                .default_width(max_width.min(405.))
+                .width_range(260. ..=max_width)
+                .frame(surface(PANEL, 5))
+                .show(ctx, |ui| self.docked_content_ui(ui, true));
+        } else {
+            let panel = if dock == 1 {
+                egui::TopBottomPanel::top("content_browser_top")
+            } else {
+                egui::TopBottomPanel::bottom("content_browser")
+            };
+            panel.resizable(true)
+                .default_height(221.)
+                .height_range(155. ..=340.)
+                .frame(surface(PANEL, 5))
+                .show(ctx, |ui| self.docked_content_ui(ui, false));
+        }
+    }
+
+    fn docked_content_ui(&mut self, ui: &mut egui::Ui, narrow: bool) {
+        let grab = ui.horizontal(|ui| {
+            let grab = ui
+                .add(egui::Label::new("Content Browser").sense(Sense::drag()))
+                .on_hover_cursor(egui::CursorIcon::Grab)
+                .on_hover_text("Drag to float or drop near any screen edge to dock.");
+            if narrow && ui.small_button("x").on_hover_text("Close Content Browser").clicked() {
+                self.show_content = false;
+            }
+            grab
+        }).inner;
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(egui::Id::new("test-browser-dock-grab"), grab.rect);
+            d.insert_temp(egui::Id::new("test-browser-dock-area"), ui.max_rect());
+        });
+        if grab.drag_started() {
+            self.chrome.browser_float = Some(
+                grab.interact_pointer_pos().unwrap_or(grab.rect.min) - egui::vec2(60., 9.),
+            );
+            self.chrome.browser_dragging = true;
+            self.set_browser_dock(3);
+        }
+        self.content_ui(ui, false, narrow);
+    }
+
+    fn browser_dock_target(screen: Rect, point: Pos2) -> Option<(u8, Rect)> {
+        if !screen.contains(point) {
+            return None;
+        }
+        let top = screen.top();
+        let bottom = screen.bottom();
+        let left = screen.left();
+        let right = screen.right();
+        let side = (screen.width() * 0.28).clamp(230., 405.).min(screen.width() * 0.5);
+        let zone = |x, y, w, h| Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
+        if point.y < top + 88. {
+            Some((1, zone(left + 4., top + 72., (screen.width() - 8.).max(1.), 8.)))
+        } else if point.y > bottom - 60. {
+            Some((0, zone(left + 4., bottom - 42., (screen.width() - 8.).max(1.), 8.)))
+        } else if point.x < left + 64. {
+            Some((4, zone(left + 4., top + 92., side, (screen.height() - 155.).max(1.))))
+        } else if point.x > right - 64. {
+            Some((5, zone(right - side - 4., top + 92., side, (screen.height() - 155.).max(1.))))
+        } else {
+            None
+        }
     }
 
     fn set_browser_dock(&mut self, dock: u8) {
@@ -1637,15 +1687,10 @@ impl Editor {
                 pos += delta;
             } else {
                 self.chrome.browser_dragging = false;
-                if let Some(at) = at {
-                    if at.y < screen.top() + 88. {
-                        self.set_browser_dock(1);
-                        return;
-                    }
-                    if at.y > screen.bottom() - 60. {
-                        self.set_browser_dock(0);
-                        return;
-                    }
+                if let Some((dock, _)) = at.and_then(|at| Self::browser_dock_target(screen, at)) {
+                    self.set_browser_dock(dock);
+                    ctx.request_repaint();
+                    return;
                 }
             }
         }
@@ -1678,9 +1723,15 @@ impl Editor {
                         if ui.small_button("Dock Bottom").clicked() {
                             self.set_browser_dock(0);
                         }
+                        if ui.small_button("Dock Left").clicked() {
+                            self.set_browser_dock(4);
+                        }
+                        if ui.small_button("Dock Right").clicked() {
+                            self.set_browser_dock(5);
+                        }
                     });
                     ui.separator();
-                    self.content_ui(ui, false);
+                    self.content_ui(ui, false, false);
                 });
             });
         if self.chrome.browser_dragging {
@@ -1689,22 +1740,9 @@ impl Editor {
                     egui::Order::Tooltip,
                     egui::Id::new("dock-preview"),
                 ));
-                let drop_y = if at.y < screen.top() + 88. {
-                    Some(screen.top() + 72.)
-                } else if at.y > screen.bottom() - 60. {
-                    Some(screen.bottom() - 42.)
-                } else {
-                    None
-                };
-                if let Some(y) = drop_y {
-                    painter.rect_filled(
-                        Rect::from_min_size(
-                            egui::pos2(screen.left() + 4., y),
-                            egui::vec2(screen.width() - 8., 8.),
-                        ),
-                        2.,
-                        C::from_rgb(0, 112, 220),
-                    );
+                if let Some((_, preview)) = Self::browser_dock_target(screen, at) {
+                    painter.rect_filled(preview, 3., C::from_rgba_unmultiplied(0, 112, 220, 99));
+                    painter.rect_stroke(preview, 3., Stroke::new(1_f32, C::from_rgb(0, 135, 255)), egui::StrokeKind::Inside);
                 }
             }
         }
@@ -1738,7 +1776,7 @@ impl Editor {
                 surface(PANEL, 6).show(ui, |ui| {
                     ui.set_min_size(egui::vec2(width - 14., height - 14.));
                     ui.set_max_size(egui::vec2(width - 14., height - 14.));
-                    self.content_ui(ui, true);
+                    self.content_ui(ui, true, false);
                 });
             });
         if separate {
@@ -1768,7 +1806,7 @@ impl Editor {
         self.assets_search.clear();
     }
 
-    fn content_ui(&mut self, ui: &mut egui::Ui, drawer: bool) {
+    fn content_ui(&mut self, ui: &mut egui::Ui, drawer: bool, narrow: bool) {
         let folders = model_folders(&self.project);
         let has_landscape = self
             .project
@@ -1842,7 +1880,10 @@ impl Editor {
             );
             ui.separator();
             ui.vertical(|ui| {
-                ui.horizontal(|ui| {
+                if narrow {
+                    ui.set_max_width((full.x - left - 13.).max(110.));
+                }
+                ui.horizontal_wrapped(|ui| {
                     if tool(ui, Icon::Import, "Import", true).clicked() {
                         self.open_import(false);
                     }
@@ -1872,7 +1913,7 @@ impl Editor {
                             }
                         }
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !narrow { ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if !drawer {
                             let close = ui.small_button("×").on_hover_text("Close Content Browser");
                             #[cfg(test)]
@@ -1895,14 +1936,14 @@ impl Editor {
                                 ui.ctx().request_repaint();
                             }
                         }
-                    });
+                    }); }
                 });
                 ui.add(
                     egui::TextEdit::singleline(&mut self.assets_search)
                         .hint_text("Search Assets")
                         .desired_width((ui.available_width() * 0.68).clamp(130., 780.)),
                 );
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for (kind, label) in [
                         (ContentKind::All, "All"),
                         (ContentKind::Meshes, "Meshes"),

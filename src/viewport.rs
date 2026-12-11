@@ -1266,6 +1266,7 @@ struct SceneEffects {
     fog: [f32; 4],
     atmosphere: [f32; 4],
     sun: [f32; 4],
+    sun_radiance: [f32; 4],
     clouds: [f32; 4],
     // X/Z wind in m/s, deterministic evaluation time, authored-layer flag.
     cloud_motion: [f32; 4],
@@ -1422,6 +1423,10 @@ impl SceneEffects {
             let use_sun = kind == 1.0 && settings.atmosphere_sun && result.sun[3] == 0.0;
             if use_sun {
                 result.sun = (-direction).extend(1.).to_array();
+                let color = settings.effective_color();
+                result.sun_radiance = [
+                    color[0], color[1], color[2], settings.intensity.clamp(0., 10_000.),
+                ];
             }
             // The sky is independent of the direct-light draw budget.
             if index >= MAX_PREVIEW_LIGHTS {
@@ -3613,6 +3618,65 @@ mod tests {
             viewport.read_rgba(size, &mut None, &mut rgba).unwrap();
             image::save_buffer(path, &rgba, size[0], size[1], image::ColorType::Rgba8).unwrap();
         }
+    }
+
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn authored_sun_color_and_intensity_change_cloud_lighting() {
+        use crate::project::{CloudSettings, LightSettings, SceneActor};
+        let state = gpu_fixture();
+        let mut viewport = Viewport::new_capture(&state);
+        viewport.outdoor = true;
+        viewport.show_grid = false;
+        viewport.exposure_ev = -1.;
+        let camera = OrbitCamera {
+            target: Vec3::new(0., 35., -90.),
+            distance: 100.,
+            yaw: 0.,
+            pitch: 0.17,
+        };
+        let clouds = SceneActor::VolumetricCloud(CloudSettings {
+            coverage: 1.,
+            opacity: 1.,
+            wind_speed: 0.,
+            ..Default::default()
+        });
+        let transform = |elev: f32| {
+            let toward = Vec3::new(0., elev, -1.).normalize();
+            Mat4::from_quat(glam::Quat::from_rotation_arc(Vec3::Z, toward))
+        };
+        let draw = |v: &mut Viewport, color, intensity, elev, enabled| {
+            let sun = SceneActor::DirectionalLight(LightSettings {
+                color,
+                intensity,
+                atmosphere_sun: enabled,
+                range: 10.,
+                cone_deg: 45.,
+                width: 5.,
+                height: 3.,
+                temperature_kelvin: None,
+            });
+            v.set_scene_effects([(&clouds, Mat4::IDENTITY), (&sun, transform(elev))]);
+            v.render([64, 64], &camera, &[]);
+            read64(&state, v)
+        };
+        let red = draw(&mut viewport, [1., 0.15, 0.1], 2.15, 0.6, true);
+        let blue = draw(&mut viewport, [0.1, 0.15, 1.], 2.15, 0.6, true);
+        let dark = draw(&mut viewport, [1., 0.15, 0.1], 0., 0.6, true);
+        let differing = red.chunks_exact(4).zip(blue.chunks_exact(4)).zip(dark.chunks_exact(4))
+            .filter(|((warm, cool), off)| warm[0] > cool[0].saturating_add(15)
+                && cool[2] > warm[2].saturating_add(15) && warm[0] > off[0].saturating_add(15))
+            .count();
+        assert!(differing > 100, "{differing} cloud pixels respond to authored sun color and power");
+        let sunset = draw(&mut viewport, [1.; 3], 2.15, 0.045, true);
+        let noon = draw(&mut viewport, [1.; 3], 2.15, 0.65, true);
+        let warmth = |pixels: &[u8]| pixels.chunks_exact(4)
+            .map(|c| i64::from(c[0]) - i64::from(c[2])).sum::<i64>();
+        assert!(warmth(&sunset) > warmth(&noon), "low sun must warm the cloud layer");
+        let fallback = draw(&mut viewport, [1.; 3], 2.15, 0.6, false);
+        assert_eq!(draw(&mut viewport, [0.1, 0.15, 1.], 0., 0.6, false), fallback,
+            "ordinary directional lights must not recolor clouds");
     }
 
     #[test]

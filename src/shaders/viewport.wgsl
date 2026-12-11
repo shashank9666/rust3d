@@ -22,6 +22,7 @@ struct SceneEffects {
     fog: vec4<f32>,
     atmosphere: vec4<f32>,
     sun: vec4<f32>,
+    sun_radiance: vec4<f32>,
     clouds: vec4<f32>,
     cloud_motion: vec4<f32>,
     display: vec4<f32>,
@@ -225,6 +226,14 @@ fn sun_filter(elevation: f32) -> vec3<f32> {
     return mix(vec3<f32>(1.0, 0.32, 0.13), vec3<f32>(1.0, 0.96, 0.87), daylight) * visibility;
 }
 
+// Relative scale calibrated to the Outdoor starter light; ground lighting
+// still uses the full authored intensity. The cap keeps the approximation bounded.
+fn sky_sun_energy() -> vec3<f32> {
+    return max(scene.sun_radiance.rgb, vec3<f32>(0.0))
+        * min(scene.sun_radiance.w / 2.15, 8.0)
+        * sun_filter(scene.sun.y);
+}
+
 fn sky_daylight() -> f32 {
     return select(1.0, smoothstep(0.025, 0.35, scene.sun.y), scene.sun.w > 0.5);
 }
@@ -267,7 +276,7 @@ fn atmosphere_color(direction: vec3<f32>) -> vec3<f32> {
     let sun_glow = pow(max(dot(direction, scene.sun.xyz), 0.0), 6.0);
     let near_horizon = 1.0 - smoothstep(0.025, 0.50, abs(direction.y));
     let dusk = mix(vec3<f32>(0.50, 0.30, 0.32), vec3<f32>(0.30, 0.33, 0.53), grad)
-        + vec3<f32>(0.65, 0.27, 0.045) * near_horizon * sun_glow;
+        + vec3<f32>(0.65, 0.43, 0.20) * sky_sun_energy() * near_horizon * sun_glow;
     let tint = scene.atmosphere.rgb;
     let daylight = mix(tint * vec3<f32>(1.42, 1.24, 1.08), tint * vec3<f32>(0.36, 0.60, 0.91), grad);
     return mix(dusk, daylight, day);
@@ -643,7 +652,7 @@ fn sky_air(d: vec3<f32>) -> vec3<f32> {
     let facing = max(dot(d, scene.sun.xyz), 0.);
     let disk = smoothstep(0.99945, 0.99985, facing) * scene.sun.w * smoothstep(-0.025, 0.005, scene.sun.y);
     let air = mix(atmosphere_color(d), atmosphere_color(vec3<f32>(0.,-1.,0.))*0.76, below * 0.50)
-        + vec3<f32>(1.,0.73,0.41)*disk*2.0;
+        + sky_sun_energy()*disk*2.0;
     return mix(legacy, air, strength);
 }
 // A spherical shell is intersected analytically: no dome mesh, texture seam,
@@ -709,6 +718,9 @@ fn sky_radiance(d: vec3<f32>) -> vec3<f32> {
     let sunward = pow(max(dot(d,toward_sun),0.), 4.);
     let bottom = mix(vec3<f32>(0.36,0.22,0.34), vec3<f32>(0.49,0.57,0.69), day);
     let top = mix(vec3<f32>(1.03,0.50,0.32), vec3<f32>(1.09,1.05,0.98), day);
+    let direct = sky_sun_energy();
+    let authored_sun = scene.sun.w > 0.5;
+    let sky_fill = mix(vec3<f32>(0.17,0.17,0.24), vec3<f32>(0.46,0.52,0.62), day);
     // Prefilter the high frequency field as steps get wider. Distant
     // clouds still use the same volume rather than switching to a flat card.
     let detail_weight = 0.24*(1.-smoothstep(6.,26.,step_length));
@@ -740,7 +752,12 @@ fn sky_radiance(d: vec3<f32>) -> vec3<f32> {
         let scatter = 1.-exp(-density*step_length*cfg.y*0.094);
         let shade = clamp(0.20+h*0.69+(0.48-density)*0.34+sunward*0.15,0.,1.);
         let distance_haze = smoothstep(trace_limit*0.12,trace_limit*0.92,t);
-        let cloud_light = mix(mix(bottom,top,shade),air,distance_haze);
+        let legacy_cloud = mix(bottom,top,shade);
+        // Separate neutral skylight from the directional sun contribution so
+        // changing sun power or temperature does not recolor all shadow fill.
+        let lit_cloud = sky_fill * (0.57 + 0.26*shade)
+            + direct * (0.11 + 0.63*shade + 0.17*sunward);
+        let cloud_light = mix(select(legacy_cloud,lit_cloud,authored_sun),air,distance_haze);
         light += cloud_light*scatter*transmittance;
         transmittance *= 1.-scatter;
         if transmittance < 0.018 { break; }

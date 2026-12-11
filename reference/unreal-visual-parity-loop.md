@@ -6,5 +6,6 @@ Cycle: pick one end-to-end Unreal workflow, compare controls and rendered pixels
 
 - Bloom: native optional HDR highlight glow with intensity and threshold, before tonemapping, shared by preview and MP4. This compact two-ring filter is not Unreal's multiscale or convolution bloom. Defaults preserve the existing look and avoid extra reads.
 - Viewport Show: Bloom, Color Grading, Depth of Field, Film Grain, Tonemapper, and Vignette can be isolated without changing the authored grade or MP4. The selected camera inset respects the same flags. Scalability can still disable all viewport post effects.
-- Next candidates: scalable highlight filtering; sun-elevation and cloud lighting checks from fixed matched cameras.
+- Atmospheric sun: the selected directional light now drives color and intensity of the sun disc, horizon glow, and direct cloud illumination. The existing cloud march uses separate sky fill and tinted sun, with no extra cloud-ray steps. This does not add cloud self-shadowing or a physically calibrated atmosphere.
+- Next candidates: scalable highlight filtering; cloud shading quality comparisons; sustained viewport performance checks.
 - Scope: cinematic/animation workflows and mid-range GPU performance. No Lumen, Nanite, MegaLights, or virtual shadow maps.

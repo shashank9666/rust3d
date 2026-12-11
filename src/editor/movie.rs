@@ -8,6 +8,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use eframe::egui;
 use glam::Mat4;
 use std::{
+    collections::BTreeMap,
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -20,7 +21,8 @@ use std::{
 
 const SAMPLE_COUNTS: [u32; 4] = [1, 2, 4, 8];
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Shutter {
     angle: f32,
     samples: u32,
@@ -72,6 +74,73 @@ const SIZES: [([u32; 2], &str); 2] = [
     ([1920, 1080], "1920 × 1080 (Full HD)"),
 ];
 
+const PRESET_FILE: &str = ".rust3d-movie-presets.json";
+const MAX_PRESETS: usize = 16;
+const MAX_PRESET_BYTES: u64 = 16 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenderPreset {
+    size: [u32; 2],
+    shutter: Shutter,
+}
+
+impl RenderPreset {
+    fn valid(self) -> bool {
+        SIZES.iter().any(|(size, _)| *size == self.size)
+            && SAMPLE_COUNTS.contains(&self.shutter.samples)
+            && (0. ..=360.).contains(&self.shutter.angle)
+    }
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+struct RenderPresets(BTreeMap<String, RenderPreset>);
+
+fn valid_preset_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && name.trim() == name && !name.chars().any(char::is_control)
+}
+
+impl RenderPresets {
+    fn load(root: &Path) -> Result<Self> {
+        let file = match std::fs::File::open(root.join(PRESET_FILE)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(file.metadata()?.is_file(), "Preset storage is not a file");
+        let mut bytes = Vec::new();
+        file.take(MAX_PRESET_BYTES + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64 <= MAX_PRESET_BYTES, "Preset file is too large");
+        let presets: Self = serde_json::from_slice(&bytes)?;
+        ensure!(
+            presets.0.len() <= MAX_PRESETS
+                && presets.0.iter().all(|(name, preset)| valid_preset_name(name) && preset.valid()),
+            "Invalid MP4 export presets"
+        );
+        Ok(presets)
+    }
+
+    fn store(root: &Path, name: &str, preset: RenderPreset, replace: bool) -> Result<Self> {
+        ensure!(valid_preset_name(name), "Enter a preset name (1–64 bytes)");
+        ensure!(preset.valid(), "Invalid resolution or motion blur settings");
+        let mut presets = Self::load(root)?;
+        if replace {
+            ensure!(presets.0.contains_key(name), "Select an existing preset to update");
+        } else {
+            ensure!(!presets.0.contains_key(name), "Name already in use. Use Update Preset to replace it.");
+            ensure!(presets.0.len() < MAX_PRESETS, "A project can have up to {MAX_PRESETS} presets");
+        }
+        presets.0.insert(name.to_owned(), preset);
+        let mut staged = tempfile::NamedTempFile::new_in(root)?;
+        serde_json::to_writer_pretty(staged.as_file_mut(), &presets)?;
+        staged.write_all(b"\n")?;
+        staged.as_file().sync_all()?;
+        staged.persist(root.join(PRESET_FILE))?;
+        Ok(presets)
+    }
+}
+
 pub(in crate::editor) struct MovieUi {
     open: bool,
     destination: String,
@@ -81,11 +150,36 @@ pub(in crate::editor) struct MovieUi {
     shutter: Shutter,
     error: Option<String>,
     job: Option<MovieJob>,
+    presets: RenderPresets,
+    preset_name: String,
+    preset_notice: Option<(bool, String)>,
 }
 
 impl MovieUi {
     pub(in crate::editor) fn is_open(&self) -> bool {
         self.open
+    }
+
+    fn apply_preset(&mut self, preset: RenderPreset) {
+        if let Some(size) = SIZES.iter().position(|(size, _)| *size == preset.size) {
+            self.size = size;
+            self.shutter = preset.shutter;
+        }
+    }
+
+    fn save_preset(&mut self, root: &Path, replace: bool) {
+        let name = self.preset_name.trim();
+        let preset = RenderPreset {
+            size: SIZES[self.size].0,
+            shutter: self.shutter,
+        };
+        self.preset_notice = Some(match RenderPresets::store(root, name, preset, replace) {
+            Ok(presets) => {
+                self.presets = presets;
+                (true, format!("Saved preset: {name}"))
+            }
+            Err(error) => (false, format!("Could not save preset: {error:#}")),
+        });
     }
 }
 
@@ -103,6 +197,9 @@ impl Default for MovieUi {
             },
             error: None,
             job: None,
+            presets: RenderPresets::default(),
+            preset_name: String::new(),
+            preset_notice: None,
         }
     }
 }
@@ -320,6 +417,18 @@ impl MovieScene {
 
 impl Editor {
     pub(in crate::editor) fn open_movie_export(&mut self) {
+        if !self.movie.open {
+            match RenderPresets::load(&self.project.root) {
+                Ok(presets) => {
+                    self.movie.presets = presets;
+                    self.movie.preset_notice = None;
+                }
+                Err(error) => {
+                    self.movie.presets = RenderPresets::default();
+                    self.movie.preset_notice = Some((false, format!("Could not read presets: {error:#}")));
+                }
+            }
+        }
         self.movie.open = true;
     }
 
@@ -385,10 +494,59 @@ impl Editor {
                 "Camera cuts are always used. Frames before the first cut use the free viewport.",
             );
             ui.weak(
-                "H.264, no audio or editor overlays. FFmpeg must be on PATH or set in RE5_FFMPEG.",
+                "H.264 with optional Sequencer dialogue. No editor overlays. FFmpeg must be on PATH or set in RE5_FFMPEG.",
             );
             ui.add_space(6.);
             ui.add_enabled_ui(!locked, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Quality Preset");
+                    let mut selection = None;
+                    let picker = egui::ComboBox::from_id_salt("movie-quality-presets")
+                        .selected_text("Load Preset")
+                        .show_ui(ui, |ui| {
+                            if self.movie.presets.0.is_empty() {
+                                ui.weak("No saved presets");
+                            }
+                            for (name, &preset) in &self.movie.presets.0 {
+                                let option = ui.button(name);
+                                #[cfg(test)]
+                                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-movie-load-preset-option"), option.rect));
+                                if option.clicked() {
+                                    selection = Some((name.clone(), preset));
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-movie-load-preset"), picker.response.rect));
+                    #[cfg(not(test))]
+                    let _ = picker;
+                    if let Some((name, preset)) = selection {
+                        self.movie.apply_preset(preset);
+                        self.movie.preset_name = name;
+                        self.movie.preset_notice = None;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.movie.preset_name)
+                        .hint_text("Preset name").desired_width(140.).char_limit(64));
+                    let name = self.movie.preset_name.trim();
+                    let existing = self.movie.presets.0.contains_key(name);
+                    let save = ui.add_enabled(valid_preset_name(name) && !existing, egui::Button::new("Save New Preset"));
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-movie-save-preset"), save.rect));
+                    if save.clicked() {
+                        self.movie.save_preset(&self.project.root, false);
+                    }
+                    if ui.add_enabled(existing, egui::Button::new("Update Preset")).clicked() {
+                        self.movie.save_preset(&self.project.root, true);
+                    }
+                });
+                if let Some((ok, message)) = &self.movie.preset_notice {
+                    if *ok { ui.weak(message); } else { ui.colored_label(ERROR, message); }
+                }
+                ui.weak("Presets save resolution and motion blur only.");
+                ui.separator();
                 ui.horizontal(|ui| {
                     ui.label("Output");
                     ui.add(
@@ -807,6 +965,41 @@ mod tests {
         project::{Project, SceneActorKind, Starter},
     };
     use glam::Vec3;
+
+    #[test]
+    fn named_movie_presets_round_trip_and_do_not_change_shot_range_or_path() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mut movie = MovieUi::default();
+        movie.preset_name = "Review".into();
+        movie.size = 0;
+        movie.shutter = Shutter { angle: 90., samples: 2 };
+        movie.save_preset(root, false);
+        assert!(movie.preset_notice.as_ref().unwrap().0);
+        movie.shutter.samples = 8;
+        movie.save_preset(root, false);
+        assert!(!movie.preset_notice.as_ref().unwrap().0, "no silent replacement");
+        let initial = RenderPresets::load(root)?.0["Review"];
+        assert_eq!(initial.shutter.samples, 2);
+        movie.save_preset(root, true);
+        let restored = RenderPresets::load(root)?.0["Review"];
+        assert_eq!(restored.shutter.samples, 8);
+        let mut reopened = MovieUi {
+            destination: "Shot 7.mp4".into(),
+            first: 12,
+            last: 25,
+            ..MovieUi::default()
+        };
+        reopened.apply_preset(restored);
+        assert_eq!(reopened.size, 0);
+        assert_eq!(reopened.shutter, Shutter { angle: 90., samples: 8 });
+        assert_eq!((reopened.first, reopened.last), (12, 25));
+        assert_eq!(reopened.destination, "Shot 7.mp4");
+        std::fs::write(root.join(PRESET_FILE), "corrupt")?;
+        assert!(RenderPresets::store(root, "New", restored, false).is_err());
+        assert_eq!(std::fs::read_to_string(root.join(PRESET_FILE))?, "corrupt");
+        Ok(())
+    }
 
     #[test]
     #[ignore = "native wgpu adapter required"]
@@ -1308,6 +1501,21 @@ mod tests {
             app.movie.open,
             "Sequencer export button must open the dialog"
         );
+        app.movie.preset_name = "Review".into();
+        click(&mut app, "test-movie-save-preset");
+        assert!(app.movie.preset_notice.as_ref().is_some_and(|n| n.0));
+        // Discard cached settings and verify the saved preset is restored by the picker.
+        app.movie.open = false;
+        app.movie.presets = RenderPresets::default();
+        app.movie.size = 1;
+        app.movie.shutter = Shutter::default();
+        click(&mut app, "test-export-mp4");
+        click(&mut app, "test-movie-load-preset");
+        click(&mut app, "test-movie-load-preset-option");
+        assert_eq!(app.movie.size, 0);
+        assert_eq!(app.movie.shutter.samples, 4);
+        assert_eq!((app.movie.first, app.movie.last), (0, 5));
+        assert_eq!(Path::new(&app.movie.destination), output);
         click(&mut app, "test-export-start");
         assert!(
             app.movie.job.is_some(),

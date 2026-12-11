@@ -180,7 +180,8 @@ impl Performance {
         self.draw_distance = preset_distance(preset);
         self.temporal_aa = matches!(preset, PreviewQuality::Epic | PreviewQuality::Cinematic);
         self.fx_tier = 1 + preset as u8;
-        self.shadow_tier = 1 + preset as u8;
+        // The native renderer has one shadow implementation and an off state.
+        self.shadow_tier = if preset == PreviewQuality::Low { 1 } else { 4 };
         self.post_quality = preset;
         self.override_percent = None;
     }
@@ -377,6 +378,19 @@ impl Editor {
             ui.separator();
             ui.label(concat!("Rust3D  ", env!("CARGO_PKG_VERSION")));
         });
+    }
+
+    pub(super) fn clear_scene_selection(&mut self) {
+        self.selected_actor = None;
+        self.selected_asset = None;
+        self.selected_animation_section = None;
+        self.pose_draft = None;
+        self.reveal_outliner = None;
+        self.chrome.landscape_proxy = None;
+        self.chrome.hlod_selected = None;
+        self.chrome.folder_selected = None;
+        self.chrome.folder_rename = None;
+        self.chrome.clear_group_selection();
     }
 
     pub(super) fn select_actor(&mut self, i: usize) {
@@ -1067,6 +1081,7 @@ impl Editor {
                         .min_scrolled_height(height)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
+                            let rows_top = ui.cursor().top();
                             let r = ui.horizontal(|ui| {
                                 let fold = ui.add(
                                     egui::Button::new("")
@@ -1187,28 +1202,68 @@ impl Editor {
                                             });
                                             r.clone().on_hover_text(&a.name);
                                             r.context_menu(|ui| {
-                                                if ui.button("Rename…").clicked() {
+                                                let q = menu_catalog::search(ui, "outliner-actor-search");
+                                                let matches = |section, label| menu_catalog::matches(&q, section, label);
+                                                if matches("View", "Frame Selected") {
+                                                    let frame = ui.button("Frame Selected");
+                                                    record(ui, "test-outliner-frame-selection", &frame);
+                                                    if frame.clicked() {
+                                                        action = Some(OutlinerAction::Frame(i));
+                                                        ui.close_menu();
+                                                    }
+                                                }
+                                                if a.is_camera() && matches("View", "Pilot Camera") && ui.button("Pilot Camera").clicked() {
+                                                    action = Some(OutlinerAction::Pilot(i));
+                                                    ui.close_menu();
+                                                }
+                                                if matches("Visibility", "Show Actor") || matches("Visibility", "Hide Actor") {
+                                                    ui.menu_button("Visibility", |ui| {
+                                                        for (label, visible) in [("Show Actor", true), ("Hide Actor", false)] {
+                                                            let row = ui.add_enabled(a.visible != visible, egui::Button::new(label));
+                                                            record(ui, if visible { "test-outliner-show-actor" } else { "test-outliner-hide-actor" }, &row);
+                                                            if row.clicked() {
+                                                                action = Some(OutlinerAction::Visibility(i, visible));
+                                                                ui.close_menu();
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                                if matches("Transform", "Reset Location") || matches("Transform", "Reset Rotation") || matches("Transform", "Reset Scale") {
+                                                    ui.menu_button("Transform", |ui| {
+                                                        for (label, axis) in [("Reset Location", 0), ("Reset Rotation", 1), ("Reset Scale", 2)] {
+                                                            if ui.button(label).clicked() {
+                                                                action = Some(OutlinerAction::ResetTransform(i, axis));
+                                                                ui.close_menu();
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                                if matches("Edit", "Rename") && ui.button("Rename…").clicked() {
                                                     action = Some(OutlinerAction::RenameActor(i));
                                                     ui.close_menu();
                                                 }
-                                                if ui.button("Group in New Folder").clicked() {
+                                                if matches("Hierarchy", "Group in New Folder") && ui.button("Group in New Folder").clicked() {
                                                     action = Some(OutlinerAction::Group(i));
                                                     ui.close_menu();
                                                 }
-                                                if ui.button("Ungroup").clicked() {
+                                                if matches("Hierarchy", "Ungroup") && ui.button("Ungroup").clicked() {
                                                     action = Some(OutlinerAction::MoveActor(i,0));
                                                     ui.close_menu();
                                                 }
-                                                ui.menu_button("Move To", |ui| {
+                                                if matches("Hierarchy", "Move To") { ui.menu_button("Move To", |ui| {
+                                                    if ui.button("World Root").clicked() {
+                                                        action = Some(OutlinerAction::MoveActor(i, 0));
+                                                        ui.close_menu();
+                                                    }
                                                     for folder in &self.project.outliner_folders {
                                                         if ui.button(&folder.name).clicked() {
                                                             action = Some(OutlinerAction::MoveActor(i,folder.id));
                                                             ui.close_menu();
                                                         }
                                                     }
-                                                });
+                                                }); }
                                                 for (label, delta) in [("Move Up",-1),("Move Down",1)] {
-                                                    if ui.button(label).clicked() {
+                                                    if matches("Hierarchy", label) && ui.button(label).clicked() {
                                                         action = Some(OutlinerAction::Reorder(OutlinerNode::Actor(i),delta));
                                                         ui.close_menu();
                                                     }
@@ -1285,6 +1340,18 @@ impl Editor {
                                     self.chrome.group_selection = marked;
                                 }
                                 if let Some(action) = action { self.apply_outliner(action); }
+                            }
+                            // Put the hit area below the rows, not behind them, so
+                            // row controls, disclosure arrows and context clicks win.
+                            let blank = height - (ui.cursor().top() - rows_top);
+                            if blank > 0. {
+                                let (_, hit) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width(), blank), Sense::click());
+                                #[cfg(test)]
+                                record(ui, "test-outliner-blank", &hit);
+                                if hit.clicked_by(egui::PointerButton::Primary) {
+                                    self.clear_scene_selection();
+                                }
                             }
                         });
                 });
@@ -1651,6 +1718,10 @@ enum OutlinerAction {
     RenameFolder(u32),
     RenameActor(usize),
     Group(usize),
+    Frame(usize),
+    Pilot(usize),
+    Visibility(usize, bool),
+    ResetTransform(usize, u8),
     MoveActor(usize, u32),
     Reorder(OutlinerNode, i32),
     Ungroup(u32),
@@ -1707,6 +1778,13 @@ impl Editor {
             .collect()
     }
 
+    fn outliner_folder_has_selected_actor(&self, id: u32) -> bool {
+        self.outliner_children(id).into_iter().any(|node| match node {
+            OutlinerNode::Actor(i) => self.outliner_actor_visible(i),
+            OutlinerNode::Folder(child) => self.outliner_folder_has_selected_actor(child),
+        })
+    }
+
     fn outliner_rows(&self, parent: u32, depth: usize, search: bool) -> Vec<(OutlinerNode, usize)> {
         let mut rows = Vec::new();
         for item in self.outliner_children(parent) {
@@ -1715,17 +1793,19 @@ impl Editor {
                 if self.chrome.outliner_hide_empty && children.is_empty() {
                     continue;
                 }
-                if self.chrome.outliner_only_selected && self.selected_actor.is_none() {
+                if self.chrome.outliner_only_selected && !self.outliner_folder_has_selected_actor(id) {
                     continue;
                 }
                 rows.push((item, depth));
-                if search
+                if search || self.chrome.outliner_only_selected
                     || (id == 1 && !self.chrome.lighting_collapsed)
                     || (id != 1 && !self.chrome.folder_closed.contains(&id))
                 {
                     rows.extend(self.outliner_rows(id, depth + 1, search));
                 }
-            } else {
+            } else if !self.chrome.outliner_only_selected
+                || matches!(item, OutlinerNode::Actor(i) if self.outliner_actor_visible(i))
+            {
                 rows.push((item, depth));
             }
         }
@@ -1829,7 +1909,7 @@ impl Editor {
                     .min_size(egui::vec2(16., 17.))
                     .frame(false),
             );
-            triangle(ui, arrow.rect.center(), closed && filter.is_empty(), DIM);
+            triangle(ui, arrow.rect.center(), closed && filter.is_empty() && !self.chrome.outliner_only_selected, DIM);
             glyph(ui, Icon::Folder, 13., C::from_rgb(202, 167, 106));
             let label = ui.add_sized(
                 [(col - offset - 51.).max(25.), 19.],
@@ -1898,6 +1978,44 @@ impl Editor {
             }
             OutlinerAction::RenameActor(i) => {
                 self.chrome.actor_rename = Some((i, self.project.actors[i].name.clone()));
+            }
+            OutlinerAction::Frame(i) => {
+                self.select_actor(i);
+                self.frame_selected();
+            }
+            OutlinerAction::Pilot(i) => {
+                if self.project.actors.get(i).is_some_and(crate::project::Actor::is_camera) {
+                    self.select_actor(i);
+                    self.follow_camera_cuts = false;
+                    self.pilot_camera = Some(i);
+                }
+            }
+            OutlinerAction::Visibility(i, visible) => {
+                let before = self.history_snapshot();
+                self.select_actor(i);
+                if self.project.actors[i].visible != visible {
+                    self.project.actors[i].visible = visible;
+                    self.dirty = true;
+                    self.record_edit("Change Actor Visibility", before);
+                }
+            }
+            OutlinerAction::ResetTransform(i, part) => {
+                let before = self.history_snapshot();
+                self.select_actor(i);
+                let actor = &mut self.project.actors[i];
+                let original = crate::sequence::Pose::capture(actor);
+                match part {
+                    0 => actor.position = Vec3::ZERO,
+                    1 => actor.rotation = Vec3::ZERO,
+                    _ => {
+                        actor.scale = 1.;
+                        actor.scale_axes = Vec3::ONE;
+                    }
+                }
+                if crate::sequence::Pose::capture(actor) != original {
+                    self.dirty = true;
+                    self.record_edit("Reset Actor Transform", before);
+                }
             }
             OutlinerAction::Group(i) => {
                 let mut marked = self.chrome.group_selection.clone();
@@ -2325,6 +2443,13 @@ fn scalability_panel(ui: &mut egui::Ui, settings: &mut Performance) {
                         p.label()
                     };
                     let button = ui.add_enabled(enabled, egui::Button::new(title).selected(active));
+                    if !enabled {
+                        button.clone().on_disabled_hover_text(match row {
+                            3 => "Rust3D has one native shadow quality. Low turns it off; Epic turns it on.",
+                            1 => "Use Low for no temporal AA, or Cinematic for stationary temporal AA.",
+                            _ => "This quality tier is not supported by the native renderer.",
+                        });
+                    }
                     if row == 2 {
                         let variant = Performance { post_quality: p, ..*settings };
                         button.clone().on_hover_text(if variant.bloom_taps() == 0 {
@@ -2986,4 +3111,137 @@ impl Editor {
         .response
         .on_hover_text("Viewport snapping settings");
     }
+}
+
+#[test]
+#[ignore = "native wgpu adapter required"]
+fn empty_outliner_and_viewport_clear_selection_without_editing() -> anyhow::Result<()> {
+    let gpu = super::tests::offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let project = Project::create(dir.path(), "Deselect Test")?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    let a = app.project.place_scene_actor(crate::project::SceneActorKind::Empty, Vec3::ZERO)?;
+    let b = app.project.place_scene_actor(crate::project::SceneActorKind::Empty, Vec3::X)?;
+    let folder = app.add_outliner_folder(0, false).unwrap();
+    app.select_actor(a);
+    app.chrome.group_selection.extend([a, b]);
+    assert!(app.save());
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400., 900.))),
+            events,
+            ..Default::default()
+        }, |ctx| app.draw(ctx));
+    };
+    let rect = |id| ctx.data(|d| d.get_temp::<Rect>(id)).unwrap();
+    let click = |app: &mut Editor, pos| {
+        for pressed in [true, false] {
+            draw(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        draw(app, vec![]);
+    };
+    for _ in 0..3 { draw(&mut app, vec![]); }
+    let blank = || rect(egui::Id::new("test-outliner-blank")).center();
+    click(&mut app, blank());
+    assert!(app.selected_actor.is_none() && app.selected_asset.is_none());
+    assert!(app.chrome.group_selection.is_empty());
+    assert_eq!(app.project.actors.len(), 2);
+    assert!(!app.dirty);
+    // Row clicks still select, and the blank region can also clear folder selection.
+    click(&mut app, rect(egui::Id::new(("test-outliner-actor", b))).center());
+    assert_eq!(app.selected_actor, Some(b));
+    app.select_outliner_folder(folder);
+    click(&mut app, blank());
+    assert!(app.chrome.folder_selected.is_none());
+    app.select_actor(a);
+    app.chrome.group_selection.extend([a, b]);
+    let viewport = rect(egui::Id::new("test-viewport-rect"));
+    click(&mut app, viewport.left_top() + Vec2::new(30., 45.));
+    assert!(app.selected_actor.is_none());
+    assert!(app.chrome.group_selection.is_empty() && !app.dirty);
+    Ok(())
+}
+
+#[test]
+#[ignore = "native wgpu adapter required"]
+fn outliner_context_actions_target_the_row_not_the_previously_selected_actor() -> anyhow::Result<()> {
+    let gpu = super::tests::offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let project = Project::create(dir.path(), "Context Menu")?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    let first = app.project.place_scene_actor(crate::project::SceneActorKind::Empty, Vec3::new(20., 0., 0.))?;
+    let second = app.project.place_scene_actor(crate::project::SceneActorKind::Empty, Vec3::new(-8., 0., 10.))?;
+    app.select_actor(first);
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1360., 850.))),
+            events,
+            ..Default::default()
+        }, |ctx| app.draw(ctx));
+    };
+    let rect = |id| ctx.data(|d| d.get_temp::<Rect>(id)).unwrap();
+    let click = |app: &mut Editor, pos, button| {
+        for pressed in [true, false] {
+            draw(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        for _ in 0..3 { draw(app, vec![]); }
+    };
+    for _ in 0..3 { draw(&mut app, vec![]); }
+    click(&mut app, rect(egui::Id::new(("test-outliner-actor", second))).center(), egui::PointerButton::Secondary);
+    let frame = rect(egui::Id::new("test-outliner-frame-selection"));
+    click(&mut app, frame.center(), egui::PointerButton::Primary);
+    assert_eq!(app.selected_actor, Some(second));
+    app.apply_outliner(OutlinerAction::Visibility(second, false));
+    assert!(app.project.actors[first].visible && !app.project.actors[second].visible);
+    app.project.actors[second].scale_axes = Vec3::new(2., 3., 4.);
+    app.apply_outliner(OutlinerAction::ResetTransform(second, 2));
+    assert_eq!(app.project.actors[second].effective_scale(), Vec3::ONE);
+    assert_eq!(app.project.actors[second].position, Vec3::new(-8., 0., 10.));
+    Ok(())
+}
+
+#[test]
+fn shadow_presets_only_select_native_shadow_states() {
+    let mut performance = Performance::default();
+    for preset in PreviewQuality::ALL {
+        performance.apply_preset(preset);
+        assert_eq!(performance.shadow_tier, if preset == PreviewQuality::Low { 1 } else { 4 });
+    }
+}
+
+#[test]
+#[ignore = "native wgpu adapter required"]
+fn only_selected_outliner_reveals_the_selected_actor_ancestors() -> anyhow::Result<()> {
+    let gpu = super::tests::offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let project = Project::open(dir.path())?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    let parent = app.add_outliner_folder(0, false).unwrap();
+    let child = app.add_outliner_folder(parent, false).unwrap();
+    let unrelated = app.add_outliner_folder(0, false).unwrap();
+    let actor = app.project.place_scene_actor(crate::project::SceneActorKind::Empty, Vec3::ZERO)?;
+    let other = app.project.place_scene_actor(crate::project::SceneActorKind::Empty, Vec3::ZERO)?;
+    app.project.actors[actor].outliner_folder = Some(child);
+    app.project.actors[other].outliner_folder = Some(unrelated);
+    app.select_actor(actor);
+    app.chrome.folder_closed.extend([parent, child]);
+    app.chrome.outliner_only_selected = true;
+    let rows = app.outliner_rows(0, 0, false);
+    assert_eq!(rows.len(), 3);
+    assert!(matches!(rows[0], (OutlinerNode::Folder(id), 0) if id == parent));
+    assert!(matches!(rows[1], (OutlinerNode::Folder(id), 1) if id == child));
+    assert!(matches!(rows[2], (OutlinerNode::Actor(id), 2) if id == actor));
+    app.chrome.outliner_only_selected = false;
+    let unfiltered = app.outliner_rows(0, 0, false);
+    assert!(unfiltered.iter().any(|row| matches!(row, (OutlinerNode::Folder(id), 0) if *id == unrelated)));
+    assert!(!unfiltered.iter().any(|row| matches!(row, (OutlinerNode::Actor(id), _) if *id == actor)));
+    Ok(())
 }

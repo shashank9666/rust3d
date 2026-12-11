@@ -41,6 +41,7 @@ Hover the Sequencer panel to use timeline chords. These appear under **Edit → 
 | Ctrl+Shift+T, Ctrl+A, Shift+S, Ctrl+T, Ctrl+R | No matching bindings yet for time display, add actor, auto-scroll, time entry, or restore |
 | RMB drag, wheel with modifiers, Alt+Shift+RMB, Home, Minus/Equals | Matching timeline pan, zoom, and frame commands not implemented |
 | V / Shift+V, Ctrl+G / Shift+G | Matching track hierarchy commands not implemented |
-| Alt+Left/Right; Ctrl+F; Ctrl+Brackets | Nested shot history, track search, and range-selection shortcuts not implemented |
+| Ctrl+F | Focus the Sequencer track search field |
+| Alt+Left/Right; Ctrl+Brackets | Nested shot history and range-selection shortcuts not implemented |
 | Middle click; Ctrl+Shift+V | Cursor key placement and timeline clipboard not implemented |
 | 1–5; Shift+W/E/R | Interpolation presets and per-component keying are not bound to these keys |

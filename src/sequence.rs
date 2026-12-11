@@ -99,6 +99,8 @@ pub struct Pose {
     pub(crate) position: Vec3,
     pub(crate) rotation: Vec3,
     pub(crate) scale: f32,
+    #[serde(default = "crate::project::unit_scale_axes", skip_serializing_if = "crate::project::is_unit_scale_axes")]
+    pub(crate) scale_axes: Vec3,
     /// Timing for the segment from this key to the next one.
     #[serde(default, skip_serializing_if = "Interpolation::is_linear")]
     pub interpolation: Interpolation,
@@ -110,6 +112,7 @@ impl Pose {
             position: actor.position,
             rotation: actor.rotation,
             scale: actor.scale,
+            scale_axes: actor.scale_axes,
             interpolation: Interpolation::Linear,
         }
     }
@@ -118,13 +121,23 @@ impl Pose {
         actor.position = self.position;
         actor.rotation = self.rotation;
         actor.scale = self.scale;
+        actor.scale_axes = self.scale_axes;
     }
 
     fn lerp(self, other: Self, t: f32) -> Self {
+        let scale = self.scale + (other.scale - self.scale) * t;
+        let axes = if self.scale_axes == other.scale_axes {
+            self.scale_axes
+        } else {
+            let a = crate::project::effective_scale(self.scale, self.scale_axes);
+            let b = crate::project::effective_scale(other.scale, other.scale_axes);
+            a.lerp(b, t) / scale
+        };
         Self {
             position: self.position.lerp(other.position, t),
             rotation: self.rotation.lerp(other.rotation, t),
-            scale: self.scale + (other.scale - self.scale) * t,
+            scale,
+            scale_axes: axes,
             interpolation: Interpolation::Linear,
         }
     }
@@ -135,6 +148,7 @@ impl Pose {
             && self.rotation.is_finite()
             && self.rotation.abs().max_element() <= 360_000.
             && (0.001..=1000.).contains(&self.scale)
+            && crate::project::valid_scale_axes(self.scale_axes)
     }
 }
 
@@ -370,12 +384,14 @@ mod tests {
             position: Vec3::ZERO,
             rotation: Vec3::ZERO,
             scale: 1.,
+            scale_axes: Vec3::ONE,
             interpolation: Interpolation::Linear,
         };
         let end = Pose {
             position: Vec3::X * 4.,
             rotation: Vec3::Y * 90.,
             scale: 3.,
+            scale_axes: Vec3::ONE,
             interpolation: Interpolation::Linear,
         };
         sequence.key(0, 12, start)?;

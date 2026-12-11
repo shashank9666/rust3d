@@ -42,9 +42,10 @@ fn main() -> eframe::Result {
         "Rust3D",
         eframe::NativeOptions {
             renderer: eframe::Renderer::Wgpu,
+            centered: true,
             wgpu_options: native_graphics(),
             viewport: eframe::egui::ViewportBuilder::default()
-                .with_inner_size([720., 370.])
+                .with_inner_size(launcher::SPLASH_SIZE)
                 .with_decorations(false)
                 .with_resizable(false),
             ..Default::default()

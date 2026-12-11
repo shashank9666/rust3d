@@ -11,9 +11,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU8, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const BG: C = C::from_rgb(15, 15, 15);
@@ -22,7 +22,7 @@ const TILE: C = C::from_rgb(36, 36, 36);
 const BLUE: C = C::from_rgb(0, 103, 192);
 const MUTED: C = C::from_rgb(157, 157, 157);
 const MAX_RECENT: usize = 12;
-const MIN_SPLASH_TIME: Duration = Duration::from_millis(700);
+pub(crate) const SPLASH_SIZE: [f32; 2] = [720., 382.];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -125,6 +125,40 @@ fn profile_path() -> Option<PathBuf> {
     Some(config.join("rust-engine-5").join("recent-projects.json"))
 }
 
+const STARTUP_LOG_LIMIT: u64 = 256 * 1024;
+
+struct StartupLog {
+    file: Mutex<File>,
+}
+
+impl StartupLog {
+    fn open(path: &Path) -> Result<Self> {
+        let parent = path.parent().context("startup log directory")?;
+        fs::create_dir_all(parent)?;
+        let mut file = fs::OpenOptions::new().create(true).append(true).open(path)?;
+        if file.metadata()?.len() >= STARTUP_LOG_LIMIT - 2048 {
+            let mut old = tempfile::NamedTempFile::new_in(parent)?;
+            std::io::copy(&mut File::open(path)?.take(STARTUP_LOG_LIMIT), old.as_file_mut())?;
+            old.persist(path.with_file_name("startup.previous.log"))?;
+            drop(file);
+            File::create(path)?;
+            file = fs::OpenOptions::new().append(true).open(path)?;
+        }
+        Ok(Self { file: Mutex::new(file) })
+    }
+
+    fn write(&self, level: &str, label: &str, since: Instant) {
+        let Ok(mut file) = self.file.lock() else { return };
+        let label: String = label.chars().take(480).map(|c| if c.is_control() { ' ' } else { c }).collect();
+        let elapsed = since.elapsed().as_secs_f64() * 1000.;
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let line = format!("{timestamp} {level} +{elapsed:.1} ms {label}\n");
+        if file.metadata().is_ok_and(|m| m.len() + line.len() as u64 <= STARTUP_LOG_LIMIT) {
+            let _ = file.write_all(line.as_bytes());
+        }
+    }
+}
+
 fn initial_location() -> String {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .map(PathBuf::from)
@@ -145,6 +179,8 @@ fn initial_location() -> String {
 struct Browser {
     page: Page,
     show_all: bool,
+    project_filter: String,
+    sort_projects_by_name: bool,
     dialog_offset: egui::Vec2,
     template: Starter,
     project_name: String,
@@ -158,8 +194,10 @@ impl Default for Browser {
         Self {
             page: Page::Recent,
             show_all: false,
+            project_filter: String::new(),
+            sort_projects_by_name: false,
             dialog_offset: egui::Vec2::ZERO,
-            template: Starter::Outdoor,
+            template: Starter::Blank,
             project_name: String::new(),
             location: initial_location(),
             open_path: String::new(),
@@ -170,6 +208,20 @@ impl Default for Browser {
 }
 
 impl Browser {
+    fn filtered_projects<'a>(&self, recents: &'a Recents) -> Vec<&'a PathBuf> {
+        let query = self.project_filter.trim().to_lowercase();
+        let name = |p: &Path| p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().to_lowercase();
+        let mut files: Vec<_> = recents.entries.iter()
+            .filter(|path| path.to_string_lossy().to_lowercase().contains(&query)).collect();
+        if self.sort_projects_by_name {
+            files.sort_by_cached_key(|path| name(path));
+        }
+        if !self.show_all && query.is_empty() {
+            files.truncate(4);
+        }
+        files
+    }
+
     fn show(&mut self, ctx: &egui::Context, recents: &Recents) -> Option<Request> {
         let mut request = None;
         egui::TopBottomPanel::top("project_manager_header")
@@ -252,25 +304,46 @@ impl Browser {
                             });
                         }
                     });
-                    ui.add_space(20.);
+                    ui.add_space(12.);
+                    ui.horizontal(|ui| {
+                        let filter = ui.add(egui::TextEdit::singleline(&mut self.project_filter)
+                            .hint_text("Filter Projects...").desired_width((ui.available_width() - 154.).max(120.)));
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-manager-filter"), filter.rect));
+                        #[cfg(not(test))]
+                        let _ = filter;
+                        egui::ComboBox::from_id_salt("project-sort")
+                            .selected_text(if self.sort_projects_by_name { "Name" } else { "Recent" })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.sort_projects_by_name, false, "Recent");
+                                ui.selectable_value(&mut self.sort_projects_by_name, true, "Name");
+                            });
+                        if !self.project_filter.is_empty() && ui.small_button("Clear").clicked() {
+                            self.project_filter.clear();
+                        }
+                    });
+                    ui.add_space(8.);
                     egui::Frame::new()
                         .fill(C::from_rgb(27, 27, 32))
                         .stroke(egui::Stroke::new(1_f32, C::from_rgb(59, 59, 64)))
                         .corner_radius(11)
                         .inner_margin(17)
                         .show(ui, |ui| {
-                            ui.set_min_height(143.);
+                            let gallery_height = (ui.available_height() - 125.).max(140.);
+                            ui.set_min_height(gallery_height);
                             ui.set_min_width(ui.available_width());
+                            let files = self.filtered_projects(recents);
                             if recents.entries.is_empty() {
                                 ui.label(RichText::new("No recent projects").color(MUTED));
                                 ui.label("Create a project or open one from disk.");
+                            } else if files.is_empty() {
+                                ui.weak("No projects match your filter.");
                             }
-                            let visible_count = if self.show_all { MAX_RECENT } else { 4 };
                             egui::ScrollArea::vertical()
-                                .max_height(270.)
+                                .max_height(gallery_height)
                                 .show(ui, |ui| {
                                     ui.horizontal_wrapped(|ui| {
-                                        for path in recents.entries.iter().take(visible_count) {
+                                        for path in files {
                                             let selected = self.selected.as_ref() == Some(path);
                                             let name = path
                                                 .file_name()
@@ -298,13 +371,16 @@ impl Browser {
                                                 egui::FontId::proportional(13.),
                                                 C::WHITE,
                                             );
-                                            let tile =
-                                                tile.on_hover_text(path.display().to_string());
+                                            let exists = path.join(Project::MANIFEST).is_file();
+                                            p.text(r.left_bottom() + egui::vec2(5., -8.), egui::Align2::LEFT_CENTER,
+                                                if exists { "Rust3D Project" } else { "File missing" },
+                                                egui::FontId::proportional(9.), if exists { C::from_gray(195) } else { C::LIGHT_RED });
+                                            let tile = tile.on_hover_text(path.display().to_string());
                                             if tile.clicked() {
                                                 self.selected = Some(path.clone());
                                                 self.open_path = path.display().to_string();
                                             }
-                                            if tile.double_clicked() {
+                                            if tile.double_clicked() && exists {
                                                 request = Some(Request::Open(path.clone()));
                                             }
                                         }
@@ -336,7 +412,8 @@ impl Browser {
                             }
                         }
                         let action = ui.add_enabled(
-                            self.selected.is_some() || !self.open_path.trim().is_empty(),
+                            self.selected.as_ref().map_or(!self.open_path.trim().is_empty(),
+                                |root| root.join(Project::MANIFEST).is_file()),
                             egui::Button::new("Open")
                                 .fill(BLUE)
                                 .min_size(egui::vec2(60., 23.)),
@@ -452,7 +529,7 @@ impl Browser {
                     dialog_column(ui, span * 0.365, body, C::from_gray(32), |ui| {
                         ui.horizontal_wrapped(|ui| {
                             for (template, label) in
-                                [(Starter::Outdoor, "Landscape"), (Starter::Blank, "Blank")]
+                                [(Starter::Blank, "Blank"), (Starter::Basic, "Basic"), (Starter::Outdoor, "Landscape")]
                             {
                                 let (tile, hit) = ui.allocate_exact_size(
                                     egui::vec2(96., 131.),
@@ -483,10 +560,10 @@ impl Browser {
                                 #[cfg(test)]
                                 ui.ctx().data_mut(|d| {
                                     d.insert_temp(
-                                        egui::Id::new(if template == Starter::Blank {
-                                            "template-blank"
-                                        } else {
-                                            "template-outdoor"
+                                        egui::Id::new(match template {
+                                            Starter::Blank => "template-blank",
+                                            Starter::Basic => "template-basic",
+                                            Starter::Outdoor => "template-outdoor",
                                         }),
                                         tile,
                                     )
@@ -513,6 +590,10 @@ impl Browser {
                             Starter::Blank => (
                                 "Blank",
                                 "A clean animation project with no assets or tracks.",
+                            ),
+                            Starter::Basic => (
+                                "Basic",
+                                "A studio floor, two lights, a Cine Camera and a camera cut. Ready to frame a shot.",
                             ),
                         };
                         ui.label(RichText::new(title).size(18.).strong());
@@ -612,6 +693,10 @@ fn shorten(name: &str, limit: usize) -> String {
 
 fn template_art(p: &egui::Painter, rect: egui::Rect, template: Starter) {
     if template == Starter::Blank {
+        p.rect_filled(rect, 0., C::from_rgb(26, 29, 39));
+        return;
+    }
+    if template == Starter::Basic {
         return preview_art(p, rect);
     }
     let p = p.with_clip_rect(rect);
@@ -720,140 +805,108 @@ fn mark(ui: &mut egui::Ui, size: f32, color: C) {
     p.line_segment([at(0.5, 0.5), at(0.5, 0.94)], pen);
 }
 
-fn splash(ctx: &egui::Context, status: &str, completed: usize, steps: usize) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplashPhase {
+    Starting,
+    Compiling,
+    Warming,
+    ReadingProject,
+    UploadingScene,
+    WaitingForGpu,
+}
+
+impl SplashPhase {
+    fn heading(self) -> &'static str {
+        match self {
+            Self::Starting | Self::Compiling | Self::Warming => "STARTING EDITOR",
+            _ => "OPENING PROJECT",
+        }
+    }
+
+    fn steps(self) -> [&'static str; 3] {
+        match self {
+            Self::Starting | Self::Compiling | Self::Warming => ["Graphics device", "Pipelines", "GPU warmup"],
+            _ => ["Project files", "Scene assets", "GPU sync"],
+        }
+    }
+
+    fn active(self) -> usize {
+        match self {
+            Self::Starting | Self::ReadingProject => 0,
+            Self::Compiling | Self::UploadingScene => 1,
+            Self::Warming | Self::WaitingForGpu => 2,
+        }
+    }
+
+    fn status(self) -> &'static str {
+        match self {
+            Self::Starting => "Graphics device ready",
+            Self::Compiling => "Building viewport pipelines",
+            Self::Warming => "Running the first GPU pass",
+            Self::ReadingProject => "Reading the scene and importing assets",
+            Self::UploadingScene => "Preparing the editor and uploading meshes",
+            Self::WaitingForGpu => "Waiting for the scene's GPU uploads",
+        }
+    }
+}
+
+fn splash_art(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let id = egui::Id::new("startup_splash_texture");
+    if let Some(texture) = ctx.data(|d| d.get_temp(id)) {
+        return Some(texture);
+    }
+    let bytes = include_bytes!("assets/startup-splash.jpg");
+    let art = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).ok()?.into_rgba8();
+    let texture = ctx.load_texture("Rust3D splash", egui::ColorImage::from_rgba_unmultiplied(
+        [art.width() as usize, art.height() as usize], art.as_raw()), egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
+    Some(texture)
+}
+
+fn splash(ctx: &egui::Context, phase: SplashPhase) {
+    use egui::{vec2, Align2, FontId, Rect, Stroke};
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(BG))
         .show(ctx, |ui| {
-            use egui::{vec2, Align2, FontId, Rect, Shape, Stroke};
             let available = ui.max_rect();
-            let size = vec2(available.width().min(720.), available.height().min(370.));
-            let card = Rect::from_center_size(available.center(), size);
-            let hero = Rect::from_min_max(card.min, card.right_bottom() - vec2(0., 70.));
-            let p = ui.painter().with_clip_rect(hero);
-            let at = |x: f32, y: f32| hero.min + vec2(hero.width() * x, hero.height() * y);
-            for i in 0..128 {
-                let y = i as f32 / 128.;
-                let glow = (-((y - 0.67) / 0.24).powi(2)).exp();
-                let color = C::from_rgb(
-                    (12. + 57. * glow) as u8,
-                    (13. + 22. * glow) as u8,
-                    (31. + 27. * glow) as u8,
-                );
-                p.rect_filled(
-                    Rect::from_min_max(at(0., y), at(1., y + 1.01 / 128.)),
-                    0.,
-                    color,
-                );
-            }
-            let center = at(0.5, 0.48);
-            let radius = hero.height() * 0.335;
-            for (extra, width, alpha) in
-                [(12., 10_f32, 15), (8., 7., 35), (4., 6., 75), (0., 4., 225)]
-            {
-                p.circle_stroke(
-                    center,
-                    radius + extra,
-                    Stroke::new(width, C::from_rgba_unmultiplied(43, 139, 255, alpha)),
-                );
-            }
-            p.circle_stroke(
-                center,
-                radius,
-                Stroke::new(1.3_f32, C::from_rgb(177, 239, 255)),
-            );
-            p.circle_stroke(
-                center,
-                radius * 0.84,
-                Stroke::new(1_f32, C::from_rgb(53, 78, 137)),
-            );
-            let v = |x: f32, y: f32| center + vec2(x, y) * radius;
-            for points in [
-                [(-0.43, -0.24), (0., -0.46), (0.43, -0.24), (0., 0.)],
-                [(0., 0.), (0.43, -0.24), (0.43, 0.25), (0., 0.48)],
-                [(-0.43, -0.24), (0., 0.), (0., 0.48), (-0.43, 0.25)],
-            ] {
-                let fill = if points[0].0 == 0. {
-                    C::from_rgb(24, 67, 115)
-                } else {
-                    C::from_rgb(27, 40, 79)
-                };
-                p.add(Shape::convex_polygon(
-                    points.into_iter().map(|(x, y)| v(x, y)).collect(),
-                    fill,
-                    Stroke::new(1.5_f32, C::from_rgb(113, 192, 255)),
-                ));
-            }
-            // Silhouettes use original procedural geometry, not a copied splash asset.
-            for (layer, base, color) in [
-                (0., 0.78, C::from_rgb(27, 34, 62)),
-                (1., 0.91, C::from_rgb(12, 19, 40)),
-                (2., 0.98, C::from_rgb(8, 11, 25)),
-            ] {
-                let ridge = |x: f32| {
-                    let edge = (x - 0.5).abs() * 2.;
-                    let detail = (x * 58. + layer * 3.).sin() * 0.032
-                        + (x * 123. + layer * 2.).cos() * 0.015;
-                    base - edge.powf(1.8) * (0.17 + 0.035 * layer) + detail * edge
-                };
-                for i in 0..72 {
-                    let a = i as f32 / 72.;
-                    let b = (i + 1) as f32 / 72.;
-                    p.add(Shape::convex_polygon(
-                        vec![at(a, ridge(a)), at(b, ridge(b)), at(b, 1.), at(a, 1.)],
-                        color,
-                        Stroke::NONE,
-                    ));
-                }
-            }
-            let p = ui.painter();
+            let scale = (available.width() / SPLASH_SIZE[0]).min(available.height() / SPLASH_SIZE[1]).min(1.);
+            let card = Rect::from_center_size(available.center(), vec2(SPLASH_SIZE[0], SPLASH_SIZE[1]) * scale);
+            let at = |x, y| card.min + vec2(x, y) * scale;
+            let hero = Rect::from_min_max(card.min, at(720., 300.));
             let footer = Rect::from_min_max(hero.left_bottom(), card.max);
-            p.rect_filled(footer, 0., C::from_rgb(9, 10, 13));
+            let p = ui.painter().with_clip_rect(card);
+            p.rect_filled(hero, 0., C::from_rgb(26, 25, 35));
+            if let Some(art) = splash_art(ctx) {
+                p.image(art.id(), hero, Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)), C::WHITE);
+            }
+            let amber = C::from_rgb(250, 141, 82);
+            let muted = C::from_rgb(153, 162, 180);
+            let font = |px| FontId::proportional(px * scale);
+            p.rect_filled(footer, 0., C::from_rgb(12, 15, 21));
+            p.line_segment([at(0., 300.), at(720., 300.)], Stroke::new(1_f32, C::from_rgb(55, 47, 49)));
             p.rect_stroke(card, 0., Stroke::new(1_f32, TILE), egui::StrokeKind::Inside);
-            p.text(
-                footer.min + vec2(14., 12.),
-                Align2::LEFT_TOP,
-                "Rust3D",
-                FontId::proportional(16.),
-                C::WHITE,
-            );
-            p.text(
-                footer.min + vec2(14., 32.),
-                Align2::LEFT_TOP,
-                concat!("Version ", env!("CARGO_PKG_VERSION")),
-                FontId::proportional(11.),
-                MUTED,
-            );
-            p.text(
-                footer.min + vec2(14., 49.),
-                Align2::LEFT_TOP,
-                status,
-                FontId::proportional(12.),
-                C::from_rgb(189, 199, 219),
-            );
-            let track = Rect::from_min_max(
-                footer.left_bottom() + vec2(1., -3.),
-                footer.right_bottom() + vec2(-1., -1.),
-            );
-            let fraction = completed.min(steps) as f32 / steps.max(1) as f32;
-            let end = track.left() + track.width() * fraction;
-            p.rect_filled(track, 0., C::from_rgb(31, 37, 52));
-            if fraction > 0. {
-                p.rect_filled(
-                    Rect::from_min_max(track.min, egui::pos2(end, track.bottom())),
-                    0.,
-                    C::from_rgb(45, 134, 238),
-                );
+            p.text(at(20., 310.), Align2::LEFT_TOP, "Rust3D", font(25.), C::WHITE);
+            p.text(at(20., 346.), Align2::LEFT_TOP, concat!("EDITOR  /  v", env!("CARGO_PKG_VERSION")), font(10.), muted);
+            p.text(at(218., 311.), Align2::LEFT_TOP, phase.heading(), font(10.), amber);
+            p.text(at(218., 327.), Align2::LEFT_TOP, phase.status(), font(15.), C::WHITE);
+            let active = phase.active();
+            for (i, name) in phase.steps().into_iter().enumerate() {
+                let x = 218. + i as f32 * 159.;
+                let color = if i < active { C::from_rgb(115, 169, 147) }
+                    else if i == active { amber } else { C::from_rgb(58, 64, 77) };
+                let track = Rect::from_min_max(at(x, 352.), at(x + 136., 355.));
+                p.rect_filled(track, 1., color);
+                p.text(at(x, 361.), Align2::LEFT_TOP, name, font(10.), if i == active { C::WHITE } else { muted });
             }
-            if completed < steps {
-                let phase = (ctx.input(|input| input.time) * 0.85).fract() as f32;
-                let sweep = (track.right() - end).min(76.);
-                let x = end + (track.right() - end - sweep) * phase;
-                p.rect_filled(
-                    Rect::from_min_size(egui::pos2(x, track.top()), vec2(sweep, track.height())),
-                    0.,
-                    C::from_rgb(137, 207, 255),
-                );
-            }
+            // The moving dot shows activity, never a guessed completion percentage.
+            let time = ctx.input(|i| i.time);
+            let x = 218. + active as f32 * 159. + ((time * 1.2).fract() as f32) * 136.;
+            p.circle_filled(at(x, 353.5), 2.5 * scale, C::WHITE);
+            #[cfg(test)]
+            ctx.data_mut(|d| {
+                d.insert_temp(egui::Id::new("test-splash-card"), card);
+                d.insert_temp(egui::Id::new("test-splash-phase"), phase);
+            });
         });
 }
 struct Load {
@@ -885,6 +938,7 @@ pub struct Launcher {
     leave: Option<Page>,
     launch_time: Instant,
     timing: bool,
+    startup_log: Option<Arc<StartupLog>>,
 }
 
 impl Launcher {
@@ -916,18 +970,29 @@ impl Launcher {
             leave: None,
             launch_time,
             timing,
+            startup_log: profile_path().and_then(|p| StartupLog::open(&p.with_file_name("startup.log")).ok()).map(Arc::new),
         };
-        app.log("Window/GPU initialized", launch_time);
+        app.log(&format!("Rust3D {} started; renderer backend {:?}", env!("CARGO_PKG_VERSION"), app.gpu.adapter.get_info().backend), launch_time);
         Ok(app)
     }
 
     fn log(&self, label: &str, since: Instant) {
+        if let Some(log) = &self.startup_log {
+            log.write("INFO", label, since);
+        }
         if self.timing {
             eprintln!(
                 "[startup] {label}: {:.1} ms",
                 since.elapsed().as_secs_f64() * 1000.
             );
         }
+    }
+
+    fn startup_error(&mut self, message: String) {
+        if let Some(log) = &self.startup_log {
+            log.write("ERROR", &message, self.launch_time);
+        }
+        self.browser.error = Some(message);
     }
 
     fn open(&mut self, request: Request, ctx: &egui::Context) {
@@ -953,10 +1018,12 @@ impl Launcher {
         let stage = Arc::new(AtomicU8::new(0));
         let job_stage = stage.clone();
         let timing = self.timing;
+        let startup_log = self.startup_log.clone();
         match std::thread::Builder::new()
             .name("project-loader".into())
             .spawn(move || {
                 let result = (|| {
+                    if let Some(log) = &startup_log { log.write("INFO", "Reading project and importing assets", started); }
                     let project = request.load()?;
                     if timing {
                         eprintln!(
@@ -966,6 +1033,7 @@ impl Launcher {
                     }
                     let root = project.root.clone();
                     job_stage.store(1, Ordering::Relaxed);
+                    if let Some(log) = &startup_log { log.write("INFO", "Preparing scene and uploading assets", started); }
                     repaint.request_repaint();
                     let viewport = viewport.unwrap_or_else(|| Viewport::new(&renderer));
                     let mut editor = editor::Editor::from_project(viewport, project)?;
@@ -973,6 +1041,7 @@ impl Launcher {
                         editor.resume_recovery();
                     }
                     job_stage.store(2, Ordering::Relaxed);
+                    if let Some(log) = &startup_log { log.write("INFO", "Waiting for GPU uploads", started); }
                     repaint.request_repaint();
                     let submitted = renderer.queue.submit([]);
                     let _ = renderer
@@ -991,7 +1060,7 @@ impl Launcher {
                 });
                 ctx.request_repaint();
             }
-            Err(err) => self.browser.error = Some(format!("Could not start project load: {err}")),
+            Err(err) => self.startup_error(format!("Could not start project load: {err}")),
         }
     }
 
@@ -1057,7 +1126,7 @@ impl Launcher {
     fn frame(&mut self, ctx: &egui::Context) {
         if self.starting {
             self.log("Splash UI frame", self.launch_time);
-            splash(ctx, "Starting the renderer...", 0, 3);
+            splash(ctx, SplashPhase::Starting);
             self.starting = false;
             self.warmup = Some(Warmup {
                 shown_at: Instant::now(),
@@ -1068,24 +1137,20 @@ impl Launcher {
             return;
         }
         if let Some(mut warmup) = self.warmup.take() {
-            let elapsed = warmup.shown_at.elapsed();
-            let first_frame = Duration::from_millis(32);
-            if elapsed < first_frame {
-                self.warmup = Some(warmup);
-                splash(ctx, "Starting the renderer...", 0, 3);
-                ctx.request_repaint_after(first_frame - elapsed);
-                return;
-            }
             if warmup.result.is_none() && self.prepared_viewport.is_none() {
                 let (tx, rx) = mpsc::channel();
                 let gpu = self.gpu.clone();
                 let repaint = ctx.clone();
                 let stage = warmup.stage.clone();
+                let startup_log = self.startup_log.clone();
+                let shown = warmup.shown_at;
                 match std::thread::Builder::new()
                     .name("viewport-warmup".into())
                     .spawn(move || {
+                        if let Some(log) = &startup_log { log.write("INFO", "Building viewport pipelines", shown); }
                         let mut viewport = Viewport::new(&gpu);
                         stage.store(1, Ordering::Relaxed);
+                        if let Some(log) = &startup_log { log.write("INFO", "Running first GPU pass", shown); }
                         repaint.request_repaint();
                         viewport.outdoor = true;
                         viewport.render([192, 108], &crate::viewport::OrbitCamera::outdoor(), &[]);
@@ -1099,7 +1164,7 @@ impl Launcher {
                     }) {
                     Ok(_) => warmup.result = Some(rx),
                     Err(err) => {
-                        self.browser.error = Some(format!("Renderer warmup could not start: {err}"))
+                        self.startup_error(format!("Renderer warmup could not start: {err}"))
                     }
                 }
             }
@@ -1113,24 +1178,14 @@ impl Launcher {
                     Err(mpsc::TryRecvError::Empty) => {
                         let warming = warmup.stage.load(Ordering::Relaxed) == 1;
                         self.warmup = Some(warmup);
-                        if warming {
-                            splash(ctx, "Warming up GPU passes...", 2, 3);
-                        } else {
-                            splash(ctx, "Compiling shaders and pipelines...", 1, 3);
-                        }
+                        splash(ctx, if warming { SplashPhase::Warming } else { SplashPhase::Compiling });
                         ctx.request_repaint_after(Duration::from_millis(32));
                         return;
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        self.browser.error = Some("Renderer warmup stopped unexpectedly".into());
+                        self.startup_error("Renderer warmup stopped unexpectedly".into());
                     }
                 }
-            }
-            if self.prepared_viewport.is_some() && elapsed < MIN_SPLASH_TIME {
-                self.warmup = Some(warmup);
-                splash(ctx, "Renderer ready", 3, 3);
-                ctx.request_repaint_after(MIN_SPLASH_TIME - elapsed);
-                return;
             }
             use egui::ViewportCommand::{Decorations, InnerSize, MinInnerSize, Resizable};
             ctx.send_viewport_cmd(MinInnerSize(egui::vec2(800., 570.)));
@@ -1151,12 +1206,12 @@ impl Launcher {
         }
         if let Some(load) = &self.load {
             let stage = load.stage.load(Ordering::Relaxed);
-            let label = match stage {
-                0 => "Reading project and importing assets...",
-                1 => "Preparing scene and uploading assets...",
-                _ => "Waiting for GPU uploads...",
+            let phase = match stage {
+                0 => SplashPhase::ReadingProject,
+                1 => SplashPhase::UploadingScene,
+                _ => SplashPhase::WaitingForGpu,
             };
-            splash(ctx, label, usize::from(stage), 3);
+            splash(ctx, phase);
             let started = load.started;
             match load.result.try_recv() {
                 Ok(result) => {
@@ -1170,13 +1225,13 @@ impl Launcher {
                             self.draw_editor = true;
                             self.log("Project ready", started);
                         }
-                        Err(error) => self.browser.error = Some(format!("{error:#}")),
+                        Err(error) => self.startup_error(format!("{error:#}")),
                     }
                     ctx.request_repaint();
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.load = None;
-                    self.browser.error = Some("Project loader stopped unexpectedly".to_owned());
+                    self.startup_error("Project loader stopped unexpectedly".to_owned());
                     ctx.request_repaint();
                 }
                 Err(mpsc::TryRecvError::Empty) => {
@@ -1228,6 +1283,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn startup_log_records_local_events_and_rotates_at_the_limit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("startup.log");
+        let log = StartupLog::open(&path)?;
+        log.write("ERROR", "Renderer stage\nfailed", Instant::now());
+        let first = fs::read_to_string(&path)?;
+        assert!(first.contains("ERROR") && first.contains("Renderer stage failed"));
+        drop(log);
+        fs::write(&path, vec![b'x'; STARTUP_LOG_LIMIT as usize])?;
+        let log = StartupLog::open(&path)?;
+        log.write("INFO", "Project ready", Instant::now());
+        assert_eq!(fs::metadata(dir.path().join("startup.previous.log"))?.len(), STARTUP_LOG_LIMIT);
+        assert!(fs::read_to_string(&path)?.contains("Project ready"));
+        Ok(())
+    }
+
+    #[test]
     fn create_reopen_and_store_recents_without_overwriting() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let project = Project::create(tmp.path(), "First Film")?;
@@ -1255,6 +1327,32 @@ mod tests {
         recents.record(&same.root)?;
         recents.record(&same.root)?;
         assert_eq!(Recents::load(Some(file)).entries, [same.root]);
+        Ok(())
+    }
+
+    #[test]
+    fn project_manager_filters_sorts_and_creates_basic_without_changing_blank() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let blank = Project::create_with_starter(root.path(), "Zebra", Starter::Blank)?;
+        let basic = Project::create_with_starter(root.path(), "Alpha", Starter::Basic)?;
+        assert!(blank.actors.is_empty());
+        assert!(blank.sequence.camera_cuts().is_empty());
+        let reopened = Project::open_existing(&basic.root)?;
+        assert_eq!(reopened.actors.len(), 4);
+        let camera = reopened.sequence.cut_at(0).unwrap();
+        assert!(reopened.actors[camera].is_camera());
+        assert!(reopened.terrain_record().is_none());
+        let mut recents = Recents::default();
+        recents.record(&basic.root)?;
+        recents.record(&blank.root)?;
+        let mut browser = Browser::default();
+        assert_eq!(browser.filtered_projects(&recents), [&blank.root, &basic.root]);
+        browser.sort_projects_by_name = true;
+        assert_eq!(browser.filtered_projects(&recents), [&basic.root, &blank.root]);
+        browser.project_filter = "ZEb".into();
+        assert_eq!(browser.filtered_projects(&recents), [&blank.root]);
+        browser.project_filter = "no match".into();
+        assert!(browser.filtered_projects(&recents).is_empty());
         Ok(())
     }
 
@@ -1306,7 +1404,11 @@ mod tests {
         assert!(widget("new-project-title").min.distance(title.min) > 5.);
         let create = widget("manager-submit");
         assert!(screen.contains(create.min) && screen.contains(create.max));
-        assert_eq!(browser.template, Starter::Outdoor);
+        assert_eq!(browser.template, Starter::Blank);
+        let basic = widget("template-basic").center();
+        frame(&mut browser, vec![egui::Event::PointerMoved(basic), button(basic, true)]);
+        frame(&mut browser, vec![button(basic, false)]);
+        assert_eq!(browser.template, Starter::Basic);
         let blank = widget("template-blank").center();
         frame(
             &mut browser,
@@ -1341,6 +1443,7 @@ mod tests {
             leave: None,
             launch_time: Instant::now(),
             timing: true,
+            startup_log: Some(Arc::new(StartupLog::open(&temp.path().join("startup.log"))?)),
         };
         let width = 1160;
         let height = 680;
@@ -1387,6 +1490,10 @@ mod tests {
 
         let first = frame(&mut app, vec![]);
         assert!(app.editor.is_none() && app.load.is_none() && !app.starting);
+        let card = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("test-splash-card"))).unwrap();
+        assert_eq!(card.center(), egui::pos2(width as f32 / 2., height as f32 / 2.));
+        assert!(splash_art(&ctx).is_some());
+        assert_eq!(ctx.data(|d| d.get_temp::<SplashPhase>(egui::Id::new("test-splash-phase"))), Some(SplashPhase::Starting));
         if let Some(path) = std::env::var_os("RUST3D_SPLASH_CAPTURE") {
             // First frame must actually paint the art, not show a blank window.
             snapshot(
@@ -1399,7 +1506,7 @@ mod tests {
             )?;
         }
         frame(&mut app, vec![]);
-        assert!(app.first_browser && app.warmup.is_some());
+        assert!(app.first_browser == app.warmup.is_some());
         let deadline = Instant::now() + Duration::from_secs(20);
         while app.first_browser && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
@@ -1408,6 +1515,10 @@ mod tests {
         assert!(!app.first_browser && app.prepared_viewport.is_some());
         click(&mut frame, &mut app, "manager-new");
         assert!(app.browser.page == Page::New);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        click(&mut frame, &mut app, "template-outdoor");
+        assert_eq!(app.browser.template, Starter::Outdoor);
         app.browser.project_name = "My First Film".to_owned();
         app.browser.location = temp.path().display().to_string();
         let form = frame(&mut app, vec![]);

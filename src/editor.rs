@@ -253,6 +253,7 @@ pub struct Editor {
     follow_camera_cuts: bool,
     transport: Transport,
     track_search: String,
+    focus_track_search: bool,
     pose_draft: Option<(usize, u32, Pose)>,
     dirty: bool,
     autosave: autosave::Autosave,
@@ -777,6 +778,7 @@ impl Editor {
             follow_camera_cuts: false,
             transport: Transport::default(),
             track_search: String::new(),
+            focus_track_search: false,
             pose_draft: None,
             dirty: false,
             autosave: Default::default(),
@@ -898,7 +900,7 @@ impl Editor {
                     instance
                         .transform()
                         .transform_point3(Vec3::new(p.x, y, p.y)),
-                    lo.distance(hi) * 0.5 * instance.scale.abs(),
+                    lo.distance(hi) * 0.5 * instance.effective_scale().max_element(),
                 );
                 return;
             }
@@ -1322,8 +1324,15 @@ impl Editor {
                         .rotation_snap
                         .then_some(self.settings.rotation_step),
                 );
+                ui.small("Scale (local axes)");
+                let mut scale = actor.effective_scale();
+                if gizmo_xyz(ui, &mut scale, 0.001..=1000., 0.01,
+                    self.settings.scale_snap.then_some(self.settings.scale_step)) {
+                    actor.set_effective_scale(scale);
+                    changed = true;
+                }
                 ui.horizontal(|ui| {
-                    ui.small("Uniform scale");
+                    ui.small("Uniform multiplier");
                     let response = ui.add(
                         egui::DragValue::new(&mut actor.scale)
                             .range(0.001..=1000.)

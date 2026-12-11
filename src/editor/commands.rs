@@ -42,6 +42,7 @@ pub(crate) enum Action {
     SeqSplit,
     SeqTrimLeft,
     SeqTrimRight,
+    SeqSearch,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,7 +112,7 @@ impl Binding {
     }
 }
 impl Action {
-    const ALL: [Self; 37] = [
+    const ALL: [Self; 38] = [
         Self::New,
         Self::Open,
         Self::Save,
@@ -149,10 +150,11 @@ impl Action {
         Self::SeqSplit,
         Self::SeqTrimLeft,
         Self::SeqTrimRight,
+        Self::SeqSearch,
     ];
     pub(super) fn sequencer(self) -> bool {
         matches!(self,
-            Self::SeqToggle | Self::SeqPlay | Self::SeqPause | Self::SeqStart | Self::SeqEnd | Self::SeqPrev | Self::SeqNext | Self::SeqJumpBack | Self::SeqJumpForward | Self::SeqShuttleBack | Self::SeqShuttleForward | Self::SeqPrevEdit | Self::SeqNextEdit | Self::SeqKey | Self::SeqEnterKey | Self::SeqSplit | Self::SeqTrimLeft | Self::SeqTrimRight)
+            Self::SeqToggle | Self::SeqPlay | Self::SeqPause | Self::SeqStart | Self::SeqEnd | Self::SeqPrev | Self::SeqNext | Self::SeqJumpBack | Self::SeqJumpForward | Self::SeqShuttleBack | Self::SeqShuttleForward | Self::SeqPrevEdit | Self::SeqNextEdit | Self::SeqKey | Self::SeqEnterKey | Self::SeqSplit | Self::SeqTrimLeft | Self::SeqTrimRight | Self::SeqSearch)
     }
     fn qualified_label(self) -> String {
         if self.sequencer() { format!("Sequencer: {}", self.label()) } else { self.label().into() }
@@ -196,6 +198,7 @@ impl Action {
             Self::SeqSplit => "Split Selected Section at Playhead",
             Self::SeqTrimLeft => "Trim Left Edge to Playhead",
             Self::SeqTrimRight => "Trim Right Edge to Playhead",
+            Self::SeqSearch => "Search Tracks",
         }
     }
     fn default_key(self) -> Option<Binding> {
@@ -219,6 +222,7 @@ impl Action {
             Self::SeqSplit => return Some(Binding::new(Slash, true, false, false)),
             Self::SeqTrimLeft => return Some(Binding::new(Comma, true, false, false)),
             Self::SeqTrimRight => return Some(Binding::new(Period, true, false, false)),
+            Self::SeqSearch => return Some(Binding::new(F, true, false, false)),
             _ => {}
         }
         let (key, cmd, alt) = match self {
@@ -562,7 +566,7 @@ impl Editor {
                     self.frame_selected();
                 }
             }
-            a @ (Action::SeqToggle | Action::SeqPlay | Action::SeqPause | Action::SeqStart | Action::SeqEnd | Action::SeqPrev | Action::SeqNext | Action::SeqJumpBack | Action::SeqJumpForward | Action::SeqShuttleBack | Action::SeqShuttleForward | Action::SeqPrevEdit | Action::SeqNextEdit | Action::SeqKey | Action::SeqEnterKey | Action::SeqSplit | Action::SeqTrimLeft | Action::SeqTrimRight) => self.run_sequence_shortcut(a),
+            a @ (Action::SeqToggle | Action::SeqPlay | Action::SeqPause | Action::SeqStart | Action::SeqEnd | Action::SeqPrev | Action::SeqNext | Action::SeqJumpBack | Action::SeqJumpForward | Action::SeqShuttleBack | Action::SeqShuttleForward | Action::SeqPrevEdit | Action::SeqNextEdit | Action::SeqKey | Action::SeqEnterKey | Action::SeqSplit | Action::SeqTrimLeft | Action::SeqTrimRight | Action::SeqSearch) => self.run_sequence_shortcut(a),
             Action::Immersive => {
                 self.chrome.immersive = !self.chrome.immersive;
                 self.drawer_open = false;
@@ -991,6 +995,15 @@ fn sequencer_shortcuts_scrub_key_and_respect_context() -> anyhow::Result<()> {
     assert_eq!(app.transport.frame(), crate::sequence::LAST_FRAME);
     key(&mut app, ruler, F7, M::NONE);
     assert_eq!(app.transport.frame(), crate::sequence::LAST_FRAME - 1);
+    key(&mut app, ruler, F, M::COMMAND);
+    let input = ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::new("test-seq-search-id"))).unwrap();
+    assert!(ctx.memory(|m| m.has_focus(input)));
+    let matched = || ctx.data(|d| d.get_temp::<bool>(egui::Id::new("test-track-search-matched"))).unwrap();
+    draw(&mut app, vec![egui::Event::Text("not found".into())]);
+    assert!(!matched());
+    app.track_search = "transform".into();
+    draw(&mut app, vec![]);
+    assert!(matched());
     Ok(())
 }
 

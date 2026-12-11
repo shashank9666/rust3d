@@ -304,7 +304,7 @@ fn projection_height(project: &Project) -> f32 {
         .filter(|actor| actor.visible && project.assets[actor.asset].builtin.is_some())
         .map(|actor| {
             let (center, radius) = project.assets[actor.asset].mesh.center_radius();
-            actor.transform().transform_point3(center).y + actor.scale.abs() * radius + 8.0
+            actor.transform().transform_point3(center).y + actor.effective_scale().max_element() * radius + 8.0
         })
         .fold(8.0, f32::max)
 }

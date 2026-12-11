@@ -3,6 +3,16 @@ use super::*;
 mod movie;
 use crate::sequence::{Interpolation, Pose, LAST_FRAME, RATES};
 pub(super) use movie::MovieUi;
+
+fn compact_track_label(actor: &str, lane: &str) -> String {
+    format!("{} / {lane}", truncate(actor, 10))
+}
+
+fn track_matches(query: &str, labels: &[&str]) -> bool {
+    query.split_whitespace().all(|term| {
+        labels.iter().any(|label| label.to_lowercase().contains(term))
+    })
+}
 #[path = "skeletal_sections.rs"]
 mod skeletal_sections;
 #[path = "transform_curves.rs"]
@@ -91,17 +101,14 @@ impl Editor {
         chosen
     }
 
-    fn camera_cut_row(&mut self, ui: &mut egui::Ui, time: Rect, x: impl Fn(u32) -> f32) {
+    fn camera_cut_row(&mut self, ui: &mut egui::Ui, time: Rect, x: impl Fn(u32) -> f32) -> bool {
         let frame = self.transport.frame();
         let search = self.track_search.trim().to_lowercase();
         let cuts = self.project.sequence.camera_cuts();
-        if !search.is_empty()
-            && !"camera cuts".contains(&search)
-            && !cuts
-                .values()
-                .any(|&i| self.project.actors[i].name.to_lowercase().contains(&search))
+        if !track_matches(&search, &["Camera Cuts"])
+            && !cuts.values().any(|&i| track_matches(&search, &["Camera Cuts", &self.project.actors[i].name]))
         {
-            return;
+            return false;
         }
         let (row, _) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.), Sense::hover());
@@ -230,6 +237,7 @@ impl Editor {
         if let Some(at) = remove {
             self.dirty |= self.project.sequence.remove_cut(at);
         }
+        true
     }
 
     fn seek_sequence(&mut self, frame: u32) {
@@ -670,6 +678,7 @@ impl Editor {
                 if let Some(at) = candidate { self.seek_sequence(at); }
             }
             SeqSplit | SeqTrimLeft | SeqTrimRight => self.edit_selected_animation_section(action),
+            SeqSearch => self.focus_track_search = true,
             SeqKey | SeqEnterKey => {
                 if let Some(actor) = self.selected_actor { self.set_transform_key(actor); }
             }
@@ -737,11 +746,19 @@ impl Editor {
             #[cfg(test)]
             ui.ctx()
                 .data_mut(|d| d.insert_temp(egui::Id::new("test-seq-add"), add.rect));
-            ui.add(
+            let search_input = ui.add(
                 egui::TextEdit::singleline(&mut self.track_search)
                     .hint_text("Search Tracks")
                     .desired_width(126.),
             );
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-seq-search-id"), search_input.id));
+            if std::mem::take(&mut self.focus_track_search) {
+                search_input.request_focus();
+            }
+            if !self.track_search.is_empty() && ui.small_button("Clear").on_hover_text("Clear track search").clicked() {
+                self.track_search.clear();
+            }
             let key = ui
                 .add_enabled(bound, egui::Button::new("◇  Key Transform"))
                 .on_hover_text("Set or replace the selected actor's transform key at the playhead");
@@ -909,8 +926,11 @@ impl Editor {
             .max_height((ui.available_height() - 32.).max(22.))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                self.camera_cut_row(ui, time, x);
-                if let Some(clip) = &self.project.sequence.dialogue {
+                let mut shown = self.camera_cut_row(ui, time, x);
+                if let Some(clip) = self.project.sequence.dialogue.as_ref()
+                    .filter(|clip| track_matches(&search, &["Dialogue Audio", &clip.label]))
+                {
+                    shown = true;
                     let (row, _) = ui
                         .allocate_exact_size(egui::vec2(ui.available_width(), 22.), Sense::hover());
                     ui.painter().rect_filled(row, 0., BG);
@@ -955,15 +975,16 @@ impl Editor {
                     );
                     hit.context_menu(|ui| self.dialogue_menu(ui, frame));
                 }
-                if let Some(actor) = selected {
-                    let item = &self.project.actors[actor];
-                    if self.project.assets[item.asset]
+                for (actor, item) in self.project.actors.iter().enumerate() {
+                    if (selected == Some(actor) || !item.mouth_keys.is_empty())
+                        && self.project.assets[item.asset]
                         .mesh
                         .rig
                         .as_ref()
                         .is_some_and(|r| r.supports_mouth(crate::mouth::Shape::Rest))
-                        && item.name.to_lowercase().contains(&search)
+                        && track_matches(&search, &[&item.name, "Mouth Shapes"])
                     {
+                        shown = true;
                         let (row, _) = ui.allocate_exact_size(
                             egui::vec2(ui.available_width(), 22.),
                             Sense::hover(),
@@ -972,7 +993,7 @@ impl Editor {
                         ui.painter().text(
                             row.left_center() + egui::vec2(6., 0.),
                             egui::Align2::LEFT_CENTER,
-                            "Mouth Shapes",
+                            compact_track_label(&item.name, "Mouth Shapes"),
                             egui::FontId::proportional(12.),
                             TEXT,
                         );
@@ -1018,10 +1039,10 @@ impl Editor {
                         }
                     }
                 }
-                if let Some(actor) = selected {
-                    let item = &self.project.actors[actor];
-                    if !item.left_hand_keys.is_empty() && item.name.to_lowercase().contains(&search)
+                for (actor, item) in self.project.actors.iter().enumerate() {
+                    if !item.left_hand_keys.is_empty() && track_matches(&search, &[&item.name, "Left Hand IK"])
                     {
+                        shown = true;
                         let (row, _) = ui.allocate_exact_size(
                             egui::vec2(ui.available_width(), 22.),
                             Sense::hover(),
@@ -1030,7 +1051,7 @@ impl Editor {
                         ui.painter().text(
                             row.left_center() + egui::vec2(6., 0.),
                             egui::Align2::LEFT_CENTER,
-                            "Left Hand IK",
+                            compact_track_label(&item.name, "Left Hand IK"),
                             egui::FontId::proportional(12.),
                             TEXT,
                         );
@@ -1071,17 +1092,17 @@ impl Editor {
                         }
                     }
                 }
-                if let Some(index) = selected {
-                    let item = &self.project.actors[index];
-                    if !item.lens_keys.is_empty() && item.name.to_lowercase().contains(&search) {
+                for (index, item) in self.project.actors.iter().enumerate() {
+                    if !item.lens_keys.is_empty() {
                         for (label, keys) in [
                             ("Focal Length", &item.lens_keys.focal),
                             ("Focus Distance", &item.lens_keys.focus),
                             ("Aperture", &item.lens_keys.aperture),
                         ] {
-                            if keys.is_empty() {
+                            if keys.is_empty() || !track_matches(&search, &[&item.name, "Lens", label]) {
                                 continue;
                             }
+                            shown = true;
                             let (row, _) = ui.allocate_exact_size(
                                 egui::vec2(ui.available_width(), 22.),
                                 Sense::hover(),
@@ -1090,7 +1111,7 @@ impl Editor {
                             ui.painter().text(
                                 row.left_center() + egui::vec2(6., 0.),
                                 egui::Align2::LEFT_CENTER,
-                                label,
+                                compact_track_label(&item.name, label),
                                 egui::FontId::proportional(12.),
                                 TEXT,
                             );
@@ -1141,28 +1162,31 @@ impl Editor {
                     .enumerate()
                     .filter(|(i, actor)| {
                         (selected == Some(*i) || !actor.animation_sections.is_empty())
-                            && actor.name.to_lowercase().contains(&search)
-                            && self.project.assets[actor.asset]
-                                .mesh
-                                .rig
-                                .as_ref()
-                                .is_some_and(|rig| !rig.clips.is_empty() || rig.retarget_destination())
+                            && self.project.assets[actor.asset].mesh.rig.as_ref().is_some_and(|rig| {
+                                (!rig.clips.is_empty() || rig.retarget_destination())
+                                    && (track_matches(&search, &[&actor.name, "Animation"])
+                                        || actor.animation_sections.iter().any(|section|
+                                            rig.clips.get(section.playback.clip).is_some_and(|clip|
+                                                track_matches(&search, &[&actor.name, "Animation", &clip.name]))))
+                            })
                     })
                     .map(|(i, _)| i)
                     .collect();
-                if self.project.sequence.tracks.is_empty() && skeletal.is_empty() {
+                if search.is_empty() && self.project.sequence.tracks.is_empty() && skeletal.is_empty() {
                     ui.weak("Select an actor and click Add to animate its transform.");
                 }
                 for actor in skeletal {
+                    shown = true;
                     ui.push_id(("skeletal", actor), |ui| {
                         self.skeletal_row(ui, time, x, actor)
                     });
                 }
                 for (&actor, keys) in &self.project.sequence.tracks {
                     let name = &self.project.actors[actor].name;
-                    if !name.to_lowercase().contains(&search) {
+                    if !track_matches(&search, &[name, "Transform", "Location", "Rotation", "Scale"]) {
                         continue;
                     }
+                    shown = true;
                     ui.push_id(actor, |ui| {
                         let (row, _) = ui.allocate_exact_size(
                             egui::vec2(ui.available_width(), 22.),
@@ -1417,6 +1441,11 @@ impl Editor {
                         }
                     });
                 }
+                if !shown && !search.is_empty() {
+                    ui.weak("No tracks match your search.");
+                }
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-track-search-matched"), shown));
             });
         if let Some(channel) = curve_channel {
             self.open_transform_curve(ui.ctx(), channel);

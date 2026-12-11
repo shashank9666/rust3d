@@ -557,6 +557,8 @@ pub struct Actor {
     pub position: Vec3,
     pub rotation: Vec3,
     pub scale: f32,
+    #[serde(default = "unit_scale_axes", skip_serializing_if = "is_unit_scale_axes")]
+    pub(crate) scale_axes: Vec3,
     pub visible: bool,
     #[serde(default, skip_serializing_if = "Mobility::is_static")]
     pub mobility: Mobility,
@@ -582,7 +584,39 @@ pub struct Actor {
     pub scene: Option<SceneActor>,
 }
 
+pub(crate) fn unit_scale_axes() -> Vec3 {
+    Vec3::ONE
+}
+
+pub(crate) fn is_unit_scale_axes(axes: &Vec3) -> bool {
+    *axes == Vec3::ONE
+}
+
+pub(crate) fn valid_scale_axes(axes: Vec3) -> bool {
+    axes.is_finite() && axes.min_element() >= 1e-6 && axes.max_element() <= 1.000001e6
+}
+
+pub(crate) fn effective_scale(uniform: f32, axes: Vec3) -> Vec3 {
+    (uniform * axes).clamp(Vec3::splat(0.001), Vec3::splat(1000.))
+}
+
 impl Actor {
+    pub(crate) fn effective_scale(&self) -> Vec3 {
+        effective_scale(self.scale, self.scale_axes)
+    }
+
+    pub(crate) fn set_effective_scale(&mut self, scale: Vec3) {
+        for i in 0..3 {
+            if self.effective_scale()[i] != scale[i] {
+                self.set_axis_scale(i, scale[i]);
+            }
+        }
+    }
+
+    pub(crate) fn set_axis_scale(&mut self, axis: usize, scale: f32) {
+        self.scale_axes[axis] = scale.clamp(0.001, 1000.) / self.scale;
+    }
+
     pub(crate) fn scene_at(&self, frame: f32) -> Option<SceneActor> {
         self.scene.map(|scene| match scene {
             SceneActor::CineCamera(settings) => {
@@ -629,7 +663,7 @@ impl Actor {
     pub fn transform(&self) -> Mat4 {
         let r = self.rotation.to_array().map(f32::to_radians);
         Mat4::from_scale_rotation_translation(
-            Vec3::splat(self.scale),
+            self.effective_scale(),
             Quat::from_euler(glam::EulerRot::XYZ, r[0], r[1], r[2]),
             self.position,
         )
@@ -640,6 +674,7 @@ impl Actor {
 pub enum Starter {
     Outdoor,
     Blank,
+    Basic,
 }
 
 /// Stable recipe identifiers. Keep these names and geometry stable for existing projects.
@@ -882,6 +917,18 @@ impl Project {
             project.place(0)?;
             project.place(1)?;
             project.add_outdoor_lighting()?;
+        } else if starter == Starter::Basic {
+            project.assets.push(Builtin::Stage.asset("Studio Floor".to_owned(), None));
+            project.place(0)?;
+            let light = project.place_scene_actor(SceneActorKind::DirectionalLight, Vec3::ZERO)?;
+            project.actors[light].name = "Studio Key Light".into();
+            project.actors[light].rotation = Vec3::new(38., 125., 0.);
+            let fill = project.place_scene_actor(SceneActorKind::SkyLight, Vec3::ZERO)?;
+            project.actors[fill].name = "Studio Fill".into();
+            let camera = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::new(0., 3., 9.))?;
+            project.actors[camera].name = "Studio Camera".into();
+            project.actors[camera].rotation.x = -12.;
+            project.sequence.set_cut(0, camera, &project.actors)?;
         }
         project.save()?;
         Ok(project)
@@ -1018,7 +1065,7 @@ impl Project {
                     "built-in assets do not support imported material overrides"
                 );
                 ensure!(
-                    (project.outdoor || builtin == Builtin::SceneProxy)
+                    (project.outdoor || builtin != Builtin::Landscape)
                         && item.file == builtin.file()
                         && !item.name.trim().is_empty()
                         && builtins_seen.insert(builtin),
@@ -1245,6 +1292,7 @@ impl Project {
                 && actor.rotation.is_finite()
                 && actor.rotation.abs().max_element() <= 360_000.
                 && (0.001..=1000.).contains(&actor.scale)
+                && valid_scale_axes(actor.scale_axes)
                 && actor
                     .material_tint
                     .map_or(true, |c| c.iter().all(|v| (0.0..=1.0).contains(v))),
@@ -1382,6 +1430,7 @@ impl Project {
             position,
             rotation: Vec3::ZERO,
             scale: 1.,
+            scale_axes: Vec3::ONE,
             visible: true,
             mobility: Mobility::Static,
             outliner_folder: None,

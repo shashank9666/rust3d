@@ -264,11 +264,10 @@ impl Editor {
                 }
                 ui.separator();
                 ui.label("Scale");
-                ui.add(
-                    egui::DragValue::new(&mut actor.scale)
-                        .range(0.001..=1000.)
-                        .speed(0.01),
-                );
+                let mut scale = actor.effective_scale();
+                if super::gizmo_xyz(ui, &mut scale, 0.001..=1000., 0.01, None) {
+                    actor.set_effective_scale(scale);
+                }
             });
             let edited = Pose::capture(&actor);
             if original != edited {

@@ -35,7 +35,7 @@ impl Mode {
             "Rotate (world axis)",
             egui::Key::E,
         ),
-        (Self::Scale, Icon::Scale, "Scale uniformly", egui::Key::R),
+        (Self::Scale, Icon::Scale, "Scale (local axes)", egui::Key::R),
     ];
 }
 
@@ -56,6 +56,7 @@ struct Guide {
     radius: f32,
     rect: Rect,
     orthographic: bool,
+    scale_directions: [Vec3; 3],
 }
 
 impl Guide {
@@ -76,12 +77,17 @@ impl Guide {
                 radius,
                 rect,
                 orthographic: view.projection.is_orthographic(),
+                scale_directions: AXES,
             },
         )
     }
 
     fn axis(&self, i: usize) -> Option<Pos2> {
-        if let Some((end, _)) = project(self.matrix, self.rect, self.world + AXES[i] * self.radius)
+        self.axis_in(i, AXES)
+    }
+
+    fn axis_in(&self, i: usize, directions: [Vec3; 3]) -> Option<Pos2> {
+        if let Some((end, _)) = project(self.matrix, self.rect, self.world + directions[i] * self.radius)
         {
             if (end - self.origin).length() >= 24.
                 || self.orthographic && (end - self.origin).length() > 14.
@@ -97,7 +103,7 @@ impl Guide {
         let others: Vec<_> = (0..3)
             .filter(|&j| j != i)
             .filter_map(|j| {
-                project(self.matrix, self.rect, self.world + AXES[j] * self.radius)
+                project(self.matrix, self.rect, self.world + directions[j] * self.radius)
                     .map(|(end, _)| end - self.origin)
             })
             .filter(|dir| dir.length_sq() > 13.0 * 13.0)
@@ -119,7 +125,7 @@ impl Guide {
     }
 
     fn scale_endpoint(&self, i: usize) -> Option<Pos2> {
-        Some(self.origin.lerp(self.axis(i)?, 0.76))
+        Some(self.origin.lerp(self.axis_in(i, self.scale_directions)?, 0.76))
     }
 
     fn linear_pick(&self, pointer: Pos2, scale: bool) -> Option<(usize, Vec2)> {
@@ -305,17 +311,18 @@ impl Drag {
                         }));
                     }
                 }
-                Hit::Scale | Hit::ScaleGrip(_, _) => {
-                    let travel = match self.hit {
-                        Hit::ScaleGrip(_, direction) => delta.dot(direction),
-                        _ => delta.x - delta.y,
-                    };
-                    let value = a.scale * (travel / HANDLE).clamp(-16., 16.).exp();
-                    a.scale = snapped(
-                        value,
-                        settings.scale_snap.then_some(settings.scale_step),
-                        0.001..=1000.,
-                    );
+                Hit::Scale => {
+                    let factor = ((delta.x - delta.y) / HANDLE).clamp(-16., 16.).exp();
+                    a.scale = snapped(a.scale * factor, settings.scale_snap.then_some(settings.scale_step), 0.001..=1000.);
+                }
+                Hit::ScaleGrip(axis, direction) => {
+                    let travel = delta.dot(direction);
+                    if travel.abs() > 1. {
+                        let factor = (travel / HANDLE).clamp(-16., 16.).exp();
+                        let value = snapped(a.effective_scale()[axis] * factor,
+                            settings.scale_snap.then_some(settings.scale_step), 0.001..=1000.);
+                        a.set_axis_scale(axis, value);
+                    }
                 }
             }
         }
@@ -369,8 +376,7 @@ impl Editor {
         if let Some((i, _)) = nearest {
             self.select_actor_in_viewport(i);
         } else {
-            self.selected_actor = None;
-            self.pose_draft = None;
+            self.clear_scene_selection();
         }
     }
 
@@ -428,6 +434,9 @@ impl Editor {
             },
         )?;
         guide.radius *= self.chrome.gizmo_scale.unwrap_or(1.);
+        let [rx, ry, rz] = displayed.rotation.to_array().map(f32::to_radians);
+        let rotation = Quat::from_euler(EulerRot::XYZ, rx, ry, rz);
+        guide.scale_directions = AXES.map(|axis| rotation * axis);
         Some((i, a, guide))
     }
 
@@ -459,7 +468,7 @@ impl Editor {
                 i.pointer.button_released(Primary),
             )
         });
-        if !down && !released {
+        if pressed || (!down && !released) {
             self.gizmo.consumed_primary = false;
         }
         self.gizmo.hovered = None;
@@ -612,6 +621,10 @@ impl Editor {
                             1.,
                             color(i),
                         );
+                        if hot == Some(i) {
+                            painter.text(end + Vec2::new(0., -12.), egui::Align2::CENTER_BOTTOM,
+                                format!("Scale {}", AXIS_LABELS[i]), egui::FontId::proportional(12.), TEXT);
+                        }
                     }
                 }
                 painter.rect(
@@ -919,6 +932,24 @@ mod tests {
             "Escape must consume the cancelled handle release"
         );
 
+        for axis in 0..3 {
+            let (_, _, guide) = app.gizmo_guide(rect).unwrap();
+            let grip = guide.scale_endpoint(axis).unwrap();
+            let end = grip + (grip - guide.origin).normalized() * 43.;
+            let before = app.project.actors[index].effective_scale();
+            frame(&mut app, button(grip, true));
+            frame(&mut app, move_mouse(end));
+            frame(&mut app, button(end, false));
+            let after = app.project.actors[index].effective_scale();
+            assert!(after[axis] > before[axis], "axis {axis} did not scale");
+            for unchanged in (0..3).filter(|&i| i != axis) {
+                assert_eq!(before[unchanged], after[unchanged]);
+            }
+        }
+        assert!(app.save());
+        let persisted = Project::open(&app.project.root)?;
+        assert_eq!(persisted.actors[index].effective_scale(), app.project.actors[index].effective_scale());
+
         // With an existing transform track, dragging updates the editable pose
         // draft without changing the underlying actor or keys.
         let base = Pose::capture(&app.project.actors[index]);
@@ -937,6 +968,11 @@ mod tests {
         app.animated_pose(index).unwrap().apply(&mut actor);
         assert!(actor.scale > 1.);
         assert_eq!(actor.scale % 0.25, 0.);
+        assert_eq!(actor.scale_axes, base.scale_axes, "center should preserve proportions");
+        let keyed = Pose::capture(&actor);
+        app.project.sequence.key(index, 12, keyed)?;
+        assert!(app.save());
+        assert_eq!(Project::open(&app.project.root)?.sequence.sample(index, 12), Some(keyed));
         Ok(())
     }
 }

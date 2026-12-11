@@ -354,22 +354,7 @@ impl Editor {
                 ui.close_menu();
             }
         });
-        ui.menu_button("Actor", |ui| {
-            ui.add_enabled_ui(self.selected_actor.is_some(), |ui| {
-                if ui.button("Frame Selected     F").clicked() {
-                    self.frame_selected();
-                    ui.close_menu();
-                }
-                if ui.button("Duplicate").clicked() {
-                    self.duplicate_selected();
-                    ui.close_menu();
-                }
-                if ui.button("Delete").clicked() {
-                    self.remove_selected();
-                    ui.close_menu();
-                }
-            });
-        });
+        self.actor_menu(ui);
         ui.menu_button("Help", |ui| {
             ui.strong("Viewport Controls");
             ui.label("Left drag: orbit");

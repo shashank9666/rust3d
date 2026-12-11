@@ -2109,3 +2109,53 @@ fn sequencer_camera_button_and_lock_follow_scrub_and_playback() -> Result<()> {
     assert_eq!(app.displayed_view().0, free);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn actor_browse_reveals_the_mesh_and_content_opens_scene_blueprints() -> Result<()> {
+    let gpu = offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), Project::open(dir.path())?)?;
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/triangle.glb");
+    assert!(app.import_file(fixture, true));
+    app.place_selected();
+    app.select_actor(0);
+    app.navigate_content(ContentPath::Root);
+    app.show_content = false;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1360., 850.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx),
+        );
+    };
+    let click = |app: &mut Editor, id| {
+        let pos = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(id))).unwrap().center();
+        for pressed in [true, false] {
+            draw(app, vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        draw(app, vec![]);
+    };
+    draw(&mut app, vec![]);
+    draw(&mut app, vec![]);
+    click(&mut app, "test-actor-menu");
+    click(&mut app, "test-actor-browse");
+    assert!(app.show_content);
+    assert_eq!(app.selected_asset, Some(0));
+    assert_eq!(app.content_path, ContentPath::Model(0, ContentKind::Meshes));
+    assert!(ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(("test-asset-tile", 0_usize)))).is_some());
+
+    click(&mut app, "test-content-blueprints");
+    assert!(app.blueprint_ui.is_open());
+    Ok(())
+}

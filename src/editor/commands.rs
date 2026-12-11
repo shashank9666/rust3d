@@ -111,7 +111,7 @@ impl Action {
         Self::Frame,
         Self::Immersive,
     ];
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::New => "New Project…",
             Self::Open => "Open Project…",
@@ -516,7 +516,7 @@ impl Editor {
         }
     }
 
-    fn menu_action(&mut self, ui: &mut egui::Ui, action: Action) {
+    pub(super) fn menu_action(&mut self, ui: &mut egui::Ui, action: Action) {
         let mut title = action.label().to_owned();
         if self.modes.active != modes::EditorMode::Landscape {
             let previous = match action {

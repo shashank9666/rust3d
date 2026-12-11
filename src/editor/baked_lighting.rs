@@ -212,42 +212,76 @@ impl Editor {
 
     pub(super) fn build_lighting_menu(&mut self, ui: &mut egui::Ui) {
         let menu = ui.menu_button("Build", |ui| {
-            menu_section(ui, "LIGHTING");
-            let bake = ui.button("Bake Directional Shadows").on_hover_text(
-                "Precompute shadows from visible, opaque, unanimated Static meshes for one Static Directional Light."
-            );
-            #[cfg(test)]
-            ui.ctx()
-                .data_mut(|d| d.insert_temp(egui::Id::new("test-bake-lighting"), bake.rect));
-            if bake.clicked() {
-                if let Err(error) = self.bake_and_store() {
-                    self.status = (false, format!("Lighting bake failed: {error:#}"));
+            use super::menu_catalog::{matches, reference, search};
+            let q = search(ui, "build-search");
+            egui::ScrollArea::vertical().max_height(440.).show(ui, |ui| {
+                let lighting = "LIGHTING";
+                let bake_visible = matches(&q, lighting, "Bake Directional Shadows");
+                let clear_visible = matches(&q, lighting, "Clear Baked Shadows");
+                if bake_visible || clear_visible {
+                    menu_section(ui, lighting);
+                    if bake_visible {
+                        let bake = ui.button("Bake Directional Shadows").on_hover_text(
+                            "Precompute shadows from visible, opaque, unanimated Static meshes for one Static Directional Light."
+                        );
+                        #[cfg(test)]
+                        ui.ctx()
+                            .data_mut(|d| d.insert_temp(egui::Id::new("test-bake-lighting"), bake.rect));
+                        if bake.clicked() {
+                            if let Err(error) = self.bake_and_store() {
+                                self.status = (false, format!("Lighting bake failed: {error:#}"));
+                            }
+                            ui.close_menu();
+                        }
+                    }
+                    if clear_visible {
+                        if ui
+                            .add_enabled(
+                                self.baked_lighting.is_some()
+                                    || self.project.root.join(light_bake::CACHE_NAME).exists(),
+                                egui::Button::new("Clear Baked Shadows"),
+                            )
+                            .clicked()
+                        {
+                            if let Err(error) = self.clear_baked_lighting() {
+                                self.status = (false, format!("Could not clear baked shadows: {error:#}"));
+                            }
+                            ui.close_menu();
+                        }
+                    }
+                    if self.baked_lighting.is_some()
+                        || self.project.root.join(light_bake::CACHE_NAME).exists()
+                    {
+                        if self.active_baked_shadow().is_some() {
+                            ui.weak("Bake active for viewport and MP4");
+                        } else {
+                            ui.weak("Scene changed. Rebuild to update shadows.");
+                        }
+                    }
+                    ui.weak("Saved with the project (direct shadows only)");
                 }
-                ui.close_menu();
-            }
-            if ui
-                .add_enabled(
-                    self.baked_lighting.is_some()
-                        || self.project.root.join(light_bake::CACHE_NAME).exists(),
-                    egui::Button::new("Clear Baked Shadows"),
-                )
-                .clicked()
-            {
-                if let Err(error) = self.clear_baked_lighting() {
-                    self.status = (false, format!("Could not clear baked shadows: {error:#}"));
+                let geometry = "GEOMETRY";
+                if matches(&q, geometry, "Validate Scene Geometry") {
+                    menu_section(ui, geometry);
+                    if ui.button("Validate Scene Geometry")
+                        .on_hover_text("Check visible meshes without changing the scene.")
+                        .clicked()
+                    {
+                        self.status = match super::menu_catalog::validate_geometry(&self.project) {
+                            Ok((meshes, triangles)) => (true, format!(
+                                "Geometry valid: {meshes} mesh instances, {triangles} triangles"
+                            )),
+                            Err(error) => (false, format!("Geometry check failed: {error}")),
+                        };
+                        ui.close_menu();
+                    }
                 }
-                ui.close_menu();
-            }
-            if self.baked_lighting.is_some()
-                || self.project.root.join(light_bake::CACHE_NAME).exists()
-            {
-                if self.active_baked_shadow().is_some() {
-                    ui.weak("Bake active for viewport and MP4");
-                } else {
-                    ui.weak("Scene changed. Rebuild to update shadows.");
-                }
-            }
-            ui.weak("Saved with the project (direct shadows only)");
+                reference(ui, &q, "LEVEL", &["Build All Levels"]);
+                reference(ui, &q, "REFLECTIONS", &["Build Reflection Captures"]);
+                reference(ui, &q, "VISIBILITY", &["Precompute Static Visibility"]);
+                reference(ui, &q, "WORLD PARTITION", &["Build HLODs", "Build World Partition Editor Minimap"]);
+                reference(ui, &q, "TEXTURE STREAMING", &["Build Texture Streaming"]);
+            });
         });
         #[cfg(test)]
         ui.ctx()

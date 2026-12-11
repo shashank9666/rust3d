@@ -11,6 +11,7 @@ mod details_panel;
 mod gizmo;
 mod landscape_weights;
 mod media_plate;
+mod menu_catalog;
 mod mesh_terrain_mode;
 mod modes;
 mod placement;
@@ -1785,6 +1786,14 @@ impl Editor {
                             })
                             .strong(),
                         );
+                        let blueprints = ui.small_button("Scene Blueprints")
+                            .on_hover_text("Open this level's animation graph");
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-content-blueprints"), blueprints.rect));
+                        if blueprints.clicked() {
+                            self.open_blueprints();
+                            if drawer { self.drawer_open = false; }
+                        }
                         ui.separator();
                         ui.add(egui::Label::new(self.project.name()).truncate());
                         ui.horizontal(|ui| {

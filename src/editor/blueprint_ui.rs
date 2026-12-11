@@ -19,6 +19,10 @@ pub(super) struct BlueprintUi {
     wire_from: Option<NodeId>,
     message: Option<String>,
     merge_pointer_edit: bool,
+    node_query: String,
+    context_query: String,
+    context_spawn: [f32; 2],
+    focus_context_search: bool,
 }
 
 impl BlueprintUi {
@@ -62,28 +66,9 @@ impl Editor {
             let fps = self.project.sequence.fps;
             ui.horizontal_wrapped(|ui| {
                 let palette = ui.menu_button("+ Node", |ui| {
-                    for kind in [
-                        NodeKind::Time,
-                        NodeKind::Number { value: 1. },
-                        NodeKind::Add,
-                        NodeKind::Multiply,
-                        NodeKind::Sine,
-                        NodeKind::LoopPhase{period:2.},
-                        NodeKind::ActionProgress{start:1.,duration:2.},
-                        NodeKind::Output { actor: None, channel: Channel::MoveY },
-                    ] {
-                        if ui.button(kind.name()).clicked() {
-                            let spot = spawn_position(graph);
-                            match graph.add(kind, spot) {
-                                Ok(id) => {
-                                    state.selected = Some(id);
-                                    state.message = None;
-                                    self.dirty = true;
-                                }
-                                Err(err) => state.message = Some(err.to_string()),
-                            }
-                            ui.close_menu();
-                        }
+                    if let Some(kind) = node_palette(ui, &mut state.node_query, false) {
+                        let pos = spawn_position(graph);
+                        self.dirty |= add_node(graph, state, kind, pos);
                     }
                 });
                 palette.response.on_hover_text("Create a scalar animation node");
@@ -160,6 +145,59 @@ impl Editor {
             merge
         };
         self.blueprint_ui.merge_pointer_edit = pointer_down && merge_next;
+    }
+}
+
+fn node_palette(ui: &mut egui::Ui, query: &mut String, focus: bool) -> Option<NodeKind> {
+    ui.set_min_width(195.);
+    let search = ui.add(egui::TextEdit::singleline(query)
+        .hint_text("Search nodes")
+        .desired_width(190.));
+    if focus {
+        search.request_focus();
+    }
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-blueprint-palette-search"), search.rect));
+    let query = query.trim().to_ascii_lowercase();
+    let mut found = false;
+    for kind in [
+        NodeKind::Time,
+        NodeKind::Number { value: 1. },
+        NodeKind::Add,
+        NodeKind::Multiply,
+        NodeKind::Sine,
+        NodeKind::LoopPhase { period: 2. },
+        NodeKind::ActionProgress { start: 1., duration: 2. },
+        NodeKind::Output { actor: None, channel: Channel::MoveY },
+    ] {
+        if kind.name().to_ascii_lowercase().contains(&query) {
+            found = true;
+            let response = ui.button(kind.name());
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("test-blueprint-create", kind.name())), response.rect));
+            if response.clicked() {
+                ui.close_menu();
+                return Some(kind);
+            }
+        }
+    }
+    if !found {
+        ui.weak("No matching nodes");
+    }
+    None
+}
+
+fn add_node(graph: &mut Blueprint, state: &mut BlueprintUi, kind: NodeKind, pos: [f32; 2]) -> bool {
+    match graph.add(kind, pos) {
+        Ok(id) => {
+            state.selected = Some(id);
+            state.message = None;
+            true
+        }
+        Err(err) => {
+            state.message = Some(err.to_string());
+            false
+        }
     }
 }
 
@@ -379,6 +417,8 @@ fn board(
             let painter = ui.painter_at(rect);
             painter.rect_filled(rect, 0., BG);
             let visible = rect.intersect(painter.clip_rect());
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-blueprint-canvas"), (rect, visible)));
             for i in 1..(BOARD.x as i32 / 24) {
                 let x = rect.left() + (i * 24) as f32;
                 if (visible.left()..=visible.right()).contains(&x) {
@@ -395,7 +435,7 @@ fn board(
                 painter.text(
                     rect.min + egui::vec2(19., 19.),
                     Align2::LEFT_TOP,
-                    "This graph is empty. Use + Node or start with the wave demo.",
+                    "Right-click to create a node, or start with the wave demo.",
                     FontId::proportional(13.),
                     DIM,
                 );
@@ -607,6 +647,24 @@ fn board(
             if let Some((target, input)) = disconnect {
                 changed |= graph.disconnect(target, input);
             }
+            if response.secondary_clicked() {
+                if let Some(at) = response.interact_pointer_pos() {
+                    let local = at - rect.min;
+                    state.context_spawn = [
+                        local.x.clamp(0., PLACE_LIMIT[0]),
+                        local.y.clamp(0., PLACE_LIMIT[1]),
+                    ];
+                    state.context_query.clear();
+                    state.focus_context_search = true;
+                }
+            }
+            response.context_menu(|ui| {
+                let focus = std::mem::take(&mut state.focus_context_search);
+                if let Some(kind) = node_palette(ui, &mut state.context_query, focus) {
+                    let pos = state.context_spawn;
+                    changed |= add_node(graph, state, kind, pos);
+                }
+            });
         });
     changed
 }
@@ -787,6 +845,36 @@ mod tests {
         assert!(app.follow_camera_cuts);
         assert!(app.save());
         assert_eq!(Project::open(&app.project.root)?.blueprint, app.project.blueprint);
+
+        for _ in 0..3 { draw(&mut app, vec![]); }
+        let canvas: (Rect, Rect) = ctx.data(|d| d.get_temp(egui::Id::new("test-blueprint-canvas"))).unwrap();
+        let at = canvas.0.min + egui::vec2(75., 290.);
+        assert!(canvas.1.contains(at), "test click is inside the canvas");
+        for pressed in [true, false] {
+            draw(&mut app, vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at, button: egui::PointerButton::Secondary, pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        let click_canvas: (Rect, Rect) =
+            ctx.data(|d| d.get_temp(egui::Id::new("test-blueprint-canvas"))).unwrap();
+        let click_local = at - click_canvas.0.min;
+        draw(&mut app, vec![egui::Event::Text("number".into())]);
+        assert_eq!(app.blueprint_ui.context_query, "number");
+        click(
+            &mut app,
+            egui::Id::new(("test-blueprint-create", "Number")),
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(app.project.blueprint.nodes.len(), 10);
+        let new = app.project.blueprint.nodes[&app.blueprint_ui.selected.unwrap()];
+        assert_eq!(new.kind, NodeKind::Number { value: 1. });
+        assert_eq!(new.position, [click_local.x, click_local.y]);
+        shortcut(&mut app, egui::Key::Z);
+        assert_eq!(app.project.blueprint, animated);
         Ok(())
     }
 }

@@ -3037,6 +3037,15 @@ impl Editor {
                 if !self.gizmo_active() && drawer_shortcuts {
                     self.command_shortcuts(ctx);
                 }
+            } else if self.blueprint_ui.is_open()
+                && !ctx.wants_keyboard_input()
+                && !ctx.input(|i| i.pointer.primary_down())
+                && !over_dedicated_editor
+                && !self.project_settings.open
+                && !self.show_import
+                && self.preferences.is_none()
+            {
+                self.command_shortcuts(ctx);
             }
         }
         let status = if self.chrome.immersive {

@@ -181,6 +181,7 @@ pub(crate) fn valid_bindings(bindings: &BTreeMap<Action, Binding>) -> bool {
 
 const MAX_SNAPSHOT: usize = 1024 * 1024;
 const MAX_EDITS: usize = 16;
+pub(super) const BLUEPRINT_EDIT: &str = "Edit Scene Blueprint";
 #[derive(PartialEq, Eq)]
 pub(super) struct Snapshot {
     data: Vec<u8>,
@@ -213,10 +214,17 @@ fn section_matches(query: &str, actions: &[Action]) -> bool {
 
 impl Editor {
     pub(super) fn history_snapshot(&self) -> Option<Snapshot> {
+        self.history_snapshot_with_graph(&self.project.blueprint)
+    }
+
+    pub(super) fn history_snapshot_with_graph(
+        &self,
+        graph: &crate::blueprint::Blueprint,
+    ) -> Option<Snapshot> {
         let data = serde_json::to_vec(&(
             &self.project.actors,
             &self.project.sequence,
-            &self.project.blueprint,
+            graph,
             &self.project.outliner_folders,
         ))
         .ok()?;
@@ -226,13 +234,21 @@ impl Editor {
         })
     }
     pub(super) fn record_edit(&mut self, title: &'static str, before: Option<Snapshot>) {
+        self.record_scene_edit(title, before, false);
+    }
+
+    pub(super) fn record_blueprint_edit(&mut self, before: Option<Snapshot>, merge: bool) -> bool {
+        self.record_scene_edit(BLUEPRINT_EDIT, before, merge)
+    }
+
+    fn record_scene_edit(&mut self, title: &'static str, before: Option<Snapshot>, merge: bool) -> bool {
         let Some((before, after)) = before.zip(self.history_snapshot()) else {
             self.command_ui.undo.clear();
             self.command_ui.redo.clear();
-            return;
+            return false;
         };
         if before.data == after.data {
-            return;
+            return merge;
         }
         if self
             .command_ui
@@ -243,6 +259,16 @@ impl Editor {
             self.command_ui.undo.clear();
         }
         self.command_ui.redo.clear();
+        if merge {
+            if let Some(previous) = self.command_ui.undo.back_mut().filter(|e| e.title == title) {
+                previous.after = after;
+                if previous.before.data == previous.after.data {
+                    self.command_ui.undo.pop_back();
+                    return false;
+                }
+                return true;
+            }
+        }
         self.command_ui.undo.push_back(EditEntry {
             title,
             before,
@@ -251,6 +277,7 @@ impl Editor {
         if self.command_ui.undo.len() > MAX_EDITS {
             self.command_ui.undo.pop_front();
         }
+        true
     }
     fn scene_history(&mut self, redo: bool) {
         let item = if redo {
@@ -283,22 +310,27 @@ impl Editor {
         };
         let title = item.title;
         let selected = goal.selected;
-        self.project.actors = actors;
-        self.project.sequence = sequence;
+        if self.project.blueprint != blueprint {
+            self.blueprint_ui.reset_after_history();
+        }
         self.project.blueprint = blueprint;
-        self.project.outliner_folders = folders;
-        self.selected_actor = None;
-        self.selected_asset = None;
-        self.pilot_camera = None;
-        self.focus_pick_camera = None;
-        self.pose_draft = None;
-        self.follow_camera_cuts = false;
-        self.reveal_outliner = None;
-        self.chrome.clear_group_selection();
         self.posed_meshes.clear();
         self.physics_preview = Default::default();
-        if let Some(index) = selected.filter(|&i| i < self.project.actors.len()) {
-            self.select_actor(index);
+        if title != BLUEPRINT_EDIT {
+            self.project.actors = actors;
+            self.project.sequence = sequence;
+            self.project.outliner_folders = folders;
+            self.selected_actor = None;
+            self.selected_asset = None;
+            self.pilot_camera = None;
+            self.focus_pick_camera = None;
+            self.pose_draft = None;
+            self.follow_camera_cuts = false;
+            self.reveal_outliner = None;
+            self.chrome.clear_group_selection();
+            if let Some(index) = selected.filter(|&i| i < self.project.actors.len()) {
+                self.select_actor(index);
+            }
         }
         if redo {
             self.command_ui
@@ -376,13 +408,17 @@ impl Editor {
             })
     }
 
+    fn uses_terrain_history(&self) -> bool {
+        self.modes.active == modes::EditorMode::Landscape && !self.blueprint_ui.is_open()
+    }
+
     fn command_enabled(&self, action: Action) -> bool {
         match action {
             Action::ExportModel => self.command_export_asset().is_some(),
             Action::Copy | Action::Cut | Action::Duplicate => self.can_copy(),
             Action::Delete => self.active_actor().is_some(),
             Action::Paste => self.command_ui.clipboard.is_some(),
-            Action::Undo | Action::Redo if self.modes.active == modes::EditorMode::Landscape => {
+            Action::Undo | Action::Redo if self.uses_terrain_history() => {
                 self.terrain_history_available(action == Action::Redo)
             }
             Action::Undo => !self.command_ui.undo.is_empty(),
@@ -408,7 +444,7 @@ impl Editor {
                 }
             }
             Action::Undo | Action::Redo => {
-                if self.modes.active == modes::EditorMode::Landscape {
+                if self.uses_terrain_history() {
                     self.terrain_history(action == Action::Redo);
                 } else {
                     self.scene_history(action == Action::Redo);
@@ -455,8 +491,10 @@ impl Editor {
         if self.command_ui.shortcuts_open {
             return;
         }
+        let graph_open = self.blueprint_ui.is_open();
         let mut bindings: Vec<_> = Action::ALL
             .into_iter()
+            .filter(|a| !graph_open || matches!(a, Action::Undo | Action::Redo))
             .filter_map(|action| {
                 self.binding(action).and_then(|bind| {
                     egui::Key::from_name(&bind.key).map(|key| (action, bind.pattern(), key))
@@ -471,7 +509,7 @@ impl Editor {
             ));
         }
         let marker = self.command_ui.clipboard_marker.clone();
-        let standard = |a| !self.settings.shortcuts.contains_key(&a);
+        let standard = |a| !graph_open && !self.settings.shortcuts.contains_key(&a);
         let mut actions = Vec::new();
         ctx.input_mut(|i| {
             i.events.retain(|event| {
@@ -518,7 +556,7 @@ impl Editor {
 
     pub(super) fn menu_action(&mut self, ui: &mut egui::Ui, action: Action) {
         let mut title = action.label().to_owned();
-        if self.modes.active != modes::EditorMode::Landscape {
+        if !self.uses_terrain_history() {
             let previous = match action {
                 Action::Undo => self.command_ui.undo.back(),
                 Action::Redo => self.command_ui.redo.last(),
@@ -721,12 +759,12 @@ impl Editor {
                 .open(&mut open)
                 .default_width(320.)
                 .show(ctx, |ui| {
-                    ui.weak("Actor edits recorded this session. Landscape has its own history.");
+                    ui.weak("Scene edits recorded this session. Landscape has its own history.");
                     ui.horizontal(|ui| {
                         if ui
                             .add_enabled(
                                 !self.command_ui.undo.is_empty(),
-                                egui::Button::new("Undo Actor Edit"),
+                                egui::Button::new("Undo Scene Edit"),
                             )
                             .clicked()
                         {
@@ -735,7 +773,7 @@ impl Editor {
                         if ui
                             .add_enabled(
                                 !self.command_ui.redo.is_empty(),
-                                egui::Button::new("Redo Actor Edit"),
+                                egui::Button::new("Redo Scene Edit"),
                             )
                             .clicked()
                         {

@@ -18,11 +18,19 @@ pub(super) struct BlueprintUi {
     selected: Option<NodeId>,
     wire_from: Option<NodeId>,
     message: Option<String>,
+    merge_pointer_edit: bool,
 }
 
 impl BlueprintUi {
     pub(super) fn is_open(&self) -> bool {
         self.open
+    }
+
+    pub(super) fn reset_after_history(&mut self) {
+        self.selected = None;
+        self.wire_from = None;
+        self.message = None;
+        self.merge_pointer_edit = false;
     }
 }
 
@@ -33,8 +41,12 @@ impl Editor {
 
     pub(super) fn blueprint_window(&mut self, ctx: &egui::Context) {
         if !self.blueprint_ui.open || self.exit_prompt || self.project_prompt.is_some() {
+            self.blueprint_ui.merge_pointer_edit = false;
             return;
         }
+        let before = self.project.blueprint.clone();
+        let merge = self.blueprint_ui.merge_pointer_edit;
+        let pointer_down = ctx.input(|i| i.pointer.primary_down());
         let mut open = self.blueprint_ui.open;
         let window = egui::Window::new("Scene Blueprints")
             .default_size([1020., 500.])
@@ -95,6 +107,27 @@ impl Editor {
                         }
                     }
                 }
+                let timed_move = ui
+                    .add_enabled(
+                        actor.is_some(),
+                        egui::Button::new("Preset: Timed Move"),
+                    )
+                    .on_hover_text("Add editable nodes: move the selected actor on X over one second starting at the playhead");
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-blueprint-timed-move"), timed_move.rect));
+                if timed_move.clicked() {
+                    if let Some(actor) = actor {
+                        let start = frame as f32 / fps as f32;
+                        match graph.timed_move(actor, actors.len(), start) {
+                            Ok(id) => {
+                                state.selected = Some(id);
+                                state.message = None;
+                                self.dirty = true;
+                            }
+                            Err(err) => state.message = Some(err.to_string()),
+                        }
+                    }
+                }
                 ui.separator();
                 ui.monospace(format!("Frame {frame:04} · {:.2} s", frame as f32 / fps as f32));
             });
@@ -120,6 +153,13 @@ impl Editor {
             });
         });
         self.blueprint_ui.open = open;
+        let merge_next = if self.project.blueprint != before {
+            let snapshot = self.history_snapshot_with_graph(&before);
+            self.record_blueprint_edit(snapshot, merge)
+        } else {
+            merge
+        };
+        self.blueprint_ui.merge_pointer_edit = pointer_down && merge_next;
     }
 }
 
@@ -679,8 +719,13 @@ mod tests {
                 },
             ],
         );
-        let moved = origin + egui::vec2(32., 18.);
-        draw(&mut app, vec![egui::Event::PointerMoved(moved)]);
+        let moved = origin + egui::vec2(48., 24.);
+        for offset in [
+            egui::vec2(16., 8.), Vec2::ZERO,
+            egui::vec2(32., 16.), egui::vec2(48., 24.),
+        ] {
+            draw(&mut app, vec![egui::Event::PointerMoved(origin + offset)]);
+        }
         draw(
             &mut app,
             vec![egui::Event::PointerButton {
@@ -694,13 +739,54 @@ mod tests {
             app.project.blueprint.nodes[&id].position, before,
             "node is draggable"
         );
+        let shortcut = |app: &mut Editor, key| {
+            for pressed in [true, false] {
+                draw(app, vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                }]);
+            }
+        };
+        let after_drag = app.project.blueprint.nodes[&id].position;
+        shortcut(&mut app, egui::Key::Z);
+        assert_eq!(app.project.blueprint.nodes[&id].position, before);
+        shortcut(&mut app, egui::Key::Y);
+        assert_eq!(app.project.blueprint.nodes[&id].position, after_drag);
         assert!(app.save());
         let reopened = Project::open(&app.project.root)?;
         assert_eq!(reopened.blueprint, app.project.blueprint);
         if let Some(file) = std::env::var_os("RE5_BLUEPRINT_CAPTURE") {
             let shapes = draw(&mut app, vec![egui::Event::PointerGone]);
-            snapshot(&gpu, &ctx, shapes, textures.into_inner(), size, file)?;
+            let texture_delta = std::mem::take(&mut *textures.borrow_mut());
+            snapshot(&gpu, &ctx, shapes, texture_delta, size, file)?;
         }
+        let wave_graph = app.project.blueprint.clone();
+        app.transport.seek(48);
+        click(
+            &mut app,
+            egui::Id::new("test-blueprint-timed-move"),
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(app.project.blueprint.nodes.len(), 9);
+        assert!(app.project.blueprint.wires.starts_with(&wave_graph.wires));
+        app.transport.seek(60);
+        let transform = app.actor_visual_transform(actor, &app.project.actors[actor]);
+        assert!((transform.w_axis.x - 1.5).abs() < 1e-4);
+        assert_eq!(app.project.actors[actor].position.x, 0.);
+        let animated = app.project.blueprint.clone();
+        app.follow_camera_cuts = true;
+        shortcut(&mut app, egui::Key::Z);
+        assert_eq!(app.project.blueprint, wave_graph);
+        assert_eq!(app.transport.frame(), 60);
+        assert!(app.follow_camera_cuts);
+        shortcut(&mut app, egui::Key::Y);
+        assert_eq!(app.project.blueprint, animated);
+        assert!(app.follow_camera_cuts);
+        assert!(app.save());
+        assert_eq!(Project::open(&app.project.root)?.blueprint, app.project.blueprint);
         Ok(())
     }
 }

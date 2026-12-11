@@ -461,6 +461,44 @@ impl Blueprint {
         value
     }
 
+    /// Append an editable move without covering existing nodes or replacing an output.
+    pub fn timed_move(&mut self, actor: usize, actor_count: usize, start: f32) -> Result<NodeId> {
+        let offsets = [[0., 0.], [0., 125.], [205., 0.], [410., 0.]];
+        let mut positions = None;
+        'rows: for row in 0..6 {
+            for column in 0..5 {
+                let origin = [30. + column as f32 * 165., 35. + row as f32 * 100.];
+                let candidate = offsets.map(|[x, y]| [origin[0] + x, origin[1] + y]);
+                if candidate.iter().all(|&[x, y]| {
+                    x <= PLACE_LIMIT[0] && y <= PLACE_LIMIT[1] && self.nodes.values().all(|node| {
+                        (node.position[0] - x).abs() >= 170. || (node.position[1] - y).abs() >= 96.
+                    })
+                }) {
+                    positions = Some(candidate);
+                    break 'rows;
+                }
+            }
+        }
+        let [progress_at, distance_at, multiply_at, output_at] =
+            positions.context("No room to lay out a Timed Move; move existing nodes first")?;
+        let mut draft = self.clone();
+        let progress = draft.add(NodeKind::ActionProgress { start, duration: 1. }, progress_at)?;
+        let distance = draft.add(NodeKind::Number { value: 3. }, distance_at)?;
+        let multiply = draft.add(NodeKind::Multiply, multiply_at)?;
+        let output = draft.add(NodeKind::Output { actor: None, channel: Channel::MoveX }, output_at)?;
+        draft.set_output(output, Some(actor), Channel::MoveX, actor_count)?;
+        for (source, target, input) in [
+            (progress, multiply, 0),
+            (distance, multiply, 1),
+            (multiply, output, 0),
+        ] {
+            draft.connect(Wire { source, target, input })?;
+        }
+        draft.validate(actor_count)?;
+        *self = draft;
+        Ok(output)
+    }
+
     pub fn wave(&mut self, actor: usize, actor_count: usize) -> Result<NodeId> {
         let mut draft = self.clone();
         let time = draft.add(NodeKind::Time, [30., 50.])?;
@@ -496,6 +534,46 @@ impl Blueprint {
 mod tests {
     use super::*;
     use crate::project::{Project, SceneActorKind};
+
+    #[test]
+    fn timed_move_preset_starts_at_the_playhead_and_survives_reopen() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::open(dir.path())?;
+        let actor = project.place_scene_actor(SceneActorKind::Empty, Vec3::ZERO)?;
+        assert!(project.blueprint.timed_move(actor, 1, f32::NAN).is_err());
+        assert!(project.blueprint.is_empty());
+        project.blueprint.timed_move(actor, 1, 2.)?;
+        let graph = project.blueprint.clone();
+        assert!(project.blueprint.timed_move(actor, 1, 3.).is_err());
+        assert_eq!(project.blueprint, graph);
+        let other = project.place_scene_actor(SceneActorKind::Empty, Vec3::ZERO)?;
+        project.blueprint.timed_move(other, 2, 4.)?;
+        for (&id, original) in &graph.nodes {
+            assert_eq!(project.blueprint.nodes[&id], *original);
+        }
+        assert!(project.blueprint.wires.starts_with(&graph.wires));
+        assert_eq!(project.blueprint.nodes.len(), 8);
+        for (&id, node) in &project.blueprint.nodes {
+            if !graph.nodes.contains_key(&id) {
+                assert!(graph.nodes.values().all(|old|
+                    (old.position[0] - node.position[0]).abs() >= 170.
+                    || (old.position[1] - node.position[1]).abs() >= 96.
+                ));
+            }
+        }
+        project.save()?;
+        let reopened = Project::open(dir.path())?;
+        let mut later = reopened.actors[other].clone();
+        reopened.blueprint.adjustment(other, 108, 24).unwrap().apply(&mut later);
+        assert_eq!(later.position.x, 1.5);
+        for (frame, expected) in [(96, 3.), (60, 1.5), (0, 0.), (48, 0.), (54, 0.46875), (72, 3.)] {
+            let mut moved = reopened.actors[actor].clone();
+            reopened.blueprint.adjustment(actor, frame, 24).unwrap().apply(&mut moved);
+            assert!((moved.position.x - expected).abs() < 1e-5);
+            assert_eq!((moved.position.y, moved.position.z), (0., 0.));
+        }
+        Ok(())
+    }
 
     #[test]
     fn wave_is_deterministic_and_remaps_targets() -> Result<()> {

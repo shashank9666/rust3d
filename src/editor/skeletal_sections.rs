@@ -237,6 +237,46 @@ impl Editor {
                         .suffix("×"),
                 );
                 ui.checkbox(&mut change.playback.repeat, "Loop inside section");
+                let duration = clip.duration;
+                if duration >= 2. * crate::rig::MIN_SOURCE_WINDOW {
+                    let current_out = change.playback.source_out.unwrap_or(duration);
+                    let gap = 1.25 * crate::rig::MIN_SOURCE_WINDOW;
+                    ui.separator();
+                    ui.strong("Source Trim");
+                    ui.weak("Changes the sampled motion, not the section's timeline position.");
+                    ui.add(egui::DragValue::new(&mut change.playback.source_in)
+                        .range(0. ..=(current_out - gap).max(0.))
+                        .speed(0.01).fixed_decimals(3).prefix("Source In ").suffix(" s"));
+                    let mut end = change.playback.source_out.unwrap_or(duration);
+                    if ui.add(egui::DragValue::new(&mut end)
+                        .range((change.playback.source_in + gap).min(duration)..=duration)
+                        .speed(0.01).fixed_decimals(3).prefix("Source Out ").suffix(" s")).changed() {
+                        change.playback.source_out = (end < duration).then_some(end);
+                    }
+                    if let Some(source) = (frame < section.end)
+                        .then(|| rig.source_time(section.playback, frame, rate)).flatten() {
+                        let set_in = ui.add_enabled(source < current_out - gap,
+                            egui::Button::new("Set Source In from Playhead"));
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-clip-source-in"), set_in.rect));
+                        if set_in.clicked() {
+                            change.playback.source_in = source;
+                            ui.close_menu();
+                        }
+                        let set_out = ui.add_enabled(source > change.playback.source_in + gap,
+                            egui::Button::new("Set Source Out from Playhead"));
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-clip-source-out"), set_out.rect));
+                        if set_out.clicked() {
+                            change.playback.source_out = (source < duration).then_some(source);
+                            ui.close_menu();
+                        }
+                    }
+                    if ui.button("Use Full Source Clip").clicked() {
+                        change.playback.source_in = 0.;
+                        change.playback.source_out = None;
+                    }
+                }
                 if frame > section.start() && ui.button("Set end to playhead").clicked() {
                     change.end = frame;
                     ui.close_menu();
@@ -397,6 +437,30 @@ fn sequencer_adds_and_drags_skeletal_sections() -> anyhow::Result<()> {
         start + delta,
         "drag to a new frame"
     );
+    let base = app.project.actors[index].animation_sections[1];
+    let trim = |app: &mut Editor, at, action| {
+        app.seek_sequence(at);
+        draw(app, vec![]);
+        let pos = widget(egui::Id::new(("test-clip-body", 1_usize))).center();
+        for pressed in [true, false] {
+            draw(app, vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Secondary, modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        draw(app, vec![]);
+        click(app, widget(egui::Id::new(action)).center());
+    };
+    trim(&mut app, base.start() + 6, "test-clip-source-in");
+    let shifted = app.project.actors[index].animation_sections[1];
+    assert_eq!(shifted.playback.source_in, 0.25);
+    assert_eq!((shifted.start(), shifted.end), (base.start(), base.end));
+    trim(&mut app, base.start() + 12, "test-clip-source-out");
+    let trimmed = app.project.actors[index].animation_sections[1];
+    assert_eq!(trimmed.playback.source_out, Some(0.75));
+    assert_eq!((trimmed.start(), trimmed.end), (base.start(), base.end));
     assert!(app.save());
     assert_eq!(
         Project::open(dir.path())?.actors[index].animation_sections,

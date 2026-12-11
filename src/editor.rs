@@ -1355,7 +1355,12 @@ impl Editor {
                     egui::ComboBox::from_id_salt(("rig-clip", index)).selected_text(label).show_ui(ui, |ui| {
                         ui.selectable_value(&mut actor.playback, None, "Bind Pose");
                         for (i, clip) in rig.clips.iter().enumerate() {
-                            let target = Some(crate::rig::Playback { clip: i, ..actor.playback.unwrap_or_else(|| crate::rig::Playback::new(i)) });
+                            let target = Some(actor.playback.map_or_else(|| crate::rig::Playback::new(i), |playback| {
+                                if playback.clip == i { playback } else {
+                                    crate::rig::Playback { start_frame: playback.start_frame, speed: playback.speed,
+                                        repeat: playback.repeat, ..crate::rig::Playback::new(i) }
+                                }
+                            }));
                             ui.selectable_value(&mut actor.playback, target, format!("{} ({:.2}s)", clip.name, clip.duration));
                         }
                     });

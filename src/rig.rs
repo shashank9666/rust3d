@@ -251,6 +251,39 @@ fn retargeted_hip_motion_is_optional_and_survives_reopen() -> Result<()> {
     Ok(())
 }
 
+
+#[test]
+fn source_trim_loops_holds_and_preserves_legacy_projects() -> Result<()> {
+    use crate::project::Project;
+    let dir = tempfile::tempdir()?;
+    let mut project = Project::open(dir.path())?;
+    let asset = project.import(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/two-joint-arm.glb").as_path())?;
+    let actor = project.place(asset)?;
+    let rig = project.assets[asset].mesh.rig.as_ref().unwrap();
+    let legacy: Playback = serde_json::from_str(r#"{"clip":0,"start_frame":2,"speed":1.0,"repeat":true}"#)?;
+    assert_eq!(legacy.source_in, 0.);
+    assert!(legacy.source_out.is_none());
+    let clip = Playback { source_in: 0.5, source_out: Some(1.25), ..legacy };
+    assert!(clip.valid(rig));
+    assert_eq!(rig.source_time(clip, 1, 24), None);
+    assert_eq!(rig.source_time(clip, 2, 24), Some(0.5));
+    assert_eq!(rig.source_time(clip, 14, 24), Some(1.));
+    assert_eq!(rig.source_time(clip, 20, 24), Some(0.5));
+    let held = Playback { repeat: false, ..clip };
+    assert_eq!(rig.source_time(held, 50, 24), Some(1.25));
+    assert!(!Playback { source_out: Some(0.25), ..clip }.valid(rig));
+    assert!(!Playback { source_out: Some(3.), ..clip }.valid(rig));
+    assert!(!Playback { source_in: f32::NAN, ..clip }.valid(rig));
+    project.actors[actor].animation_sections.push(Section { playback: held, end: 60 });
+    project.save()?;
+    let reopened = Project::open(&project.root)?;
+    let saved = reopened.actors[actor].animation_sections[0];
+    assert_eq!(saved.playback, held);
+    let rig = reopened.assets[asset].mesh.rig.as_ref().unwrap();
+    assert_eq!(rig.source_time(saved.playback, 2, 24), Some(0.5));
+    Ok(())
+}
+
 #[test]
 fn overlapping_sections_seek_and_roundtrip() -> Result<()> {
     use crate::project::{Project, SceneActorKind};
@@ -443,7 +476,16 @@ pub struct Playback {
     pub start_frame: u32,
     pub speed: f32,
     pub repeat: bool,
+    #[serde(default, skip_serializing_if = "source_starts_at_zero")]
+    pub source_in: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_out: Option<f32>,
 }
+
+fn source_starts_at_zero(time: &f32) -> bool { *time == 0. }
+
+pub(crate) const MIN_SOURCE_WINDOW: f32 = 0.0001;
+
 impl Playback {
     pub fn new(clip: usize) -> Self {
         Self {
@@ -451,11 +493,21 @@ impl Playback {
             start_frame: 0,
             speed: 1.,
             repeat: true,
+            source_in: 0.,
+            source_out: None,
         }
     }
 
+    fn source_range(self, duration: f32) -> Option<(f32, f32)> {
+        if !duration.is_finite() || duration < 0. { return None; }
+        if self.source_in == 0. && self.source_out.is_none() { return Some((0., duration)); }
+        let end = self.source_out.unwrap_or(duration);
+        ((0. ..=duration).contains(&self.source_in) && (0. ..=duration).contains(&end)
+            && end - self.source_in >= MIN_SOURCE_WINDOW).then_some((self.source_in, end))
+    }
+
     pub fn valid(self, rig: &Rig) -> bool {
-        self.clip < rig.clips.len()
+        rig.clips.get(self.clip).is_some_and(|clip| self.source_range(clip.duration).is_some())
             && self.start_frame <= crate::sequence::LAST_FRAME
             && (0.05..=4.).contains(&self.speed)
     }
@@ -1101,7 +1153,8 @@ impl Rig {
         if !play.valid(self) || !frame.is_finite() || frame < play.start_frame as f32 {
             return None;
         }
-        let duration = self.clips[play.clip].duration;
+        let (source_in, source_out) = play.source_range(self.clips[play.clip].duration)?;
+        let duration = source_out - source_in;
         let elapsed = (frame - play.start_frame as f32) * play.speed / fps.max(1) as f32;
         let time = if play.repeat && duration > 1e-6 {
             elapsed.rem_euclid(duration)
@@ -1110,8 +1163,12 @@ impl Rig {
         };
         Some(Moment {
             clip: play.clip,
-            time,
+            time: source_in + time,
         })
+    }
+
+    pub(crate) fn source_time(&self, playback: Playback, frame: u32, fps: u32) -> Option<f32> {
+        self.moment(playback, frame as f32, fps).map(|moment| moment.time)
     }
 
     pub(crate) fn sample(

@@ -924,6 +924,84 @@ mod tests {
         Ok(())
     }
 
+
+    #[test]
+    #[ignore = "native wgpu adapter and FFmpeg required; RUST3D_RETARGET_PROOF_DIR optionally writes a standalone local demo"]
+    fn retargeted_hip_motion_reaches_decoded_mp4_after_reopen() -> Result<()> {
+        use crate::rig::{Playback, Section};
+        let gpu = offscreen_gpu()?;
+        let temp = tempfile::tempdir()?;
+        let requested = std::env::var_os("RUST3D_RETARGET_PROOF_DIR").map(PathBuf::from);
+        let folder = if let Some(path) = &requested {
+            std::fs::create_dir(path).context("Proof directory must not already exist")?;
+            path.as_path()
+        } else {
+            temp.path()
+        };
+        let fixtures = folder.join("Fixtures");
+        std::fs::create_dir(&fixtures)?;
+        let (source, target) = crate::rig::test_retarget_pair_with_motion(&fixtures)?;
+        let mut project = Project::open(folder)?;
+        let source = project.import(&source)?;
+        let target = project.import(&target)?;
+        let actor = project.place(target)?;
+        let stationary = project.install_retargeted_clip(target, source, 0, false)?;
+        let hips = project.install_retargeted_clip(target, source, 0, true)?;
+        let cut = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::new(0.45, 1., 5.))?;
+        project.sequence.set_cut(0, cut, &project.actors)?;
+        let dims = [320_u32, 180_u32];
+        let (first, last) = if requested.is_some() { (0, 47) } else { (22, 25) };
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let progress = |app: &mut Editor, opts: Options| -> Result<()> {
+            app.start_movie(opts, &ctx)?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while app.movie.job.is_some() && std::time::Instant::now() < deadline {
+                let _ = ctx.run(egui::RawInput::default(), |ctx| app.draw(ctx));
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            ensure!(app.movie.job.is_none() && app.status.0, "{}", app.status.1);
+            Ok(())
+        };
+        let mut images = Vec::new();
+        for (clip, name) in [(stationary, "in-place.mp4"), (hips, "hip-motion.mp4")] {
+            project.actors[actor].animation_sections = vec![Section {
+                playback: Playback { repeat: false, ..Playback::new(clip) },
+                end: 48,
+            }];
+            project.save()?;
+            let reopened = Project::open(folder)?;
+            assert_eq!(reopened.actors[actor].animation_sections[0].playback.clip, clip);
+            let mut app = Editor::from_project(Viewport::new(&gpu), reopened)?;
+            let mut opts = Options::new(folder, name, dims, first, last)?;
+            opts.shutter = Shutter { angle: 180., samples: 2 };
+            progress(&mut app, opts.clone())?;
+            let ffmpeg = std::env::var_os("RE5_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
+            let decoded = Command::new(ffmpeg).args(["-v", "error", "-i"]).arg(&opts.path)
+                .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"]).output()?;
+            ensure!(decoded.status.success(), "FFmpeg could not decode the exported shot");
+            let stride = (dims[0] * dims[1] * 3) as usize;
+            assert_eq!(decoded.stdout.len(), stride * (last - first + 1) as usize);
+            let frame = 24 - first;
+            images.push(decoded.stdout[frame as usize * stride..(frame as usize + 1) * stride].to_vec());
+        }
+        // Compare the same frame, camera, target asset, and rotation animation.
+        // The subject's bright silhouette must travel only in the opt-in export.
+        let center = |pixels: &[u8]| -> Result<f32> {
+            let (sum, count) = pixels.chunks_exact(3).enumerate()
+                .filter(|(_, rgb)| rgb.iter().copied().max().unwrap_or(0) >= 90)
+                .fold((0_u64, 0_u64), |(sum, count), (i, _)| {
+                    (sum + (i % dims[0] as usize) as u64, count + 1)
+                });
+            ensure!(count > 30, "Retarget proof did not contain the visible subject");
+            Ok(sum as f32 / count as f32)
+        };
+        let in_place = center(&images[0])?;
+        let moving = center(&images[1])?;
+        assert!(moving - in_place > 10., "expected rightward travel: {in_place:.1} -> {moving:.1}");
+        Ok(())
+    }
+
     #[test]
     #[ignore = "native wgpu adapter and FFmpeg required"]
     fn mouth_keys_render_to_mp4_without_a_body_clip() -> Result<()> {

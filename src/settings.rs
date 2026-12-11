@@ -26,6 +26,22 @@ pub(crate) struct LayoutPreset {
     pub browser_visible: bool,
     pub sidebar_visible: bool,
     pub outliner_fraction: Option<f32>,
+    #[serde(default)]
+    pub hide_outliner: bool,
+    #[serde(default)]
+    pub hide_details: bool,
+    #[serde(default)]
+    pub hide_viewport_toolbar: bool,
+    #[serde(default)]
+    pub hide_viewport_ui: bool,
+    #[serde(default)]
+    pub world_settings_visible: bool,
+    #[serde(default)]
+    pub sequencer_visible: bool,
+    #[serde(default)]
+    pub output_log_visible: bool,
+    #[serde(default)]
+    pub place_actors_visible: bool,
 }
 
 pub(crate) fn valid_layout_name(name: &str) -> bool {
@@ -34,7 +50,7 @@ pub(crate) fn valid_layout_name(name: &str) -> bool {
 }
 
 impl LayoutPreset {
-    fn valid(self) -> bool {
+    pub(crate) fn valid(self) -> bool {
         self.viewport_layout < 12 && self.browser_dock < 6
             && self.outliner_fraction.is_none_or(|f| (0.30..=0.78).contains(&f))
     }
@@ -50,6 +66,8 @@ pub struct EditorSettings {
     >,
     pub viewport_layout: u8,
     pub browser_dock: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) active_workspace: Option<LayoutPreset>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub(crate) layouts: std::collections::BTreeMap<String, LayoutPreset>,
     pub show_landscape_streaming_proxies: bool,
@@ -68,6 +86,7 @@ impl Default for EditorSettings {
             shortcuts: Default::default(),
             viewport_layout: 0,
             browser_dock: 0,
+            active_workspace: None,
             layouts: Default::default(),
             show_landscape_streaming_proxies: true,
             translation_snap: true,
@@ -94,7 +113,8 @@ impl EditorSettings {
             "invalid editor layout setting"
         );
         ensure!(
-            self.layouts.len() <= MAX_LAYOUT_PRESETS
+            self.active_workspace.is_none_or(LayoutPreset::valid)
+                && self.layouts.len() <= MAX_LAYOUT_PRESETS
                 && self.layouts.iter().all(|(name, preset)| valid_layout_name(name) && preset.valid()),
             "invalid named layout preset"
         );

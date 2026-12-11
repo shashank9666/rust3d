@@ -43,6 +43,17 @@ pub(crate) enum Action {
     SeqTrimLeft,
     SeqTrimRight,
     SeqSearch,
+    LevelNew,
+    LevelOpen,
+    AssetOpen,
+    SaveAs,
+    SaveAll,
+    ChooseSave,
+    ExportAll,
+    ZipProject,
+    ProjectDirectory,
+    ViewportToolbar,
+    NativeFullscreen,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +108,9 @@ impl Binding {
         if action.sequencer() && !self.alt && matches!(key, ArrowUp | ArrowDown | ArrowLeft | ArrowRight | Space | Enter | Comma | Period | Slash) {
             return true;
         }
+        if action == Action::NativeFullscreen && key == F11 && self.shift && !self.command && !self.alt {
+            return true;
+        }
         if self.command {
             !matches!(key, C | V | X)
                 && key.name().len() == 1
@@ -112,7 +126,7 @@ impl Binding {
     }
 }
 impl Action {
-    const ALL: [Self; 38] = [
+    const ALL: [Self; 49] = [
         Self::New,
         Self::Open,
         Self::Save,
@@ -151,6 +165,17 @@ impl Action {
         Self::SeqTrimLeft,
         Self::SeqTrimRight,
         Self::SeqSearch,
+        Self::LevelNew,
+        Self::LevelOpen,
+        Self::AssetOpen,
+        Self::SaveAs,
+        Self::SaveAll,
+        Self::ChooseSave,
+        Self::ExportAll,
+        Self::ZipProject,
+        Self::ProjectDirectory,
+        Self::ViewportToolbar,
+        Self::NativeFullscreen,
     ];
     pub(super) fn sequencer(self) -> bool {
         matches!(self,
@@ -163,7 +188,7 @@ impl Action {
         match self {
             Self::New => "New Project…",
             Self::Open => "Open Project…",
-            Self::Save => "Save Level",
+            Self::Save => "Save Current Level",
             Self::Import => "Import Into Level…",
             Self::ExportModel => "Export Selected Model…",
             Self::Undo => "Undo",
@@ -198,6 +223,17 @@ impl Action {
             Self::SeqSplit => "Split Selected Section at Playhead",
             Self::SeqTrimLeft => "Trim Left Edge to Playhead",
             Self::SeqTrimRight => "Trim Right Edge to Playhead",
+            Self::LevelNew => "New Level...",
+            Self::LevelOpen => "Open Level...",
+            Self::AssetOpen => "Open Asset...",
+            Self::SaveAs => "Save Current Level As...",
+            Self::SaveAll => "Save All",
+            Self::ChooseSave => "Choose Files to Save...",
+            Self::ExportAll => "Export All...",
+            Self::ZipProject => "Zip Project...",
+            Self::ProjectDirectory => "Open Current Project Directory",
+            Self::ViewportToolbar => "Show Viewport Toolbar",
+            Self::NativeFullscreen => "Enable Fullscreen",
             Self::SeqSearch => "Search Tracks",
         }
     }
@@ -226,8 +262,14 @@ impl Action {
             _ => {}
         }
         let (key, cmd, alt) = match self {
-            Self::New => (N, true, false),
-            Self::Open => (O, true, false),
+            Self::LevelNew => (N, true, false),
+            Self::LevelOpen => (O, true, false),
+            Self::AssetOpen => (P, true, false),
+            Self::SaveAs => (S, true, true),
+            Self::SaveAll => return Some(Binding::new(S, true, false, true)),
+            Self::ChooseSave => return Some(Binding::new(S, true, true, true)),
+            Self::ViewportToolbar => return Some(Binding::new(T, true, false, true)),
+            Self::NativeFullscreen => return Some(Binding::new(F11, false, false, true)),
             Self::Save => (S, true, false),
             Self::Undo => (Z, true, false),
             Self::Redo => (Y, true, false),
@@ -285,7 +327,6 @@ struct EditEntry {
 }
 #[derive(Default)]
 pub(super) struct CommandUi {
-    file_query: String,
     edit_query: String,
     shortcut_query: String,
     shortcuts_open: bool,
@@ -513,6 +554,7 @@ impl Editor {
     fn command_enabled(&self, action: Action) -> bool {
         match action {
             Action::ExportModel => self.command_export_asset().is_some(),
+            Action::ExportAll => self.project.actors.iter().any(|a| a.scene.is_none() && self.project.assets.get(a.asset).is_some()),
             Action::Copy | Action::Cut | Action::Duplicate => self.can_copy(),
             Action::Delete => self.active_actor().is_some(),
             Action::Paste => self.command_ui.clipboard.is_some(),
@@ -532,10 +574,14 @@ impl Editor {
         match action {
             Action::New => self.leave_for(Page::New),
             Action::Open => self.leave_for(Page::Recent),
-            Action::Save => {
+            Action::Save | Action::SaveAll => {
                 self.save();
             }
             Action::Import => self.open_import(true),
+            Action::ViewportToolbar => self.toggle_viewport_toolbar(),
+            Action::NativeFullscreen => self.toggle_native_fullscreen(ctx),
+            Action::LevelNew | Action::LevelOpen | Action::AssetOpen | Action::SaveAs
+            | Action::ChooseSave | Action::ExportAll | Action::ZipProject | Action::ProjectDirectory => self.file_command(action),
             Action::ExportModel => {
                 if let Some(i) = self.command_export_asset() {
                     self.open_model_export(i);
@@ -592,7 +638,7 @@ impl Editor {
             .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
         if self.command_ui.shortcuts_open || self.blueprint_ui.is_open()
             || self.movie.is_open() || self.show_import || self.exit_prompt
-            || self.project_prompt.is_some() || self.model_export.is_some()
+            || self.project_prompt.is_some() || self.model_export.is_some() || self.file_ui.modal_open()
             || self.project_settings.open || self.preferences.is_some()
             || editing_text || ctx.memory(|m| m.any_popup_open())
             || !ui.rect_contains_pointer(ui.max_rect())
@@ -700,11 +746,28 @@ impl Editor {
                 title.push_str(e.title);
             }
         }
-        let mut button = egui::Button::new(title);
+        let icon = match action {
+            Action::LevelNew | Action::New => Some(Icon::Add),
+            Action::LevelOpen | Action::Open | Action::ProjectDirectory => Some(Icon::Folder),
+            Action::AssetOpen => Some(Icon::Mesh),
+            Action::Save | Action::SaveAs | Action::SaveAll | Action::ChooseSave => Some(Icon::Save),
+            Action::Import | Action::ExportAll | Action::ExportModel => Some(Icon::Import),
+            Action::ZipProject => Some(Icon::Scene),
+            _ => None,
+        };
+        let mut button = egui::Button::new(if icon.is_some() { format!("     {title}") } else { title });
         if let Some(binding) = self.binding(action) {
             button = button.shortcut_text(binding.label());
         }
-        let response = ui.add_enabled(self.command_enabled(action), button);
+        let enabled = self.command_enabled(action);
+        let response = ui.add_enabled(enabled, button);
+        if let Some(icon) = icon {
+            let icon_rect = Rect::from_center_size(
+                Pos2::new(response.rect.left() + 10., response.rect.center().y),
+                Vec2::splat(13.),
+            );
+            paint_glyph(ui.painter(), icon_rect, icon, if enabled { DIM } else { LINE });
+        }
         #[cfg(test)]
         ui.ctx().data_mut(|d| {
             d.insert_temp(egui::Id::new(("command-menu", action as u8)), response.rect)
@@ -716,34 +779,7 @@ impl Editor {
     }
 
     pub(super) fn file_edit_menus(&mut self, ui: &mut egui::Ui) {
-        let file = ui.menu_button("File", |ui| {
-            ui.set_min_width(280.);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.command_ui.file_query)
-                    .hint_text("Start typing to search")
-                    .desired_width(270.),
-            );
-            let q = self.command_ui.file_query.trim().to_lowercase();
-            for (section, actions) in [
-                ("PROJECT", &[Action::New, Action::Open][..]),
-                ("SAVE", &[Action::Save]),
-                ("IMPORT / EXPORT", &[Action::Import, Action::ExportModel]),
-            ] {
-                if !section_matches(&q, actions) {
-                    continue;
-                }
-                menu_section(ui, section);
-                for &action in actions {
-                    if action.label().to_lowercase().contains(&q) {
-                        self.menu_action(ui, action);
-                    }
-                }
-            }
-            if "exit".contains(&q) && ui.button("Exit").clicked() {
-                ui.close_menu();
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        });
+        let file = ui.menu_button("File", |ui| self.render_file_menu(ui));
         let edit = ui.menu_button("Edit", |ui| {
             ui.set_min_width(300.);
             ui.add(

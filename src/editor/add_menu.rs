@@ -260,7 +260,7 @@ pub(super) struct AddMenu {
     query: String,
     panel_query: String,
     panel_category: AddCategory,
-    panel_open: bool,
+    pub(super) panel_open: bool,
     recent: VecDeque<Recent>,
     // A placed stock primitive may materialize a new mesh; keep one recent row.
     in_actor_action: bool,

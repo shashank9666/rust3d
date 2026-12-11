@@ -3612,11 +3612,20 @@ mod tests {
         viewport.draw([64, 64], &camera, &[]);
         let clear = read64(&state, &viewport);
 
+        viewport.apply_editor_show_flags(true, true, true, 5, 5);
+        viewport.draw([64, 64], &camera, &[]);
+        assert_eq!(clear, read64(&state, &viewport), "Cinematic sampling must not recolor clear sky");
         settings.opacity = 0.9;
         let cloud = SceneActor::VolumetricCloud(settings);
         viewport.set_scene_effects([(&cloud, Mat4::IDENTITY)]);
         viewport.draw([64, 64], &camera, &[]);
         let cloudy = read64(&state, &viewport);
+        viewport.apply_editor_show_flags(true, true, true, 5, 5);
+        viewport.draw([64, 64], &camera, &[]);
+        let cinematic = read64(&state, &viewport);
+        assert!(cloudy.chunks_exact(4).zip(cinematic.chunks_exact(4))
+            .filter(|(a,b)| a[0].abs_diff(b[0]) > 2).count() > 40,
+            "Cinematic cloud integration must affect the rendered volume");
         for y in [31, 32] {
             // These rays are within 0.001 of horizontal. The old plane
             // implementation skipped them entirely, leaving a gap.
@@ -3633,6 +3642,7 @@ mod tests {
         if let Some(path) = std::env::var_os("RUST3D_CLOUD_CAPTURE") {
             let cloud = SceneActor::VolumetricCloud(CloudSettings::default());
             viewport.set_scene_effects([(&cloud, Mat4::IDENTITY)]);
+            viewport.apply_editor_show_flags(true, true, true, 5, 5);
             viewport.fov_deg = 65.;
             let camera = OrbitCamera {
                 target: Vec3::new(0., 8., -15.),

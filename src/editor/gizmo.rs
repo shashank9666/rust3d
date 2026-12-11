@@ -397,7 +397,7 @@ impl Editor {
     }
 
     fn gizmo_guide(&self, rect: Rect) -> Option<(usize, Actor, Guide)> {
-        if self.chrome.gizmo_hidden || self.selected_landscape_proxy().is_some() {
+        if self.window_ui.hide_viewport_ui || self.chrome.gizmo_hidden || self.selected_landscape_proxy().is_some() {
             return None;
         }
         let i = self.selected_actor?;

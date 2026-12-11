@@ -70,6 +70,14 @@ struct Recents {
     entries: Vec<PathBuf>,
 }
 
+pub(crate) fn recent_project_paths() -> Vec<PathBuf> {
+    Recents::load(profile_path()).entries
+}
+
+pub(crate) fn remember_open_project(root: &Path) -> Result<()> {
+    Recents::load(profile_path()).record(root)
+}
+
 impl Recents {
     fn load(file: Option<PathBuf>) -> Self {
         let entries = file
@@ -936,6 +944,7 @@ pub struct Launcher {
     first_browser: bool,
     draw_editor: bool,
     leave: Option<Page>,
+    switching_project: bool,
     launch_time: Instant,
     timing: bool,
     startup_log: Option<Arc<StartupLog>>,
@@ -968,6 +977,7 @@ impl Launcher {
             first_browser: true,
             draw_editor: true,
             leave: None,
+            switching_project: false,
             launch_time,
             timing,
             startup_log: profile_path().and_then(|p| StartupLog::open(&p.with_file_name("startup.log")).ok()).map(Arc::new),
@@ -1221,7 +1231,11 @@ impl Launcher {
                             if let Err(err) = self.recents.record(&root) {
                                 eprintln!("Could not save recent projects: {err:#}");
                             }
+                            if let Some(previous) = self.editor.as_mut() {
+                                previous.finish_project_switch();
+                            }
                             self.editor = Some(editor);
+                            self.switching_project = false;
                             self.draw_editor = true;
                             self.log("Project ready", started);
                         }
@@ -1242,12 +1256,12 @@ impl Launcher {
         }
         // Drop the old texture only after the frame that drew it has been submitted.
         if let Some(page) = self.leave.take() {
-            self.editor = None;
+            self.switching_project = true;
             self.browser.page = page;
             self.browser.error = None;
         }
-        if let Some(editor) = &mut self.editor {
-            editor.draw(ctx);
+        if !self.switching_project && self.editor.is_some() {
+            self.editor.as_mut().unwrap().draw(ctx);
             if self.draw_editor {
                 self.draw_editor = false;
                 self.log("First editor UI frame", self.launch_time);
@@ -1264,6 +1278,25 @@ impl Launcher {
             if self.first_browser {
                 self.first_browser = false;
                 self.log("Project Browser UI frame", self.launch_time);
+            }
+            if self.switching_project {
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.switching_project = false;
+                    ctx.request_repaint();
+                    return;
+                }
+                let back = egui::TopBottomPanel::bottom("project_manager_back").show(ctx, |ui| {
+                    let back = ui.button("Back to Editor");
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("manager-back"), back.rect));
+                    back.clicked()
+                }).inner;
+                if back {
+                    self.switching_project = false;
+                    ctx.request_repaint();
+                    return;
+                }
             }
             if let Some(request) = self.browser.show(ctx, &self.recents) {
                 self.open(request, ctx);
@@ -1441,6 +1474,7 @@ mod tests {
             first_browser: true,
             draw_editor: true,
             leave: None,
+            switching_project: false,
             launch_time: Instant::now(),
             timing: true,
             startup_log: Some(Arc::new(StartupLog::open(&temp.path().join("startup.log"))?)),
@@ -1539,7 +1573,7 @@ mod tests {
         ) -> Vec<egui::epaint::ClippedShape>,
                     app: &mut Launcher| {
             let deadline = Instant::now() + std::time::Duration::from_secs(3);
-            while app.editor.is_none() && app.load.is_some() && Instant::now() < deadline {
+            while app.load.is_some() && Instant::now() < deadline {
                 frame(app, vec![]);
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
@@ -1556,10 +1590,15 @@ mod tests {
         app.browser.open_path = root.join(Project::MANIFEST).display().to_string();
         frame(&mut app, vec![]);
         frame(&mut app, vec![]);
-        assert!(app.editor.is_none());
+        assert!(app.editor.is_some() && app.switching_project);
+        click(&mut frame, &mut app, "manager-back");
+        assert!(app.editor.is_some() && !app.switching_project);
+        app.leave = Some(Page::Recent);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
         click(&mut frame, &mut app, "manager-submit");
         pump(&mut frame, &mut app);
-        assert!(app.editor.is_some(), "{:?}", app.browser.error);
+        assert!(app.editor.is_some() && !app.switching_project, "{:?}", app.browser.error);
         assert_eq!(app.recents.entries, [root.clone()]);
         let mut recovery = Project::open_existing(&root)?;
         recovery.actors[0].name = "Recovered Landscape".into();

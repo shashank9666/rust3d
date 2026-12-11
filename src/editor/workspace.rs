@@ -180,8 +180,7 @@ impl Performance {
         self.draw_distance = preset_distance(preset);
         self.temporal_aa = matches!(preset, PreviewQuality::Epic | PreviewQuality::Cinematic);
         self.fx_tier = 1 + preset as u8;
-        // The native renderer has one shadow implementation and an off state.
-        self.shadow_tier = if preset == PreviewQuality::Low { 1 } else { 4 };
+        self.shadow_tier = 1 + preset as u8;
         self.post_quality = preset;
         self.override_percent = None;
     }
@@ -222,6 +221,7 @@ pub(super) struct Workspace {
     landscape_expanded: std::collections::BTreeSet<usize>,
     landscape_proxy: Option<(usize, [usize; 2])>,
     outliner_fraction: Option<f32>,
+    #[cfg(test)]
     layout_name: String,
     pub(super) log_open: bool,
     last: Option<(bool, String)>,
@@ -437,7 +437,7 @@ impl Editor {
                         .inner_margin(egui::Margin::symmetric(9, 2))
                         .show(ui, |ui| {
                             glyph(ui, Icon::Scene, 14., C::from_rgb(230, 171, 77));
-                            ui.label(RichText::new(truncate(&self.project.name(), 25)).size(13.));
+                            ui.label(RichText::new(truncate(self.project.level_name(), 25)).size(13.));
                             ui.add_space(14.);
                         });
                 });
@@ -1026,6 +1026,8 @@ impl Editor {
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.;
                 let region_height = ui.available_height();
+                let split = self.chrome.outliner_fraction.unwrap_or(if self.project.outdoor { 0.66 } else { 0.43 });
+                if !self.window_ui.hide_outliner {
                 strip(ui, STRIP, 25., |ui| {
                     glyph(ui, Icon::Scene, 14., DIM);
                     ui.label("Outliner");
@@ -1067,12 +1069,11 @@ impl Editor {
                     ui.label("Type");
                 });
                 let filter = self.actors_search.trim().to_lowercase();
-                let split = self
-                    .chrome
-                    .outliner_fraction
-                    .unwrap_or(if self.project.outdoor { 0.66 } else { 0.43 });
-                let height =
-                    (region_height * split - 105.).clamp(55., (region_height - 169.).max(55.));
+                let height = if self.window_ui.hide_details {
+                    (region_height - 105.).max(55.)
+                } else {
+                    (region_height * split - 105.).clamp(55., (region_height - 169.).max(55.))
+                };
                 egui::Frame::new().fill(C::from_gray(26)).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     egui::ScrollArea::vertical()
@@ -1094,7 +1095,7 @@ impl Editor {
                                     self.chrome.collapsed = !self.chrome.collapsed;
                                 }
                                 glyph(ui, Icon::Scene, 13., DIM);
-                                let txt = format!("{} (Editor)", self.project.name());
+                                let txt = format!("{} (Editor)", self.project.level_name());
                                 ui.add_sized(
                                     [label_col - 58., 19.],
                                     egui::Label::new(txt).halign(egui::Align::LEFT).truncate(),
@@ -1366,6 +1367,7 @@ impl Editor {
                     };
                     ui.label(format!("{total} ({detail})"));
                 });
+                if !self.window_ui.hide_details {
                 let (divider, drag) =
                     ui.allocate_exact_size(egui::vec2(ui.available_width(), 5.), Sense::drag());
                 let drag = drag.on_hover_cursor(egui::CursorIcon::ResizeVertical);
@@ -1378,6 +1380,9 @@ impl Editor {
                 }
                 #[cfg(test)]
                 record(ui, "test-outliner-divider", &drag);
+                }
+                }
+                if !self.window_ui.hide_details {
                 strip(ui, STRIP, 25., |ui| {
                     if tab(ui, "Details", !self.chrome.world).clicked() {
                         self.chrome.world = false;
@@ -1396,7 +1401,12 @@ impl Editor {
                         self.actor_details(ui);
                     }
                 });
+                }
             });
+    }
+
+    pub(super) fn workspace_error_messages(&self) -> Vec<String> {
+        self.chrome.log.iter().filter(|(ok, _)| !ok).map(|(_, message)| message.clone()).collect()
     }
 
     pub(super) fn status_bar(&mut self, ctx: &egui::Context) -> Rect {
@@ -2430,10 +2440,8 @@ fn scalability_panel(ui: &mut egui::Ui, settings: &mut Performance) {
                         _ => false,
                     };
                     let enabled = match row {
-                        0 | 7 => true,
+                        0 | 2 | 3 | 7 => true,
                         1 => matches!(tier, 1 | 5),
-                        2 => true,
-                        3 => matches!(tier, 1 | 4),
                         9 => tier < 5,
                         _ => false,
                     };
@@ -2445,10 +2453,21 @@ fn scalability_panel(ui: &mut egui::Ui, settings: &mut Performance) {
                     let button = ui.add_enabled(enabled, egui::Button::new(title).selected(active));
                     if !enabled {
                         button.clone().on_disabled_hover_text(match row {
-                            3 => "Rust3D has one native shadow quality. Low turns it off; Epic turns it on.",
                             1 => "Use Low for no temporal AA, or Cinematic for stationary temporal AA.",
                             _ => "This quality tier is not supported by the native renderer.",
                         });
+                    }
+                    if row == 3 {
+                        button.clone().on_hover_text(match tier {
+                            1 => "Disable viewport shadows",
+                            2 => "Single-sample live shadow",
+                            3 => "Five-tap live shadow",
+                            4 => "Nine-tap live shadow",
+                            _ => "Weighted 25-tap live shadow; uses the same 1024 map",
+                        });
+                    }
+                    if row == 7 && tier == 5 {
+                        button.clone().on_hover_text("Higher cloud sampling with sun-side self-shadowing");
                     }
                     if row == 2 {
                         let variant = Performance { post_quality: p, ..*settings };
@@ -2708,6 +2727,7 @@ pub(super) fn viewport_cells(area: Rect, layout: u8) -> Vec<Rect> {
 
 impl Editor {
     pub(super) fn persist_layout_settings(&mut self) {
+        self.settings.active_workspace = Some(self.current_layout_preset());
         if let Err(err) = self
             .settings
             .save(&self.project.root.join("editor-preferences.json"))
@@ -2789,7 +2809,7 @@ impl Editor {
         .on_hover_text("Viewport-sizing settings");
     }
 
-    fn save_layout_preset(&mut self, name: &str, replace: bool) -> anyhow::Result<()> {
+    pub(super) fn save_layout_preset(&mut self, name: &str, replace: bool) -> anyhow::Result<()> {
         use crate::settings::{valid_layout_name, LayoutPreset, MAX_LAYOUT_PRESETS};
         anyhow::ensure!(valid_layout_name(name), "Enter a layout name");
         let mut draft = self.settings.clone();
@@ -2798,31 +2818,57 @@ impl Editor {
             "Use Update to replace a saved layout"
         );
         anyhow::ensure!(replace || draft.layouts.len() < MAX_LAYOUT_PRESETS, "Up to {MAX_LAYOUT_PRESETS} layouts per project");
-        draft.layouts.insert(name.to_owned(), LayoutPreset {
-            viewport_layout: self.settings.viewport_layout,
-            browser_dock: self.settings.browser_dock,
-            browser_visible: self.show_content,
-            sidebar_visible: !self.chrome.hide_sidebar,
-            outliner_fraction: self.chrome.outliner_fraction,
-        });
+        let preset: LayoutPreset = self.current_layout_preset();
+        draft.layouts.insert(name.to_owned(), preset);
         draft.save(&self.project.root.join("editor-preferences.json"))?;
         self.settings = draft;
         Ok(())
     }
 
-    fn recall_layout_preset(&mut self, preset: crate::settings::LayoutPreset) {
+    pub(super) fn current_layout_preset(&self) -> crate::settings::LayoutPreset {
+        crate::settings::LayoutPreset {
+            viewport_layout: self.settings.viewport_layout,
+            browser_dock: self.settings.browser_dock,
+            browser_visible: self.show_content,
+            sidebar_visible: !self.chrome.hide_sidebar,
+            outliner_fraction: self.chrome.outliner_fraction,
+            hide_outliner: self.window_ui.hide_outliner,
+            hide_details: self.window_ui.hide_details,
+            hide_viewport_toolbar: self.window_ui.hide_viewport_toolbar,
+            hide_viewport_ui: self.window_ui.hide_viewport_ui,
+            world_settings_visible: self.chrome.world,
+            sequencer_visible: self.show_sequencer,
+            output_log_visible: self.chrome.log_open,
+            place_actors_visible: self.add_menu.panel_open,
+        }
+    }
+
+    pub(super) fn recall_layout_preset(&mut self, preset: crate::settings::LayoutPreset) {
+        self.apply_layout_preset(preset);
+        self.persist_layout_settings();
+    }
+
+    pub(super) fn apply_layout_preset(&mut self, preset: crate::settings::LayoutPreset) {
         self.settings.viewport_layout = preset.viewport_layout;
         self.settings.browser_dock = preset.browser_dock;
         self.show_content = preset.browser_visible;
         self.drawer_open = false;
         self.chrome.hide_sidebar = !preset.sidebar_visible;
         self.chrome.outliner_fraction = preset.outliner_fraction;
+        self.window_ui.hide_outliner = preset.hide_outliner;
+        self.window_ui.hide_details = preset.hide_details;
+        self.window_ui.hide_viewport_toolbar = preset.hide_viewport_toolbar;
+        self.window_ui.hide_viewport_ui = preset.hide_viewport_ui;
+        self.chrome.world = preset.world_settings_visible;
+        self.show_sequencer = preset.sequencer_visible;
+        self.chrome.log_open = preset.output_log_visible;
+        self.add_menu.panel_open = preset.place_actors_visible;
         self.chrome.browser_float = None;
         self.chrome.browser_dragging = false;
         self.chrome.immersive = false;
-        self.persist_layout_settings();
     }
 
+    #[cfg(test)]
     pub(super) fn layout_window_menu(&mut self, ui: &mut egui::Ui) {
         let menu = ui.menu_button("Layout", |ui| {
             ui.strong("Saved Workspaces");
@@ -3209,11 +3255,11 @@ fn outliner_context_actions_target_the_row_not_the_previously_selected_actor() -
 }
 
 #[test]
-fn shadow_presets_only_select_native_shadow_states() {
+fn shadow_presets_select_native_shadow_filter_tiers() {
     let mut performance = Performance::default();
     for preset in PreviewQuality::ALL {
         performance.apply_preset(preset);
-        assert_eq!(performance.shadow_tier, if preset == PreviewQuality::Low { 1 } else { 4 });
+        assert_eq!(performance.shadow_tier, 1 + preset as u8);
     }
 }
 

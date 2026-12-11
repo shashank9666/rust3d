@@ -1364,6 +1364,263 @@ mod tests {
 
 
     #[test]
+    #[ignore = "set RUST3D_SIGNAL_DIR to render the original 1080p Signal at Dusk sequence"]
+    fn write_signal_at_dusk_sequence() -> Result<()> {
+        let Some(path) = std::env::var_os("RUST3D_SIGNAL_DIR").map(PathBuf::from) else { return Ok(()); };
+        let sources = std::env::var_os("RUST3D_SIGNAL_ASSETS").map(PathBuf::from).context("Signal Assets folder")?;
+        let gpu = if cfg!(windows) {
+            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::DX12, ..Default::default() });
+            let adapter = instance.enumerate_adapters(wgpu::Backends::DX12).into_iter()
+                .filter(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
+                .max_by_key(|a| if a.get_info().device_type == wgpu::DeviceType::DiscreteGpu { 2 } else { 1 })
+                .context("DirectX 12 graphics adapter")?;
+            let (device, queue) = pollster::block_on(adapter.request_device(&Default::default(), None))?;
+            let format = wgpu::TextureFormat::Rgba8Unorm;
+            egui_wgpu::RenderState {
+                adapter, available_adapters: vec![],
+                renderer: Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(&device, format, None, 1, false))),
+                device, queue, target_format: format,
+            }
+        } else { offscreen_gpu()? };
+        ensure!(crate::water::supported(gpu.adapter.get_info().backend), "Water requires a supported graphics backend");
+        println!("Signal at Dusk adapter: {:?}", gpu.adapter.get_info());
+        std::fs::create_dir(&path).context("Choose an unused project directory for Signal at Dusk")?;
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/lake/scene.re5.json"), path.join(Project::MANIFEST))?;
+        let mut scene = Project::open_existing(&path)?;
+        let x = -1.8;
+        let z = -52.;
+        let ground = scene.terrain_local_height(x,z).context("Gate ground")?;
+        let gate = scene.import(&sources.join("Signal Gate.glb"))?;
+        let core = scene.import(&sources.join("Signal Core.glb"))?;
+        let shale = scene.import(&sources.join("Shore Shale.glb"))?;
+        let i = scene.place(gate)?;
+        scene.actors[i].name = "The signal gate".into();
+        scene.actors[i].position = Vec3::new(x,ground-0.17,z);
+        let core = scene.place(core)?;
+        scene.actors[core].name = "The rising signal".into();
+        for (f,h,yaw) in [(0,1.4,6.),(72,1.65,25.),(124,3.35,99.),(160,4.86,155.),(239,4.86,203.)] {
+            let a = &mut scene.actors[core];
+            a.position = Vec3::new(x,ground+h,z+0.09);
+            a.rotation.y = yaw;
+            a.scale = 0.66;
+            scene.sequence.key(core,f,crate::sequence::Pose::capture(a))?;
+        }
+        scene.actors[core].position = Vec3::new(x,ground+1.4,z+0.09);
+        for (i,(x,z,k)) in [(-12.,-31.,1.5),(-15.7,-33.7,1.35),(-16.,-36.4,1.7),(-21.5,-42.3,1.8),(-10.4,-55.1,1.2),
+            (-7.,-62.,1.9),(7.2,-53.,1.5),(13.8,-60.,1.65),(9.,-45.7,1.9),(15.5,-42.,1.15)]
+            .into_iter().enumerate() {
+            let y = scene.terrain_local_height(x,z).unwrap_or(0.);
+            let rock = scene.place(shale)?;
+            let a = &mut scene.actors[rock];
+            a.name = format!("Shore shale {:02}",i+1);
+            a.position = Vec3::new(x,y,z);
+            a.scale = k;
+            a.rotation.y = (i as f32)*58.;
+        }
+        let fill = scene.place_scene_actor(SceneActorKind::SkyLight, Vec3::ZERO)?;
+        if let Some(SceneActor::SkyLight(l)) = &mut scene.actors[fill].scene {
+            l.intensity=0.67; l.color=[0.43,0.61,1.];
+        }
+        let amber = scene.place_scene_actor(SceneActorKind::PointLight,Vec3::new(x-5.,ground+5.8,z+4.8))?;
+        scene.actors[amber].name="Amber key".into();
+        if let Some(SceneActor::PointLight(l))= &mut scene.actors[amber].scene {
+            l.intensity=7.2; l.range=20.; l.color=[1.,0.57,0.27];
+        }
+        let cyan = scene.place_scene_actor(SceneActorKind::PointLight,Vec3::new(x+1.0,ground+3.1,z+1.3))?;
+        scene.actors[cyan].name="Signal spill".into();
+        if let Some(SceneActor::PointLight(l))= &mut scene.actors[cyan].scene {
+            l.intensity=3.4; l.range=12.; l.color=[0.17,0.84,1.];
+        }
+        let fog = scene.place_scene_actor(SceneActorKind::HeightFog,Vec3::ZERO)?;
+        if let Some(SceneActor::HeightFog(f))= &mut scene.actors[fog].scene {
+            f.density=0.004; f.falloff=0.16; f.color=[0.41,0.44,0.59];
+        }
+        for a in &mut scene.actors {
+            match a.scene.as_mut() {
+                Some(SceneActor::DirectionalLight(l)) => { a.rotation=Vec3::new(11.,161.,0.);
+                    l.intensity=2.55; l.color=[1.,0.83,0.64]; }
+                Some(SceneActor::VolumetricCloud(c)) => { c.coverage=0.49; c.opacity=0.72; c.wind_speed=5.; }
+                Some(SceneActor::WaterLake(l)) => { a.position.y=1.65; l.clarity=1.8; l.width=52.; l.length=60.; }
+                _=>{}
+            }
+        }
+        let aim = scene.place_scene_actor(SceneActorKind::Empty,Vec3::new(x,ground+4.1,z))?;
+        scene.actors[aim].name="Gate look target".into();
+        let shots = [
+            ("01 Arrival",0,71,[-24.,9.3,-15.5],[-18.,7.6,-20.5],36.),
+            ("02 Signal Ignition",72,151,[-13.,5.5,-33.],[-5.5,5.25,-33.8],33.),
+            ("03 Basin Reveal",152,239,[10.5,7.1,-29.],[17.8,12.8,-20.7],41.),
+        ];
+        for (name,first,last,origin,end,fov) in shots {
+            let index = scene.place_scene_actor(SceneActorKind::CineCamera,Vec3::from_array(origin))?;
+            let a=&mut scene.actors[index];
+            a.name=name.into();
+            if let Some(SceneActor::CineCamera(c))=&mut a.scene {
+                c.lens=None; c.fov_deg=fov; c.focus_distance=23.;
+                c.look_at=Some(crate::project::LookAtTracking {enabled:true,target:Some(aim),offset:Vec3::ZERO});
+            }
+            scene.sequence.key(index,first,crate::sequence::Pose::capture(a))?;
+            a.position=Vec3::from_array(end);
+            scene.sequence.key(index,last,crate::sequence::Pose::capture(a))?;
+            a.position=Vec3::from_array(origin);
+            scene.sequence.set_cut(first,index,&scene.actors)?;
+        }
+        scene.sequence.fps=24;
+        scene.save()?;
+        std::fs::write(path.join("project-settings.re5.json"),serde_json::to_vec_pretty(&serde_json::json!({
+            "realtime":true,"temporal_aa":false,"occlusion":false,"screen_percent":100,"draw_distance":null,
+            "fov":55.,"exposure":0.06,"filmic":true,"contrast":1.17,"saturation":1.13,"vignette":0.28,
+            "film_grain":0.027,"bloom":0.38,"bloom_threshold":0.72
+        }))?)?;
+        let mut app=Editor::from_project(Viewport::new(&gpu),Project::open_existing(&path)?)?;
+        ensure!(app.status.0 && app.display_grade().bloom > 0.0,"{}",app.status.1);
+        let ctx=egui::Context::default();
+        theme(&ctx);
+        let mut render = |opts: Options| -> Result<()> {
+            let file = opts.path.clone();
+            app.start_movie(opts,&ctx)?;
+            let deadline=std::time::Instant::now()+Duration::from_secs(780);
+            while app.movie.job.is_some() && std::time::Instant::now()<deadline {
+                let _=ctx.run(egui::RawInput::default(),|ctx|app.draw(ctx));
+                std::thread::sleep(Duration::from_millis(75));
+            }
+            ensure!(app.movie.job.is_none() && app.status.0 && file.exists(),"{}",app.status.1);
+            Ok(())
+        };
+        if std::env::var_os("RUST3D_SIGNAL_PREVIEW_ONLY").is_some() {
+            for f in [30,110,190] {
+                let mut opts=Options::for_format(&path,&format!("Preview {f}"),[1280,720],f,f,ExportFormat::PngSequence)?;
+                opts.supersample=true;
+                opts.shutter=Shutter{angle:0.,samples:1};
+                render(opts)?;
+            }
+            return Ok(());
+        }
+        for (label,ss) in [("AA Check Native",false),("AA Check Supersampled",true)] {
+            let mut opts=Options::for_format(&path,label,[1920,1080],111,111,ExportFormat::PngSequence)?;
+            opts.supersample=ss;
+            opts.shutter=Shutter{angle:0.,samples:1};
+            render(opts)?;
+        }
+        let mut opts=Options::new(&path,"Signal at Dusk.mp4",[1920,1080],0,239)?;
+        opts.supersample=true;
+        opts.shutter=Shutter{angle:0.,samples:1};
+        assert_eq!(capture_size(opts.size,opts.supersample),[2400,1350]);
+        render(opts)?;
+        app.project.zip_saved(&path.join("Signal at Dusk Project.zip"))?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set RUST3D_CINEMATIC_DIR for a DirectX 12 demo project and MP4"]
+    fn write_ember_basin_cinematic_demo() -> Result<()> {
+        let Some(path) = std::env::var_os("RUST3D_CINEMATIC_DIR").map(PathBuf::from) else { return Ok(()); };
+        let gpu = offscreen_gpu()?;
+        ensure!(crate::water::supported(gpu.adapter.get_info().backend), "Demo water needs DirectX 12 on Windows");
+        println!("Ember Basin adapter: {:?}", gpu.adapter.get_info());
+        std::fs::create_dir(&path).context("The sample project directory must not already exist")?;
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        std::fs::copy(repo.join("fixtures/lake/scene.re5.json"), path.join(Project::MANIFEST))?;
+        let mut project = Project::open_existing(&path)?;
+        let sculpture = project.import(&repo.join("fixtures/demo/Studio sculpture.obj"))?;
+        let centerpiece = project.place(sculpture)?;
+        project.actors[centerpiece].name = "Basalt monument".into();
+        let ground = project.terrain_local_height(1.8, -48.).context("Monument ground")?;
+        project.actors[centerpiece].position = Vec3::new(1.8, ground - 0.06, -48.);
+        project.actors[centerpiece].material_tint = Some([0.36, 0.43, 0.55]);
+        project.actors[centerpiece].scale = 2.45;
+        project.actors[centerpiece].rotation.y = 25.;
+        let far = project.place(sculpture)?;
+        project.actors[far].name = "Distant marker".into();
+        let far_ground = project.terrain_local_height(-8.2, -62.).context("Marker ground")?;
+        project.actors[far].position = Vec3::new(-8.2, far_ground - 0.03, -62.);
+        project.actors[far].material_tint = Some([0.48, 0.54, 0.58]);
+        project.actors[far].scale = 1.2;
+        project.actors[far].rotation.y = -40.;
+        let fill = project.place_scene_actor(SceneActorKind::SkyLight, Vec3::ZERO)?;
+        if let Some(SceneActor::SkyLight(light)) = &mut project.actors[fill].scene {
+            light.intensity = 0.43;
+            light.color = [0.58, 0.73, 1.];
+        }
+        let rim = project.place_scene_actor(SceneActorKind::PointLight, Vec3::new(0.8, ground + 3.0, -50.8))?;
+        project.actors[rim].name = "Amber rim".into();
+        if let Some(SceneActor::PointLight(light)) = &mut project.actors[rim].scene {
+            light.intensity = 3.8;
+            light.range = 11.;
+            light.color = [1., 0.51, 0.23];
+        }
+        let fog = project.place_scene_actor(SceneActorKind::HeightFog, Vec3::ZERO)?;
+        if let Some(SceneActor::HeightFog(fog)) = &mut project.actors[fog].scene {
+            fog.density = 0.006;
+            fog.color = [0.76, 0.61, 0.48];
+            fog.falloff = 0.20;
+        }
+        for actor in &mut project.actors {
+            match actor.scene.as_mut() {
+                Some(SceneActor::DirectionalLight(light)) => {
+                    actor.rotation = Vec3::new(10., 171., 0.);
+                    light.intensity = 2.65;
+                    light.color = [1.0, 0.88, 0.72];
+                }
+                Some(SceneActor::WaterLake(lake)) => {
+                    actor.position.y = 1.6;
+                    lake.clarity = 2.0;
+                }
+                Some(SceneActor::VolumetricCloud(cloud)) => {
+                    cloud.coverage = 0.63;
+                    cloud.wind_speed = 5.;
+                }
+                _ => {}
+            }
+        }
+        let aim = project.place_scene_actor(SceneActorKind::Empty, Vec3::new(1.8, ground + 2.1, -49.5))?;
+        project.actors[aim].name = "Camera gaze".into();
+        let cam = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::new(-17., 7.0, -28.))?;
+        project.actors[cam].name = "Slow reveal".into();
+        let end = 95;
+        project.sequence.fps = 24;
+        if let Some(SceneActor::CineCamera(camera)) = &mut project.actors[cam].scene {
+            camera.fov_deg = 42.;
+            camera.lens = None;
+            camera.focus_distance = 24.;
+            camera.look_at = Some(crate::project::LookAtTracking {
+                enabled: true, target: Some(aim), offset: Vec3::ZERO,
+            });
+        }
+        project.sequence.set_cut(0, cam, &project.actors)?;
+        project.sequence.key(cam, 0, crate::sequence::Pose::capture(&project.actors[cam]))?;
+        project.actors[cam].position = Vec3::new(-9.4, 6.15, -36.);
+        project.sequence.key(cam, end, crate::sequence::Pose::capture(&project.actors[cam]))?;
+        project.actors[cam].position = Vec3::new(-17., 7.0, -28.);
+        project.save()?;
+        std::fs::write(path.join("project-settings.re5.json"), serde_json::to_vec_pretty(&serde_json::json!({
+            "realtime":true, "temporal_aa":false, "occlusion":false, "screen_percent":100,
+            "draw_distance":null, "fov":57., "exposure":0.12, "filmic":true,
+            "contrast":1.19, "saturation":1.08, "vignette":0.37, "film_grain":0.075,
+            "bloom":0.24, "bloom_threshold":0.82
+        }))?)?;
+        std::fs::write(path.join("READ ME.txt"), "EMBER BASIN / RUST3D\n\nOpen scene.re5.json with Rust3D on Windows using DirectX 12 for water. Open Sequencer and enable Camera Cuts lock, then play frames 0 through 95 at 24 fps. Project Settings > Rendering > Default Postprocessing contains the saved grade.\n")?;
+        let reopened = Project::open_existing(&path)?;
+        assert_eq!(reopened.sequence.cut_at(0), Some(cam));
+        let mut app = Editor::from_project(Viewport::new(&gpu), reopened)?;
+        ensure!(app.status.0 && app.display_grade().bloom > 0.0, "Saved grade failed to reload: {}", app.status.1);
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let mut opts = Options::new(&path, "Ember Basin.mp4", [1280, 720], 0, end)?;
+        opts.shutter = Shutter { angle: 180., samples: 2 };
+        app.start_movie(opts.clone(), &ctx)?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(240);
+        while app.movie.job.is_some() && std::time::Instant::now() < deadline {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| app.draw(ctx));
+            std::thread::sleep(Duration::from_millis(36));
+        }
+        ensure!(app.movie.job.is_none() && app.status.0, "{}", app.status.1);
+        ensure!(std::fs::metadata(opts.path)?.len() > 10_000, "Cinematic export is empty");
+        app.project.zip_saved(&path.join("Ember Basin Project.zip"))?;
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "native wgpu adapter and FFmpeg required; RUST3D_RETARGET_PROOF_DIR optionally writes a standalone local demo"]
     fn retargeted_hip_motion_reaches_decoded_mp4_after_reopen() -> Result<()> {
         use crate::rig::{Playback, Section};

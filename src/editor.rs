@@ -9,6 +9,7 @@ mod camera_menu;
 pub(crate) mod commands;
 mod details_panel;
 mod gizmo;
+mod file_menu;
 mod landscape_weights;
 mod media_plate;
 mod menu_catalog;
@@ -20,6 +21,7 @@ mod sequencer;
 mod set_dressing;
 mod terrain_mode;
 mod workspace;
+mod window_menu;
 use crate::sequence::{Pose, Transport};
 use crate::{launcher::Page, settings::EditorSettings};
 use crate::{
@@ -223,6 +225,8 @@ pub struct Editor {
     import_into_level: bool,
     settings: EditorSettings,
     command_ui: commands::CommandUi,
+    file_ui: file_menu::FileUi,
+    window_ui: window_menu::WindowUi,
     preferences: Option<EditorSettings>,
     preferences_error: Option<String>,
     project_settings: project_settings::ProjectSettingsUi,
@@ -741,6 +745,8 @@ impl Editor {
             import_into_level: false,
             settings,
             command_ui: Default::default(),
+            file_ui: Default::default(),
+            window_ui: Default::default(),
             preferences: None,
             preferences_error: None,
             project_settings: Default::default(),
@@ -788,6 +794,9 @@ impl Editor {
             project_request: None,
             status: (true, status.to_owned()),
         };
+        if let Some(layout) = editor.settings.active_workspace {
+            editor.apply_layout_preset(layout);
+        }
         editor.restore_baked_lighting();
         if let Some(error) = settings_error {
             editor.status = (false, error);
@@ -928,8 +937,15 @@ impl Editor {
         match self.project.save() {
             Ok(()) => {
                 self.dirty = false;
-                self.status = (true, "Project saved".to_owned());
+                self.status = (true, if self.project.level == crate::project::Level::Main {
+                    String::from("Project saved")
+                } else {
+                    format!("Saved level {}", self.project.level_name())
+                });
                 self.finish_autosave(true);
+                if let Err(e) = self.project.remember_level(false) {
+                    self.status = (false, format!("Level saved; recent list not saved: {e:#}"));
+                }
                 true
             }
             Err(err) => {
@@ -942,42 +958,7 @@ impl Editor {
     fn editor_menus(&mut self, ui: &mut egui::Ui) {
         {
             self.file_edit_menus(ui);
-            ui.menu_button("Window", |ui| {
-                menu_section(ui, "LEVEL EDITOR");
-                ui.menu_button("Cinematics", |ui| {
-                    if ui.button("Animation Blueprint…").clicked() {
-                        self.open_blueprints();
-                        ui.close_menu();
-                    }
-                    if ui.button("Animation Editor…").clicked() {
-                        self.open_animation_editor();
-                        ui.close_menu();
-                    }
-                    if ui.button("Movie Render Queue…").clicked() {
-                        self.open_movie_export();
-                        ui.close_menu();
-                    }
-                    if ui
-                        .selectable_label(self.show_sequencer, "Sequencer")
-                        .clicked()
-                    {
-                        self.toggle_sequencer();
-                        ui.close_menu();
-                    }
-                });
-                self.layout_window_menu(ui);
-                self.asset_editor_menu(ui);
-                ui.menu_button("Content Browser", |ui| {
-                    if ui
-                        .selectable_label(self.show_content, "Content Browser 1")
-                        .clicked()
-                    {
-                        self.show_content = !self.show_content;
-                        self.drawer_open = false;
-                        ui.close_menu();
-                    }
-                });
-            });
+            self.render_window_menu(ui);
             self.additional_menus(ui);
         }
     }
@@ -2447,7 +2428,7 @@ impl Editor {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG))
             .show(ctx, |ui| {
-                self.viewport_tools(ui);
+                if !self.window_ui.hide_viewport_toolbar { self.viewport_tools(ui); }
                 let size = ui.available_size();
                 let (area, res) = ui.allocate_exact_size(size, Sense::click_and_drag());
                 let cells = workspace::viewport_cells(
@@ -2774,7 +2755,7 @@ impl Editor {
                                 })
                                 .unwrap_or(&meshes[a.asset]),
                             transform,
-                            selected: !piloting
+                            selected: !self.window_ui.hide_viewport_ui && !piloting
                                 && !cinematic
                                 && self.selected_actor == Some(i)
                                 && self.selected_landscape_proxy().is_none(),
@@ -2792,7 +2773,7 @@ impl Editor {
                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
                     C::WHITE,
                 );
-                if !cinematic && !piloting && self.chrome.show.stats {
+                if !self.window_ui.hide_viewport_ui && !cinematic && !piloting && self.chrome.show.stats {
                     let fps = 1. / ctx.input(|i| i.stable_dt).max(0.001);
                     let [rw, rh] = self.gpu.drawable_extent();
                     let [dw, dh] = performance.display_px;
@@ -2810,7 +2791,7 @@ impl Editor {
                     painter.rect_filled(Rect::from_min_size(pos, galley.size()).expand(4.), 3., C::from_black_alpha(192));
                     painter.galley(pos, galley, C::WHITE);
                 }
-                if !cinematic && !piloting {
+                if !self.window_ui.hide_viewport_ui && !cinematic && !piloting {
                     self.paint_scene_markers(ui, rect);
                     self.paint_new_landscape_preview(ui, rect);
                     self.paint_selected_landscape_component(ui, rect);
@@ -2976,7 +2957,7 @@ impl Editor {
                 if drop_highlight {
                     painter.rect_stroke(rect, 0., Stroke::new(2_f32, BLUE), StrokeKind::Inside);
                 }
-                if !cinematic && !piloting {
+                if !self.window_ui.hide_viewport_ui && !cinematic && !piloting {
                     let origin = rect.left_bottom() + egui::vec2(33., -34.);
                     let axes_projection = view_camera
                         .matrix_for(rect.width().max(1.) / rect.height().max(1.), config);
@@ -3036,7 +3017,8 @@ impl Editor {
             && !self.exit_prompt
             && self.project_prompt.is_none()
             && self.model_export.is_none()
-            && self.media_plate_request.is_none();
+            && self.media_plate_request.is_none()
+            && !self.file_ui.modal_open();
         if drawer_shortcuts
             && self.drawer_open
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -3059,7 +3041,7 @@ impl Editor {
                     ]
                     .contains(&layer.id)
                 });
-        if !self.exit_prompt && self.project_prompt.is_none() && !self.movie.is_open() {
+        if !self.exit_prompt && self.project_prompt.is_none() && !self.movie.is_open() && !self.file_ui.modal_open() {
             if self.project_settings.open
                 && !ctx.wants_keyboard_input()
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -3117,7 +3099,8 @@ impl Editor {
             self.toolbar(ctx);
             self.status_bar(ctx)
         };
-        if !self.chrome.immersive && !self.chrome.hide_sidebar {
+        if !self.chrome.immersive && !self.chrome.hide_sidebar
+            && (!self.window_ui.hide_outliner || !self.window_ui.hide_details) {
             self.sidebars(ctx);
         }
         if !self.chrome.immersive {
@@ -3180,6 +3163,10 @@ impl Editor {
         self.model_export_ui(ctx);
         self.blueprint_window(ctx);
         self.command_windows(ctx);
+        if !self.exit_prompt && self.project_prompt.is_none() {
+            self.file_window(ctx);
+            self.draw_workspace_windows(ctx);
+        }
         self.tick_autosave(ctx, std::time::Instant::now());
     }
 
@@ -3190,6 +3177,10 @@ impl Editor {
         } else {
             self.project_request = Some(page);
         }
+    }
+
+    pub(crate) fn finish_project_switch(&mut self) {
+        self.finish_autosave(false);
     }
 
     pub(crate) fn project_request(&mut self) -> Option<Page> {
@@ -3205,9 +3196,6 @@ impl Editor {
             ui.horizontal(|ui| {
                 let save = ui.button("Save and Continue").clicked() && self.save();
                 let discard = ui.button("Discard and Continue").clicked();
-                if discard {
-                    self.finish_autosave(false);
-                }
                 if save || discard {
                     self.project_request = Some(page);
                     self.project_prompt = None;

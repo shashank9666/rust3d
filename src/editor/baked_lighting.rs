@@ -157,7 +157,7 @@ impl Editor {
     }
 
     pub(super) fn restore_baked_lighting(&mut self) {
-        let path = self.project.root.join(light_bake::CACHE_NAME);
+        let path = self.project.level_bake_path();
         let Some(inputs) = self.shadow_inputs() else {
             if path.exists() {
                 self.status = (false, "Baked shadows inactive: add a visible, unanimated Static Directional Light, then rebuild".into());
@@ -188,7 +188,7 @@ impl Editor {
     fn bake_and_store(&mut self) -> Result<()> {
         let baked = self.bake_lighting()?;
         baked.atlas.save_cache(
-            &self.project.root.join(light_bake::CACHE_NAME),
+            &self.project.level_bake_path(),
             baked.inputs.scene_key(),
         )?;
         self.status = (
@@ -200,7 +200,7 @@ impl Editor {
     }
 
     fn clear_baked_lighting(&mut self) -> Result<()> {
-        match std::fs::remove_file(self.project.root.join(light_bake::CACHE_NAME)) {
+        match std::fs::remove_file(self.project.level_bake_path()) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -238,7 +238,7 @@ impl Editor {
                         if ui
                             .add_enabled(
                                 self.baked_lighting.is_some()
-                                    || self.project.root.join(light_bake::CACHE_NAME).exists(),
+                                    || self.project.level_bake_path().exists(),
                                 egui::Button::new("Clear Baked Shadows"),
                             )
                             .clicked()
@@ -250,7 +250,7 @@ impl Editor {
                         }
                     }
                     if self.baked_lighting.is_some()
-                        || self.project.root.join(light_bake::CACHE_NAME).exists()
+                        || self.project.level_bake_path().exists()
                     {
                         if self.active_baked_shadow().is_some() {
                             ui.weak("Bake active for viewport and MP4");

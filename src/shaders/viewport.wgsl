@@ -210,14 +210,22 @@ fn live_visibility(world: vec3<f32>, normal: vec3<f32>, cosine: f32) -> f32 {
     let size = vec2<i32>(textureDimensions(live_shadow_map));
     let pixel = vec2<i32>((p.xy * vec2<f32>(0.5, -0.5) + 0.5) * vec2<f32>(size));
     let bias = mix(0.00028, 0.00009, cosine);
+    let tier = (u32(scene.display.w) >> 3u) & 7u;
+    // Same bounded 1024 map on all tiers. Spend more taps on the edge,
+    // rather than allocating larger textures on limited-VRAM adapters.
+    let radius = select(select(1, 0, tier == 2u), 2, tier >= 5u);
     var passes = 0.0;
-    for (var y = -1; y <= 1; y += 1) {
-        for (var x = -1; x <= 1; x += 1) {
+    var total = 0.0;
+    for (var y = -radius; y <= radius; y += 1) {
+        for (var x = -radius; x <= radius; x += 1) {
+            if tier == 3u && abs(x)+abs(y) > 1 { continue; }
             let q = clamp(pixel + vec2<i32>(x, y), vec2<i32>(0), size - 1);
-            passes += select(0.0, 1.0, p.z - bias <= textureLoad(live_shadow_map, q, 0));
+            let weight = select(1., f32((3-abs(x))*(3-abs(y))), radius == 2);
+            passes += select(0.0, weight, p.z - bias <= textureLoad(live_shadow_map, q, 0));
+            total += weight;
         }
     }
-    return mix(passes / 9.0, 1.0, smoothstep(0.83, 1.0, max(abs(p.x), abs(p.y))));
+    return mix(passes / total, 1.0, smoothstep(0.83, 1.0, max(abs(p.x), abs(p.y))));
 }
 
 fn sun_filter(elevation: f32) -> vec3<f32> {
@@ -709,8 +717,8 @@ fn sky_radiance(d: vec3<f32>) -> vec3<f32> {
     // Keep neighboring rays on a continuous sampling pattern. Changing
     // the sample count with path length produces visible contour bands.
     let fx_tier = u32(scene.display.w) & 7u;
-    let steps = select(select(14u, 8u, camera.view_settings.w >= 1.5),
-        6u + fx_tier * 2u, fx_tier != 0u);
+    let steps = select(select(select(14u, 8u, camera.view_settings.w >= 1.5),
+        6u + fx_tier * 2u, fx_tier != 0u), 24u, fx_tier == 5u);
     let step_length = path/f32(steps);
     let threshold = mix(0.80,0.36,cfg.x);
     let toward_sun = select(normalize(vec3<f32>(0.58,0.72,-0.37)), scene.sun.xyz, scene.sun.w > 0.5);
@@ -752,11 +760,27 @@ fn sky_radiance(d: vec3<f32>) -> vec3<f32> {
         let scatter = 1.-exp(-density*step_length*cfg.y*0.094);
         let shade = clamp(0.20+h*0.69+(0.48-density)*0.34+sunward*0.15,0.,1.);
         let distance_haze = smoothstep(trace_limit*0.12,trace_limit*0.92,t);
-        let legacy_cloud = mix(bottom,top,shade);
+        // At the highest native tier, measure cloud density toward the sun.
+        // This darkens enclosed interiors without darkening clear air.
+        var direct_visibility = 1.;
+        if fx_tier == 5u && density > 0.025 {
+            var blocker = 0.;
+            for (var j = 1u; j <= 2u; j += 1u) {
+                let p = world + toward_sun * f32(j) * clamp(cfg.w * 0.22, 4., 16.);
+                let hp = (length(p + vec3<f32>(0., CLOUD_PLANET_RADIUS, 0.)) - base_radius)/cfg.w;
+                let xp = (p.xz-wind)*0.012;
+                let qp = vec3<f32>(xp.x, hp*1.13, xp.y)+vec3<f32>(15.17,7.11,24.32);
+                let local = smoothstep(threshold-0.045,threshold+0.16,cloud_noise(qp));
+                blocker += local * smoothstep(0.,0.30,hp) * (1.-smoothstep(0.64,1.,hp));
+            }
+            direct_visibility = exp(-0.67*blocker);
+        }
+        let shaded_color = shade * mix(0.72, 1., direct_visibility);
+        let legacy_cloud = mix(bottom,top,shaded_color);
         // Separate neutral skylight from the directional sun contribution so
         // changing sun power or temperature does not recolor all shadow fill.
         let lit_cloud = sky_fill * (0.57 + 0.26*shade)
-            + direct * (0.11 + 0.63*shade + 0.17*sunward);
+            + direct * (0.11 + 0.63*shade + 0.17*sunward) * direct_visibility;
         let cloud_light = mix(select(legacy_cloud,lit_cloud,authored_sun),air,distance_haze);
         light += cloud_light*scatter*transmittance;
         transmittance *= 1.-scatter;

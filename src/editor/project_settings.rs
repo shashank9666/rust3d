@@ -238,6 +238,12 @@ impl Editor {
         }
     }
 
+    pub(super) fn open_color_grading_settings(&mut self) {
+        self.open_project_settings();
+        self.project_settings.page = PageKind::Rendering;
+        self.project_settings.search = "Default Postprocessing".into();
+    }
+
     pub(super) fn project_settings_window(&mut self, ctx: &egui::Context) {
         if !self.project_settings.open {
             return;

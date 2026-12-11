@@ -1,3 +1,6 @@
+#[path = "project_files.rs"]
+mod project_files;
+pub(crate) use project_files::Level;
 use crate::{blueprint::Blueprint, import, landscape, mesh::Mesh, sequence::Sequence};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use glam::{Mat4, Quat, Vec3};
@@ -714,6 +717,7 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+#[derive(Clone)]
 pub struct Asset {
     pub name: String,
     pub file: String,
@@ -784,6 +788,7 @@ struct RetargetRecipe {
 
 pub struct Project {
     pub root: PathBuf,
+    pub(crate) level: Level,
     retargeted: Vec<RetargetRecipe>,
     pub assets: Vec<Asset>,
     material_overrides: std::collections::BTreeMap<
@@ -992,7 +997,7 @@ impl Project {
         Self::open_manifest(root, Self::MANIFEST, true)
     }
 
-    fn open_manifest(root: &Path, name: &str, allow_missing: bool) -> Result<Self> {
+    fn open_manifest(root: &Path, name: impl AsRef<Path>, allow_missing: bool) -> Result<Self> {
         if allow_missing {
             fs::create_dir_all(root).context("create project directory")?;
         }
@@ -1004,6 +1009,7 @@ impl Project {
         }
         let mut project = Self {
             root,
+            level: Level::Main,
             assets: vec![],
             material_overrides: Default::default(),
             retargeted: vec![],
@@ -1646,22 +1652,25 @@ impl Project {
     }
 
     pub fn save(&self) -> Result<()> {
-        self.write_manifest(Self::MANIFEST, false).map(|_| ())
+        self.write_manifest(&self.level.manifest(false), false, false).map(|_| ())
     }
 
     pub(crate) fn save_recovery(&self) -> Result<bool> {
-        self.write_manifest(Self::RECOVERY, true)
+        self.write_manifest(&self.level.manifest(true), true, false)
     }
 
     pub(crate) fn clear_recovery(&self) -> Result<()> {
-        match fs::remove_file(self.root.join(Self::RECOVERY)) {
+        match fs::remove_file(self.root.join(self.level.manifest(true))) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(err).context("remove superseded recovery copy"),
         }
     }
 
-    fn write_manifest(&self, name: &str, skip_unchanged: bool) -> Result<bool> {
+    fn write_manifest(&self, name: &Path, skip_unchanged: bool, new_only: bool) -> Result<bool> {
+        if name.components().count() > 1 {
+            self.level_directory(true)?;
+        }
         Self::validate_simulation_budget(&self.actors)?;
         for actor in &self.actors {
             self.validate_actor(actor)?;
@@ -1717,10 +1726,14 @@ impl Project {
                 }
             }
         }
-        let mut file = tempfile::NamedTempFile::new_in(&self.root)?;
+        let mut file = tempfile::NamedTempFile::new_in(path.parent().context("scene directory")?)?;
         file.write_all(&data)?;
         file.as_file().sync_all()?;
-        file.persist(path).context("save scene manifest")?;
+        if new_only {
+            file.persist_noclobber(path).context("create level without overwriting")?;
+        } else {
+            file.persist(path).context("save scene manifest")?;
+        }
         Ok(true)
     }
 }

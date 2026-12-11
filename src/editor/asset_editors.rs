@@ -91,6 +91,7 @@ impl Editor {
             .get(index)
             .is_some_and(|asset| asset.builtin.is_none())
         {
+            self.note_file_asset(index);
             self.open_asset_target(Target::Mesh(index));
         }
     }

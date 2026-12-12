@@ -1,0 +1,20 @@
+# Animation and cameras
+
+## Sequencer
+
+The timeline supports frames **0–239** at **24, 25, 30 or 60 fps**. Set a Transform key, change the actor at another frame, and set a second key. Use Linear, Hold, or Ease In/Out on a segment. **Curves** displays transform channels, which share their key times. Open **Window → Cinematics → Animation Editor** for the separate shot preview and timeline.
+
+Use **Camera** at the playhead to create and bind a camera from the current view, or use the **Camera Cuts** track to bind an existing camera. Move cuts to change shot timing. Cuts are hard switches; **Lock** only changes how the main viewport previews them.
+
+## Lens and focus
+
+Cine Camera settings cover focal length, filmback, squeeze, aperture, and manual focus. Enable **Depth of Field**. In **Details → Focus Settings → Pick Focus in Viewport**, click a subject to set focus. The **Lens** row can key focal length, depth-of-field focus distance, and aperture independently. Look-at tracking aims the camera at the target; it does not set focus automatically.
+
+## Rigs, dialogue, and procedural motion
+
+1. Import and place a compatible rigged GLB or VRM. Use **Skeletal Animation** to pick an embedded clip, or add a clip section in Sequencer.
+2. Move, trim and overlap clip sections for timing and blending. Keep world travel on the Transform track. Retargeting is limited to compatible humanoid clips; foot locking is not part of this workflow.
+3. On a compatible VRM character, use **Pose** to key a left-hand target. The target works in model space and is limited by arm reach. Use **Mouth** to key vowel expressions or import timed mouth cues as editable keys. This is not automatic lip sync.
+4. Use **Audio → Add or replace WAV** to place dialogue. MP4 mixes the audio when the export overlaps the section. The editor preview for this dialogue track is silent.
+5. **Freeze Pose as Static Mesh** saves a separate GLB of the current pose. It does not export timeline animation.
+6. The animation node editor connects time and math to actor transform offsets for procedural motion.

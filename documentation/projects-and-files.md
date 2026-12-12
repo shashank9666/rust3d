@@ -1,0 +1,25 @@
+# Projects and files
+
+| Project path | Purpose |
+| --- | --- |
+| `scene.re5.json` | Project entry and main level manifest |
+| `Levels/*.level.re5.json` | Named levels in the same project |
+| `Content/` | Managed copies of imported source assets |
+| `Content/Audio/` | Managed dialogue WAV |
+| `project-settings.re5.json` | Native project defaults, including rendering/export settings |
+| `editor-preferences.json` | Project editor preferences |
+| `scene.autosave.re5.json` | Recovery copy of the main level |
+
+Use **File → New/Open Project** to switch projects, or **New/Open Level** to work within the current project. **Save Current Level As** creates a separate named level without copying the shared Content directory. **Save All** and **Choose Files to Save** handle pending edits. Use Recent Levels, Assets, and Projects to return to recent work. Recovery is separate from a manual save; keep the whole folder together when moving a project.
+
+**Zip Project** packages the saved project and managed assets. Check what you have permission to redistribute before sharing. Do not rely on external links or missing sidecar textures when sharing a project.
+
+| Format | Use and limits |
+| --- | --- |
+| GLB/glTF | Static meshes, supported materials and compatible embedded skeletal clips. Choose GLB for a self-contained import. |
+| VRM | Compatible humanoid rig and supported vowel expressions. Extensions and custom materials vary. |
+| FBX | Tested static geometry in ASCII and binary files. Do not assume skeletal FBX imports as a playable rig. |
+| OBJ | Static geometry; external MTL material behavior is not guaranteed. |
+| WAV | Dialogue: 16-bit PCM, mono/stereo, 8–96 kHz, up to 16 MiB. |
+
+**File → Export Model** writes the selected static mesh to GLB or OBJ in local coordinates. GLB keeps supported embedded materials and maps; OBJ is for mesh geometry, normals and base UVs. Model export does not include actor placement, rig or animation.

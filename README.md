@@ -13,12 +13,13 @@ cargo test --locked
 
 From the Project Browser, create a Blank or Landscape project, or open an existing folder containing `scene.re5.json`. Drop GLB, glTF, VRM, FBX or OBJ assets into the editor. Drop onto the viewport to place the asset immediately, or import to the Content Browser and place it later.
 
-## Editor workflows
+## Documentation
 
-- **Layout:** Use the Viewport, Outliner, Details, and Content Browser. Save named workspace layouts from **Window**.
-- **Cameras and timeline:** Key object transforms, arrange animation clips, and add camera cuts. Cine Cameras expose lens and focus settings. Timed mouth cues can be imported for compatible VRM characters.
-- **Export:** Render a frame range to landscape or portrait MP4, or export a PNG sequence. MP4 export supports optional spatial anti-aliasing.
-- **Projects:** Save named levels and workspace settings without changing imported source files.
+- [Documentation index](documentation/README.md)
+- [Editor and scene tools](documentation/editor-and-scene.md)
+- [Animation and cameras](documentation/animation-and-cameras.md)
+- [Rendering and export](documentation/rendering-and-export.md)
+- [Renderer Preview: custom shaders and MCP](documentation/renderer-preview.md)
 
 ## License
 

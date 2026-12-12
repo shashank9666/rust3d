@@ -1,0 +1,26 @@
+# Rendering and export
+
+## Viewport
+
+Use Lit, Unlit, Wireframe, and available material views to inspect lights, geometry and maps. Light Complexity shows light contributions rather than render time. The viewport uses a native wgpu pipeline and supported PBR inputs. An atmosphere sun drives live sun shadows. A direct-shadow bake is separate and does not simulate bounced light.
+
+The viewport uses a linear HDR scene target before converting for display. Exposure, filmic grading, vignette and grain can change the output look. MP4 is SDR. Viewport scalability and screen percentage affect the working viewport, not the export size. Reflections in the root build have limited coverage.
+
+## Export
+
+1. Verify timeline fps and the first camera cut in the export range. Before the first cut, output can use the free camera captured at export start.
+2. Open **Export MP4** in Sequencer, or **Window → Cinematics → Movie Render Queue**. Set the inclusive frame range and a new destination.
+3. Use 1920×1080 for Full HD or 1080×1920 for vertical output. The root spatial AA option captures at 125% and resolves back to the chosen size. It does not turn on viewport temporal AA.
+4. For motion blur, start with the root default of four samples at a 180° shutter. More temporal samples increase cost. Samples are clipped at camera cuts.
+5. Export H.264 MP4 with FFmpeg or choose lossless PNG frames without FFmpeg. PNG sequences carry no audio; video includes dialogue if it overlaps the range. Editor guides and overlays do not render.
+
+## Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| MP4 cannot start | FFmpeg/libx264, destination permissions, and whether output already exists |
+| Wrong camera | Frame range and camera cuts; viewport Lock does not alter export |
+| No dialogue | Clip overlap and output format; timeline preview for dialogue is silent |
+| Edges shimmer or look jagged | Compare exports with spatial AA, check texture aliasing, then try more shutter samples for motion artifacts |
+| Imported surfaces look wrong | Inspect source maps, transparency, and supported material inputs; try a self-contained GLB |
+| GPU memory pressure | Reduce viewport screen percentage, use smaller textures or a smaller export, and measure on the target GPU rather than inferring from software-render timings |

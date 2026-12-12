@@ -1,0 +1,22 @@
+# Editor and scene tools
+
+- **Viewport:** Inspect the scene, switch between perspective and orthographic views, and transform objects.
+- **Outliner and Details:** Find actors, toggle visibility, and edit properties. Right-click a row for available actions such as framing, renaming and organizing it.
+- **Content Browser:** Import, inspect and place assets. **Ctrl+Space** toggles the Content Drawer (Cmd on macOS). Dock and resize the Content Browser if you want it always visible.
+- **Window:** Toggle panels, save and load named layouts, or reset the default layout. Panel placement does not affect exports.
+- **Output Log:** Check diagnostics for failed imports, GPU problems, and export errors.
+
+Use **Q/W/E/R** to select, move, rotate and scale. Drag a handle, and press **Esc** to cancel. **F** frames the selection. Orbit with **Alt+left-drag**, pan with middle-drag, and use right mouse plus **W/A/S/D** to fly in Perspective. **Q/E** moves down/up during flight. Configure snapping under **Edit → Editor Preferences**. Show or hide the viewport grid independently.
+
+| Tool | What it does |
+| --- | --- |
+| Static Mesh Editor | Separate preview, mesh statistics, UV and material-slot inspection |
+| Material Editor | Edit supported PBR material values. **Apply** updates scene instances; saving keeps the override |
+| Modeling | Creates primitives or applies supported mesh/normal/UV operations. **Apply to Copy** creates a variant and keeps the source intact |
+| Mesh Paint | Instance tint for supported meshes. No vertex-paint brush |
+| Landscape | Sculpt and tint the native heightfield; import supported heightmaps and export height data |
+| Placement | Add cameras, sun/point/spot/rect/sky lights, fog, sky and available scene actors |
+| Particles | Seeded billboards driven by sequence time; edit emission, spread, lifetime and size |
+| Physics | Basic deterministic rigid-body motion using axis-aligned collision bounds and a flat floor. No live cloth or arbitrary terrain collision in the root workflow |
+
+Use a copy for destructive geometry experiments. Full history-based mesh editing, arbitrary material graphs, and open-world streaming should not be assumed.

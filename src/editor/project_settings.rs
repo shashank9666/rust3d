@@ -16,6 +16,8 @@ const LIMIT: u64 = 32 * 1024;
 struct Defaults {
     realtime: bool,
     temporal_aa: bool,
+    #[serde(default)]
+    edge_aa: bool,
     occlusion: bool,
     screen_percent: Option<u16>,
     draw_distance: Option<f32>,
@@ -41,6 +43,7 @@ impl Default for Defaults {
         Self {
             realtime: true,
             temporal_aa: false,
+            edge_aa: false,
             occlusion: false,
             screen_percent: None,
             draw_distance: None,
@@ -208,6 +211,7 @@ impl Editor {
         let performance = &mut self.chrome.performance;
         performance.realtime = values.realtime;
         performance.temporal_aa = values.temporal_aa;
+        performance.edge_aa = values.edge_aa;
         performance.occlusion_enabled = values.occlusion;
         performance.override_percent = values.screen_percent;
         performance.draw_distance = values.draw_distance;
@@ -662,6 +666,16 @@ fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
                                 v.occlusion = false;
                             }
                             v.temporal_aa = aa;
+                        }
+                    );
+                    field!(
+                        ui,
+                        "Default Viewport",
+                        "Spatial Edge AA",
+                        "edge_aa",
+                        |ui: &mut egui::Ui| {
+                            ui.checkbox(&mut v.edge_aa, "Enabled")
+                                .on_hover_text("Reduce angled silhouette stair-steps without waiting for temporal samples.");
                         }
                     );
                     field!(

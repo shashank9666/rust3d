@@ -125,6 +125,7 @@ impl MaterialQuality {
 pub(super) struct Performance {
     pub(super) realtime: bool,
     pub(super) temporal_aa: bool,
+    pub(super) edge_aa: bool,
     pub(super) occlusion_enabled: bool,
     pub(super) draw_distance: Option<f32>,
     pub(super) preset: PreviewQuality,
@@ -142,6 +143,7 @@ impl Default for Performance {
         Self {
             realtime: true,
             temporal_aa: false,
+            edge_aa: false,
             occlusion_enabled: false,
             draw_distance: None,
             preset: PreviewQuality::Epic,
@@ -680,6 +682,8 @@ impl Editor {
             ui.menu_button("Visibility & Anti-Aliasing", |ui| {
                 ui.checkbox(&mut settings.temporal_aa, "Temporal AA (stationary)");
                 ui.weak("Accumulates four jittered samples while the view is still.");
+                ui.checkbox(&mut settings.edge_aa, "Spatial Edge AA");
+                ui.weak("Smooths angled, high-contrast edges even while the camera moves.");
                 ui.add_enabled(
                     !settings.temporal_aa,
                     egui::Checkbox::new(
@@ -1755,18 +1759,16 @@ impl Workspace {
 }
 
 impl Editor {
-    fn outliner_children(&self, parent: u32) -> Vec<OutlinerNode> {
+    fn outliner_children(project: &Project, parent: u32) -> Vec<OutlinerNode> {
         let mut rows = Vec::new();
-        for f in self
-            .project
+        for f in project
             .outliner_folders
             .iter()
             .filter(|f| f.parent == parent)
         {
             rows.push((f.order, OutlinerNode::Folder(f.id)));
         }
-        for (i, a) in self
-            .project
+        for (i, a) in project
             .actors
             .iter()
             .enumerate()
@@ -1778,10 +1780,9 @@ impl Editor {
             ));
         }
         rows.sort_by_key(|&(order, _)| order);
-        let lighting = parent == 0
-            && (self.project.actors.iter().any(|a| outliner_parent(a) == 1)
-                || self.project.outliner_folders.iter().any(|f| f.parent == 1));
-        lighting
+        // Lighting is built in, even for empty or older levels. The normal
+        // Hide Empty Folders filter can still hide it when it has no children.
+        (parent == 0)
             .then_some(OutlinerNode::Folder(1))
             .into_iter()
             .chain(rows.into_iter().map(|(_, n)| n))
@@ -1789,7 +1790,7 @@ impl Editor {
     }
 
     fn outliner_folder_has_selected_actor(&self, id: u32) -> bool {
-        self.outliner_children(id).into_iter().any(|node| match node {
+        Self::outliner_children(&self.project, id).into_iter().any(|node| match node {
             OutlinerNode::Actor(i) => self.outliner_actor_visible(i),
             OutlinerNode::Folder(child) => self.outliner_folder_has_selected_actor(child),
         })
@@ -1797,9 +1798,9 @@ impl Editor {
 
     fn outliner_rows(&self, parent: u32, depth: usize, search: bool) -> Vec<(OutlinerNode, usize)> {
         let mut rows = Vec::new();
-        for item in self.outliner_children(parent) {
+        for item in Self::outliner_children(&self.project, parent) {
             if let OutlinerNode::Folder(id) = item {
-                let children = self.outliner_children(id);
+                let children = Self::outliner_children(&self.project, id);
                 if self.chrome.outliner_hide_empty && children.is_empty() {
                     continue;
                 }
@@ -2085,7 +2086,7 @@ impl Editor {
                         .map_or(0, |f| f.parent),
                     OutlinerNode::Actor(i) => outliner_parent(&self.project.actors[i]),
                 };
-                let mut children = self.outliner_children(parent);
+                let mut children = Self::outliner_children(&self.project, parent);
                 children.retain(|node| *node != OutlinerNode::Folder(1));
                 let Some(from) = children.iter().position(|item| *item == node) else {
                     return;
@@ -2539,6 +2540,7 @@ impl Editor {
         if defaults.clicked() {
             self.chrome.show = Default::default();
             self.chrome.performance.temporal_aa = false;
+            self.chrome.performance.edge_aa = false;
             self.settings.show_grid = None;
             self.show_actor_icons = true;
             self.show_actor_guides = true;
@@ -2641,6 +2643,37 @@ impl Editor {
                 }
             });
     }
+}
+
+#[test]
+fn lighting_is_a_default_outliner_folder_even_in_an_empty_level() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut project = Project::open(dir.path())?;
+    assert!(project.actors.is_empty());
+    assert!(project.outliner_folders.is_empty());
+    assert!(matches!(
+        Editor::outliner_children(&project, 0).as_slice(),
+        [OutlinerNode::Folder(1)]
+    ));
+    assert!(Editor::outliner_children(&project, 1).is_empty());
+
+    let sun = project.place_scene_actor(
+        crate::project::SceneActorKind::DirectionalLight, glam::Vec3::ZERO,
+    )?;
+    assert!(matches!(
+        Editor::outliner_children(&project, 1).as_slice(),
+        [OutlinerNode::Actor(i)] if *i == sun
+    ));
+
+    project.actors[sun].outliner_folder = Some(0);
+    project.save()?;
+    let reopened = Project::open(dir.path())?;
+    assert!(matches!(
+        Editor::outliner_children(&reopened, 0).as_slice(),
+        [OutlinerNode::Folder(1), OutlinerNode::Actor(i)] if *i == sun
+    ));
+    assert!(Editor::outliner_children(&reopened, 1).is_empty());
+    Ok(())
 }
 
 #[test]

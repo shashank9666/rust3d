@@ -6,11 +6,17 @@ Use Lit, Unlit, Wireframe, and available material views to inspect lights, geome
 
 The viewport uses a linear HDR scene target before converting for display. Exposure, filmic grading, vignette and grain can change the output look. MP4 is SDR. Viewport scalability and screen percentage affect the working viewport, not the export size. Reflections in the root build have limited coverage.
 
+### Viewport anti-aliasing
+
+Open **Visibility & Anti-Aliasing** in the viewport performance menu and enable **Spatial Edge AA** to reduce stair-steps on angled, high-contrast edges on the first frame. It can be used independently of **Temporal AA (stationary)**. For a per-project default, use **Edit > Project Settings > Rendering > Default Viewport** and apply the setting.
+
+This filter is preview-only and skips views using depth of field. It does not round mesh corners, fix faceted normals, or stabilize all textures during motion. Use geometry bevels or corrected normals for shape and shading problems; use **125% Render Scale** for spatial supersampling on export.
+
 ## Export
 
 1. Verify timeline fps and the first camera cut in the export range. Before the first cut, output can use the free camera captured at export start.
 2. Open **Export MP4** in Sequencer, or **Window → Cinematics → Movie Render Queue**. Set the inclusive frame range and a new destination.
-3. Use 1920×1080 for Full HD or 1080×1920 for vertical output. The root spatial AA option captures at 125% and resolves back to the chosen size. It does not turn on viewport temporal AA.
+3. Use 1920×1080 for Full HD or 1080×1920 for vertical output. The root spatial AA option captures at 125% and resolves back to the chosen size. Both MP4 and PNG average pixel coverage in linear light before writing sRGB, which avoids a darker-than-intended blend on bright/dark edges. It does not turn on viewport temporal AA.
 4. For motion blur, start with the root default of four samples at a 180° shutter. More temporal samples increase cost. Samples are clipped at camera cuts.
 5. Export H.264 MP4 with FFmpeg or choose lossless PNG frames without FFmpeg. PNG sequences carry no audio; video includes dialogue if it overlaps the range. Editor guides and overlays do not render.
 

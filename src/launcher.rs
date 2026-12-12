@@ -1197,11 +1197,13 @@ impl Launcher {
                     }
                 }
             }
-            use egui::ViewportCommand::{Decorations, InnerSize, MinInnerSize, Resizable};
+            use egui::ViewportCommand::{Decorations, InnerSize, Maximized, MinInnerSize, Resizable};
             ctx.send_viewport_cmd(MinInnerSize(egui::vec2(800., 570.)));
             ctx.send_viewport_cmd(InnerSize(egui::vec2(1136., 680.)));
             ctx.send_viewport_cmd(Decorations(true));
             ctx.send_viewport_cmd(Resizable(true));
+            // Let the OS fit the main window to its monitor work area, not fullscreen.
+            ctx.send_viewport_cmd(Maximized(true));
         }
         if self.load_profile {
             self.recents = Recents::load(profile_path());

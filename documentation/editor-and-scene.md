@@ -1,7 +1,7 @@
 # Editor and scene tools
 
 - **Viewport:** Inspect the scene, switch between perspective and orthographic views, and transform objects.
-- **Outliner and Details:** Find actors, toggle visibility, and edit properties. Right-click a row for available actions such as framing, renaming and organizing it.
+- **Outliner and Details:** Find actors, toggle visibility, and edit properties. Right-click a row for available actions such as framing, renaming and organizing it. The built-in **Lighting** folder is shown even when empty, unless **Hide Empty Folders** is enabled. It does not add lights to the scene.
 - **Content Browser:** Import, inspect and place assets. **Ctrl+Space** toggles the Content Drawer (Cmd on macOS). Dock and resize the Content Browser if you want it always visible.
 - **Window:** Toggle panels, save and load named layouts, or reset the default layout. Panel placement does not affect exports.
 - **Output Log:** Check diagnostics for failed imports, GPU problems, and export errors.

@@ -689,6 +689,7 @@ pub struct DisplayGrade {
     pub bloom: f32,
     pub bloom_threshold: f32,
     pub bloom_taps: u8,
+    pub edge_aa: bool,
 }
 
 impl Default for DisplayGrade {
@@ -702,6 +703,7 @@ impl Default for DisplayGrade {
             bloom: 0.,
             bloom_threshold: 1.,
             bloom_taps: 16,
+            edge_aa: false,
         }
     }
 }
@@ -796,6 +798,43 @@ fn bloom_light(pixel: vec2<i32>, averaged: bool) -> vec3<f32> {
     return total * (display.bloom.x / (f32(directions) * normalize));
 }
 
+// An edge-directed spatial filter, independent of the temporal history.
+fn edge_luma(rgb: vec3<f32>) -> f32 {
+    return sqrt(clamp(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 4.0));
+}
+
+fn spatial_edge(pixel: vec2<i32>, source: vec3<f32>) -> vec3<f32> {
+    if display.finish.w < 0.5 || display.lens.w > 0.0 { return source; }
+    let lo = vec2<i32>(display.gate.xy) + 1;
+    let hi = vec2<i32>(display.gate.xy + display.gate.zw) - 2;
+    if any(pixel < lo) || any(pixel > hi) { return source; }
+    let dx = vec2<i32>(1, 0);
+    let dy = vec2<i32>(0, 1);
+    let north = textureLoad(scene, pixel - dy, 0).rgb;
+    let south = textureLoad(scene, pixel + dy, 0).rgb;
+    let west = textureLoad(scene, pixel - dx, 0).rgb;
+    let east = textureLoad(scene, pixel + dx, 0).rgb;
+    let c = edge_luma(source);
+    let n = edge_luma(north);
+    let s = edge_luma(south);
+    let w = edge_luma(west);
+    let e = edge_luma(east);
+    let high = max(c, max(max(n,s), max(w,e)));
+    let low = min(c, min(min(n,s), min(w,e)));
+    let contrast = high - low;
+    if contrast < max(0.06, high * 0.16) { return source; }
+    let gx = e - w;
+    let gy = s - n;
+    let slope = min(abs(gx), abs(gy)) / max(max(abs(gx), abs(gy)), 0.00001);
+    // Keep screen-aligned lines and symmetric one-pixel details sharp.
+    if slope < 0.15 { return source; }
+    let x = select(west, east, abs(e - c) > abs(w - c));
+    let y = select(north, south, abs(s - c) > abs(n - c));
+    let opposite = (x * abs(gx) + y * abs(gy)) / max(abs(gx) + abs(gy), 0.00001);
+    let amount = 0.30 * smoothstep(0.15, 0.68, slope);
+    return mix(source, max(opposite, vec3<f32>(0.0)), amount);
+}
+
 fn pixel_noise(pixel: vec2<u32>, frame: u32) -> f32 {
     var n = (pixel.x * 1836311903u) ^ (pixel.y * 2971215073u) ^ (frame * 1597334677u);
     n = (n ^ (n >> 16u)) * 2246822519u;
@@ -837,7 +876,7 @@ fn apply_grade(source: vec3<f32>, pixel: vec2<f32>) -> vec4<f32> {
 @fragment
 fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(p.xy);
-    return apply_grade(scene_with_focus(pixel) + bloom_light(pixel, false), p.xy);
+    return apply_grade(spatial_edge(pixel, scene_with_focus(pixel)) + bloom_light(pixel, false), p.xy);
 }
 
 @fragment
@@ -1786,10 +1825,14 @@ impl Viewport {
     }
 
     fn with_target(state: &egui_wgpu::RenderState, display: bool) -> Self {
+        Self::with_scene_shader(state, display, include_str!("shaders/viewport.wgsl"))
+    }
+
+    fn with_scene_shader(state: &egui_wgpu::RenderState, display: bool, scene_shader: &str) -> Self {
         let device = &state.device;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("viewport"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/viewport.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(scene_shader.into()),
         });
         let camera = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewport camera"),
@@ -2939,7 +2982,7 @@ impl Viewport {
                 grade.vignette,
                 grade.film_grain,
                 self.finish_frame as f32,
-                0.,
+                f32::from(grade.edge_aa),
             ],
             [grade.bloom, grade.bloom_threshold, f32::from(grade.bloom_taps), 0.],
         ];
@@ -3584,6 +3627,61 @@ mod tests {
                 > 80
         );
         assert_eq!(first, pose(&mut view, 0.));
+    }
+
+    #[test]
+    #[ignore = "requires a native wgpu adapter; optional baseline shader and output folder"]
+    fn outdoor_starter_keeps_sky_stable_and_responds_to_authored_fog() -> anyhow::Result<()> {
+        use crate::project::{FogSettings, SceneActor};
+        let state = gpu_fixture();
+        let terrain = crate::landscape::Terrain::new(crate::landscape::TerrainRecord::default())?;
+        let mut view = Viewport::new_capture(&state);
+        let mut alternate = OrbitCamera::outdoor();
+        alternate.yaw = -0.31;
+        alternate.pitch = 0.19;
+        let cameras = [OrbitCamera::outdoor(), alternate];
+        let dense = SceneActor::HeightFog(FogSettings {
+            density: 0.04, color: [0.60, 0.65, 0.73], falloff: 0.02,
+        });
+        let size = [960, 540];
+        let out = std::env::var_os("RUST3D_STARTER_QA").map(std::path::PathBuf::from);
+        let mut older = std::env::var_os("RUST3D_STARTER_BASELINE_SHADER")
+            .map(std::fs::read_to_string).transpose()?
+            .map(|s| Viewport::with_scene_shader(&state, false, &s));
+        let terrain_mesh = terrain.mesh();
+        let gpu = view.upload_landscape(&terrain_mesh, false);
+        let instances = [Instance { mesh: &gpu, transform: Mat4::IDENTITY, selected: false }];
+        let frame = |v: &mut Viewport, camera: &OrbitCamera, heavy: bool| -> anyhow::Result<Vec<u8>> {
+            v.outdoor = true;
+            v.show_grid = false;
+            v.fov_deg = 52.;
+            v.set_scene_effects(heavy.then_some((&dense, Mat4::IDENTITY)));
+            v.render(size, camera, &instances);
+            let mut out = Vec::new();
+            v.read_rgba(size, &mut None, &mut out)?;
+            Ok(out)
+        };
+        for (i, camera) in cameras.iter().enumerate() {
+            let refreshed = frame(&mut view, camera, false)?;
+            let foggy = frame(&mut view, camera, true)?;
+            let changed = refreshed.chunks_exact(4).zip(foggy.chunks_exact(4))
+                .filter(|(a,b)| a[1].abs_diff(b[1]) > 8).count();
+            anyhow::ensure!(changed > 4_000, "authored fog did not affect the terrain");
+            if let Some(old) = &mut older {
+                let before = frame(old, camera, false)?;
+                let sky = 12 * size[0] as usize * 4;
+                anyhow::ensure!(before[..sky] == refreshed[..sky], "starter terrain changed open sky");
+                if let Some(folder) = &out {
+                    std::fs::create_dir_all(folder)?;
+                    image::save_buffer(folder.join(format!("before-{i}.png")), &before, size[0], size[1], image::ColorType::Rgba8)?;
+                }
+            }
+            if let Some(folder) = &out {
+                std::fs::create_dir_all(folder)?;
+                image::save_buffer(folder.join(format!("after-{i}.png")), &refreshed, size[0], size[1], image::ColorType::Rgba8)?;
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -4300,6 +4398,38 @@ mod tests {
 
     #[test]
     #[ignore = "requires a wgpu adapter"]
+    fn spatial_edge_aa_smooths_first_frame_without_softening_flat_regions() {
+        let state = gpu_fixture();
+        let mut view = Viewport::new_capture(&state);
+        view.unlit = true;
+        view.show_grid = false;
+        let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0. };
+        let mesh = view.upload(&Mesh {
+            vertices: [[-1., -1., 0.], [1., -1., 0.], [0.13, 1., 0.]]
+                .into_iter().map(|position| Vertex {
+                    position, normal: [0., 0., 1.], color: [1., 1., 1.],
+                }).collect(), ..Mesh::default()
+        });
+        let instances = [Instance {mesh: &mesh, transform: Mat4::IDENTITY, selected: false}];
+        view.render([64, 64], &camera, &instances);
+        let before = read64(&state, &view);
+        view.display_grade.edge_aa = true;
+        view.render([64, 64], &camera, &instances);
+        let after = read64(&state, &view);
+        let changed = before.chunks_exact(4).zip(after.chunks_exact(4))
+            .filter(|(a,b)| a[0].abs_diff(b[0]) > 3).count();
+        assert!((20..200).contains(&changed), "expected a narrow silhouette filter, got {changed} pixels");
+        assert_eq!(&before[0..4], &after[0..4]);
+        let center=(32 * 64 + 32) * 4;
+        assert_eq!(&before[center..center+4], &after[center..center+4]);
+        assert_eq!(view.taa_samples, 0);
+        view.display_grade.edge_aa = false;
+        view.render([64, 64], &camera, &instances);
+        assert_eq!(before, read64(&state, &view));
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
     fn stationary_temporal_history_and_draw_distance_are_viewport_only() {
         let state = gpu_fixture();
         let mut viewport = Viewport::new(&state);
@@ -4572,6 +4702,66 @@ mod tests {
         assert_ne!(render_finish(&mut v), grain);
         v.finish_frame -= 1;
         assert_eq!(render_finish(&mut v), grain);
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter and optionally a baseline shader"]
+    fn terrain_shadow_taps_keep_planar_hills_lit() -> anyhow::Result<()> {
+        use crate::project::{LightSettings, SceneActor};
+        let state = gpu_fixture();
+        let mut current = Viewport::new_capture(&state);
+        let mut old = std::env::var_os("RUST3D_SHADOW_BASELINE")
+            .map(std::fs::read_to_string).transpose()?
+            .map(|s| Viewport::with_scene_shader(&state, false, &s));
+        let sun = SceneActor::DirectionalLight(LightSettings {
+            color: [1.; 3], intensity: 1.5, range: 10., cone_deg: 45.,
+            width: 1., height: 1., atmosphere_sun: true, temperature_kelvin: None,
+        });
+        let tilt = 0.32;
+        let points = [[-60., -60. * tilt, -60.], [-60., -60. * tilt, 60.],
+                      [60., 60. * tilt, 60.], [60., 60. * tilt, -60.]];
+        let n = Vec3::new(-tilt, 1., 0.).normalize().to_array();
+        let mesh = current.upload_landscape(&Mesh {
+            name: "Planar hill shadow receiver".into(),
+            vertices: [0,1,2,0,2,3].into_iter().map(|i| Vertex {
+                position: points[i], normal: n, color: [0.45; 3],
+            }).collect(), ..Mesh::default()
+        }, false);
+        let camera = OrbitCamera { target: Vec3::ZERO, distance: 40., yaw: 0.22, pitch: 0.47 };
+        let size = [640, 360];
+        let light = Mat4::from_rotation_y(-0.65) * Mat4::from_rotation_x(-0.40);
+        let capture = |v: &mut Viewport, tier| -> anyhow::Result<Vec<u8>> {
+            v.show_grid = false;
+            v.set_scene_effects([(&sun, light)]);
+            v.apply_editor_show_flags(true, true, true, 0, tier);
+            v.render(size, &camera, &[Instance {mesh: &mesh, transform: Mat4::IDENTITY, selected: false}]);
+            let mut rgba = Vec::new();
+            v.read_rgba(size, &mut None, &mut rgba)?;
+            Ok(rgba)
+        };
+        let reference = capture(&mut current, 1)?;
+        let corrected = capture(&mut current, 5)?;
+        let acne = |image: &[u8]| {
+            reference.chunks_exact(4).zip(image.chunks_exact(4))
+                .filter(|(a,b)| a[1] > b[1].saturating_add(5)).count()
+        };
+        let remaining = acne(&corrected);
+        assert!(remaining < 300, "terrain darkened itself at {remaining} pixels");
+        if let Some(old) = &mut old {
+            let before = capture(old, 5)?;
+            let previous = acne(&before);
+            assert!(previous > 1000 && remaining * 10 < previous,
+                "did not reproduce or remove terrain bands: {previous} -> {remaining}");
+            eprintln!("False dark pixels: {previous} -> {remaining}");
+            if let Some(folder) = std::env::var_os("RUST3D_SHADOW_QA") {
+                let folder = std::path::PathBuf::from(folder);
+                for (label, pixels) in [("Before - terrain shadow bands", before), ("After - corrected terrain shadows", corrected)] {
+                    image::save_buffer(folder.join(format!("{label}.png")), &pixels,
+                        size[0], size[1], image::ColorType::Rgba8)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

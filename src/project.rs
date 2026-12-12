@@ -99,7 +99,7 @@ impl SceneActorKind {
                 ..light
             }),
             K::HeightFog => SceneActor::HeightFog(FogSettings {
-                density: 0.018,
+                density: 0.004,
                 color: [0.53, 0.63, 0.71],
                 falloff: 0.1,
             }),
@@ -979,8 +979,8 @@ impl Project {
                     actor.rotation = Vec3::new(25., 147., 0.);
                 }
                 Some(SceneActor::HeightFog(fog)) => {
-                    fog.density = 0.0045;
-                    fog.falloff = 0.035;
+                    fog.density = 0.0015;
+                    fog.falloff = 0.065;
                     fog.color = [0.52, 0.63, 0.73];
                 }
                 Some(SceneActor::SkyLight(light)) => {
@@ -1925,6 +1925,17 @@ mod tests {
                 .count(),
             5
         );
+        let fog_index = project.actors.iter().position(|a| {
+            matches!(a.scene, Some(SceneActor::HeightFog(_)))
+        }).unwrap();
+        assert!(matches!(project.actors[fog_index].scene,
+            Some(SceneActor::HeightFog(fog)) if fog.density == 0.0015));
+        if let Some(SceneActor::HeightFog(fog)) = &mut project.actors[fog_index].scene {
+            fog.density = 0.02;
+        }
+        project.add_outdoor_lighting()?;
+        assert!(matches!(project.actors[fog_index].scene,
+            Some(SceneActor::HeightFog(fog)) if fog.density == 0.02));
         assert_eq!(project.assets[0].builtin, Some(Builtin::Landscape));
         assert_eq!(project.assets[1].builtin, Some(Builtin::Stage));
         assert!(project.assets[..2]

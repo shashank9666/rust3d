@@ -204,11 +204,30 @@ fn baked_visibility(world: vec3<f32>, normal: vec3<f32>) -> f32 {
 }
 
 
-fn live_visibility(world: vec3<f32>, normal: vec3<f32>, cosine: f32) -> f32 {
+// In an orthographic shadow map each matrix row is an orthogonal world
+// axis scaled into clip space. Tilt the comparison plane per filter tap
+// instead of comparing neighboring texels to the center pixel's depth.
+fn terrain_shadow_slope(plane: vec3<f32>) -> vec2<f32> {
+    let m = live_shadow.world_to_atlas;
+    let rx = vec3<f32>(m[0].x, m[1].x, m[2].x);
+    let ry = vec3<f32>(m[0].y, m[1].y, m[2].y);
+    let rz = vec3<f32>(m[0].z, m[1].z, m[2].z);
+    let denom = dot(plane, rz);
+    if abs(denom) <= length(plane) * length(rz) * 0.06 { return vec2<f32>(0.0); }
+    return -vec2<f32>(dot(plane, rx) / dot(rx, rx), dot(plane, ry) / dot(ry, ry))
+        * dot(rz, rz) / denom;
+}
+
+fn live_visibility(world: vec3<f32>, normal: vec3<f32>, cosine: f32, receiver_plane: vec3<f32>) -> f32 {
     let p = (live_shadow.world_to_atlas * vec4<f32>(world + normal * 0.045, 1.0)).xyz;
     if max(abs(p.x), abs(p.y)) >= 1.0 || p.z < 0.0 || p.z >= 1.0 { return 1.0; }
     let size = vec2<i32>(textureDimensions(live_shadow_map));
-    let pixel = vec2<i32>((p.xy * vec2<f32>(0.5, -0.5) + 0.5) * vec2<f32>(size));
+    let texel = (p.xy * vec2<f32>(0.5, -0.5) + 0.5) * vec2<f32>(size);
+    let pixel = vec2<i32>(texel);
+    var depth_step = vec2<f32>(0.0);
+    if any(receiver_plane != vec3<f32>(0.0)) {
+        depth_step = terrain_shadow_slope(receiver_plane) * vec2<f32>(2.0, -2.0) / vec2<f32>(size);
+    }
     let bias = mix(0.00028, 0.00009, cosine);
     let tier = (u32(scene.display.w) >> 3u) & 7u;
     // Same bounded 1024 map on all tiers. Spend more taps on the edge,
@@ -221,7 +240,8 @@ fn live_visibility(world: vec3<f32>, normal: vec3<f32>, cosine: f32) -> f32 {
             if tier == 3u && abs(x)+abs(y) > 1 { continue; }
             let q = clamp(pixel + vec2<i32>(x, y), vec2<i32>(0), size - 1);
             let weight = select(1., f32((3-abs(x))*(3-abs(y))), radius == 2);
-            passes += select(0.0, weight, p.z - bias <= textureLoad(live_shadow_map, q, 0));
+            let dz = clamp(dot(depth_step, vec2<f32>(q) + 0.5 - texel), -0.014, 0.014);
+            passes += select(0.0, weight, p.z + dz - bias <= textureLoad(live_shadow_map, q, 0));
             total += weight;
         }
     }
@@ -249,7 +269,7 @@ fn sky_daylight() -> f32 {
 fn legacy_sun() -> bool {
     return scene.display.y > 0.5 && scene.display.z < 0.5 && scene.sun.w < 0.5;
 }
-fn direct_lighting(normal: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
+fn direct_lighting(normal: vec3<f32>, world: vec3<f32>, receiver_plane: vec3<f32>) -> vec3<f32> {
     var total = vec3<f32>(0.0);
     for (var i = 0u; i < u32(scene.control.x); i += 1u) {
         let light = sample_light(scene.lights[i], world);
@@ -257,7 +277,7 @@ fn direct_lighting(normal: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
         var visibility = 1.0;
         if cosine > 0.0 {
             if u32(live_shadow.params.x) == i + 1u {
-                visibility = live_visibility(world, normal, cosine);
+                visibility = live_visibility(world, normal, cosine, receiver_plane);
             } else if u32(shadow.params.x) == i + 1u {
                 visibility = baked_visibility(world, normal);
             }
@@ -269,12 +289,16 @@ fn direct_lighting(normal: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
 
 
 fn authored_light(normal: vec3<f32>, world: vec3<f32>, occlusion: f32) -> vec3<f32> {
+    return authored_light_on_plane(normal, world, occlusion, vec3<f32>(0.0));
+}
+
+fn authored_light_on_plane(normal: vec3<f32>, world: vec3<f32>, occlusion: f32, receiver_plane: vec3<f32>) -> vec3<f32> {
     let ambient = mix(vec3<f32>(0.56, 0.37, 0.55), vec3<f32>(1.0), sky_daylight());
     let sky = select(scene.sky_ambient.rgb,vec3<f32>(0.16,0.21,0.31),legacy_sun() && scene.sky_ambient.w < 0.5);
     let base = (vec3<f32>(0.035) + sky * ambient * (0.55 + 0.45 * max(normal.y, 0.0))) * occlusion;
     let sun = normalize(vec3<f32>(0.90,0.305,-0.435));
     let fallback = select(vec3<f32>(0.), vec3<f32>(1.18,1.10,0.99)*max(dot(normal,sun),0.), legacy_sun());
-    return base + fallback + direct_lighting(normal, world);
+    return base + fallback + direct_lighting(normal, world, receiver_plane);
 }
 
 fn atmosphere_color(direction: vec3<f32>) -> vec3<f32> {
@@ -485,6 +509,25 @@ fn check(p: vec2<f32>) -> f32 {
     let wave = (tri(p+w*0.5)-tri(p-w*0.5))/w;
     return wave.x*wave.y;
 }
+// World-scale, band-limited detail; no texture assets are required for a starter.
+fn terrain_hash(p: vec2<f32>) -> f32 {
+    let q = fract(vec3<f32>(p.xyx) * vec3<f32>(0.1031, 0.11369, 0.13787));
+    let h = q + dot(q, q.yzx + 19.19);
+    return fract((h.x + h.y) * h.z);
+}
+fn terrain_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let t = f * f * (3.0 - 2.0 * f);
+    let low = mix(terrain_hash(i), terrain_hash(i + vec2<f32>(1.0, 0.0)), t.x);
+    let high = mix(terrain_hash(i + vec2<f32>(0.0, 1.0)), terrain_hash(i + 1.0), t.x);
+    return mix(low, high, t.y);
+}
+fn terrain_detail(p: vec2<f32>) -> f32 {
+    let pixel = fwidth(p);
+    let weight = 1.0 - smoothstep(0.30, 0.95, max(pixel.x, pixel.y));
+    return mix(0.5, terrain_noise(p), weight);
+}
 fn land_base(in:Projected) -> vec3<f32> {
     if in.surface > 1.5 {
         // Align tile space with the slab perimeter (the prototype is yawed).
@@ -496,10 +539,15 @@ fn land_base(in:Projected) -> vec3<f32> {
         let tone = 0.98 + 0.018*check(p);
         return mix(vec3<f32>(0.16,0.14,0.14),in.color*tone,fill.x*fill.y);
     }
-    let p = in.local.xz/0.30;
-    let footprint = fwidth(p);
-    let detail = 1.-smoothstep(0.25,0.84,max(footprint.x,footprint.y));
-    return in.color * (0.92+0.064*check(p)*detail);
+    let p = in.local.xz;
+    let macro_tone = terrain_detail(p * 0.088);
+    let breakup = terrain_detail(p * 0.39 + vec2<f32>(11.0, 7.0));
+    let grain = terrain_detail(p * 3.15);
+    let steep = 1.0 - abs(in.normal.y) / max(length(in.normal), 0.0001);
+    let rock = smoothstep(0.10, 0.37, steep + (macro_tone - 0.5) * 0.24 + (breakup - 0.5) * 0.13);
+    let vegetation = mix(vec3<f32>(0.31, 0.48, 0.32), vec3<f32>(0.61, 0.70, 0.45), macro_tone);
+    let mineral = mix(vec3<f32>(0.42, 0.41, 0.40), vec3<f32>(0.81, 0.68, 0.56), breakup);
+    return in.color * mix(vegetation, mineral, rock) * (0.85 + grain * 0.30);
 }
 fn land_aerial(in: Projected, color: vec3<f32>) -> vec3<f32> {
     if in.surface <= 0.5 || in.surface >= 1.5 || camera.view_settings.x > 0.5 {
@@ -511,14 +559,17 @@ fn land_aerial(in: Projected, color: vec3<f32>) -> vec3<f32> {
     let ray = in.world - camera.eye.xyz;
     let d = max(length(ray), 0.0001);
     let direction = ray / d;
-    let distance_haze = 0.68 * smoothstep(68., 235., d) * (1. - in.selection * 0.6);
-    let edge_fade = smoothstep(102., 147.2, local_edge);
+    let distance_haze = 0.24 * smoothstep(108., 245., d) * (1. - in.selection * 0.6);
+    let edge_fade = smoothstep(123., 147.2, local_edge);
     let hazed = mix(color, sky_air(direction), distance_haze);
     if edge_fade <= 0. { return hazed; }
     return mix(hazed, sky_radiance(direction), edge_fade);
 }
 @fragment
 fn mesh(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4<f32> {
+    // Use the triangle's geometric plane, not the smoothed lighting normal.
+    let plane = cross(dpdx(in.world), dpdy(in.world));
+    let receiver = select(vec3<f32>(0.0), plane, in.surface > 0.5 && in.surface < 1.5);
     let magnitude = max(length(in.normal), 0.0001);
     let n = (in.normal / magnitude) * select(-1.0, 1.0, facing);
     let mode = viewport_mode();
@@ -529,7 +580,7 @@ fn mesh(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4
     if (scene.control.y > 0.5 || legacy_sun()) && !(legacy_sun() && in.surface > 0.5) {
         let base = select_color(select(in.color, land_base(in), in.surface > 0.5), in.selection);
 
-        let shaded = base * authored_light(n, in.world, 1.0);
+        let shaded = base * authored_light_on_plane(n, in.world, 1.0, receiver);
         return exposed(land_aerial(in, authored_fog(shaded, in.world)));
     }
     if in.surface > 0.5 {
@@ -539,8 +590,8 @@ fn mesh(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4
         let fallback = mix(vec3<f32>(0.095,0.115,0.17),vec3<f32>(0.115,0.145,0.24),clamp(n.y,0.0,1.0));
         let hemi = select(fallback,scene.sky_ambient.rgb*(0.55 + 0.45*max(n.y,0.)),scene.sky_ambient.w > 0.5);
         let base = land_base(in);
-        let lit = base*(hemi+vec3<f32>(1.96,1.77,1.57)*diffuse+direct_lighting(n,in.world));
-        let haze = 0.23*(1.0-exp(-distance(in.world,camera.eye.xyz)*0.009));
+        let lit = base*(hemi+vec3<f32>(1.96,1.77,1.57)*diffuse+direct_lighting(n,in.world,receiver));
+        let haze = 0.075 * (1.0 - exp(-max(distance(in.world,camera.eye.xyz) - 24.0, 0.0) * 0.006));
         let color = mix(lit,vec3<f32>(0.59,0.65,0.69),haze);
         let shaded = authored_fog(mix(color,vec3<f32>(0.18,0.55,1.0),in.selection*0.28), in.world);
         return exposed(land_aerial(in, shaded));

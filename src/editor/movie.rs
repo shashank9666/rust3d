@@ -19,6 +19,9 @@ use std::{
     time::Duration,
 };
 
+#[path = "movie_spatial_aa.rs"]
+mod spatial_aa;
+
 const SAMPLE_COUNTS: [u32; 4] = [1, 2, 4, 8];
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -631,7 +634,7 @@ impl Editor {
                     ui.weak("Vertical output fills the frame and keeps the camera's vertical field of view.");
                 }
                 let supersample = ui.checkbox(&mut self.movie.supersample, "125% Render Scale")
-                    .on_hover_text("Render about 56% more pixels and downsample to the selected MP4 resolution.");
+                    .on_hover_text("Render about 56% more pixels, then resolve edges in linear light for MP4 or PNG.");
                 #[cfg(test)]
                 ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-export-supersample"), supersample.rect));
                 #[cfg(not(test))]
@@ -913,27 +916,24 @@ fn render_png_sequence(
     progress: &Progress,
     size: [u32; 2],
 ) -> Result<PathBuf> {
-    use image::{imageops::FilterType, ExtendedColorType, ImageEncoder, RgbaImage};
+    use image::{ExtendedColorType, ImageEncoder};
     let parent = opts.path.parent().context("Missing output parent")?;
     let pending = tempfile::Builder::new().prefix(".rust3d-png-").tempdir_in(parent)?;
     let mut frames = Vec::new();
     let mut pixels = Vec::new();
+    let mut spatial = (size != opts.size).then(|| spatial_aa::Resolve::new(size, opts.size)).transpose()?;
     render_frames(scene, viewport, opts, progress, size, |viewport, staging, frame| {
         pixels.clear();
         viewport.read_rgba(size, staging, &mut pixels)?;
         let [width, height] = opts.size;
-        let image = if opts.supersample {
-            let large = RgbaImage::from_raw(size[0], size[1], std::mem::take(&mut pixels))
-                .context("Readback size did not match the PNG render dimensions")?;
-            let small = image::imageops::resize(&large, width, height, FilterType::Triangle);
-            pixels = large.into_raw();
-            Some(small)
+        let image = if let Some(resolve) = &mut spatial {
+            resolve.frame(&pixels)?
         } else {
-            None
+            pixels.as_slice()
         };
         let mut file = tempfile::NamedTempFile::new_in(pending.path())?;
         image::codecs::png::PngEncoder::new(file.as_file_mut()).write_image(
-            image.as_ref().map_or(pixels.as_slice(), |small| small.as_raw().as_slice()),
+            image,
             width, height, ExtendedColorType::Rgba8,
         )?;
         frames.push((frame, file));
@@ -985,7 +985,6 @@ fn export_movie(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let render_size = capture_size(opts.size, opts.supersample);
-    let [render_width, render_height] = render_size;
     let mut viewport = Viewport::new_capture(state);
     ensure!(
         viewport.drawable_size(render_size) == render_size,
@@ -1002,11 +1001,10 @@ fn export_movie(
     let mut log = tempfile::tempfile()?;
     let ffmpeg = std::env::var_os("RE5_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
     let [width, height] = opts.size;
-    let scale_filter = if opts.supersample {
-        format!("scale={width}:{height}:flags=area:out_color_matrix=bt709,format=yuv420p")
-    } else {
-        "scale=out_color_matrix=bt709,format=yuv420p".into()
-    };
+    let scale_filter = "scale=out_color_matrix=bt709,format=yuv420p";
+    let mut spatial = (render_size != opts.size)
+        .then(|| spatial_aa::Resolve::new(render_size, opts.size)).transpose()?;
+    let mut pixels = Vec::new();
     let mut command = Command::new(ffmpeg);
     #[cfg(target_os = "windows")]
     {
@@ -1027,7 +1025,7 @@ fn export_movie(
             "rgba",
             "-video_size",
         ])
-        .arg(format!("{render_width}x{render_height}"))
+        .arg(format!("{width}x{height}"))
         .arg("-framerate")
         .arg(scene.sequence.fps.to_string())
         .args(["-i", "pipe:0"]);
@@ -1052,7 +1050,7 @@ fn export_movie(
             "-filter_threads",
             "1",
             "-vf",
-            &scale_filter,
+            scale_filter,
             "-c:v",
             "libx264",
             "-preset",
@@ -1082,7 +1080,14 @@ fn export_movie(
     let rendering = (|| -> Result<()> {
         let mut input = child.stdin.take().context("FFmpeg input unavailable")?;
         render_frames(scene, &mut viewport, opts, progress, render_size, |viewport, staging, _| {
-            viewport.read_rgba(render_size, staging, &mut input).context("send frame to FFmpeg")
+            if let Some(resolve) = &mut spatial {
+                pixels.clear();
+                viewport.read_rgba(render_size, staging, &mut pixels)?;
+                check_cancel(progress)?;
+                input.write_all(resolve.frame(&pixels)?).context("send resolved frame to FFmpeg")
+            } else {
+                viewport.read_rgba(render_size, staging, &mut input).context("send frame to FFmpeg")
+            }
         })
     })();
     if rendering.is_err() {

@@ -2709,6 +2709,7 @@ impl Editor {
                 } else {
                     Default::default()
                 };
+                self.gpu.display_grade.edge_aa = performance.edge_aa;
                 self.gpu.finish_frame = self.transport.frame();
                 self.gpu.focus_blur = self
                     .active_camera_index()

@@ -2,6 +2,7 @@
 name = "rust3d"
 version = "0.49.0"
 edition = "2021"
+license = "MIT"
 description = "Native animation editor and static mesh staging workspace"
 
 [dependencies]

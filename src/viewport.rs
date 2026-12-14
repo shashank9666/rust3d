@@ -1,4 +1,5 @@
 //! Native GPU viewport. The editor presents a registered texture without a CPU readback.
+use crate::material_mips::MipKind;
 use crate::mesh::{ImportedImage, Material, Mesh, Primitive, TexCoords, TextureMap, Vertex, Wrap};
 use bytemuck::{Pod, Zeroable};
 use eframe::egui::{TextureId, Vec2};
@@ -473,26 +474,26 @@ impl MaterialResources {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         mat: &Material,
-        textures: &mut std::collections::HashMap<(*const ImportedImage, bool, Option<u8>), wgpu::TextureView>,
+        textures: &mut std::collections::HashMap<(*const ImportedImage, bool, MipKind), wgpu::TextureView>,
     ) -> wgpu::BindGroup {
         let upload_map = |map: Option<&TextureMap>,
                           srgb,
-                          cutoff: Option<u8>,
+                          kind: MipKind,
                           fallback: &wgpu::TextureView,
                           textures: &mut std::collections::HashMap<
-            (*const ImportedImage, bool, Option<u8>),
+            (*const ImportedImage, bool, MipKind),
             wgpu::TextureView,
         >| {
             if let Some(map) = map {
-                let mask = cutoff.filter(|_| map.mip_linear.is_some());
-                let key = (std::sync::Arc::as_ptr(&map.image), srgb, mask);
+                let kind = if map.mip_linear.is_some() { kind } else { MipKind::None };
+                let key = (std::sync::Arc::as_ptr(&map.image), srgb, kind);
                 let dim_limit = device.limits().max_texture_dimension_2d;
                 if map.image.width <= dim_limit && map.image.height <= dim_limit {
                     let image = &map.image;
                     let view = textures
                         .entry(key)
                         .or_insert_with(|| {
-                            texture_view_with_mask_mips(
+                            texture_view_with_mips(
                                 device,
                                 queue,
                                 &image.name,
@@ -500,7 +501,7 @@ impl MaterialResources {
                                 image.height,
                                 &image.rgba,
                                 srgb,
-                                mask,
+                                kind,
                             )
                         })
                         .clone();
@@ -521,7 +522,7 @@ impl MaterialResources {
                         address_mode_v: address(map.wrap_v),
                         min_filter: filter(map.min_linear),
                         mag_filter: filter(map.mag_linear),
-                        mipmap_filter: filter(mask.is_some() && map.mip_linear == Some(true)),
+                        mipmap_filter: filter(map.mip_linear == Some(true)),
                         ..Default::default()
                     });
                     return (view, sampler, true);
@@ -534,25 +535,27 @@ impl MaterialResources {
             (tex_cutoff > 0. && tex_cutoff <= 1.).then(|| (tex_cutoff * 255.).ceil() as u8)
         });
         let (base, base_sampler, _) =
-            upload_map(mat.base_color_texture.as_ref(), true, cutoff, &self.white, textures);
+            upload_map(mat.base_color_texture.as_ref(), true, cutoff.map_or(
+                if mat.alpha_blend { MipKind::SrgbAlpha } else { MipKind::Srgb }, MipKind::Coverage),
+                &self.white, textures);
         let (mr, mr_sampler, _) = upload_map(
             mat.metal_rough_texture.as_ref(),
             false,
-            None,
+            MipKind::Linear,
             &self.white,
             textures,
         );
         let (normal, normal_sampler, has_normal) = upload_map(
             mat.normal_texture.as_ref(),
             false,
-            None,
+            MipKind::Linear,
             &self.flat_normal,
             textures,
         );
         let (emissive, emissive_sampler, _) =
-            upload_map(mat.emissive_texture.as_ref(), true, None, &self.white, textures);
+            upload_map(mat.emissive_texture.as_ref(), true, MipKind::Srgb, &self.white, textures);
         let (occlusion, occlusion_sampler, has_occlusion) =
-            upload_map(mat.occlusion_texture.as_ref(), false, None, &self.white, textures);
+            upload_map(mat.occlusion_texture.as_ref(), false, MipKind::Linear, &self.white, textures);
         let params = MaterialData {
             base: mat.base_color,
             params: [
@@ -641,10 +644,10 @@ fn texture_view(
     rgba: &[u8],
     srgb: bool,
 ) -> wgpu::TextureView {
-    texture_view_with_mask_mips(device, queue, label, width, height, rgba, srgb, None)
+    texture_view_with_mips(device, queue, label, width, height, rgba, srgb, MipKind::None)
 }
 
-fn texture_view_with_mask_mips(
+fn texture_view_with_mips(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     label: &str,
@@ -652,9 +655,9 @@ fn texture_view_with_mask_mips(
     height: u32,
     rgba: &[u8],
     srgb: bool,
-    mask: Option<u8>,
+    kind: MipKind,
 ) -> wgpu::TextureView {
-    let mips = mask.map(|cutoff| crate::alpha_mips::chain(width, height, rgba, cutoff));
+    let mips = (kind != MipKind::None && (width > 1 || height > 1)).then(|| crate::material_mips::chain(width, height, rgba, kind));
     let (levels, data) = mips.as_ref().map_or((1, rgba), |(n, data)| (*n, data.as_slice()));
     let texture = device.create_texture_with_data(
         queue,
@@ -3544,6 +3547,80 @@ mod tests {
         assert_eq!(transformed, draw(&mut capture, &reopened.assets[idx].mesh));
         eprintln!("Transformed GLB: {visible_changes} visibly changed pixels; viewport and capture match after reopening.");
         Ok(())
+    }
+
+
+    #[test]
+    #[ignore = "requires a wgpu adapter; measures imported texture minification"]
+    fn opaque_material_mips_reduce_camera_motion_shimmer() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/import/material-panels.glb");
+        let mut mat = crate::import::load(&fixture).unwrap().materials[0].clone();
+        mat.base_color = [1.; 4];
+        mat.alpha_cutoff = None;
+        mat.alpha_blend = false;
+        mat.unlit = true;
+        mat.emissive = [0.; 3];
+        mat.emissive_texture = None;
+        let map = mat.base_color_texture.as_mut().unwrap();
+        let mut rgba = Vec::new();
+        for y in 0..256 {
+            for x in 0..256 {
+                let v = if (x + y) % 2 == 0 { 10 } else { 244 };
+                rgba.extend([v,v,v,255]);
+            }
+        }
+        map.image = std::sync::Arc::new(ImportedImage {
+            name: "opaque mipmap motion fixture".into(), width: 256, height: 256, rgba,
+        });
+        map.min_linear = true;
+        map.mag_linear = true;
+        map.mip_linear = None;
+        let mut mesh = Mesh {
+            vertices: [
+                [-2.,-2.,0.],[2.,-2.,0.],[2.,2.,0.],
+                [-2.,-2.,0.],[2.,2.,0.],[-2.,2.,0.],
+            ].into_iter().map(|position| Vertex {
+                position, normal:[0.,0.,1.], color:[1.;3],
+            }).collect(),
+            uvs: [[0.,0.],[1.,0.],[1.,1.],[0.,0.],[1.,1.],[0.,1.]].into_iter()
+                .map(|base| TexCoords { base, ..Default::default() }).collect(),
+            primitives: vec![Primitive { first: 0, count: 6, material: 0 }],
+            materials: vec![mat],
+            ..Mesh::default()
+        };
+        let state = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        let mut viewport = Viewport::new_capture(&state);
+        viewport.show_grid = false;
+        let baseline = viewport.upload(&mesh);
+        mesh.materials[0].base_color_texture.as_mut().unwrap().mip_linear = Some(true);
+        let filtered = viewport.upload(&mesh);
+        let sample = |v: &mut Viewport, camera: &OrbitCamera, mesh, size| {
+            v.render(size, camera, &[Instance { mesh, transform: Mat4::IDENTITY, selected: false }]);
+            let mut rgba = Vec::new();
+            v.read_rgba(size, &mut None, &mut rgba).unwrap();
+            rgba
+        };
+        let mut camera = OrbitCamera { target: Vec3::ZERO, distance: 2.7, yaw: 0., pitch: 0. };
+        let close = sample(&mut viewport, &camera, &baseline, [384,384]);
+        assert_eq!(close, sample(&mut viewport, &camera, &filtered, [384,384]), "magnified level zero changed");
+        camera.distance = 12.0;
+        let mut last = [Vec::<u8>::new(), Vec::<u8>::new()];
+        let mut motion = [0u64; 2];
+        for frame in 0..16 {
+            camera.target.x = (frame as f32 - 7.5) * 0.014;
+            for (i, gpu) in [&baseline, &filtered].into_iter().enumerate() {
+                let rgba = sample(&mut viewport, &camera, gpu, [64,64]);
+                let interior: Vec<_> = (24..40).flat_map(|y| (24..40).map(move |x| (64*y+x)*4))
+                    .map(|k| rgba[k]).collect();
+                motion[i] += interior.iter().zip(&last[i]).map(|(&a,&b)| u64::from(a.abs_diff(b))).sum::<u64>();
+                last[i] = interior;
+            }
+        }
+        eprintln!("Opaque material motion {:?}: absolute interior changes {motion:?}; magnified capture unchanged.",
+                  state.adapter.get_info());
+        assert!(motion[0] > 1000 && motion[1] < motion[0] / 4,
+                "mip chain failed to stabilize the minified texture: {motion:?}");
     }
 
     fn read64(state: &egui_wgpu::RenderState, viewport: &Viewport) -> Vec<u8> {

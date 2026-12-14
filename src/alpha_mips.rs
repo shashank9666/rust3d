@@ -1,13 +1,13 @@
 //! Mipmap generation for alpha-tested base colors. Level zero is untouched.
 //! Average colors in linear, premultiplied space to avoid transparent-edge halos.
-fn linear(x: f32) -> f32 {
+pub(super) fn linear(x: f32) -> f32 {
     if x <= 0.04045 {
         x / 12.92
     } else {
         ((x + 0.055) / 1.055).powf(2.4)
     }
 }
-fn srgb(x: f32) -> u8 {
+pub(super) fn srgb(x: f32) -> u8 {
     let y = if x <= 0.0031308 {
         x * 12.92
     } else {

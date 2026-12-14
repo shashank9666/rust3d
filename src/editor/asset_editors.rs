@@ -29,6 +29,7 @@ pub(super) struct AssetEditors {
     mode: PreviewMode,
     uv_channel: usize,
     isolate: Option<usize>,
+    preview_on_slot: bool,
     generated: Option<GpuMesh>,
     invalidate_generated: bool,
     draft: Option<Draft>,
@@ -45,6 +46,7 @@ impl AssetEditors {
         self.camera = OrbitCamera::default();
         self.mode = PreviewMode::Mesh;
         self.isolate = None;
+        self.preview_on_slot = false;
         self.unlit = false;
         self.grid = matches!(target, Target::Mesh(_));
         self.generated = None;
@@ -77,6 +79,8 @@ impl AssetEditors {
     fn reset_frame(&mut self, project: &Project) {
         let (center, radius) = match self.target {
             Some(Target::Mesh(i)) => project.assets[i].mesh.center_radius(),
+            Some(Target::Material(i, slot)) if self.preview_on_slot => isolate_mesh(&project.assets[i].mesh, slot)
+                .map_or((Vec3::ZERO, 1.25), |mesh| mesh.center_radius()),
             _ => (Vec3::ZERO, 1.25),
         };
         self.camera.frame(center, radius);
@@ -290,6 +294,17 @@ impl Editor {
                                     "Perspective"
                                 });
                                 ui.separator();
+                                if let Some(slot) = slot {
+                                    let has_slot = asset.mesh.primitives.iter().any(|p| p.material == slot);
+                                    let r = ui.add_enabled(has_slot, egui::Checkbox::new(
+                                        &mut state.preview_on_slot, "On Asset Slot"
+                                    )).on_hover_text("Preview the draft on the imported surface with its actual UVs");
+                                    test_rect(ui, "test-material-preview-slot", &r);
+                                    if r.changed() {
+                                        state.invalidate_generated = true;
+                                        state.reset_frame(&self.project);
+                                    }
+                                }
                                 ui.checkbox(&mut state.unlit, "Unlit");
                                 ui.checkbox(&mut state.grid, "Grid");
                                 if ui.button("Frame").clicked() {
@@ -402,7 +417,17 @@ impl AssetEditors {
                 if let Some(draft) = &self.draft {
                     draft.value.apply(&mut mat);
                 }
-                Some(self.preview.as_ref().unwrap().upload(&material_sphere(mat)))
+                let preview = if self.preview_on_slot {
+                    if let Some(mut subset) = isolate_mesh(mesh, slot) {
+                        subset.materials[0] = mat;
+                        subset
+                    } else {
+                        material_sphere(mat)
+                    }
+                } else {
+                    material_sphere(mat)
+                };
+                Some(self.preview.as_ref().unwrap().upload(&preview))
             }
             Target::Mesh(_) => self
                 .isolate
@@ -870,6 +895,12 @@ mod tests {
                 path,
             )?;
         }
+        let sphere = app.asset_editors.generated.as_ref().unwrap().revision();
+        click(&mut app, egui::Id::new("test-material-preview-slot"));
+        ready(&mut app);
+        assert!(app.asset_editors.preview_on_slot);
+        assert_ne!(app.asset_editors.generated.as_ref().unwrap().revision(), sphere);
+        assert_eq!(app.project.assets[0].mesh.materials[0].unlit, original.unlit);
         click(&mut app, egui::Id::new("test-material-unlit"));
         app.asset_editors.draft.as_mut().unwrap().value.uv_tiling = [3., 2.];
         ready(&mut app);

@@ -1722,7 +1722,9 @@ fn modeled_copy_preserves_source_and_simulation_reopens() -> Result<()> {
     let index = app.selected_actor.unwrap();
     let source = app.project.actors[index].asset;
     let source_vertices = app.project.assets[source].mesh.vertices.len();
-    app.apply_modeling_tool(index, crate::modeling::Tool::Subdivide);
+    app.modes.active = modes::EditorMode::Modeling;
+    app.begin_modeling_preview(index, crate::modeling::Tool::Subdivide);
+    app.accept_modeling_preview();
     assert!(app.status.0, "{}", app.status.1);
     let copy = app.project.actors[index].asset;
     assert_ne!(source, copy);

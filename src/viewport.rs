@@ -324,6 +324,10 @@ pub struct GpuMesh {
     textured: Option<TexturedMesh>,
 }
 
+impl GpuMesh {
+    pub(crate) fn revision(&self) -> u64 { self.id }
+}
+
 #[derive(Clone)]
 struct TexturedMesh {
     uv: wgpu::Buffer,

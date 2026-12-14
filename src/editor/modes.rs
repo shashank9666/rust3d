@@ -152,6 +152,7 @@ pub(super) struct Modes {
     model: ModelForm,
     modeling_category: ModelingCategory,
     model_tool: Option<crate::modeling::Tool>,
+    preview: Option<ModelingPreview>,
     brush: BrushForm,
     animation_opened_sequencer: bool,
 }
@@ -247,6 +248,25 @@ impl ModelingCategory {
     }
 }
 
+impl Modes {
+    pub(super) fn preview_mesh_for(&self, index: usize) -> Option<(&crate::viewport::GpuMesh, Vec3)> {
+        self.preview.as_ref()
+            .filter(|preview| preview.actor == index)
+            .map(|preview| (&preview.gpu, preview.delta))
+    }
+}
+
+struct ModelingPreview {
+    actor: usize,
+    asset: usize,
+    revision: u64,
+    actor_state: Vec<u8>,
+    tool: crate::modeling::Tool,
+    mesh: crate::mesh::Mesh,
+    gpu: crate::viewport::GpuMesh,
+    delta: Vec3,
+}
+
 struct ModelForm {
     shape: Shape,
     size: Vec3,
@@ -288,6 +308,7 @@ impl Editor {
         {
             self.toggle_sequencer();
         }
+        self.cancel_modeling_preview();
         self.modes.active = mode;
         self.modes.animation_opened_sequencer =
             mode == EditorMode::Animation && !self.show_sequencer;
@@ -449,6 +470,7 @@ impl Editor {
                         TEXT,
                     );
                     if button.clicked() {
+                        self.cancel_modeling_preview();
                         self.modes.modeling_category = category;
                         self.modes.model_tool = None;
                     }
@@ -463,6 +485,14 @@ impl Editor {
     }
 
     fn modeling_category_panel(&mut self, ui: &mut egui::Ui) {
+        self.refresh_modeling_preview();
+        if let Some(preview) = &self.modes.preview {
+            ui.strong(preview.tool.label());
+            ui.label(format!("{} triangles in preview", preview.mesh.vertices.len() / 3));
+            ui.weak("Accept creates a mesh copy. Cancel leaves the project unchanged.");
+            self.modeling_preview_actions(ui, false);
+            return;
+        }
         if self.modes.modeling_category != ModelingCategory::Create {
             let source = self.selected_actor.and_then(|i| {
                 let actor = self.project.actors.get(i)?;
@@ -481,7 +511,8 @@ impl Editor {
             };
             ui.label(format!("{triangles} triangles"));
             for &tool in self.modes.modeling_category.tools() {
-                ui.selectable_value(&mut self.modes.model_tool, Some(tool), tool.label());
+                let response = ui.selectable_value(&mut self.modes.model_tool, Some(tool), tool.label());
+                mode_test_rect(ui, ("test-model-tool", tool.label()), &response);
             }
             if let Some(tool) = self.modes.model_tool {
                 ui.add_space(6.);
@@ -493,8 +524,10 @@ impl Editor {
                 ) {
                     ui.weak("Keeps the positive half. The cut surface is left open.");
                 }
-                if ui.button("Apply to Copy").clicked() {
-                    self.apply_modeling_tool(index, tool);
+                let preview = ui.button("Preview");
+                mode_test_rect(ui, "test-model-preview", &preview);
+                if preview.clicked() {
+                    self.begin_modeling_preview(index, tool);
                 }
                 ui.weak("Writes a new mesh and switches this actor to it. The source and other actors stay unchanged.");
             }
@@ -528,9 +561,12 @@ impl Editor {
         ui.weak("Creates a mesh asset and places an editable actor.");
     }
 
-    pub(super) fn apply_modeling_tool(&mut self, index: usize, tool: crate::modeling::Tool) {
-        let result = (|| -> anyhow::Result<()> {
+    pub(super) fn begin_modeling_preview(&mut self, index: usize, tool: crate::modeling::Tool) {
+        self.modes.preview = None;
+        let result = (|| -> anyhow::Result<ModelingPreview> {
             use anyhow::Context;
+            anyhow::ensure!(self.modes.active == EditorMode::Modeling
+                && self.selected_actor == Some(index), "Select a mesh in Modeling mode");
             let actor = self
                 .project
                 .actors
@@ -545,6 +581,7 @@ impl Editor {
                 actor.scene.is_none() && asset.builtin.is_none(),
                 "Built-in meshes cannot be modified"
             );
+            anyhow::ensure!(asset.mesh.rig.is_none(), "Modeling preview supports static meshes only");
             let derived = crate::modeling::apply(&asset.mesh, tool)?;
             let delta = if matches!(
                 tool,
@@ -563,6 +600,55 @@ impl Editor {
                 (actor.position + delta).abs().max_element() <= 100_000.,
                 "New pivot is outside scene bounds"
             );
+            let gpu = self.gpu.upload(&derived);
+            Ok(ModelingPreview {
+                actor: index,
+                asset: actor.asset,
+                revision: self.meshes[actor.asset].revision(),
+                actor_state: serde_json::to_vec(actor)?,
+                tool,
+                mesh: derived,
+                gpu,
+                delta,
+            })
+        })();
+        match result {
+            Ok(preview) => {
+                self.status = (true, format!("Previewing {}. Accept or Cancel.", tool.label()));
+                self.modes.preview = Some(preview);
+            }
+            Err(e) => self.status = (false, format!("Modeling preview failed: {e:#}")),
+        }
+    }
+
+    pub(super) fn refresh_modeling_preview(&mut self) {
+        let stale = self.modes.preview.as_ref().is_some_and(|preview| {
+            self.modes.active != EditorMode::Modeling
+                || self.selected_actor != Some(preview.actor)
+                || self.project.actors.get(preview.actor).is_none_or(|actor| {
+                    actor.asset != preview.asset
+                        || serde_json::to_vec(actor).ok().as_ref() != Some(&preview.actor_state)
+                })
+                || self.meshes.get(preview.asset).is_none_or(|mesh| mesh.revision() != preview.revision)
+        });
+        if stale { self.cancel_modeling_preview(); }
+    }
+
+    pub(super) fn cancel_modeling_preview(&mut self) {
+        if self.modes.preview.take().is_some() {
+            self.status = (true, "Modeling preview cancelled".into());
+        }
+    }
+
+    pub(super) fn accept_modeling_preview(&mut self) {
+        self.refresh_modeling_preview();
+        let Some(preview) = self.modes.preview.take() else { return; };
+        let index = preview.actor;
+        let tool = preview.tool;
+        let before = self.history_snapshot();
+        let result = (|| -> anyhow::Result<()> {
+            use anyhow::Context;
+            let asset = &self.project.assets[preview.asset];
             let directory = tempfile::tempdir()?;
             let stem = std::path::Path::new(&asset.name)
                 .file_stem()
@@ -582,7 +668,7 @@ impl Editor {
             let path = directory
                 .path()
                 .join(format!("{} - {}.glb", stem, tool.label()));
-            crate::model_export::write(&path, &derived)?;
+            crate::model_export::write(&path, &preview.mesh)?;
             if !self.import_file(path, false) {
                 anyhow::bail!("{}", self.status.1);
             }
@@ -595,18 +681,58 @@ impl Editor {
             actor.animation_sections.clear();
             actor.mouth_keys.clear();
             actor.left_hand_keys.clear();
-            actor.position += delta;
+            actor.position += preview.delta;
             self.selected_actor = Some(index);
+            self.record_edit("Modeling Tool", before);
             self.dirty = true;
             Ok(())
         })();
         self.status = match result {
-            Ok(()) => (
-                true,
-                format!("{}: applied to a new mesh copy", tool.label()),
-            ),
-            Err(e) => (false, format!("Modeling tool failed: {e:#}")),
+            Ok(()) => (true, format!("{}: applied to a new mesh copy", tool.label())),
+            Err(e) => {
+                self.modes.preview = Some(preview);
+                (false, format!("Unable to apply modeling tool: {e:#}"))
+            }
         };
+    }
+
+    fn modeling_preview_actions(&mut self, ui: &mut egui::Ui, canvas: bool) {
+        ui.horizontal(|ui| {
+            let accept = ui.add(egui::Button::new("Accept").fill(BLUE))
+                .on_hover_text("Create an edited copy (Enter)");
+            let cancel = ui.button("Cancel").on_hover_text("Discard the preview (Esc)");
+            mode_test_rect(ui, ("test-model-accept", canvas), &accept);
+            mode_test_rect(ui, ("test-model-cancel", canvas), &cancel);
+            if accept.clicked() { self.accept_modeling_preview(); }
+            if cancel.clicked() { self.cancel_modeling_preview(); }
+        });
+    }
+
+    pub(super) fn modeling_preview_footer(&mut self, ui: &egui::Ui, rect: Rect) {
+        let Some(tool) = self.modes.preview.as_ref().map(|p| p.tool) else { return; };
+        egui::Area::new(egui::Id::new("modeling-preview-footer"))
+            .order(egui::Order::Middle)
+            .movable(false)
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .fixed_pos(rect.center_bottom() - egui::vec2(0., 12.))
+            .show(ui.ctx(), |ui| {
+                surface(PANEL, 6).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong(tool.label());
+                        self.modeling_preview_actions(ui, true);
+                    });
+                });
+            });
+    }
+
+    pub(super) fn modeling_preview_shortcuts(&mut self, ctx: &egui::Context) {
+        self.refresh_modeling_preview();
+        if self.modes.preview.is_none() { return; }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.cancel_modeling_preview();
+        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+            self.accept_modeling_preview();
+        }
     }
 
     fn brush_panel(&mut self, ui: &mut egui::Ui) {
@@ -980,6 +1106,98 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires a native wgpu adapter; drives Modeling preview and scene history through the editor"]
+    fn modeling_preview_cancel_accept_undo_redo_and_reopen() -> anyhow::Result<()> {
+        let state = offscreen_gpu()?;
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let dir = tempfile::tempdir()?;
+        let mut app = Editor::from_project(Viewport::new(&state), Project::create(dir.path(), "Modeling Preview")?)?;
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/material-panels.glb");
+        assert!(app.import_file(fixture, false), "{}", app.status.1);
+        app.place_selected();
+        app.place_selected();
+        let actor = app.selected_actor.unwrap();
+        let original = app.project.actors[actor].asset;
+        let source_file = app.project.root.join("Content").join(&app.project.assets[original].file);
+        let source_bytes = std::fs::read(&source_file)?;
+        let count = app.project.assets[original].mesh.vertices.len();
+        let slots = app.project.assets[original].mesh.materials.len();
+        assert!(slots > 1, "expected a multi-material fixture");
+        app.set_mode(EditorMode::Modeling);
+        app.modes.modeling_category = ModelingCategory::Mesh;
+        app.frame_selected();
+        assert!(app.save());
+        let file_count = || std::fs::read_dir(source_file.parent().unwrap()).unwrap().count();
+        let files_before = file_count();
+        let frame = |app: &mut Editor, events| {
+            let _ = ctx.run(
+                egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280., 820.))),
+                    events, ..Default::default() },
+                |ctx| app.draw(ctx),
+            );
+        };
+        let click = |app: &mut Editor, id| {
+            let pos = ctx.data(|d| d.get_temp::<Rect>(id)).expect("missing tool control").center();
+            for pressed in [true, false] {
+                frame(app, vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE },
+                ]);
+            }
+        };
+        let key = |app: &mut Editor, key, modifiers| {
+            frame(app, vec![
+                egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers },
+                egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers },
+            ]);
+        };
+        let begin = |app: &mut Editor| {
+            click(app, egui::Id::new("test-model-preview"));
+            for _ in 0..2 { frame(app, vec![]); }
+        };
+        for _ in 0..3 { frame(&mut app, vec![]); }
+        click(&mut app, egui::Id::new(("test-model-tool", "Subdivide")));
+        begin(&mut app);
+        assert_eq!(app.modes.preview.as_ref().unwrap().mesh.vertices.len(), count * 4);
+        assert!(app.modes.preview_mesh_for(actor).is_some());
+        assert!(app.modes.preview_mesh_for(0).is_none());
+        assert_eq!(app.project.actors[actor].asset, original);
+        assert!(!app.dirty);
+        assert_eq!(file_count(), files_before);
+        click(&mut app, egui::Id::new(("test-model-cancel", true)));
+        assert!(app.modes.preview.is_none());
+        assert!(!app.dirty);
+        assert_eq!(file_count(), files_before);
+
+        frame(&mut app, vec![]);
+        begin(&mut app);
+        click(&mut app, egui::Id::new(("test-model-accept", true)));
+        assert!(app.status.0, "{}", app.status.1);
+        assert!(app.modes.preview.is_none());
+        let edited = app.project.actors[actor].asset;
+        assert_ne!(edited, original);
+        assert_eq!(app.project.actors[0].asset, original);
+        let result = &app.project.assets[edited].mesh;
+        assert_eq!(result.vertices.len(), count * 4);
+        assert_eq!(result.uvs.len(), count * 4);
+        assert_eq!(result.materials.len(), slots);
+        assert_eq!(std::fs::read(&source_file)?, source_bytes);
+        key(&mut app, egui::Key::Z, egui::Modifiers::CTRL | egui::Modifiers::COMMAND);
+        assert_eq!(app.project.actors[actor].asset, original);
+        key(&mut app, egui::Key::Y, egui::Modifiers::CTRL | egui::Modifiers::COMMAND);
+        assert_eq!(app.project.actors[actor].asset, edited);
+        assert!(app.save());
+        let project = Project::open(&app.project.root)?;
+        let result = &project.assets[project.actors[actor].asset].mesh;
+        assert_eq!(result.vertices.len(), count * 4);
+        assert_eq!(result.materials.len(), slots);
+        Ok(())
     }
 
     #[test]

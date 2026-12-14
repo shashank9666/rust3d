@@ -3716,6 +3716,7 @@ mod tests {
         settings.opacity = 0.9;
         let cloud = SceneActor::VolumetricCloud(settings);
         viewport.set_scene_effects([(&cloud, Mat4::IDENTITY)]);
+        viewport.apply_editor_show_flags(true, true, true, 1, 5);
         viewport.draw([64, 64], &camera, &[]);
         let cloudy = read64(&state, &viewport);
         viewport.apply_editor_show_flags(true, true, true, 5, 5);
@@ -3765,6 +3766,90 @@ mod tests {
         }
     }
 
+
+    #[test]
+    #[ignore = "requires a native wgpu adapter; optional RUST3D_CLOUD_QA output directory"]
+    fn default_cloud_self_shadow_adds_depth_without_darkening_clear_sky() -> anyhow::Result<()> {
+        use crate::project::{CloudSettings, LightSettings, SceneActor};
+
+        let state = gpu_fixture();
+        let shader = include_str!("shaders/viewport.wgsl");
+        let without_self_shadow = shader.replace(
+            "if (fx_tier == 0u || fx_tier >= 3u) && toward_sun.y > -0.08 {",
+            "if false {",
+        );
+        assert_ne!(shader, without_self_shadow, "missing cloud light-ray test switch");
+        let mut flat = Viewport::with_scene_shader(&state, false, &without_self_shadow);
+        let mut lit = Viewport::new_capture(&state);
+        let sun = SceneActor::DirectionalLight(LightSettings {
+            atmosphere_sun: true,
+            intensity: 2.15,
+            color: [1.; 3],
+            range: 10.,
+            cone_deg: 45.,
+            width: 5.,
+            height: 3.,
+            temperature_kelvin: None,
+        });
+        let sun_transform = Mat4::from_quat(glam::Quat::from_rotation_arc(
+            Vec3::Z,
+            Vec3::new(-0.58, 0.53, -0.62).normalize(),
+        ));
+        let camera = OrbitCamera {
+            target: Vec3::new(0., 40., -80.),
+            distance: 20.,
+            yaw: 0.,
+            pitch: 0.18,
+        };
+        let size = [960, 540];
+        let draw = |v: &mut Viewport, opacity| -> anyhow::Result<Vec<u8>> {
+            let clouds = SceneActor::VolumetricCloud(CloudSettings {
+                opacity,
+                wind_speed: 0.,
+                ..Default::default()
+            });
+            v.outdoor = true;
+            v.show_grid = false;
+            v.fov_deg = 66.;
+            v.exposure_ev = -0.4;
+            v.set_scene_effects([(&clouds, Mat4::IDENTITY), (&sun, sun_transform)]);
+            v.render(size, &camera, &[]);
+            let mut pixels = Vec::new();
+            v.read_rgba(size, &mut None, &mut pixels)?;
+            Ok(pixels)
+        };
+
+        let clear = draw(&mut lit, 0.)?;
+        assert_eq!(clear, draw(&mut flat, 0.)?, "cloud shadow changed clear sky");
+        let before = draw(&mut flat, 0.9)?;
+        let after = draw(&mut lit, 0.9)?;
+        let mut shaded = 0;
+        let mut clear_pixels = 0;
+        for ((a, b), sky) in before.chunks_exact(4).zip(after.chunks_exact(4))
+            .zip(clear.chunks_exact(4))
+        {
+            if a == sky && b == sky {
+                clear_pixels += 1;
+            }
+            if b[1].saturating_add(8) < a[1] {
+                shaded += 1;
+            }
+        }
+        eprintln!("Cloud self-shadow: {shaded} shaded pixels, {clear_pixels} unchanged sky pixels");
+        assert!(shaded > 4_000, "cloud depth effect was too small");
+        assert!(clear_pixels > 4_000, "test frame did not include enough clear sky");
+        assert_eq!(after, draw(&mut lit, 0.9)?, "identical camera and time must be stable");
+
+        if let Some(folder) = std::env::var_os("RUST3D_CLOUD_QA").map(std::path::PathBuf::from) {
+            std::fs::create_dir_all(&folder)?;
+            for (name, pixels) in [("before", &before), ("after", &after)] {
+                image::save_buffer(
+                    folder.join(format!("{name}.png")), pixels, size[0], size[1], image::ColorType::Rgba8,
+                )?;
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires a wgpu adapter"]

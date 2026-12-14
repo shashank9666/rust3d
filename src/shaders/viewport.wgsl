@@ -733,6 +733,30 @@ fn cloud_sphere_span(eye: vec3<f32>, d: vec3<f32>, r: f32) -> vec2<f32> {
     return vec2<f32>(min(far_root, other_root), max(far_root, other_root));
 }
 
+// View and light rays share the same cloud shape and vertical envelope.
+// Light samples use a coarser filter so small detail cannot flicker in shadows.
+fn cloud_density(world: vec3<f32>, h: f32, wind: vec2<f32>, threshold: f32,
+                 detail_weight: f32, fine_weight: f32) -> f32 {
+    let envelope = smoothstep(0.,0.30,h) * (1.-smoothstep(0.64,1.,h));
+    if envelope <= 0. { return 0.; }
+    let horizontal = (world.xz-wind)*0.012;
+    let q = vec3<f32>(horizontal.x, h*1.13, horizontal.y)+vec3<f32>(15.17,7.11,24.32);
+    let shape = cloud_noise(q);
+    let edge = threshold + 0.10*smoothstep(0.47,1.,h);
+    // Include the maximum possible fine-detail contribution in the empty-space bound.
+    if shape*(1.-detail_weight)+detail_weight+0.44*fine_weight < edge-0.055 { return 0.; }
+    var field = shape;
+    if detail_weight > 0.005 {
+        let detail = cloud_noise(q*2.91+vec3<f32>(9.43,25.15,1.43));
+        field = mix(shape,detail,detail_weight);
+        if fine_weight > 0.004 && field < edge + 0.18 {
+            let fine = cloud_noise(q*6.31+vec3<f32>(31.07,11.4,4.73));
+            field += (fine-0.56)*fine_weight;
+        }
+    }
+    return smoothstep(edge-0.055,edge+0.13,field)*envelope;
+}
+
 fn sky_radiance(d: vec3<f32>) -> vec3<f32> {
     let air = sky_air(d);
     let authored = scene.cloud_motion.w > 0.5;
@@ -791,42 +815,35 @@ fn sky_radiance(d: vec3<f32>) -> vec3<f32> {
         let world = eye + d*t;
         let altitude = length(world+vec3<f32>(0.,CLOUD_PLANET_RADIUS,0.))-base_radius;
         let h = clamp(altitude/cfg.w, 0., 1.);
-        let envelope = smoothstep(0.,0.30,h) * (1.-smoothstep(0.64,1.,h));
-        let horizontal = (world.xz-wind)*0.012;
-        let q = vec3<f32>(horizontal.x, h*1.13, horizontal.y)+vec3<f32>(15.17,7.11,24.32);
-        let shape = cloud_noise(q);
-        // Shape this as a rounded core with a quieter base and tapered top.
-        let edge = threshold + 0.10*smoothstep(0.47,1.,h);
-        if shape*(1.-detail_weight)+detail_weight < edge-0.055 { continue; }
-        var field = shape;
-        if detail_weight > 0.005 {
-            let detail = cloud_noise(q*2.91+vec3<f32>(9.43,25.15,1.43));
-            field = mix(shape,detail,detail_weight);
-            if fine_weight > 0.004 && field < edge + 0.18 {
-                let fine = cloud_noise(q*6.31+vec3<f32>(31.07,11.4,4.73));
-                field += (fine-0.56)*fine_weight;
-            }
-        }
-        let density = smoothstep(edge-0.055,edge+0.13,field)*envelope;
+        let density = cloud_density(world, h, wind, threshold, detail_weight, fine_weight);
+        if density <= 0. { continue; }
         let scatter = 1.-exp(-density*step_length*cfg.y*0.094);
         let shade = clamp(0.20+h*0.69+(0.48-density)*0.34+sunward*0.15,0.,1.);
         let distance_haze = smoothstep(trace_limit*0.12,trace_limit*0.92,t);
-        // At the highest native tier, measure cloud density toward the sun.
-        // This darkens enclosed interiors without darkening clear air.
+        // Trace a bounded segment toward the light, staying inside the shell.
+        // Low/Medium keep the cheaper height-only lighting. Default/High/Epic
+        // use one density tap; Cinematic resolves the light path with three.
         var direct_visibility = 1.;
-        if fx_tier == 5u && density > 0.025 {
-            var blocker = 0.;
-            for (var j = 1u; j <= 2u; j += 1u) {
-                let p = world + toward_sun * f32(j) * clamp(cfg.w * 0.22, 4., 16.);
-                let hp = (length(p + vec3<f32>(0., CLOUD_PLANET_RADIUS, 0.)) - base_radius)/cfg.w;
-                let xp = (p.xz-wind)*0.012;
-                let qp = vec3<f32>(xp.x, hp*1.13, xp.y)+vec3<f32>(15.17,7.11,24.32);
-                let local = smoothstep(threshold-0.045,threshold+0.16,cloud_noise(qp));
-                blocker += local * smoothstep(0.,0.30,hp) * (1.-smoothstep(0.64,1.,hp));
+        if (fx_tier == 0u || fx_tier >= 3u) && toward_sun.y > -0.08 {
+            let light_span = cloud_sphere_span(world, toward_sun, base_radius + cfg.w);
+            let light_core = cloud_sphere_span(world, toward_sun, base_radius);
+            var distance = clamp(light_span.y, 0., cfg.w);
+            if light_core.x > 0. && light_core.x <= light_core.y {
+                distance = min(distance, light_core.x);
             }
-            direct_visibility = exp(-0.67*blocker);
+            let taps = select(1u, 3u, fx_tier == 5u);
+            let stride = distance/f32(taps);
+            var optical_depth = 0.;
+            for (var j = 0u; j < taps; j += 1u) {
+                let p = world + toward_sun * (f32(j)+0.5) * stride;
+                let hp = (length(p + vec3<f32>(0., CLOUD_PLANET_RADIUS, 0.)) - base_radius)/cfg.w;
+                optical_depth += cloud_density(p, hp, wind, threshold, 0.10, 0.) * stride;
+            }
+            // A small skylight/multiple-scattering floor keeps cloud bases
+            // readable without turning the sun back on inside dense clouds.
+            direct_visibility = mix(0.24, 1., exp(-optical_depth*cfg.y*0.049));
         }
-        let shaded_color = shade * mix(0.72, 1., direct_visibility);
+        let shaded_color = shade * mix(0.58, 1., direct_visibility);
         let legacy_cloud = mix(bottom,top,shaded_color);
         // Separate neutral skylight from the directional sun contribution so
         // changing sun power or temperature does not recolor all shadow fill.

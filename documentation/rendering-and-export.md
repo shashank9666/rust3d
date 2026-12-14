@@ -30,3 +30,7 @@ This filter is preview-only and skips views using depth of field. It does not ro
 | Edges shimmer or look jagged | Compare exports with spatial AA, check texture aliasing, then try more shutter samples for motion artifacts |
 | Imported surfaces look wrong | Inspect source maps, transparency, and supported material inputs; try a self-contained GLB |
 | GPU memory pressure | Reduce viewport screen percentage, use smaller textures or a smaller export, and measure on the target GPU rather than inferring from software-render timings |
+
+### Volumetric cloud lighting
+
+With default, High, Epic, or Cinematic Effects, clouds attenuate sunlight through their own density. Low and Medium use simpler lighting; Cinematic takes more samples toward the sun. The setting does not add moving cloud shadows to terrain.

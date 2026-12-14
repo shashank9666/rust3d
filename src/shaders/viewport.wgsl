@@ -539,6 +539,51 @@ fn authored_light(normal: vec3<f32>, world: vec3<f32>, occlusion: f32) -> vec3<f
     return authored_light_on_plane(normal, world, occlusion, vec3<f32>(0.0));
 }
 
+fn contact_plane_normal(normal: vec3<f32>, plane: vec3<f32>) -> vec3<f32> {
+    let l2 = dot(plane, plane);
+    let n = plane * inverseSqrt(max(l2, 1e-20));
+    return select(normal, select(-n, n, dot(n, normal) >= 0.0), l2 > 1e-20);
+}
+
+fn screen_ambient_visibility(world: vec3<f32>, normal: vec3<f32>) -> f32 {
+    if (u32(scene.display.w) & 128u) == 0u { return 1.0; }
+    let eye = camera.eye.xyz;
+    let forward = camera.ray_forward.xyz;
+    let clip = camera.view_projection * vec4<f32>(world, 1.0);
+    if clip.w <= 0.0 { return 1.0; }
+    let centre = camera.view_projection * vec4<f32>(eye + forward, 1.0);
+    let ndc_shift = centre.xy / centre.w;
+    let uv = clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5;
+    let size = vec2<f32>(textureDimensions(contact_depth_map));
+    let ortho = camera.view_settings.x > 0.5;
+    let radius = 0.42;
+    let receiver_depth = dot(world - eye, forward);
+    let scale = select(max(receiver_depth, 0.01), 1.0, ortho);
+    let radius_uv = radius * 0.5 / max(vec2<f32>(length(camera.ray_x.xyz), length(camera.ray_y.xyz)) * scale, vec2<f32>(0.0001));
+    var total = 0.0;
+    for (var i = 0u; i < 8u; i += 1u) {
+        let angle = f32(i) * 0.78539816;
+        let radial = vec2<f32>(cos(angle), sin(angle));
+        var horizon = 0.0;
+        for (var ring = 1u; ring <= 2u; ring += 1u) {
+            let probe = uv + radial * radius_uv * (0.32 * f32(ring));
+            if any(probe <= vec2<f32>(0.0)) || any(probe >= vec2<f32>(1.0)) { continue; }
+            let px = vec2<i32>(probe * size);
+            let z = textureLoad(contact_depth_map, px, 0);
+            if z >= 1.0 { continue; }
+            let metres = select(depth_in_metres(z, scene.lake_frame.z, scene.lake_frame.w), mix(scene.lake_frame.z, scene.lake_frame.w, z), ortho);
+            let q = ((vec2<f32>(px) + 0.5) / size - 0.5) * vec2<f32>(2.0, -2.0) - ndc_shift;
+            let surface = eye + forward * metres + (camera.ray_x.xyz * q.x + camera.ray_y.xyz * q.y) * select(metres, 1.0, ortho);
+            let delta = surface - world;
+            let distance = length(delta);
+            let elevation = (dot(delta, normal) - 0.012) / max(distance, 0.001);
+            horizon = max(horizon, smoothstep(0.0, 0.65, elevation) * (1.0 - smoothstep(0.06, radius, distance)));
+        }
+        total += horizon;
+    }
+    return 1.0 - 0.65 * total / 8.0;
+}
+
 fn authored_ambient(normal: vec3<f32>) -> vec3<f32> {
     let ambient = mix(vec3<f32>(0.56, 0.37, 0.55), vec3<f32>(1.0), sky_daylight());
     let sky = select(scene.sky_ambient.rgb,vec3<f32>(0.16,0.21,0.31),legacy_sun() && scene.sky_ambient.w < 0.5);
@@ -546,7 +591,7 @@ fn authored_ambient(normal: vec3<f32>) -> vec3<f32> {
 }
 
 fn authored_light_on_plane(normal: vec3<f32>, world: vec3<f32>, occlusion: f32, receiver_plane: vec3<f32>) -> vec3<f32> {
-    let base = authored_ambient(normal) * occlusion;
+    let base = authored_ambient(normal) * occlusion * screen_ambient_visibility(world, contact_plane_normal(normal, receiver_plane));
     let sun = normalize(vec3<f32>(0.90,0.305,-0.435));
     let fallback = select(vec3<f32>(0.), vec3<f32>(1.18,1.10,0.99)*max(dot(normal,sun),0.), legacy_sun());
     return base + fallback + direct_lighting(normal, world, receiver_plane);
@@ -744,7 +789,9 @@ fn mesh_textured(in: Projected, @builtin(front_facing) facing: bool) -> @locatio
             clamp(scene.atmosphere.w, 0.0, 1.0) * mix(0.82, 0.24, rough) *
             (0.28 + 0.72 * smoothstep(-0.20, 0.25, reflection.y));
         let direct = authored_direct_pbr(reflectance_color, f0, metal, rough, n, geometry_normal, view_dir, in.world, receiver_plane);
-        let shaded = direct + (diffuse * authored_ambient(n) + analytic_sky) * ao + glow;
+        var ambient_visibility = 1.0;
+        if material.flags.z <= 0.5 { ambient_visibility = screen_ambient_visibility(in.world, contact_plane_normal(geometry_normal, receiver_plane)); }
+        let shaded = direct + (diffuse * authored_ambient(n) * ambient_visibility + analytic_sky) * ao + glow;
         return material_output(authored_fog(select_color(shaded, in.selection), in.world), rgba.a);
     }
     let v = normalize(camera.eye.xyz - in.world);
@@ -765,7 +812,9 @@ fn mesh_textured(in: Projected, @builtin(front_facing) facing: bool) -> @locatio
     let diffuse = (vec3<f32>(1.0) - fresnel) * (1.0 - metal) * base / 3.14159;
     let specular = fresnel * distribution * vis / max(4.0 * nl * nv, 1e-4);
     let ambient = base * mix(0.36, 0.20, metal);
-    let shaded = ambient * ao + (diffuse + specular) * nl * 1.55 + glow;
+    var ambient_visibility = 1.0;
+    if material.flags.z <= 0.5 { ambient_visibility = screen_ambient_visibility(in.world, contact_plane_normal(geometry_normal, receiver_plane)); }
+    let shaded = ambient * ao * ambient_visibility + (diffuse + specular) * nl * 1.55 + glow;
     return material_output(authored_fog(select_color(shaded, in.selection), in.world), rgba.a);
 }
 
@@ -875,7 +924,7 @@ fn mesh(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4
             let delta = camera.eye.xyz - in.world;
             let view = delta * inverseSqrt(max(dot(delta, delta), 1e-8));
             let direct = authored_direct_pbr(base, vec3<f32>(0.04), 0., swatch.y, n, n, view, in.world, receiver);
-            let shaded = direct + base * 0.96 * authored_ambient(n);
+            let shaded = direct + base * 0.96 * authored_ambient(n) * screen_ambient_visibility(in.world, n);
             return exposed(land_aerial(in, authored_fog(select_color(shaded, in.selection), in.world)));
         }
     }
@@ -893,7 +942,7 @@ fn mesh(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4
         let fallback = mix(vec3<f32>(0.095,0.115,0.17),vec3<f32>(0.115,0.145,0.24),clamp(n.y,0.0,1.0));
         let hemi = select(fallback,scene.sky_ambient.rgb*(0.55 + 0.45*max(n.y,0.)),scene.sky_ambient.w > 0.5);
         let base = land_base(in);
-        let lit = base*(hemi+vec3<f32>(1.96,1.77,1.57)*diffuse+direct_lighting(n,in.world,receiver));
+        let lit = base*(hemi * screen_ambient_visibility(in.world,contact_plane_normal(n,receiver)) +vec3<f32>(1.96,1.77,1.57)*diffuse+direct_lighting(n,in.world,receiver));
         let haze = 0.075 * (1.0 - exp(-max(distance(in.world,camera.eye.xyz) - 24.0, 0.0) * 0.006));
         let color = mix(lit,vec3<f32>(0.59,0.65,0.69),haze);
         let shaded = authored_fog(mix(color,vec3<f32>(0.18,0.55,1.0),in.selection*0.28), in.world);

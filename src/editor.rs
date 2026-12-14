@@ -2824,6 +2824,7 @@ impl Editor {
                 self.gpu.far_clip = config.far_clip;
                 self.gpu.exposure_ev = self.viewport_exposure_ev();
                 let post_show = self.chrome.show.post;
+                self.gpu.screen_ambient_occlusion = post_show.ambient_occlusion;
                 let bloom_taps = performance.bloom_taps();
                 let preview_dof = post_show.depth_of_field;
                 self.gpu.display_grade = if bloom_taps > 0 {

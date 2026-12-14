@@ -1,3 +1,6 @@
+#[path = "widget_templates.rs"]
+mod widget_templates;
+
 use super::{commands::Action, egui, Editor};
 use crate::widget_blueprint::{
     Command, Event, Op, Runtime, Widget, WidgetBlueprint, WidgetKind, Wire, CANVAS, GRAPH, MAX_TEXT,
@@ -26,6 +29,7 @@ pub(super) struct WidgetUi {
     runtime: Option<Runtime>,
     message: Option<String>,
     merge: bool,
+    templates: widget_templates::TemplatesUi,
 }
 impl WidgetUi {
     fn active_runtime(&self) -> Option<&Runtime> {
@@ -253,6 +257,7 @@ fn designer(ui: &mut egui::Ui, doc: &mut WidgetBlueprint, state: &mut WidgetUi) 
             }
         }
     });
+    widget_templates::draw(ui, doc, &mut state.templates, &mut state.widget);
     ui.weak("Drag widgets on the canvas. Use the inspector for exact size and position.");
     ui.columns(3, |cols| {
         cols[0].strong("Hierarchy");

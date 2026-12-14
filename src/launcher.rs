@@ -117,7 +117,7 @@ impl Recents {
     }
 }
 
-fn profile_path() -> Option<PathBuf> {
+pub(crate) fn profile_path() -> Option<PathBuf> {
     let home =
         || std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
     let config = if cfg!(windows) {

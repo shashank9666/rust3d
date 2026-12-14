@@ -877,6 +877,7 @@ impl Editor {
                 .response
                 .on_hover_text("Display rate");
                 self.movie_button(ui);
+                self.shot_edit_button(ui);
                 self.sequence_duration_menu(ui);
                 self.timeline_view_menu(ui, &mut range);
                 if !self.animation_workspace.detached {

@@ -18,6 +18,7 @@ mod modes;
 mod placement;
 mod project_settings;
 mod sequencer;
+mod shot_edit;
 mod set_dressing;
 mod terrain_mode;
 mod workspace;
@@ -252,6 +253,7 @@ pub struct Editor {
     selected_animation_section: Option<(usize, crate::rig::Section)>,
     show_transform_curves: bool,
     animation_workspace: animation_workspace::AnimationWorkspace,
+    shot_edit: shot_edit::ShotEditUi,
     movie: sequencer::MovieUi,
     blueprint_ui: blueprint_ui::BlueprintUi,
     follow_camera_cuts: bool,
@@ -840,6 +842,7 @@ impl Editor {
             selected_animation_section: None,
             show_transform_curves: false,
             animation_workspace: Default::default(),
+            shot_edit: Default::default(),
             movie,
             blueprint_ui: Default::default(),
             follow_camera_cuts: false,
@@ -3187,6 +3190,7 @@ impl Editor {
                 ));
             }
             self.sequencer(ctx);
+            self.shot_edit_window(ctx);
         }
         self.refresh_physics();
         self.viewport(

@@ -158,6 +158,33 @@ impl Pose {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Shot {
+    pub name: String,
+    pub first: u32,
+    pub last: u32,
+}
+
+impl Shot {
+    fn valid(&self, source_end: u32) -> bool {
+        self.first <= self.last && self.last <= source_end &&
+        !self.name.trim().is_empty() && self.name.chars().count() <= 64 &&
+        !self.name.chars().any(char::is_control)
+    }
+
+    pub fn len(&self) -> u32 {
+        self.last.saturating_sub(self.first).saturating_add(1)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ShotTime {
+    pub first: u32,
+    pub last: u32,
+    pub source: u32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sequence {
@@ -170,6 +197,8 @@ pub struct Sequence {
     camera_cuts: BTreeMap<u32, usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dialogue: Option<crate::audio::Dialogue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    shots: Vec<Shot>,
 }
 
 impl Default for Sequence {
@@ -180,11 +209,52 @@ impl Default for Sequence {
             tracks: BTreeMap::new(),
             camera_cuts: BTreeMap::new(),
             dialogue: None,
+            shots: Vec::new(),
         }
     }
 }
 
 impl Sequence {
+    pub(crate) fn shots(&self) -> &[Shot] {
+        &self.shots
+    }
+
+    pub(crate) fn shot_ranges(&self) -> impl Iterator<Item = (u32, &Shot)> {
+        self.shots.iter().scan(0, |start, shot| {
+            let publish_frame = *start;
+            *start += shot.len();
+            Some((publish_frame, shot))
+        })
+    }
+
+    pub(crate) fn shot_at(&self, master: u32) -> Option<ShotTime> {
+        self.shot_ranges().find_map(|(start, shot)| {
+            (start..start + shot.len()).contains(&master).then(|| ShotTime {
+                first: shot.first,
+                last: shot.last,
+                source: shot.first + (master - start),
+            })
+        })
+    }
+
+    pub(crate) fn shot_edit_end(&self) -> Option<u32> {
+        self.shots.iter().map(Shot::len).sum::<u32>().checked_sub(1)
+    }
+
+    fn check_shots(shots: &[Shot], source_end: u32) -> Result<()> {
+        anyhow::ensure!(shots.len() <= 256, "Shot Edit supports up to 256 shots");
+        anyhow::ensure!(shots.iter().all(|shot| shot.valid(source_end)), "A shot has an invalid name or source range");
+        anyhow::ensure!(shots.iter().map(Shot::len).sum::<u32>() <= MAX_DURATION_FRAMES,
+            "The assembled edit exceeds {MAX_DURATION_FRAMES} frames");
+        Ok(())
+    }
+
+    pub(crate) fn set_shots(&mut self, shots: Vec<Shot>) -> Result<()> {
+        Self::check_shots(&shots, self.last_frame())?;
+        self.shots = shots;
+        Ok(())
+    }
+
     pub fn duration_frames(&self) -> u32 { self.duration_frames }
 
     pub fn last_frame(&self) -> u32 { self.duration_frames.saturating_sub(1) }
@@ -224,6 +294,7 @@ impl Sequence {
 
     pub fn validate(&self, actors: &[Actor]) -> Result<()> {
         self.validate_duration(actors)?;
+        Self::check_shots(&self.shots, self.last_frame())?;
         if let Some(dialogue) = &self.dialogue {
             dialogue.validate()?;
         }
@@ -602,4 +673,30 @@ mod tests {
         t.tick(0.125, 24);
         assert_eq!(t.frame(), 18);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn shot_edit_keeps_source_times_when_reordered() -> anyhow::Result<()> {
+    let mut seq = Sequence::default();
+    let a = Shot { name: "A".into(), first: 4, last: 7 };
+    let b = Shot { name: "B".into(), first: 80, last: 84 };
+    let c = Shot { name: "C".into(), first: 110, last: 110 };
+    seq.set_shots(vec![a.clone(), b.clone(), c.clone()])?;
+    assert_eq!(seq.shot_edit_end(), Some(9));
+    assert_eq!(seq.shot_at(3).unwrap().source, 7);
+    assert_eq!(seq.shot_at(4).unwrap().source, 80);
+    seq.set_shots(vec![c.clone(), a, b])?;
+    assert_eq!(seq.shot_at(0).unwrap().source, 110);
+    assert_eq!(seq.shot_at(1).unwrap().source, 4);
+    assert_eq!(seq.shot_at(5).unwrap().source, 80);
+    assert_eq!(seq.shot_at(10), None);
+    assert!(seq.set_duration(100, &[]).is_err());
+    assert!(seq.set_shots(vec![Shot { last: u32::MAX, ..c }]).is_err());
+    let legacy = serde_json::to_string(&Sequence::default())?;
+    assert!(!legacy.contains("shots"));
+    let reopened: Sequence = serde_json::from_str(&serde_json::to_string(&seq)?)?;
+    reopened.validate(&[])?;
+    assert_eq!(reopened.shots(), seq.shots());
+    Ok(())
 }

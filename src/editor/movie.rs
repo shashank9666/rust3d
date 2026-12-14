@@ -42,6 +42,10 @@ impl Default for Shutter {
 
 impl Shutter {
     fn times(self, sequence: &Sequence, frame: u32) -> ([f32; 8], usize) {
+        self.times_in(sequence, frame, 0, sequence.last_frame())
+    }
+
+    fn times_in(self, sequence: &Sequence, frame: u32, first: u32, last: u32) -> ([f32; 8], usize) {
         let mut times = [frame as f32; 8];
         let n = self.samples as usize;
         if self.angle == 0. || n == 1 {
@@ -51,12 +55,12 @@ impl Shutter {
             .camera_cuts()
             .range(..=frame)
             .next_back()
-            .map_or(0, |(&f, _)| f);
+            .map_or(first, |(&f, _)| f.max(first));
         let end = sequence
             .camera_cuts()
             .range((frame + 1)..)
             .next()
-            .map_or(sequence.last_frame(), |(&f, _)| f);
+            .map_or(last, |(&f, _)| f.min(last));
         // Centered shutter, restricted to this shot and sequence. Exporting a smaller
         // frame range doesn't change the exposure window for the remaining frames.
         let half = self.angle / 720.;
@@ -170,6 +174,8 @@ pub(in crate::editor) struct MovieUi {
     preset_name: String,
     supersample: bool,
     preset_notice: Option<(bool, String)>,
+    shot_edit: bool,
+    source_range: Option<(u32, u32)>,
 }
 
 impl MovieUi {
@@ -204,6 +210,11 @@ impl MovieUi {
 
 impl MovieUi {
     pub(in crate::editor) fn update_sequence_end(&mut self, previous_end: u32, end: u32) {
+        if let Some((first, last)) = &mut self.source_range {
+            *last = if *last == previous_end { end } else { (*last).min(end) };
+            *first = (*first).min(*last);
+            return;
+        }
         self.last = if self.last == previous_end { end } else { self.last.min(end) };
         self.first = self.first.min(self.last);
     }
@@ -229,6 +240,8 @@ impl Default for MovieUi {
             preset_name: String::new(),
             supersample: false,
             preset_notice: None,
+            shot_edit: false,
+            source_range: None,
         }
     }
 }
@@ -260,6 +273,7 @@ struct Options {
     last: u32,
     shutter: Shutter,
     supersample: bool,
+    shot_edit: bool,
 }
 
 fn capture_size(size: [u32; 2], supersample: bool) -> [u32; 2] {
@@ -303,7 +317,16 @@ impl Options {
             last,
             shutter: Shutter::default(),
             supersample: false,
+            shot_edit: false,
         })
+    }
+
+    fn end_in(&self, sequence: &Sequence) -> Result<u32> {
+        if self.shot_edit {
+            sequence.shot_edit_end().context("Add a shot before exporting the edit")
+        } else {
+            Ok(sequence.last_frame())
+        }
     }
 
     fn total(&self) -> u32 {
@@ -470,6 +493,29 @@ impl MovieScene {
 
 impl Editor {
     pub(in crate::editor) fn open_movie_export(&mut self) {
+        self.open_movie_options();
+        if self.movie.job.is_none() {
+            self.movie.shot_edit = false;
+            if let Some((first, last)) = self.movie.source_range.take() {
+                self.movie.first = first;
+                self.movie.last = last;
+            }
+        }
+    }
+
+    pub(in crate::editor) fn open_shot_export(&mut self, first: u32, last: u32) {
+        self.open_movie_options();
+        if self.movie.job.is_none() {
+            if !self.movie.shot_edit {
+                self.movie.source_range = Some((self.movie.first, self.movie.last));
+            }
+            self.movie.shot_edit = true;
+            self.movie.first = first;
+            self.movie.last = last;
+        }
+    }
+
+    fn open_movie_options(&mut self) {
         if !self.movie.open {
             match RenderPresets::load(&self.project.root) {
                 Ok(presets) => {
@@ -543,10 +589,12 @@ impl Editor {
         let mut browse = false;
         let res = egui::Modal::new(egui::Id::new("mp4_export")).show(ctx, |ui| {
             ui.set_min_width(405.);
-            ui.heading("Export Sequencer");
-            ui.label(
-                "Camera cuts are always used. Frames before the first cut use the free viewport.",
-            );
+            ui.heading(if self.movie.shot_edit { "Export Shot Edit" } else { "Export Sequencer" });
+            ui.label(if self.movie.shot_edit {
+                "Frame numbers refer to the assembled edit; animation and dialogue follow each source range."
+            } else {
+                "Camera cuts are always used. Frames before the first cut use the free viewport."
+            });
             ui.add_space(6.);
             ui.add_enabled_ui(!locked, |ui| {
                 ui.horizontal(|ui| {
@@ -652,7 +700,11 @@ impl Editor {
                 }
                 ui.horizontal(|ui| {
                     ui.label("Frames");
-                    let last_frame = self.project.sequence.last_frame();
+                    let last_frame = if self.movie.shot_edit {
+                        self.project.sequence.shot_edit_end().unwrap_or(0)
+                    } else {
+                        self.project.sequence.last_frame()
+                    };
                     ui.add(egui::DragValue::new(&mut self.movie.first).range(0..=last_frame));
                     ui.label("to");
                     ui.add(egui::DragValue::new(&mut self.movie.last).range(0..=last_frame));
@@ -720,7 +772,7 @@ impl Editor {
                         d.insert_temp(egui::Id::new("test-export-start"), submit.rect)
                     });
                     start = submit.clicked();
-                    let preview = ui.button("Preview Framing")
+                    let preview = ui.add_enabled(!self.movie.shot_edit, egui::Button::new("Preview Framing"))
                         .on_hover_text("Open the Animation Editor with this output aspect at the current frame.");
                     #[cfg(test)]
                     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-export-preview-framing"), preview.rect));
@@ -765,6 +817,7 @@ impl Editor {
             .and_then(|mut opts| {
                 opts.shutter = self.movie.shutter;
                 opts.supersample = self.movie.supersample;
+                opts.shot_edit = self.movie.shot_edit;
                 self.start_movie(opts, ctx)
             });
             if let Err(error) = result {
@@ -775,7 +828,7 @@ impl Editor {
 
     fn start_movie(&mut self, opts: Options, ctx: &egui::Context) -> Result<()> {
         ensure!(self.movie.job.is_none(), "An export is already running");
-        ensure!(opts.last <= self.project.sequence.last_frame(), "Export range goes past the sequence end");
+        ensure!(opts.last <= opts.end_in(&self.project.sequence)?, "Export range goes past the sequence end");
         validate_destination(&opts.path)?;
         self.prepare_asset_modes(false);
         let physics = super::physics_inputs(&self.project.actors, |_, a| self.meshes.get(a.asset));
@@ -807,12 +860,11 @@ impl Editor {
         let dialogue = self.project.sequence.dialogue.as_ref()
             .filter(|_| opts.format == ExportFormat::Mp4)
             .map(|clip| {
-                clip.render_range(
-                    &self.project.root,
-                    self.project.sequence.fps,
-                    opts.first,
-                    opts.last,
-                )
+                if opts.shot_edit {
+                    clip.render_shot_edit(&self.project.root, &self.project.sequence, opts.first, opts.last)
+                } else {
+                    clip.render_range(&self.project.root, self.project.sequence.fps, opts.first, opts.last)
+                }
             })
             .transpose()?
             .flatten();
@@ -908,10 +960,15 @@ fn render_frames(
     let mut staging = None;
     for frame in opts.first..=opts.last {
         check_cancel(progress)?;
-        let (times, n) = opts.shutter.times(&scene.sequence, frame);
+        let (source, (times, n)) = if opts.shot_edit {
+            let shot = scene.sequence.shot_at(frame).context("Missing shot at export frame")?;
+            (shot.source, opts.shutter.times_in(&scene.sequence, shot.source, shot.first, shot.last))
+        } else {
+            (frame, opts.shutter.times(&scene.sequence, frame))
+        };
         for (i, &time) in times[..n].iter().enumerate() {
             check_cancel(progress)?;
-            scene.render(viewport, size, frame, time, (n > 1).then_some((i, n)));
+            scene.render(viewport, size, source, time, (n > 1).then_some((i, n)));
         }
         output(viewport, &mut staging, frame)?;
         progress.written.fetch_add(1, Relaxed);
@@ -975,7 +1032,7 @@ fn export_movie(
     progress: &Progress,
 ) -> Result<PathBuf> {
     check_cancel(progress)?;
-    ensure!(opts.last <= scene.sequence.last_frame(), "Export range goes past the sequence end");
+    ensure!(opts.last <= opts.end_in(&scene.sequence)?, "Export range goes past the sequence end");
     ensure!(
         crate::water::supported(state.adapter.get_info().backend)
             || !scene.actors.iter().any(|a| a.visible && matches!(a.scene,Some(crate::project::SceneActor::WaterLake(_)))),
@@ -1132,6 +1189,109 @@ mod tests {
         project::{Project, SceneActorKind, Starter},
     };
     use glam::Vec3;
+
+    #[test]
+    #[ignore = "Windows/workstation GPU and FFmpeg; exercises the Shot Edit editor and worker"]
+    fn shot_edit_reorders_three_shots_and_renders_one_in_isolation() -> Result<()> {
+        let gpu = offscreen_gpu()?;
+        eprintln!("Shot edit adapter: {:?}", gpu.adapter.get_info());
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::create_with_starter(dir.path(), "Three shot edit", Starter::Outdoor)?;
+        project.sequence.set_duration(12, &project.actors)?;
+        let mut cameras = vec![];
+        for (frame, yaw) in [(0, -25.), (4, 0.), (8, 30.)] {
+            let camera = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::new(0., 18., 24.))?;
+            project.actors[camera].rotation = Vec3::new(-18., yaw, 0.);
+            project.sequence.set_cut(frame, camera, &project.actors)?;
+            cameras.push(camera);
+        }
+        let mut pose = crate::sequence::Pose::capture(&project.actors[cameras[1]]);
+        project.sequence.key(cameras[1], 4, pose)?;
+        pose.position.x += 12.;
+        project.sequence.key(cameras[1], 7, pose)?;
+        let wav = dir.path().join("line.wav");
+        std::fs::write(&wav, crate::audio::fixture_wave())?;
+        project.sequence.dialogue = Some(crate::audio::Dialogue::import(&project.root, &wav, 5)?);
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        app.toggle_sequencer();
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let draw = |app: &mut Editor, events| {
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1500., 950.))),
+                events, ..Default::default()
+            }, |ctx| app.draw(ctx));
+        };
+        let click = |app: &mut Editor, id| {
+            draw(app, vec![]);
+            draw(app, vec![]);
+            let rect = ctx.data(|d| d.get_temp::<egui::Rect>(id)).unwrap();
+            for pressed in [true, false] {
+                draw(app, vec![
+                    egui::Event::PointerMoved(rect.center()),
+                    egui::Event::PointerButton { pos: rect.center(),
+                        button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+                ]);
+            }
+        };
+        click(&mut app, egui::Id::new("test-open-shot-edit"));
+        for frame in [0, 4, 8] {
+            app.transport.seek(frame);
+            click(&mut app, egui::Id::new("test-add-source-cut"));
+        }
+        assert_eq!(app.project.sequence.shots().iter().map(|s| s.first).collect::<Vec<_>>(), [0, 4, 8]);
+        click(&mut app, egui::Id::new(("test-shot-up", 2usize)));
+        click(&mut app, egui::Id::new(("test-shot-up", 1usize)));
+        assert_eq!(app.project.sequence.shots().iter().map(|s| s.first).collect::<Vec<_>>(), [8, 0, 4]);
+        assert_eq!(app.transport.frame(), 8, "shot monitor must not seek the source timeline");
+        app.run_command(&ctx, crate::editor::commands::Action::Undo);
+        assert_eq!(app.project.sequence.shot_at(0).unwrap().source, 0);
+        app.run_command(&ctx, crate::editor::commands::Action::Redo);
+        assert_eq!(app.project.sequence.shot_at(0).unwrap().source, 8);
+        assert!(app.save());
+
+        let project = Project::open_existing(&app.project.root)?;
+        assert_eq!(project.sequence.shot_at(8).unwrap().source, 4);
+        assert_eq!(project.sequence.sample(cameras[1], 7), Some(pose));
+        assert_eq!(project.sequence.dialogue.as_ref().unwrap().start, 5);
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        let root = app.project.root.clone();
+        let run = |app: &mut Editor, name, first, last, format, assembled| -> Result<PathBuf> {
+            let mut opts = Options::for_format(&root, name, [160, 90], first, last, format)?;
+            opts.shot_edit = assembled;
+            opts.shutter.samples = 4;
+            app.start_movie(opts.clone(), &ctx)?;
+            let job = app.movie.job.as_ref().context("missing export worker")?;
+            let output = job.finished.recv_timeout(Duration::from_secs(180))??;
+            assert_eq!(job.counts.written.load(Relaxed), last - first + 1);
+            app.movie.job = None;
+            Ok(output)
+        };
+        let full = run(&mut app, "FullFrames", 0, 11, ExportFormat::PngSequence, true)?;
+        let solo = run(&mut app, "SoloFrames", 8, 11, ExportFormat::PngSequence, true)?;
+        for frame in 8..12 {
+            let name = format!("frame_{frame:04}.png");
+            assert_eq!(std::fs::read(full.join(&name))?, std::fs::read(solo.join(&name))?);
+        }
+        assert_ne!(std::fs::read(full.join("frame_0008.png"))?, std::fs::read(full.join("frame_0011.png"))?);
+        let mp4 = run(&mut app, "Assembly.mp4", 0, 11, ExportFormat::Mp4, true)?;
+        let probe = Command::new("ffprobe").args(["-v", "error", "-count_frames", "-show_entries",
+            "stream=codec_type,nb_read_frames:format=duration", "-of", "json"]).arg(&mp4).output()?;
+        ensure!(probe.status.success(), "ffprobe could not decode the assembly");
+        let info: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
+        assert_eq!(info["streams"][0]["nb_read_frames"], "12");
+        assert_eq!(info["streams"][1]["codec_type"], "audio");
+        assert_eq!(info["format"]["duration"], "0.500000");
+        let pcm = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(mp4)
+            .args(["-vn", "-ac", "1", "-ar", "48000", "-f", "s16le", "pipe:1"]).output()?;
+        ensure!(pcm.status.success(), "FFmpeg could not decode dialogue");
+        let peak = |start, end| pcm.stdout[start..end].chunks_exact(2)
+            .map(|v| i16::from_le_bytes([v[0], v[1]]).unsigned_abs()).max().unwrap_or(0);
+        assert!(peak(0, 24_000) < 100);
+        assert!(peak(37_000, 43_000) > 3_000, "dialogue must move with its source shot");
+        eprintln!("Reordered three shots, undid/redid the edit, verified isolated PNGs and decoded AAC timing.");
+        Ok(())
+    }
 
     #[test]
     #[ignore = "native wgpu adapter and FFmpeg required; exports one minute at 160x90"]

@@ -5,7 +5,7 @@ use super::*;
 pub(super) struct AnimationWorkspace {
     pub(super) detached: bool,
     pub(super) portrait: bool,
-    preview: Option<Viewport>,
+    pub(super) preview: Option<Viewport>,
 }
 
 impl Editor {
@@ -94,7 +94,7 @@ impl Editor {
         (self.camera, free, None)
     }
 
-    fn animation_preview(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn animation_preview(&mut self, ui: &mut egui::Ui) {
         let (camera, config, shot) = self.animation_preview_camera();
         let label = shot.map_or("Free View", |index| {
             self.project.actors[index].name.as_str()

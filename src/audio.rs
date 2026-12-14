@@ -87,6 +87,50 @@ impl Dialogue {
             + (u64::from(self.samples) * u64::from(fps)).div_ceil(u64::from(self.rate)) as u32
     }
 
+    pub(crate) fn render_shot_edit(
+        &self,
+        root: &Path,
+        sequence: &crate::sequence::Sequence,
+        first: u32,
+        last: u32,
+    ) -> Result<Option<Vec<u8>>> {
+        self.validate()?;
+        let fps = sequence.fps;
+        ensure!(RATES.contains(&fps) && first <= last
+            && sequence.shot_edit_end().is_some_and(|end| last <= end),
+            "Invalid Shot Edit dialogue range");
+        let bytes = read_bounded(&root.join("Content").join("Audio").join(format!("{}.wav", self.id)))
+            .context("Dialogue WAV is missing or cannot be opened")?;
+        let audio = Wave::parse(&bytes)?;
+        ensure!(audio.sample_count() == self.samples && audio.rate == self.rate,
+            "Dialogue WAV changed since import; add it again");
+        let at = |frame: u32| (u64::from(frame) * u64::from(audio.rate) / u64::from(fps)) as usize;
+        let align = usize::from(audio.channels) * 2;
+        let output_len = (at(last + 1) - at(first)) * align;
+        ensure!(output_len <= 128 * 1024 * 1024,
+            "Dialogue export exceeds 128 MiB of PCM; export a shorter range");
+        let clip_start = at(self.start);
+        let clip_end = clip_start + self.samples as usize;
+        let mut pcm = None;
+        for (start, shot) in sequence.shot_ranges() {
+            let master_in = start.max(first);
+            let master_out = (start + shot.len()).min(last + 1);
+            if master_in >= master_out { continue; }
+            let source_start = at(shot.first + master_in - start);
+            let destination = at(master_in) - at(first);
+            let span = (at(master_out) - at(master_in))
+                .min(at(shot.first + master_out - start) - source_start);
+            let lo = source_start.max(clip_start);
+            let hi = (source_start + span).min(clip_end);
+            if hi <= lo { continue; }
+            let offset = destination + lo - source_start;
+            let pcm = pcm.get_or_insert_with(|| vec![0; output_len]);
+            pcm[offset * align..(offset + hi - lo) * align]
+                .copy_from_slice(&audio.pcm[(lo - clip_start) * align..(hi - clip_start) * align]);
+        }
+        Ok(pcm.map(|pcm| encode(audio.rate, audio.channels, &pcm)))
+    }
+
     pub fn render_range(
         &self,
         root: &Path,
@@ -251,6 +295,29 @@ pub(crate) fn fixture_wave() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reordered_dialogue_and_isolated_shot_keep_pcm_relative_to_picture() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let wave = dir.path().join("dialogue.wav");
+        let data = fixture_wave();
+        std::fs::write(&wave, &data)?;
+        let mut seq = crate::sequence::Sequence::default();
+        let clip = Dialogue::import(dir.path(), &wave, 13)?;
+        let shot = |name: &str, first, last| crate::sequence::Shot { name: name.into(), first, last };
+        seq.set_shots(vec![shot("C", 22, 24), shot("B", 12, 15), shot("A", 4, 5)])?;
+        let full = clip.render_shot_edit(dir.path(), &seq, 0, 8)?.unwrap();
+        let solo = clip.render_shot_edit(dir.path(), &seq, 3, 6)?.unwrap();
+        let pcm = Wave::parse(&full)?.pcm;
+        let original = Wave::parse(&data)?.pcm;
+        let isolated = Wave::parse(&solo)?.pcm;
+        assert_eq!(pcm.len(), 9 * 4000);
+        assert!(pcm[..4 * 4000].iter().all(|&v| v == 0));
+        assert_eq!(&pcm[4 * 4000..4 * 4000 + original.len()], original);
+        assert_eq!(&pcm[3 * 4000..7 * 4000], isolated);
+        assert!(clip.render_shot_edit(dir.path(), &seq, 0, 2)?.is_none());
+        Ok(())
+    }
+
     #[test]
     fn copies_valid_audio_and_aligns_partial_range_in_samples() -> Result<()> {
         let tmp = tempfile::tempdir()?;

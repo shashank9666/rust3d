@@ -576,6 +576,11 @@ impl ImageCache {
                 )
             ),
             mag_linear: !matches!(sampler.mag_filter(), Some(MagFilter::Nearest)),
+            mip_linear: match sampler.min_filter() {
+                Some(MinFilter::Nearest | MinFilter::Linear) => None,
+                Some(MinFilter::NearestMipmapNearest | MinFilter::LinearMipmapNearest) => Some(false),
+                _ => Some(true),
+            },
         })
     }
 

@@ -1,3 +1,4 @@
+mod alpha_mips;
 mod audio;
 mod blueprint;
 mod clip_retarget;

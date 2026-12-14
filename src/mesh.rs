@@ -58,6 +58,7 @@ pub struct TextureMap {
     pub wrap_v: Wrap,
     pub min_linear: bool,
     pub mag_linear: bool,
+    pub mip_linear: Option<bool>,
 }
 
 #[derive(Clone, Debug)]

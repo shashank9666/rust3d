@@ -89,6 +89,7 @@ fn sprite() -> TextureMap {
         wrap_v: Wrap::Clamp,
         min_linear: true,
         mag_linear: true,
+        mip_linear: None,
     }
 }
 

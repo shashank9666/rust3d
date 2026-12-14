@@ -473,24 +473,26 @@ impl MaterialResources {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         mat: &Material,
-        textures: &mut std::collections::HashMap<(*const ImportedImage, bool), wgpu::TextureView>,
+        textures: &mut std::collections::HashMap<(*const ImportedImage, bool, Option<u8>), wgpu::TextureView>,
     ) -> wgpu::BindGroup {
         let upload_map = |map: Option<&TextureMap>,
                           srgb,
+                          cutoff: Option<u8>,
                           fallback: &wgpu::TextureView,
                           textures: &mut std::collections::HashMap<
-            (*const ImportedImage, bool),
+            (*const ImportedImage, bool, Option<u8>),
             wgpu::TextureView,
         >| {
             if let Some(map) = map {
-                let key = (std::sync::Arc::as_ptr(&map.image), srgb);
+                let mask = cutoff.filter(|_| map.mip_linear.is_some());
+                let key = (std::sync::Arc::as_ptr(&map.image), srgb, mask);
                 let dim_limit = device.limits().max_texture_dimension_2d;
                 if map.image.width <= dim_limit && map.image.height <= dim_limit {
                     let image = &map.image;
                     let view = textures
                         .entry(key)
                         .or_insert_with(|| {
-                            texture_view(
+                            texture_view_with_mask_mips(
                                 device,
                                 queue,
                                 &image.name,
@@ -498,6 +500,7 @@ impl MaterialResources {
                                 image.height,
                                 &image.rgba,
                                 srgb,
+                                mask,
                             )
                         })
                         .clone();
@@ -518,6 +521,7 @@ impl MaterialResources {
                         address_mode_v: address(map.wrap_v),
                         min_filter: filter(map.min_linear),
                         mag_filter: filter(map.mag_linear),
+                        mipmap_filter: filter(mask.is_some() && map.mip_linear == Some(true)),
                         ..Default::default()
                     });
                     return (view, sampler, true);
@@ -525,24 +529,30 @@ impl MaterialResources {
             }
             (fallback.clone(), self.sampler.clone(), false)
         };
+        let cutoff = mat.alpha_cutoff.and_then(|cutoff| {
+            let tex_cutoff = cutoff / mat.base_color[3];
+            (tex_cutoff > 0. && tex_cutoff <= 1.).then(|| (tex_cutoff * 255.).ceil() as u8)
+        });
         let (base, base_sampler, _) =
-            upload_map(mat.base_color_texture.as_ref(), true, &self.white, textures);
+            upload_map(mat.base_color_texture.as_ref(), true, cutoff, &self.white, textures);
         let (mr, mr_sampler, _) = upload_map(
             mat.metal_rough_texture.as_ref(),
             false,
+            None,
             &self.white,
             textures,
         );
         let (normal, normal_sampler, has_normal) = upload_map(
             mat.normal_texture.as_ref(),
             false,
+            None,
             &self.flat_normal,
             textures,
         );
         let (emissive, emissive_sampler, _) =
-            upload_map(mat.emissive_texture.as_ref(), true, &self.white, textures);
+            upload_map(mat.emissive_texture.as_ref(), true, None, &self.white, textures);
         let (occlusion, occlusion_sampler, has_occlusion) =
-            upload_map(mat.occlusion_texture.as_ref(), false, &self.white, textures);
+            upload_map(mat.occlusion_texture.as_ref(), false, None, &self.white, textures);
         let params = MaterialData {
             base: mat.base_color,
             params: [
@@ -631,6 +641,21 @@ fn texture_view(
     rgba: &[u8],
     srgb: bool,
 ) -> wgpu::TextureView {
+    texture_view_with_mask_mips(device, queue, label, width, height, rgba, srgb, None)
+}
+
+fn texture_view_with_mask_mips(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    srgb: bool,
+    mask: Option<u8>,
+) -> wgpu::TextureView {
+    let mips = mask.map(|cutoff| crate::alpha_mips::chain(width, height, rgba, cutoff));
+    let (levels, data) = mips.as_ref().map_or((1, rgba), |(n, data)| (*n, data.as_slice()));
     let texture = device.create_texture_with_data(
         queue,
         &wgpu::TextureDescriptor {
@@ -640,7 +665,7 @@ fn texture_view(
                 height,
                 depth_or_array_layers: 1,
             },
-            mip_level_count: 1,
+            mip_level_count: levels,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: if srgb {
@@ -652,7 +677,7 @@ fn texture_view(
             view_formats: &[],
         },
         wgpu::util::TextureDataOrder::LayerMajor,
-        rgba,
+        data,
     );
     texture.create_view(&Default::default())
 }
@@ -3339,9 +3364,12 @@ mod tests {
     }
 
     fn gpu_fixture() -> egui_wgpu::RenderState {
+        gpu_fixture_with_preference(wgpu::PowerPreference::None)
+    }
+    fn gpu_fixture_with_preference(power_preference: wgpu::PowerPreference) -> egui_wgpu::RenderState {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
         let adapter =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference, ..Default::default() }))
                 .expect("wgpu adapter");
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
@@ -4166,6 +4194,89 @@ mod tests {
             "clouds must be world-anchored"
         );
     }
+
+    #[test]
+    #[ignore = "requires a real wgpu adapter; compares native alpha-cutout sampling"]
+    fn masked_mips_reduce_cutout_coverage_jitter() {
+        let asset = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/import/material-panels.glb");
+        let mut material = crate::import::load(&asset).unwrap().materials[0].clone();
+        material.base_color = [1.; 4];
+        material.alpha_cutoff = Some(0.6);
+        material.alpha_blend = false;
+        material.unlit = true;
+        material.emissive = [0.; 3];
+        let mut bytes = Vec::with_capacity(512 * 512 * 4);
+        for y in 0..512 {
+            for x in 0..512 {
+                let population = [0, 1, 2, 3][(x / 64 + y / 64) % 4];
+                let active = (x % 2 + 2 * (y % 2)) < population;
+                bytes.extend([25, 230, 12, if active { 255 } else { 0 }]);
+            }
+        }
+        material.base_color_texture = Some(TextureMap {
+            image: std::sync::Arc::new(ImportedImage {
+                name: "native foliage cutout fixture".into(), width: 512, height: 512, rgba: bytes,
+            }),
+            tex_coord: 0, wrap_u: Wrap::Clamp, wrap_v: Wrap::Clamp,
+            min_linear: true, mag_linear: true, mip_linear: None,
+        });
+        let mut mesh = Mesh {
+            vertices: [
+                [-2., -2., 0.], [2., -2., 0.], [2., 2., 0.],
+                [-2., -2., 0.], [2., 2., 0.], [-2., 2., 0.],
+            ].into_iter().map(|position| Vertex {
+                position, normal: [0., 0., 1.], color: [1.; 3],
+            }).collect(),
+            uvs: [[0.,0.],[1.,0.],[1.,1.],[0.,0.],[1.,1.],[0.,1.]].into_iter()
+                .map(|base| TexCoords { base, ..Default::default() }).collect(),
+            primitives: vec![Primitive { first: 0, count: 6, material: 0 }],
+            materials: vec![material],
+            ..Mesh::default()
+        };
+        let state = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        let adapter = state.adapter.get_info();
+        let mut viewport = Viewport::new_capture(&state);
+        viewport.show_grid = false;
+        let old = viewport.upload(&mesh);
+        mesh.materials[0].base_color_texture.as_mut().unwrap().mip_linear = Some(true);
+        let new = viewport.upload(&mesh);
+        let mut camera = OrbitCamera { target: Vec3::ZERO, distance: 10., yaw: 0., pitch: 0. };
+        let mut counts = [Vec::new(), Vec::new()];
+        let mut previous = [Vec::<bool>::new(), Vec::<bool>::new()];
+        let mut flips = [0usize; 2];
+        for i in 0..16 {
+            camera.target.x = (i as f32 - 7.5) * 0.018;
+            for (slot, (bin, mesh)) in counts.iter_mut().zip([&old, &new]).enumerate() {
+                viewport.render([64,64], &camera, &[Instance {
+                    mesh, transform: Mat4::IDENTITY, selected: false
+                }]);
+                let pixels = read64(&state, &viewport);
+                let read = |idx: usize| {
+                    let p = &pixels[idx * 4..idx * 4 + 4];
+                    p[1] > 180 && p[0] < 55 && p[2] < 55
+                };
+                bin.push((0..4096).filter(|&i| read(i)).count());
+                let roi: Vec<_> = (22..42).flat_map(|y| (22..42).map(move |x| 64 * y + x))
+                    .map(read).collect();
+                flips[slot] += roi.iter().zip(&previous[slot]).filter(|(a, b)| a != b).count();
+                previous[slot] = roi;
+            }
+        }
+        let stats = |x: &[usize]| {
+            let mean = x.iter().sum::<usize>() as f64 / x.len() as f64;
+            let deviation = (x.iter().map(|&n| (n as f64 - mean).powi(2)).sum::<f64>() / x.len() as f64).sqrt();
+            (mean, deviation)
+        };
+        let (old_mean, old_std) = stats(&counts[0]);
+        let (new_mean, new_std) = stats(&counts[1]);
+        eprintln!("{} {:?}: visible pixels mean/stdev before={old_mean:.2}/{old_std:.2}, after={new_mean:.2}/{new_std:.2}. {:?}", adapter.name, adapter.backend, counts);
+        assert!(new_mean > 60., "the small cutouts disappeared");
+        eprintln!("Interior temporal pixel changes: before={}, after={}", flips[0], flips[1]);
+        assert!(flips[1] < flips[0] * 3 / 4, "screen mask is still shimmering");
+        assert!((new_mean - old_mean).abs() < old_mean * 0.22, "mask density changed too much");
+    }
+
     #[test]
     #[ignore = "requires a wgpu adapter; run with --ignored to exercise native viewport pixels"]
     fn offscreen_viewport_renders_near_mesh_in_front() {
@@ -4330,6 +4441,7 @@ mod tests {
             wrap_u: Wrap::Clamp,
             wrap_v: Wrap::Clamp,
             min_linear: false,
+            mip_linear: None,
             mag_linear: false,
         });
         let with_ao = viewport.upload(&material);

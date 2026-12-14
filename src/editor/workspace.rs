@@ -245,21 +245,41 @@ fn strip(ui: &mut egui::Ui, color: C, height: f32, f: impl FnOnce(&mut egui::Ui)
 }
 
 fn icon_action(ui: &mut egui::Ui, icon: Icon, text: &str, enabled: bool) -> egui::Response {
-    let r = ui
-        .add_enabled(
-            enabled,
-            egui::Button::new("")
-                .min_size(egui::vec2(28., 25.))
-                .frame(false),
-        )
-        .on_hover_text(text);
-    paint_glyph(
-        ui.painter(),
-        Rect::from_center_size(r.rect.center(), Vec2::splat(17.)),
-        icon,
-        if enabled { TEXT } else { DIM },
-    );
-    r
+    shell_icon(ui, icon, text, enabled, None, TEXT, 28.)
+}
+
+fn shell_icon(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    text: &str,
+    enabled: bool,
+    active: Option<bool>,
+    color: C,
+    width: f32,
+) -> egui::Response {
+    let response = ui.add_enabled(enabled,
+        egui::Button::new("").min_size(egui::vec2(width, 24.)).frame(false));
+    response.widget_info(|| match active {
+        Some(value) => egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, enabled, value, text),
+        None => egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, text),
+    });
+    let selected = active == Some(true);
+    if enabled && (response.hovered() || selected || response.is_pointer_button_down_on()) {
+        let fill = if response.is_pointer_button_down_on() { C::from_rgb(43, 68, 87) }
+            else if selected { C::from_rgb(39, 55, 69) }
+            else { C::from_gray(48) };
+        ui.painter().rect_filled(response.rect, 4., fill);
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(response.rect, 4., Stroke::new(1_f32, ACCENT), egui::StrokeKind::Inside);
+    }
+    paint_glyph(ui.painter(), Rect::from_center_size(response.rect.center(), Vec2::splat(16.)),
+        icon, if !enabled { DIM } else if selected { ACCENT } else { color });
+    if !enabled {
+        response.on_disabled_hover_text(text)
+    } else {
+        response.on_hover_text(text)
+    }
 }
 
 // Do not depend on fonts containing icon code points on Windows.
@@ -450,7 +470,11 @@ impl Editor {
                     {
                         self.save();
                     }
-                    if icon_action(ui, Icon::Folder, "Browse project assets", true).clicked() {
+                    let drawer = shell_icon(ui, Icon::Drawer, "Content Drawer", true,
+                        Some(self.drawer_open), TEXT, 28.);
+                    record(ui, "test-toolbar-drawer", &drawer);
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("toolbar-drawer-hit"), drawer.rect));
+                    if drawer.clicked() {
                         self.toggle_drawer();
                     }
                     ui.separator();
@@ -472,16 +496,17 @@ impl Editor {
                     self.add_menu.popup_open_last = r.inner.is_some();
                     let r = r.response.on_hover_text("Add Content or Place Actors");
                     record(ui, "test-workspace-add", &r);
-                    if icon_action(ui, Icon::Slate, "Toggle Sequencer", true).clicked() {
+                    let sequencer = shell_icon(ui, Icon::Slate, "Toggle Sequencer", true,
+                        Some(self.show_sequencer), TEXT, 28.);
+                    record(ui, "test-toolbar-sequencer", &sequencer);
+                    if sequencer.clicked() {
                         self.toggle_sequencer();
                     }
                     ui.separator();
-                    let play = ui
-                        .button(
-                            RichText::new(if self.transport.playing { "Ⅱ" } else { "▶" })
-                                .color(C::from_rgb(138, 195, 78)),
-                        )
-                        .on_hover_text("Play / pause animation");
+                    let playing = self.transport.playing;
+                    let play = shell_icon(ui, if playing { Icon::Pause } else { Icon::Play },
+                        if playing { "Pause animation" } else { "Play animation" },
+                        true, Some(playing), C::from_rgb(138, 195, 78), 28.);
                     record(ui, "test-workspace-play", &play);
                     if play.clicked() {
                         self.show_sequencer = true;
@@ -497,11 +522,10 @@ impl Editor {
                         }
                         self.pose_draft = None;
                     }
-                    if ui
-                        .small_button("■")
-                        .on_hover_text("Stop animation and return to frame 0")
-                        .clicked()
-                    {
+                    let stop = shell_icon(ui, Icon::Stop, "Stop animation and return to frame 0",
+                        self.transport.playing || self.transport.frame() > 0, None, TEXT, 28.);
+                    record(ui, "test-workspace-stop", &stop);
+                    if stop.clicked() {
                         self.transport.seek(0);
                         self.pose_draft = None;
                     }
@@ -770,20 +794,8 @@ impl Editor {
             self.transform_tools_menu(ui);
             for (mode, icon, name, key) in gizmo::Mode::TOOLS {
                 let active = self.gizmo.mode == mode;
-                let r = ui
-                    .add(
-                        egui::Button::new("")
-                            .min_size(egui::vec2(24., 24.))
-                            .corner_radius(3.)
-                            .fill(if active { TAB } else { C::TRANSPARENT }),
-                    )
-                    .on_hover_text(format!("{name} ({})", key.name()));
-                paint_glyph(
-                    ui.painter(),
-                    Rect::from_center_size(r.rect.center(), Vec2::splat(15.)),
-                    icon,
-                    if active { ACCENT } else { TEXT },
-                );
+                let r = shell_icon(ui, icon, &format!("{name} ({})", key.name()),
+                    true, Some(active), TEXT, 24.);
                 #[cfg(test)]
                 ui.ctx().data_mut(|d| {
                     d.insert_temp(egui::Id::new(("test-gizmo-mode", key.name())), r.rect)
@@ -795,12 +807,14 @@ impl Editor {
             if ui.available_width() > 360. {
                 ui.separator();
                 self.snapping_tools_menu(ui);
+                let compact_snap = ui.available_width() < 650.;
                 let before_cm = (self.settings.translation_step * 10_000.).round() / 100.;
                 let mut cm = before_cm;
                 snap_menu(
                     ui,
-                    Icon::Move,
+                    Icon::GridSnap,
                     "Translation",
+                    compact_snap,
                     &mut self.settings.translation_snap,
                     &mut cm,
                     &[1., 5., 10., 25., 50., 100., 500., 1000.],
@@ -811,13 +825,15 @@ impl Editor {
                 }
                 rotation_increment_menu(
                     ui,
+                    compact_snap,
                     &mut self.settings.rotation_snap,
                     &mut self.settings.rotation_step,
                 );
                 snap_menu(
                     ui,
-                    Icon::Scale,
+                    Icon::ScaleSnap,
                     "Scale",
+                    compact_snap,
                     &mut self.settings.scale_snap,
                     &mut self.settings.scale_step,
                     &[0.1, 0.25, 0.5, 1., 2.],
@@ -840,7 +856,7 @@ impl Editor {
                     |ui| self.view_modes_menu(ui),
                 );
                 record(ui, "test-view-modes-menu", &view_mode.response);
-                let r = pict_menu(ui, Icon::Move, &self.camera_speed_label(), TEXT, |ui| {
+                let r = pict_menu(ui, Icon::CameraSpeed, &self.camera_speed_label(), TEXT, |ui| {
                     self.camera_speed_popup(ui)
                 })
                 .response
@@ -1425,7 +1441,7 @@ impl Editor {
             .frame(egui::Frame::new().fill(TOOL))
             .show(ctx, |ui| {
                 strip(ui, TOOL, 29., |ui| {
-                    let drawer = tool(ui, Icon::Folder, "Content Drawer", true)
+                    let drawer = tool(ui, Icon::Drawer, "Content Drawer", true)
                         .on_hover_text(self.shortcut_display(super::commands::Action::Drawer));
                     record(ui, "test-toggle-drawer", &drawer);
                     if drawer.clicked() {
@@ -1483,27 +1499,48 @@ impl Editor {
 fn snap_menu(
     ui: &mut egui::Ui,
     symbol: Icon,
-    name: &str,
+    name: &'static str,
+    compact: bool,
     enabled: &mut bool,
     step: &mut f32,
     steps: &[f32],
     suffix: &str,
 ) {
-    let color = if *enabled { ACCENT } else { DIM };
-    pict_menu(ui, symbol, &format!("{step}{suffix}"), color, |ui| {
+    snap_toggle(ui, symbol, name, enabled);
+    snap_step_menu(ui, &format!("{step}{suffix}"), name, compact, |ui| {
         ui.checkbox(enabled, format!("{name} snapping"));
         ui.separator();
         for &v in steps {
-            if ui
-                .selectable_value(step, v, format!("{v}{suffix}"))
-                .clicked()
-            {
+            let option = ui.selectable_value(step, v, format!("{v}{suffix}"));
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("test-snap-value", name, v.to_bits())), option.rect));
+            if option.clicked() {
                 ui.close_menu();
             }
         }
-    })
-    .response
-    .on_hover_text(format!("{name} snap"));
+    });
+}
+
+fn snap_toggle(ui: &mut egui::Ui, icon: Icon, name: &'static str, enabled: &mut bool) {
+    let label = format!("{name} snapping: {} (click to toggle)", if *enabled { "On" } else { "Off" });
+    let r = shell_icon(ui, icon, &label, true, Some(*enabled), DIM, 22.);
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("test-snap-toggle", name)), r.rect));
+    if r.clicked() { *enabled = !*enabled; }
+}
+
+fn snap_step_menu(
+    ui: &mut egui::Ui,
+    value: &str,
+    name: &'static str,
+    compact: bool,
+    menu: impl FnOnce(&mut egui::Ui),
+) {
+    let r = ui.menu_button(if compact { "    ".into() } else { format!("{value}    ") }, menu)
+        .response.on_hover_text(format!("{name} snap increment: {value}"));
+    triangle(ui, egui::pos2(r.rect.right() - 7., r.rect.center().y), false, DIM);
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("test-snap-step", name)), r.rect));
 }
 
 fn record(_ui: &egui::Ui, _name: &'static str, _r: &egui::Response) {
@@ -3055,13 +3092,9 @@ fn split_layouts_are_bounded_nonoverlapping_and_ordered() {
     }
 }
 
-fn rotation_increment_menu(ui: &mut egui::Ui, enabled: &mut bool, step: &mut f32) {
-    pict_menu(
-        ui,
-        Icon::Rotate,
-        &format!("{step}°"),
-        if *enabled { ACCENT } else { DIM },
-        |ui| {
+fn rotation_increment_menu(ui: &mut egui::Ui, compact: bool, enabled: &mut bool, step: &mut f32) {
+    snap_toggle(ui, Icon::AngleSnap, "Rotation", enabled);
+    snap_step_menu(ui, &format!("{step}\u{00b0}"), "Rotation", compact, |ui| {
             ui.checkbox(enabled, "Rotation snapping");
             ui.separator();
             ui.columns(2, |columns| {
@@ -3085,10 +3118,7 @@ fn rotation_increment_menu(ui: &mut egui::Ui, enabled: &mut bool, step: &mut f32
                     }
                 }
             });
-        },
-    )
-    .response
-    .on_hover_text("Rotation increment");
+    });
 }
 
 impl Editor {
@@ -3177,7 +3207,7 @@ impl Editor {
     }
 
     fn snapping_tools_menu(&mut self, ui: &mut egui::Ui) {
-        pict_menu(ui, Icon::Rotate, "", TEXT, |ui| {
+        pict_menu(ui, Icon::Snap, "", TEXT, |ui| {
             ui.weak("SNAPPING");
             ui.add_enabled(false, egui::Checkbox::new(&mut false, "Surface"));
             ui.checkbox(&mut self.settings.translation_snap, "Location");
@@ -3322,5 +3352,87 @@ fn only_selected_outliner_reveals_the_selected_actor_ancestors() -> anyhow::Resu
     let unfiltered = app.outliner_rows(0, 0, false);
     assert!(unfiltered.iter().any(|row| matches!(row, (OutlinerNode::Folder(id), 0) if *id == unrelated)));
     assert!(!unfiltered.iter().any(|row| matches!(row, (OutlinerNode::Actor(id), _) if *id == actor)));
+    Ok(())
+}
+
+
+#[test]
+#[ignore = "native wgpu adapter required; optional RUST3D_SHELL_PREVIEW writes a screenshot"]
+fn shell_toolbar_buttons_and_split_snap_controls_work() -> anyhow::Result<()> {
+    use egui::{Event, Modifiers, PointerButton};
+    let gpu = super::tests::offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let project = Project::create_with_starter(dir.path(), "Editor Shell", crate::project::Starter::Outdoor)?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let size = [1600u32, 900u32];
+    let textures = std::cell::RefCell::new(egui::TexturesDelta::default());
+    let draw = |app: &mut Editor, events| {
+        let out = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(size[0] as f32, size[1] as f32))),
+            events, ..Default::default()
+        }, |ctx| app.draw(ctx));
+        textures.borrow_mut().append(out.textures_delta);
+        out.shapes
+    };
+    let click = |app: &mut Editor, id: egui::Id| {
+        draw(app, vec![]);
+        draw(app, vec![]);
+        let rect: Rect = ctx.data(|d| d.get_temp(id)).unwrap_or_else(|| panic!("Missing widget {id:?}"));
+        let pos = rect.center();
+        for pressed in [true, false] {
+            draw(app, vec![Event::PointerMoved(pos), Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            }]);
+        }
+    };
+    draw(&mut app, vec![]);
+
+    click(&mut app, egui::Id::new("test-toolbar-drawer"));
+    assert!(app.drawer_open);
+    click(&mut app, egui::Id::new("test-toolbar-drawer"));
+    assert!(!app.drawer_open);
+
+    click(&mut app, egui::Id::new("test-toolbar-sequencer"));
+    assert!(app.show_sequencer);
+    click(&mut app, egui::Id::new("test-workspace-play"));
+    assert!(app.transport.playing);
+    click(&mut app, egui::Id::new("test-workspace-play"));
+    assert!(!app.transport.playing);
+    app.transport.seek(30);
+    click(&mut app, egui::Id::new("test-workspace-stop"));
+    assert_eq!(app.transport.frame(), 0);
+    click(&mut app, egui::Id::new("test-toolbar-sequencer"));
+    assert!(!app.show_sequencer);
+
+    for name in ["Translation", "Rotation", "Scale"] {
+        let state = |app: &Editor| match name {
+            "Translation" => app.settings.translation_snap,
+            "Rotation" => app.settings.rotation_snap,
+            _ => app.settings.scale_snap,
+        };
+        let before = state(&app);
+        click(&mut app, egui::Id::new(("test-snap-toggle", name)));
+        assert_eq!(state(&app), !before, "{name} toggle");
+        if !state(&app) {
+            click(&mut app, egui::Id::new(("test-snap-toggle", name)));
+        }
+    }
+    let before = app.settings.translation_snap;
+    click(&mut app, egui::Id::new(("test-snap-step", "Translation")));
+    assert_eq!(app.settings.translation_snap, before, "Step menu does not toggle snapping");
+    click(&mut app, egui::Id::new(("test-snap-value", "Translation", 25.0f32.to_bits())));
+    assert_eq!(app.settings.translation_step, 0.25);
+    assert_eq!(app.settings.translation_snap, before);
+
+    let saved = crate::settings::EditorSettings::load(&app.project.root.join("editor-preferences.json"))?;
+    assert_eq!(saved.translation_step, 0.25);
+    assert!(saved.translation_snap && saved.rotation_snap && saved.scale_snap);
+
+    if let Some(path) = std::env::var_os("RUST3D_SHELL_PREVIEW") {
+        let shapes = draw(&mut app, vec![Event::PointerGone]);
+        super::tests::snapshot(&gpu, &ctx, shapes, textures.into_inner(), size, path)?;
+    }
     Ok(())
 }

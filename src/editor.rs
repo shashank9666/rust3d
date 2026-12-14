@@ -324,6 +324,15 @@ enum Icon {
     Focus,
     Performance,
     Add,
+    Play,
+    Pause,
+    Stop,
+    Drawer,
+    Snap,
+    GridSnap,
+    AngleSnap,
+    ScaleSnap,
+    CameraSpeed,
 }
 
 fn scene_icon(kind: crate::project::SceneActorKind) -> Icon {
@@ -362,6 +371,55 @@ fn paint_glyph(p: &egui::Painter, rect: Rect, icon: Icon, color: C) {
         ));
     };
     match icon {
+        Icon::Play => {
+            p.add(egui::Shape::convex_polygon(
+                vec![pt(0.25, 0.15), pt(0.84, 0.5), pt(0.25, 0.85)],
+                color, Stroke::NONE,
+            ));
+        }
+        Icon::Pause => {
+            for x in [0.28, 0.57] {
+                p.rect_filled(Rect::from_min_max(pt(x, 0.18), pt(x + 0.15, 0.82)), 0.7, color);
+            }
+        }
+        Icon::Stop => {
+            p.rect_filled(Rect::from_min_max(pt(0.22, 0.22), pt(0.78, 0.78)), 1., color);
+        }
+        Icon::Drawer => {
+            path(&[(0.13, 0.2), (0.87, 0.2), (0.87, 0.78), (0.13, 0.78), (0.13, 0.2)]);
+            path(&[(0.13, 0.48), (0.87, 0.48)]);
+            path(&[(0.42, 0.61), (0.58, 0.61)]);
+        }
+        Icon::Snap => {
+            path(&[(0.19, 0.25), (0.19, 0.61), (0.32, 0.76), (0.5, 0.81),
+                (0.68, 0.76), (0.81, 0.61), (0.81, 0.25)]);
+            path(&[(0.34, 0.25), (0.34, 0.57), (0.41, 0.64), (0.59, 0.64),
+                (0.66, 0.57), (0.66, 0.25)]);
+            path(&[(0.19, 0.42), (0.34, 0.42)]);
+            path(&[(0.66, 0.42), (0.81, 0.42)]);
+        }
+        Icon::GridSnap => {
+            for x in [0.21, 0.5, 0.79] {
+                path(&[(x, 0.21), (x, 0.79)]);
+                path(&[(0.21, x), (0.79, x)]);
+            }
+            p.circle_filled(pt(0.5, 0.5), rect.width() * 0.115, color);
+        }
+        Icon::AngleSnap => {
+            path(&[(0.23, 0.23), (0.23, 0.76), (0.84, 0.76)]);
+            path(&[(0.23, 0.37), (0.44, 0.41), (0.58, 0.55), (0.62, 0.76)]);
+        }
+        Icon::ScaleSnap => {
+            path(&[(0.18, 0.47), (0.18, 0.82), (0.53, 0.82), (0.53, 0.47), (0.18, 0.47)]);
+            path(&[(0.53, 0.47), (0.83, 0.17)]);
+            path(&[(0.57, 0.17), (0.83, 0.17), (0.83, 0.43)]);
+        }
+        Icon::CameraSpeed => {
+            path(&[(0.15, 0.73), (0.2, 0.4), (0.36, 0.24), (0.64, 0.24),
+                (0.8, 0.4), (0.85, 0.73)]);
+            path(&[(0.5, 0.69), (0.7, 0.42)]);
+            p.circle_filled(pt(0.5, 0.69), rect.width() * 0.08, color);
+        }
         Icon::Performance => {
             p.circle_stroke(pt(0.5, 0.59), rect.width() * 0.37, pen);
             path(&[(0.5, 0.59), (0.79, 0.27)]);
@@ -1772,11 +1830,13 @@ impl Editor {
         if separate {
             self.swap_drawer_view();
         }
+        // The toggle handles release; dismissing on its press would reopen the drawer.
+        let toolbar_toggle = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new("toolbar-drawer-hit")));
         let outside = ctx.input(|i| {
             i.pointer.any_pressed()
                 && i.pointer
                     .interact_pos()
-                    .is_some_and(|p| p.y < edge && !area.response.rect.contains(p))
+                    .is_some_and(|p| p.y < edge && !area.response.rect.contains(p) && !toolbar_toggle.is_some_and(|r| r.contains(p)))
         });
         if outside {
             self.drawer_open = false;

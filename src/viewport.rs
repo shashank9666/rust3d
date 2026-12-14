@@ -3673,8 +3673,134 @@ mod tests {
             }
         }
         eprintln!("Verified {checked} authored-light combinations; direct lighting fits linear HDR reference.");
+
+        // Subpixel opposite normal tilts have the same average direction as
+        // a flat normal but should yield a wider, less intense GGX lobe.
+        mesh.uvs = [[0., 0.], [1., 0.], [0.5, 1.]]
+            .map(|normal| TexCoords { normal, ..Default::default() }).to_vec();
+        mesh.materials[0].metallic = 1.0;
+        mesh.materials[0].roughness = 0.24;
+        let template = crate::import::load(&asset).unwrap().materials[0].base_color_texture.clone().unwrap();
+        let render_normal = |v: &mut Viewport, mesh: &mut Mesh, varied: bool, scale: f32, angle: f32| {
+            let pixels = (0..512 * 512).flat_map(|i| {
+                if !varied { [128, 128, 255, 255] }
+                else { [if i % 2 == 0 { 51 } else { 204 }, 128, 230, 255] }
+            }).collect();
+            mesh.materials[0].normal_scale = scale;
+            mesh.materials[0].normal_texture = Some(crate::mesh::TextureMap {
+                image: std::sync::Arc::new(ImportedImage {
+                    name: "Normal variance fixture".into(), width: 512, height: 512, rgba: pixels,
+                }),
+                min_linear: true, mag_linear: true, mip_linear: Some(true),
+                ..template.clone()
+            });
+            let gpu = v.upload(mesh);
+            let actor = SceneActor::DirectionalLight(light);
+            v.set_scene_effects([(&actor, Mat4::from_rotation_y(angle.to_radians()))]);
+            v.render(size, &camera, &[Instance { mesh: &gpu, transform: Mat4::IDENTITY, selected: false }]);
+            read(v)[0]
+        };
+        let peak = [false, true].map(|varied| render_normal(&mut viewport, &mut mesh, varied, 1.0, 0.));
+        let shoulder = [false, true].map(|varied| render_normal(&mut viewport, &mut mesh, varied, 1.0, 42.));
+        let disabled = [false, true].map(|varied| render_normal(&mut viewport, &mut mesh, varied, 0.0, 0.));
+        eprintln!("Normal variance linear HDR red: peak {peak:?}, shoulder {shoulder:?}, disabled {disabled:?}");
+        assert!(peak[1] < peak[0] * 0.5 && shoulder[1] > shoulder[0] * 2.0);
+        assert_eq!(disabled[0], disabled[1]);
     }
 
+
+    #[test]
+    #[ignore = "requires a wgpu adapter and a local textured GLB; set RUST3D_PBR_ASSET"]
+    fn imported_material_normal_filter_ab() -> anyhow::Result<()> {
+        use crate::project::{LightSettings, SceneActor};
+        use anyhow::{ensure, Context};
+        let asset = std::env::var_os("RUST3D_PBR_ASSET").context("Set RUST3D_PBR_ASSET")?;
+        let asset = std::path::Path::new(&asset);
+        let mesh = crate::import::load(asset)?;
+        ensure!(mesh.materials.iter().any(|m| m.normal_texture.is_some() &&
+            m.base_color_texture.is_some() && m.metal_rough_texture.is_some()),
+            "Use a material with imported base color, normal, and roughness");
+        let state = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        eprintln!("Material A/B adapter: {:?}", state.adapter.get_info());
+        let shader = include_str!("shaders/viewport.wgsl");
+        let filtered_line = "let spread = min(0.22, 0.25 * variance * scale_sq);";
+        ensure!(shader.contains(filtered_line), "Control shader did not disable the filter");
+        let control = shader.replace(filtered_line, "let spread = 0.0;");
+        let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+        for v in &mesh.vertices {
+            let p = Vec3::from_array(v.position);
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        let center = (lo + hi) * 0.5;
+        let extent = (hi - lo).max_element();
+        ensure!(extent.is_finite() && extent > 0.0, "Empty material fixture");
+        let light = SceneActor::DirectionalLight(LightSettings {
+            intensity: 2.1, color: [1., 0.93, 0.85], range: 10.,
+            cone_deg: 45., width: 5., height: 3., atmosphere_sun: false,
+            live_shadows: None, shadow_source_size: None, contact_shadow_length: None,
+            temperature_kelvin: None,
+        });
+        let light_pose = Mat4::from_rotation_y(27.0f32.to_radians())
+            * Mat4::from_rotation_x(-13.0f32.to_radians());
+        let size = [384, 384];
+        let output = std::env::var_os("RUST3D_PBR_AB_OUTPUT").map(std::path::PathBuf::from);
+        let mut captured = Vec::new();
+        for (label, source) in [("before", control.as_str()), ("after", shader)] {
+            let mut view = Viewport::with_scene_shader(&state, false, source);
+            view.show_grid = false;
+            view.exposure_ev = -0.5;
+            let gpu = view.upload(&mesh);
+            let mut staging = None;
+            let mut frames = Vec::new();
+            for i in 0..9 {
+                let near = i == 8;
+                let camera = OrbitCamera { target: center,
+                    distance: extent * if near { 2.1 } else { 5.5 },
+                    yaw: 0.13 + i.min(7) as f32 * 0.006, pitch: 0.09 };
+                view.set_scene_effects([(&light, light_pose)]);
+                view.render(size, &camera, &[Instance { mesh: &gpu, transform: Mat4::IDENTITY, selected: false }]);
+                let mut rgba = Vec::new();
+                view.read_rgba(size, &mut staging, &mut rgba)?;
+                if i == 3 || near {
+                    if let Some(dir) = &output {
+                        std::fs::create_dir_all(dir)?;
+                        image::save_buffer(dir.join(format!("{label}-{}.png", if near { "close" } else { "motion" })),
+                            &rgba, size[0], size[1], image::ColorType::Rgba8)?;
+                    }
+                }
+                frames.push(rgba);
+            }
+            captured.push(frames);
+        }
+        let (before, after) = (&captured[0], &captured[1]);
+        let offsets: Vec<usize> = (167..217).flat_map(|y| (167..217).map(move |x| (y*384+x)*4)).collect();
+        let rms = |frames: &[Vec<u8>]| {
+            let mut total = 0.0;
+            let mut count = 0;
+            for group in frames[..8].windows(3) {
+                for &i in &offsets {
+                    for c in 0..3 {
+                        let x = f64::from(group[0][i+c]) - 2.0*f64::from(group[1][i+c]) + f64::from(group[2][i+c]);
+                        total += x*x;
+                        count += 1;
+                    }
+                }
+            }
+            (total / f64::from(count)).sqrt()
+        };
+        let delta = |index: usize| -> f64 {
+            offsets.iter().map(|&i| {
+                (0..3).map(|c| f64::from(before[index][i+c].abs_diff(after[index][i+c]))).sum::<f64>()
+            }).sum::<f64>() / (offsets.len() * 3) as f64
+        };
+        let (old_rms, new_rms) = (rms(before), rms(after));
+        eprintln!("Eight-frame center temporal RMS: {old_rms:.4} -> {new_rms:.4}; encoded RGB center mean difference {:.4} mid, {:.4} close",
+            delta(3), delta(8));
+        ensure!(delta(3) > 0.01 && delta(8) > 0.01, "Imported material did not exercise filtering");
+        ensure!(new_rms <= old_rms * 1.01, "Temporal variation increased on the real material");
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires a wgpu adapter; tests viewport and capture mapping after reopen"]

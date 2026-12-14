@@ -72,6 +72,7 @@ impl SceneActorKind {
             depth_of_field: false,
             focus_blur_scale: 1.,
             look_at: None,
+            focus_tracking: None,
         };
         let light = LightSettings {
             intensity: 4.,
@@ -147,6 +148,9 @@ pub struct CameraSettings {
     pub focus_blur_scale: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look_at: Option<LookAtTracking>,
+    /// Independent of framing; replaces manual focus only for a valid target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_tracking: Option<LookAtTracking>,
 }
 
 fn default_focus_blur_scale() -> f32 { 1. }
@@ -266,6 +270,32 @@ impl CameraSettings {
         })
     }
 
+    pub(crate) fn tracking_focus_distance(
+        self,
+        index: usize,
+        view: crate::viewport::OrbitCamera,
+        target_transform: impl FnOnce(usize) -> Option<Mat4>,
+    ) -> Option<f32> {
+        let point = self.focus_tracking?.point(index, target_transform)?;
+        let (eye, forward) = view.ray_for(1., glam::Vec2::ZERO, Default::default());
+        // Depth of field is measured along the optical axis, not the diagonal
+        // distance to an off-centre actor.
+        let depth = (point - eye).dot(forward);
+        (0.01..=10_000.).contains(&depth).then_some(depth)
+    }
+
+    pub(crate) fn with_tracking_focus(
+        mut self,
+        index: usize,
+        view: crate::viewport::OrbitCamera,
+        target_transform: impl FnOnce(usize) -> Option<Mat4>,
+    ) -> Self {
+        if let Some(depth) = self.tracking_focus_distance(index, view, target_transform) {
+            self.focus_distance = depth;
+        }
+        self
+    }
+
     pub(crate) fn focus_blur(self) -> Option<crate::viewport::FocusBlur> {
         if !self.depth_of_field {
             return None;
@@ -283,6 +313,39 @@ impl CameraSettings {
 }
 
 #[cfg(test)]
+#[test]
+fn camera_focus_uses_optical_depth_and_falls_back_without_a_valid_target() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut project = Project::open(dir.path())?;
+    let extra = project.place_scene_actor(SceneActorKind::Empty, Vec3::ZERO)?;
+    let camera = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::ZERO)?;
+    let target = project.place_scene_actor(SceneActorKind::Empty, Vec3::ZERO)?;
+    let Some(SceneActor::CineCamera(settings)) = &mut project.actors[camera].scene else {
+        unreachable!()
+    };
+    settings.focus_distance = 7.;
+    settings.focus_tracking = Some(LookAtTracking {
+        enabled: true, target: Some(target), offset: -Vec3::Z,
+    });
+    project.save()?;
+    let mut saved = Project::open(&project.root)?;
+    let actor = &mut saved.actors[camera];
+    let Some(SceneActor::CineCamera(settings)) = actor.scene else { unreachable!() };
+    let view = settings.orbit_view(camera, Mat4::IDENTITY, |_| None).unwrap();
+    let world = Mat4::from_translation(Vec3::new(3., 2., -4.));
+    assert_eq!(settings.with_tracking_focus(camera, view, |_| Some(world)).focus_distance, 5.);
+    assert_eq!(settings.with_tracking_focus(camera, view, |_| None).focus_distance, 7.);
+    let behind = Mat4::from_translation(Vec3::Z * 4.);
+    assert_eq!(settings.with_tracking_focus(camera, view, |_| Some(behind)).focus_distance, 7.);
+    actor.remap_look_at_after_removal(extra);
+    let Some(SceneActor::CineCamera(settings)) = actor.scene else { unreachable!() };
+    assert_eq!(settings.focus_tracking.unwrap().target, Some(target - 1));
+    actor.remap_look_at_after_removal(target - 1);
+    let Some(SceneActor::CineCamera(settings)) = actor.scene else { unreachable!() };
+    assert_eq!(settings.focus_tracking.unwrap().target, None);
+    Ok(())
+}
+
 #[test]
 fn look_at_roundtrips_and_handles_reindexing_and_degenerate_targets() -> Result<()> {
     use crate::viewport::ViewConfig;
@@ -349,13 +412,6 @@ fn look_at_roundtrips_and_handles_reindexing_and_degenerate_targets() -> Result<
 }
 
 impl SceneActor {
-    pub(crate) fn cine_focus_blur(&self) -> Option<crate::viewport::FocusBlur> {
-        match self {
-            Self::CineCamera(camera) => camera.focus_blur(),
-            _ => None,
-        }
-    }
-
     pub(crate) fn cine_lens(&self) -> Option<CineLens> {
         match self {
             Self::CineCamera(settings) => settings.lens,
@@ -524,7 +580,7 @@ impl SceneActor {
                     && (0.01..=100_000.).contains(&c.focus_distance)
                     && (1. ..=24.).contains(&c.focus_blur_scale)
                     && c.lens.is_none_or(CineLens::valid)
-                    && c.look_at.is_none_or(|track| {
+                    && [c.look_at, c.focus_tracking].into_iter().flatten().all(|track| {
                         track.offset.is_finite() && track.offset.abs().max_element() <= 10_000.
                     })
             }
@@ -669,7 +725,9 @@ impl Actor {
 
     pub(crate) fn remap_look_at_after_removal(&mut self, index: usize) {
         if let Some(SceneActor::Camera(camera) | SceneActor::CineCamera(camera)) = &mut self.scene {
-            if let Some(tracking) = &mut camera.look_at {
+            for tracking in [&mut camera.look_at, &mut camera.focus_tracking]
+                .into_iter().filter_map(Option::as_mut)
+            {
                 tracking.actor_removed(index);
             }
         }

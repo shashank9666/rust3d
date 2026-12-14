@@ -8,7 +8,7 @@ Use **Camera** at the playhead to create and bind a camera from the current view
 
 ## Lens and focus
 
-Cine Camera settings cover focal length, filmback, squeeze, aperture, and manual focus. Enable **Depth of Field**. In **Details → Focus Settings → Pick Focus in Viewport**, click a subject to set focus. The **Lens** row can key focal length, depth-of-field focus distance, and aperture independently. Look-at tracking aims the camera at the target; it does not set focus automatically.
+Cine Camera settings cover focal length, filmback, squeeze, aperture, and manual focus. Enable **Depth of Field**. In **Details → Focus Settings → Pick Focus in Viewport**, click a subject to set focus. The **Lens** row can key focal length, depth-of-field focus distance, and aperture independently. Look-at tracking aims the camera independently of focus. Under **Focus Settings**, enable Depth of Field and **Track Focus Target**, then select an actor. Adjust Focus Offset to follow a point such as the character's eye height. Preview and movie exports evaluate the same optical depth; the target can move without turning the camera. Manual distance and focus keys are the fallback for an unset, deleted, or behind-camera target. **Pick Focus in Viewport** switches back to manual focus on a successful pick.
 
 ## Rigs, dialogue, and procedural motion
 

@@ -191,6 +191,14 @@ impl Editor {
     }
 
     pub(super) fn scene_camera_at(&self, index: usize) -> Option<(OrbitCamera, f32)> {
+        let (view, settings) = self.resolved_scene_camera_at(index)?;
+        Some((view, settings.fov_deg))
+    }
+
+    pub(super) fn resolved_scene_camera_at(
+        &self,
+        index: usize,
+    ) -> Option<(OrbitCamera, crate::project::CameraSettings)> {
         let actor = self.project.actors.get(index)?;
         let (SceneActor::Camera(settings) | SceneActor::CineCamera(settings)) =
             actor.scene_at(self.transport.frame as f32)?
@@ -198,11 +206,12 @@ impl Editor {
             return None;
         };
         let transform = self.actor_visual_transform(index, actor);
-        let view = settings.orbit_view(index, transform, |target| {
+        let target_world = |target| {
             let actor = self.project.actors.get(target)?;
             Some(self.actor_visual_transform(target, actor))
-        })?;
-        Some((view, settings.fov_deg))
+        };
+        let view = settings.orbit_view(index, transform, target_world)?;
+        Some((view, settings.with_tracking_focus(index, view, target_world)))
     }
 
     pub(super) fn pick_cine_focus(&mut self, camera_index: usize, viewport: Rect, cursor: Pos2) {
@@ -218,6 +227,9 @@ impl Editor {
         {
             let distance = distance.clamp(0.01, 10_000.);
             settings.depth_of_field = true;
+            if let Some(track) = &mut settings.focus_tracking {
+                track.enabled = false;
+            }
             let keys = &mut self.project.actors[camera_index].lens_keys.focus;
             self.status = if keys.is_empty() {
                 if let Some(SceneActor::CineCamera(settings)) =
@@ -578,8 +590,45 @@ impl Editor {
                     .show(ui, |ui| {
                         if kind == SceneActorKind::CineCamera {
                             changed |= checkbox(ui, "Enable Depth of Field", &mut camera.depth_of_field, defaults.depth_of_field);
+                            let mut focus = camera.focus_tracking.unwrap_or_default();
+                            checkbox(ui, "Track Focus Target", &mut focus.enabled, false);
+                            if focus.enabled {
+                                let label = focus.target.and_then(|i| self.project.actors.get(i))
+                                    .map_or_else(|| "None".to_owned(), |actor| actor.name.clone());
+                                ui.horizontal(|ui| {
+                                    ui.label("Focus Target");
+                                    egui::ComboBox::from_id_salt(("focus_target", index))
+                                        .selected_text(label)
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut focus.target, None, "None");
+                                            for (i, actor) in self.project.actors.iter().enumerate().filter(|(i, _)| *i != index) {
+                                                ui.selectable_value(&mut focus.target, Some(i), format!("{} ({})", actor.name, i + 1));
+                                            }
+                                        });
+                                    reset_value(ui, "Focus Target", &mut focus.target, None);
+                                });
+                                ui.small("Focus Offset (target-local, metres)");
+                                number(ui, "Focus X", &mut focus.offset.x, -10_000. ..=10_000., 0.05, 0.);
+                                number(ui, "Focus Y", &mut focus.offset.z, -10_000. ..=10_000., 0.05, 0.);
+                                number(ui, "Focus Z", &mut focus.offset.y, -10_000. ..=10_000., 0.05, 0.);
+                                let resolved = self.scene_camera_at(index).and_then(|(view, _)| {
+                                    crate::project::CameraSettings { focus_tracking: Some(focus), ..*camera }
+                                        .tracking_focus_distance(index, view, |target| {
+                                            Some(self.actor_visual_transform(target, self.project.actors.get(target)?))
+                                        })
+                                });
+                                if let Some(metres) = resolved {
+                                    ui.weak(format!("Tracked focus: {metres:.2} m. Manual focus is the fallback."));
+                                } else {
+                                    ui.weak("No valid target in front of the camera. Using manual focus.");
+                                }
+                            }
+                            if focus != camera.focus_tracking.unwrap_or_default() {
+                                camera.focus_tracking = (focus != Default::default()).then_some(focus);
+                                changed = true;
+                            }
                             if ui.button("Pick Focus in Viewport").on_hover_text(
-                                "Pilot this camera and click geometry to set manual focus distance. Esc cancels."
+                                "Pilot this camera and pick a manual focus distance. A successful pick turns off tracking. Esc cancels."
                             ).clicked() {
                                 self.transport.playing = false;
                                 self.follow_camera_cuts = false;
@@ -598,7 +647,8 @@ impl Editor {
                         if kind == SceneActorKind::CineCamera && camera.depth_of_field {
                             changed |= number(ui, "Blur Amount", &mut camera.focus_blur_scale,
                                 1. ..=24., 0.1, defaults.focus_blur_scale);
-                            if let Some(focus) = camera.focus_blur() {
+                            let evaluated = self.resolved_scene_camera_at(index).map(|(_, settings)| settings).unwrap_or(*camera);
+                            if let Some(focus) = evaluated.focus_blur() {
                                 ui.weak(format!("Infinity blur radius at 1080p: {:.2} px. 1× is optical.", focus.normalized_radius * 1080.));
                             }
                         }

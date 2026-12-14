@@ -532,6 +532,7 @@ impl Editor {
         use crate::project::SceneActor::*;
         if let Some(Camera(ref mut c) | CineCamera(ref mut c)) = actor.scene {
             c.look_at = None;
+            c.focus_tracking = None;
         }
         self.status = (
             true,

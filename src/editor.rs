@@ -2812,12 +2812,11 @@ impl Editor {
                     })
                     .and_then(|index| {
                         let actor = self.project.actors.get(index)?;
-                        let crate::project::SceneActor::CineCamera(settings) =
-                            actor.scene_at(self.transport.frame as f32)?
-                        else {
+                        if !matches!(actor.scene, Some(crate::project::SceneActor::CineCamera(_))) {
                             return None;
-                        };
-                        Some((actor.name.clone(), self.scene_camera_at(index)?, settings))
+                        }
+                        let (view, settings) = self.resolved_scene_camera_at(index)?;
+                        Some((actor.name.clone(), (view, settings.fov_deg), settings))
                     });
                 self.gpu.fov_deg = config.fov_deg;
                 self.gpu.projection = config.projection;
@@ -2839,9 +2838,10 @@ impl Editor {
                     .active_camera_index()
                     .filter(|_| preview_dof)
                     .and_then(|i| {
-                        self.project.actors[i]
-                            .scene_at(self.transport.frame as f32)?
-                            .cine_focus_blur()
+                        if !matches!(self.project.actors[i].scene, Some(crate::project::SceneActor::CineCamera(_))) {
+                            return None;
+                        }
+                        self.resolved_scene_camera_at(i)?.1.focus_blur()
                     });
                 self.gpu.show_grid = !piloting
                     && !cinematic

@@ -488,7 +488,13 @@ impl MovieScene {
         viewport.focus_blur = self
             .sequence
             .cut_at(frame)
-            .and_then(|i| self.actors.get(i)?.scene_at(subframe)?.cine_focus_blur());
+            .and_then(|i| {
+                let SceneActor::CineCamera(settings) = self.actors.get(i)?.scene_at(subframe)? else {
+                    return None;
+                };
+                // Resolve using animated actor transforms at the shutter sample time.
+                settings.with_tracking_focus(i, camera, |target| transforms.get(target).copied()).focus_blur()
+            });
         viewport.particle_time = time;
         viewport.cloud_time = time;
         viewport.set_scene_effects(self.actors.iter().zip(&transforms).filter_map(
@@ -1668,6 +1674,62 @@ mod tests {
             decoded.stdout[..18 * 3].iter().filter(|&&channel| channel > 24).count() > 18,
             "the top of the frame should contain sky, not a letterbox"
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "native wgpu adapter required"]
+    fn tracked_cine_focus_matches_preview_and_movie_subframes() -> Result<()> {
+        let gpu = offscreen_gpu()?;
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::open(dir.path())?;
+        let camera = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::Z * 5.)?;
+        let target = project.place_scene_actor(SceneActorKind::Empty, Vec3::X)?;
+        // The camera must keep its authored aim, even for an off-axis target.
+        project.actors[camera].rotation = Vec3::ZERO;
+        let Some(SceneActor::CineCamera(lens)) = project.actors[camera].scene.as_mut() else {
+            unreachable!()
+        };
+        lens.depth_of_field = true;
+        lens.aperture = 1.2;
+        lens.focus_tracking = Some(crate::project::LookAtTracking {
+            enabled: true, target: Some(target), offset: Vec3::ZERO,
+        });
+        let a = crate::sequence::Pose::capture(&project.actors[target]);
+        let b = crate::sequence::Pose { position: Vec3::X - Vec3::Z * 4., ..a };
+        let c = crate::sequence::Pose { position: Vec3::X + Vec3::Z * 10., ..a };
+        project.sequence.tracks.insert(target, [(0, a), (4, b), (8, c)].into());
+        project.actors[camera].lens_keys.focus = [(0, 3.), (8, 7.)].into();
+        project.sequence.set_cut(0, camera, &project.actors)?;
+        project.save()?;
+        let mut editor = Editor::from_project(Viewport::new(&gpu), Project::open(&project.root)?)?;
+        editor.show_sequencer = true;
+        editor.transport.seek(2);
+        let (view, lens) = editor.resolved_scene_camera_at(camera).context("camera settings")?;
+        let (_, forward) = view.ray_for(1., glam::Vec2::ZERO, Default::default());
+        assert!(forward.abs_diff_eq(-Vec3::Z, 1e-5));
+        assert_eq!(lens.focus_distance, 7.);
+        let scene = MovieScene {
+            actors: editor.project.actors.clone(),
+            meshes: vec![None; editor.project.actors.len()],
+            rigs: vec![None; editor.project.actors.len()],
+            sequence: editor.project.sequence.clone(),
+            blueprint: Default::default(),
+            widget_blueprint: Default::default(),
+            camera: OrbitCamera::default(),
+            view: ViewConfig::default(),
+            exposure_ev: 0., display_grade: Default::default(), outdoor: false,
+            unlit: false, baked_shadow: None, physics: vec![], dialogue: None,
+        };
+        let mut viewport = Viewport::new_capture(&gpu);
+        scene.render(&mut viewport, [64, 64], 2, 2., None);
+        let depth = viewport.focus_blur.unwrap();
+        assert_eq!(depth.focal_distance, lens.focus_distance);
+        assert_eq!(depth.normalized_radius, lens.focus_blur().unwrap().normalized_radius);
+        scene.render(&mut viewport, [64, 64], 2, 2.5, None);
+        assert_eq!(viewport.focus_blur.unwrap().focal_distance, 7.5);
+        scene.render(&mut viewport, [64, 64], 8, 8., None);
+        assert_eq!(viewport.focus_blur.unwrap().focal_distance, 7.);
         Ok(())
     }
 

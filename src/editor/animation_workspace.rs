@@ -126,6 +126,12 @@ impl Editor {
             .map(|(i, actor)| self.actor_visual_transform(i, actor))
             .collect();
         self.refresh_rig_poses(None);
+        let focus_blur = shot.filter(|_| self.chrome.show.post.depth_of_field).and_then(|i| {
+            if !matches!(self.project.actors[i].scene, Some(crate::project::SceneActor::CineCamera(_))) {
+                return None;
+            }
+            self.resolved_scene_camera_at(i)?.1.focus_blur()
+        });
         let project = &self.project;
         let meshes = &self.meshes;
         let modes = &self.asset_modes;
@@ -174,13 +180,7 @@ impl Editor {
         preview.display_grade = grade;
         preview.finish_frame = self.transport.frame();
         preview.temporal_aa = performance.temporal_aa;
-        preview.focus_blur = shot.filter(|_| self.chrome.show.post.depth_of_field).and_then(|i| {
-            project
-                .actors
-                .get(i)?
-                .scene_at(self.transport.frame as f32)?
-                .cine_focus_blur()
-        });
+        preview.focus_blur = focus_blur;
         preview.particle_time = self.transport.frame() as f32 / project.sequence.fps.max(1) as f32;
         preview.cloud_time = preview.particle_time;
         preview.set_scene_effects(effects);

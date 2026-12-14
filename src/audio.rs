@@ -1,5 +1,5 @@
 //! A bounded, portable PCM dialogue section.
-use crate::sequence::{LAST_FRAME, RATES};
+use crate::sequence::{MAX_LAST_FRAME, RATES};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -23,7 +23,7 @@ pub struct Dialogue {
 impl Dialogue {
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.start <= LAST_FRAME
+            self.start <= MAX_LAST_FRAME
                 && (8000..=96000).contains(&self.rate)
                 && self.samples > 0
                 && self.samples <= (MAX_BYTES / 2) as u32
@@ -41,7 +41,7 @@ impl Dialogue {
     }
 
     pub fn import(root: &Path, source: &Path, start: u32) -> Result<Self> {
-        ensure!(start <= LAST_FRAME, "Dialogue starts outside the sequence");
+        ensure!(start <= MAX_LAST_FRAME, "Dialogue starts outside the sequence");
         let bytes = read_bounded(source)?;
         let audio = Wave::parse(&bytes)?;
         let folder = root.join("Content").join("Audio");
@@ -96,7 +96,7 @@ impl Dialogue {
     ) -> Result<Option<Vec<u8>>> {
         self.validate()?;
         ensure!(
-            RATES.contains(&fps) && first <= last && last <= LAST_FRAME,
+            RATES.contains(&fps) && first <= last && last <= MAX_LAST_FRAME,
             "Invalid dialogue export range"
         );
         if last < self.start || first >= self.end_frame(fps) {
@@ -122,7 +122,9 @@ impl Dialogue {
         if hi <= lo {
             return Ok(None);
         }
-        let mut pcm = vec![0; (end - begin) * align];
+        let length = (end - begin) * align;
+        ensure!(length <= 128 * 1024 * 1024, "Dialogue export exceeds 128 MiB of PCM; export a shorter range or use lower-rate audio.");
+        let mut pcm = vec![0; length];
         pcm[(lo - begin) * align..(hi - begin) * align]
             .copy_from_slice(&audio.pcm[(lo - start) * align..(hi - start) * align]);
         Ok(Some(encode(audio.rate, audio.channels, &pcm)))

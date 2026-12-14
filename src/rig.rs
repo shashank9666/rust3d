@@ -375,7 +375,7 @@ fn overlapping_sections_seek_and_roundtrip() -> Result<()> {
         "a third overlapping section must be rejected"
     );
     assert!(!rig.valid_sections(&[Section {
-        end: 241,
+        end: crate::sequence::MAX_DURATION_FRAMES + 1,
         ..sections[0]
     }]));
     let evaluate = |at| rig.sample(None, &sections, at, 24);
@@ -562,7 +562,7 @@ impl Playback {
 
     pub fn valid(self, rig: &Rig) -> bool {
         rig.clips.get(self.clip).is_some_and(|clip| self.source_range(clip.duration).is_some())
-            && self.start_frame <= crate::sequence::LAST_FRAME
+            && self.start_frame <= crate::sequence::MAX_LAST_FRAME
             && (0.05..=4.).contains(&self.speed)
     }
 }
@@ -573,7 +573,7 @@ pub const MAX_SECTIONS: usize = 64;
 #[serde(deny_unknown_fields)]
 pub struct Section {
     pub playback: Playback,
-    /// Exclusive sequence frame; 240 includes the last visible frame (239).
+    /// Exclusive sequence frame; equal to duration when the clip reaches the end.
     pub end: u32,
 }
 
@@ -1205,7 +1205,7 @@ impl Rig {
             && sections.iter().all(|s| {
                 s.playback.valid(self)
                     && s.start() < s.end
-                    && s.end <= crate::sequence::LAST_FRAME + 1
+                    && s.end <= crate::sequence::MAX_LAST_FRAME + 1
             })
             && sections
                 .windows(2)

@@ -218,6 +218,10 @@ impl Editor {
                 self.select_actor(actor);
                 selected = Some(actor);
             }
+            if ui.button("New Camera + Cut").on_hover_text("Create a Cine Camera from the main viewport and start a cut here.").clicked() {
+                self.create_sequence_camera();
+                selected = self.selected_actor;
+            }
             if let Some(index) = selected {
                 let key = ui.button("Set Transform Key");
                 #[cfg(test)]
@@ -225,6 +229,18 @@ impl Editor {
                     .data_mut(|d| d.insert_temp(egui::Id::new("test-animation-key"), key.rect));
                 if key.clicked() {
                     self.set_transform_key(index);
+                }
+                if self.project.actors[index].is_camera() {
+                    let button = ui.button("Key from Free View")
+                        .on_hover_text("Key this camera's position and rotation from the unpiloted viewport, without changing its lens.");
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-shot-key-view"), button.rect));
+                    if button.clicked() {
+                        self.key_camera_from_free_view(index);
+                    }
+                    if matches!(self.project.actors[index].scene, Some(crate::project::SceneActor::CineCamera(_))) {
+                        ui.menu_button("Lens Keys", |ui| self.lens_keys_menu(ui, index, self.transport.frame()));
+                    }
                 }
                 if ui
                     .add_enabled(
@@ -385,6 +401,22 @@ mod tests {
             Some(Pose::capture(&pose))
         );
         assert!(app.pose_draft.is_none());
+        app.select_actor(actor);
+        app.camera.target.x += 8.;
+        let free = app.camera;
+        let (eye, aim) = free.ray_for(1., glam::Vec2::ZERO, app.free_view_config());
+        click(&mut app, "test-shot-key-view");
+        let key = app.project.sequence.sample(actor, 24).unwrap();
+        assert!((key.position - eye).length() < 0.001);
+        let (captured, fov) = app.scene_camera_at(actor).unwrap();
+        let (_, actual_aim) = captured.ray_for(1., glam::Vec2::ZERO, ViewConfig::default());
+        assert!((aim - actual_aim).length() < 0.001);
+        assert_eq!(fov, 62., "capturing framing must not change lens settings");
+        assert_eq!(app.camera, free, "capturing the free view must not move it");
+        app.run_command(&ctx, super::super::commands::Action::Undo);
+        assert_eq!(app.project.sequence.sample(actor, 24), None);
+        app.run_command(&ctx, super::super::commands::Action::Redo);
+        assert_eq!(app.project.sequence.sample(actor, 24), Some(key));
         if let Some(path) = std::env::var_os("RE5_ANIMATION_EDITOR_CAPTURE") {
             let shapes = draw(&mut app, vec![egui::Event::PointerGone]);
             snapshot(&gpu, &ctx, shapes, textures.borrow().clone(), size, path)?;
@@ -400,6 +432,7 @@ mod tests {
                 .sample(terrain, 24),
             Some(Pose::capture(&pose))
         );
+        assert_eq!(Project::open(&app.project.root)?.sequence.sample(actor, 24), Some(key));
         Ok(())
     }
 }

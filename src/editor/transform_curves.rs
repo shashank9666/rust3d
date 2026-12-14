@@ -193,17 +193,18 @@ impl Editor {
             area.min + egui::vec2(62., 8.),
             area.max - egui::vec2(10., 24.),
         );
+        let last_frame = self.project.sequence.last_frame();
         let (lo, hi) = limits(keys.values().copied().map(|pose| channel.value(pose)));
         let point = |f: f32, v: f32| {
             egui::pos2(
-                egui::lerp(graph.x_range(), f / LAST_FRAME as f32),
+                egui::lerp(graph.x_range(), f / last_frame as f32),
                 egui::lerp(graph.y_range(), (hi - v) / (hi - lo)),
             )
         };
         let painter = ui.painter();
         painter.rect_filled(area, 3., C::from_rgb(27, 29, 33));
         for i in 0..=4 {
-            let f = LAST_FRAME as f32 * i as f32 / 4.;
+            let f = last_frame as f32 * i as f32 / 4.;
             let x = point(f, lo).x;
             let v = hi - (hi - lo) * i as f32 / 4.;
             let y = point(0., v).y;
@@ -233,13 +234,17 @@ impl Editor {
             );
         }
         let color = channel.color();
-        let mut vertices = Vec::with_capacity(LAST_FRAME as usize * 2);
-        // Add the incoming value at Hold boundaries before the key itself so
-        // a held segment is flat and changes vertically, even at low zoom.
-        for n in 0..=LAST_FRAME * 2 {
-            let t = n as f32 * 0.5;
-            if n % 2 == 0 && keys.contains_key(&(n / 2)) {
-                if let Some((_, prior)) = keys.range(..n / 2).next_back() {
+        let subdivisions = (graph.width().ceil() as u32).clamp(2, last_frame * 2);
+        let mut samples: Vec<_> = (0..=subdivisions)
+            .map(|i| i as f32 * last_frame as f32 / subdivisions as f32)
+            .chain(keys.keys().map(|&f| f as f32)).collect();
+        samples.sort_unstable_by(f32::total_cmp);
+        samples.dedup();
+        let mut vertices = Vec::with_capacity(samples.len());
+        // Retain authored keys and vertical Hold steps even at low zoom.
+        for t in samples {
+            if t.fract() == 0. && keys.contains_key(&(t as u32)) {
+                if let Some((_, prior)) = keys.range(..t as u32).next_back() {
                     if prior.interpolation == crate::sequence::Interpolation::Hold {
                         vertices.push(point(t, channel.value(*prior)));
                     }
@@ -278,9 +283,9 @@ impl Editor {
                 .filter(|(_, center)| clicked.distance(*center) <= 8.)
                 .min_by(|(_, a), (_, b)| clicked.distance(*a).total_cmp(&clicked.distance(*b)))
                 .map(|&(at, _)| at);
-            let scrub = ((clicked.x - graph.left()) / graph.width() * LAST_FRAME as f32)
+            let scrub = ((clicked.x - graph.left()) / graph.width() * last_frame as f32)
                 .round()
-                .clamp(0., LAST_FRAME as f32) as u32;
+                .clamp(0., last_frame as f32) as u32;
             seek = Some(key.unwrap_or(scrub));
         }
         if let Some(at) = seek {

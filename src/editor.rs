@@ -787,6 +787,9 @@ impl Editor {
         } else {
             "Ready · Import a mesh to begin"
         };
+        let last_frame = project.sequence.last_frame();
+        let mut movie = sequencer::MovieUi::default();
+        movie.update_sequence_end(crate::sequence::DEFAULT_LAST_FRAME, last_frame);
         let mut editor = Self {
             project,
             gpu,
@@ -837,10 +840,10 @@ impl Editor {
             selected_animation_section: None,
             show_transform_curves: false,
             animation_workspace: Default::default(),
-            movie: sequencer::MovieUi::default(),
+            movie,
             blueprint_ui: Default::default(),
             follow_camera_cuts: false,
-            transport: Transport::default(),
+            transport: Transport::with_last_frame(last_frame),
             track_search: String::new(),
             focus_track_search: false,
             pose_draft: None,
@@ -1417,7 +1420,7 @@ impl Editor {
                     if let Some(playback) = &mut actor.playback {
                         ui.checkbox(&mut playback.repeat, "Loop clip");
                         ui.add(egui::DragValue::new(&mut playback.speed).range(0.05..=4.).speed(0.02).prefix("Speed ").suffix("×"));
-                        ui.add(egui::DragValue::new(&mut playback.start_frame).range(0..=crate::sequence::LAST_FRAME).prefix("Start frame "));
+                        ui.add(egui::DragValue::new(&mut playback.start_frame).range(0..=self.project.sequence.last_frame()).prefix("Start frame "));
                         if ui.button("Start at Playhead").clicked() { playback.start_frame = self.transport.frame(); }
                     } else if rig.clips.is_empty() {
                         ui.weak("No embedded clip. In Sequencer, use Animation + to retarget an imported humanoid clip.");

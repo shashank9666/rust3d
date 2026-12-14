@@ -1,5 +1,5 @@
 //! Portable VRM mouth keys and preset morph bindings.
-use crate::sequence::LAST_FRAME;
+use crate::sequence::MAX_LAST_FRAME;
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -54,6 +54,7 @@ pub(crate) fn read_cue_keys(
     path: &std::path::Path,
     dialogue: &crate::audio::Dialogue,
     fps: u32,
+    last_frame: u32,
     existing: &Keys,
     supports: impl Fn(Shape) -> bool,
 ) -> anyhow::Result<Keys> {
@@ -84,7 +85,7 @@ pub(crate) fn read_cue_keys(
         ensure!(supports(cue.shape), "Cue {n}: this avatar has no {} preset", cue.shape.label());
         let start = frame(cue.start);
         let end = frame(cue.end);
-        ensure!(start < end && end <= LAST_FRAME, "Cue {n}: needs at least one frame and a rest key inside the timeline");
+        ensure!(start < end && end <= last_frame, "Cue {n}: needs at least one frame and a rest key inside the timeline");
         if start > previous_frame {
             keys.insert(start - 1, Shape::Rest);
         }
@@ -108,7 +109,7 @@ pub fn sample(keys: &Keys, frame: f32) -> [f32; 5] {
     if !frame.is_finite() || frame < 0. {
         return out;
     }
-    let frame = frame.min(LAST_FRAME as f32);
+    let frame = frame.min(MAX_LAST_FRAME as f32);
     let Some((&left, &shape)) = keys.range(..=frame.floor() as u32).next_back() else {
         return out;
     };
@@ -261,16 +262,16 @@ fn cue_keys_follow_dialogue_and_reject_collisions() -> anyhow::Result<()> {
     let dialogue = crate::audio::Dialogue::import(dir.path(), &wav, 10)?;
     let path = dir.path().join("cues.json");
     std::fs::write(&path, r#"{"cues":[{"start":0.02,"end":0.04,"shape":"A"},{"start":0.07,"end":0.1,"shape":"O"}]}"#)?;
-    let keys = read_cue_keys(&path, &dialogue, 60, &Keys::new(), |_| true)?;
+    let keys = read_cue_keys(&path, &dialogue, 60, crate::sequence::DEFAULT_LAST_FRAME, &Keys::new(), |_| true)?;
     assert_eq!(sample(&keys, 10.), [0.; 5]);
     assert_eq!(sample(&keys, 11.), [1., 0., 0., 0., 0.]);
     assert_eq!(sample(&keys, 13.), [0.; 5]);
     assert_eq!(sample(&keys, 14.5), [0., 0., 0., 0., 1.]);
     assert_eq!(sample(&keys, 16.), [0.; 5]);
-    assert!(read_cue_keys(&path, &dialogue, 60, &Keys::from([(13, Shape::U)]), |_| true).is_err());
-    assert!(read_cue_keys(&path, &dialogue, 60, &Keys::new(), |s| s != Shape::O).is_err());
+    assert!(read_cue_keys(&path, &dialogue, 60, crate::sequence::DEFAULT_LAST_FRAME, &Keys::from([(13, Shape::U)]), |_| true).is_err());
+    assert!(read_cue_keys(&path, &dialogue, 60, crate::sequence::DEFAULT_LAST_FRAME, &Keys::new(), |s| s != Shape::O).is_err());
     std::fs::write(&path, r#"{"cues":[{"start":0,"end":0.07,"shape":"A"},{"start":0.06,"end":0.1,"shape":"O"}]}"#)?;
-    assert!(read_cue_keys(&path, &dialogue, 60, &Keys::new(), |_| true).is_err());
+    assert!(read_cue_keys(&path, &dialogue, 60, crate::sequence::DEFAULT_LAST_FRAME, &Keys::new(), |_| true).is_err());
     Ok(())
 }
 

@@ -1348,11 +1348,11 @@ impl Project {
                         .as_ref()
                         .is_some_and(|r| r.supports_left_hand())
                         && actor.left_hand_keys.iter().all(|(&frame, &target)| {
-                            frame <= crate::sequence::LAST_FRAME
+                            frame <= crate::sequence::MAX_LAST_FRAME
                                 && crate::pose_ik::valid_target(target)
                         })))
                 && actor.mouth_keys.iter().all(|(&frame, &shape)| {
-                    frame <= crate::sequence::LAST_FRAME
+                    frame <= crate::sequence::MAX_LAST_FRAME
                         && asset
                             .mesh
                             .rig

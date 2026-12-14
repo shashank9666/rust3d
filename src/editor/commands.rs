@@ -457,7 +457,9 @@ impl Editor {
             self.transport.playing = false;
         } else if title != BLUEPRINT_EDIT {
             self.project.actors = actors;
+            let previous_end = self.project.sequence.last_frame();
             self.project.sequence = sequence;
+            self.sync_sequence_end(previous_end);
             self.project.outliner_folders = folders;
             self.selected_actor = None;
             self.selected_asset = None;
@@ -567,7 +569,7 @@ impl Editor {
         }
     }
 
-    fn run_command(&mut self, ctx: &egui::Context, action: Action) {
+    pub(super) fn run_command(&mut self, ctx: &egui::Context, action: Action) {
         if !self.command_enabled(action) {
             return;
         }
@@ -1021,16 +1023,16 @@ fn sequencer_shortcuts_scrub_key_and_respect_context() -> anyhow::Result<()> {
     key(&mut app, ruler, Period, M::NONE);
     assert_eq!(app.transport.frame(), 11);
     key(&mut app, ruler, ArrowUp, M::COMMAND);
-    assert_eq!(app.transport.frame(), crate::sequence::LAST_FRAME);
+    assert_eq!(app.transport.frame(), crate::sequence::DEFAULT_LAST_FRAME);
     key(&mut app, Pos2::new(450., 310.), ArrowLeft, M::NONE);
-    assert_eq!(app.transport.frame(), crate::sequence::LAST_FRAME);
+    assert_eq!(app.transport.frame(), crate::sequence::DEFAULT_LAST_FRAME);
     let custom = Binding::new(F7, false, false, false);
     assert!(valid_bindings(&BTreeMap::from([(Action::SeqPrev, custom.clone())])));
     app.settings.shortcuts.insert(Action::SeqPrev, custom);
     key(&mut app, ruler, ArrowLeft, M::NONE);
-    assert_eq!(app.transport.frame(), crate::sequence::LAST_FRAME);
+    assert_eq!(app.transport.frame(), crate::sequence::DEFAULT_LAST_FRAME);
     key(&mut app, ruler, F7, M::NONE);
-    assert_eq!(app.transport.frame(), crate::sequence::LAST_FRAME - 1);
+    assert_eq!(app.transport.frame(), crate::sequence::DEFAULT_LAST_FRAME - 1);
     key(&mut app, ruler, F, M::COMMAND);
     let input = ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::new("test-seq-search-id"))).unwrap();
     assert!(ctx.memory(|m| m.has_focus(input)));

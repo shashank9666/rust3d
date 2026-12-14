@@ -25,6 +25,10 @@ impl Editor {
     }
 
     pub(super) fn place_add_item(&mut self, item: AddItem, at: Option<Vec3>) -> bool {
+        self.place_add_item_with_history(item, at, true)
+    }
+
+    pub(super) fn place_add_item_with_history(&mut self, item: AddItem, at: Option<Vec3>, history: bool) -> bool {
         use AddItem::*;
         if !self.add_item_available(item) {
             return false;
@@ -92,12 +96,7 @@ impl Editor {
         let camera_kind = matches!(kind, SceneActorKind::Camera | SceneActorKind::CineCamera);
         let view = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.));
         let (camera, config) = self.displayed_view();
-        let (eye, view_direction) = Self::screen_ray(camera, config, view, view.center());
-        let eye = if config.projection.is_orthographic() {
-            camera.target - view_direction * camera.distance
-        } else {
-            eye
-        };
+        let (eye, rotation) = Self::camera_pose_from_view(camera, config);
         let surface = || self.drop_position(view, view.center());
         let position = match (kind, at) {
             (SceneActorKind::Camera | SceneActorKind::CineCamera, None) => eye,
@@ -111,19 +110,12 @@ impl Editor {
             SceneActorKind::Camera | SceneActorKind::CineCamera if at.is_some() => Vec3::Y * 1.6,
             _ => Vec3::ZERO,
         };
-        let before = self.history_snapshot();
+        let before = history.then(|| self.history_snapshot()).flatten();
         match self.project.place_scene_actor(kind, position) {
             Ok(index) => {
                 let actor = &mut self.project.actors[index];
                 if camera_kind {
-                    let up = camera
-                        .matrix_for(1., config)
-                        .row(1)
-                        .truncate()
-                        .normalize_or_zero();
-                    let rotation = Mat4::look_to_rh(Vec3::ZERO, view_direction, up).inverse();
-                    let (x, y, z) = Quat::from_mat4(&rotation).to_euler(glam::EulerRot::XYZ);
-                    actor.rotation = Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees());
+                    actor.rotation = rotation;
                 } else if matches!(kind, SceneActorKind::SpotLight | SceneActorKind::RectLight) {
                     actor.rotation = Vec3::new(-65., 0., 0.);
                 } else if kind == SceneActorKind::DirectionalLight {
@@ -142,7 +134,9 @@ impl Editor {
                     self.toggle_sequencer();
                 }
                 self.status = (true, format!("Added {}", self.project.actors[index].name));
-                self.record_edit("Place Actor", before);
+                if history {
+                    self.record_edit("Place Actor", before);
+                }
                 true
             }
             Err(err) => {
@@ -150,6 +144,20 @@ impl Editor {
                 false
             }
         }
+    }
+
+    pub(super) fn camera_pose_from_view(camera: OrbitCamera, config: ViewConfig) -> (Vec3, Vec3) {
+        let view = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.));
+        let (eye, forward) = Self::screen_ray(camera, config, view, view.center());
+        let eye = if config.projection.is_orthographic() {
+            camera.target - forward * camera.distance
+        } else {
+            eye
+        };
+        let up = camera.matrix_for(1., config).row(1).truncate().normalize_or_zero();
+        let rotation = Mat4::look_to_rh(Vec3::ZERO, forward, up).inverse();
+        let (x, y, z) = Quat::from_mat4(&rotation).to_euler(glam::EulerRot::XYZ);
+        (eye, Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees()))
     }
 
     pub(super) fn actor_visual_transform(&self, index: usize, actor: &Actor) -> Mat4 {

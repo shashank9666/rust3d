@@ -1,7 +1,7 @@
 use super::{Editor, ERROR};
 use crate::{
     project::{Actor, SceneActor},
-    sequence::{Sequence, LAST_FRAME, RATES},
+    sequence::{Sequence, DEFAULT_LAST_FRAME, MAX_LAST_FRAME, RATES},
     viewport::{GpuMesh, Instance, OrbitCamera, Projection, ViewConfig, Viewport},
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -56,7 +56,7 @@ impl Shutter {
             .camera_cuts()
             .range((frame + 1)..)
             .next()
-            .map_or(LAST_FRAME, |(&f, _)| f);
+            .map_or(sequence.last_frame(), |(&f, _)| f);
         // Centered shutter, restricted to this shot and sequence. Exporting a smaller
         // frame range doesn't change the exposure window for the remaining frames.
         let half = self.angle / 720.;
@@ -202,6 +202,13 @@ impl MovieUi {
     }
 }
 
+impl MovieUi {
+    pub(in crate::editor) fn update_sequence_end(&mut self, previous_end: u32, end: u32) {
+        self.last = if self.last == previous_end { end } else { self.last.min(end) };
+        self.first = self.first.min(self.last);
+    }
+}
+
 impl Default for MovieUi {
     fn default() -> Self {
         Self {
@@ -211,7 +218,7 @@ impl Default for MovieUi {
             format: ExportFormat::Mp4,
             size: 1,
             first: 0,
-            last: LAST_FRAME,
+            last: DEFAULT_LAST_FRAME,
             shutter: Shutter {
                 angle: 180.,
                 samples: 4,
@@ -281,8 +288,8 @@ impl Options {
             ),
         }
         ensure!(
-            first <= last && last <= LAST_FRAME,
-            "Enter a frame range between 0 and {LAST_FRAME}"
+            first <= last && last <= MAX_LAST_FRAME,
+            "Enter a frame range between 0 and {MAX_LAST_FRAME}"
         );
         ensure!(
             size.iter().all(|&v| (2..=2048).contains(&v) && v % 2 == 0),
@@ -645,9 +652,11 @@ impl Editor {
                 }
                 ui.horizontal(|ui| {
                     ui.label("Frames");
-                    ui.add(egui::DragValue::new(&mut self.movie.first).range(0..=LAST_FRAME));
+                    let last_frame = self.project.sequence.last_frame();
+                    ui.add(egui::DragValue::new(&mut self.movie.first).range(0..=last_frame));
                     ui.label("to");
-                    ui.add(egui::DragValue::new(&mut self.movie.last).range(0..=LAST_FRAME));
+                    ui.add(egui::DragValue::new(&mut self.movie.last).range(0..=last_frame));
+                    if ui.small_button("Full Sequence").clicked() { self.movie.first = 0; self.movie.last = last_frame; }
                     ui.weak("(inclusive)");
                 });
                 ui.separator();
@@ -766,6 +775,7 @@ impl Editor {
 
     fn start_movie(&mut self, opts: Options, ctx: &egui::Context) -> Result<()> {
         ensure!(self.movie.job.is_none(), "An export is already running");
+        ensure!(opts.last <= self.project.sequence.last_frame(), "Export range goes past the sequence end");
         validate_destination(&opts.path)?;
         self.prepare_asset_modes(false);
         let physics = super::physics_inputs(&self.project.actors, |_, a| self.meshes.get(a.asset));
@@ -936,7 +946,7 @@ fn render_png_sequence(
             image,
             width, height, ExtendedColorType::Rgba8,
         )?;
-        frames.push((frame, file));
+        frames.push((frame, file.into_temp_path()));
         Ok(())
     })?;
     check_cancel(progress)?;
@@ -965,6 +975,7 @@ fn export_movie(
     progress: &Progress,
 ) -> Result<PathBuf> {
     check_cancel(progress)?;
+    ensure!(opts.last <= scene.sequence.last_frame(), "Export range goes past the sequence end");
     ensure!(
         crate::water::supported(state.adapter.get_info().backend)
             || !scene.actors.iter().any(|a| a.visible && matches!(a.scene,Some(crate::project::SceneActor::WaterLake(_)))),
@@ -1121,6 +1132,113 @@ mod tests {
         project::{Project, SceneActorKind, Starter},
     };
     use glam::Vec3;
+
+    #[test]
+    #[ignore = "native wgpu adapter and FFmpeg required; exports one minute at 160x90"]
+    fn long_timeline_exports_one_minute_with_late_cut_and_dialogue() -> Result<()> {
+        let gpu = offscreen_gpu()?;
+        eprintln!("Long timeline adapter: {:?}", gpu.adapter.get_info());
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::create_with_starter(dir.path(), "Long timeline", Starter::Blank)?;
+        let wide = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::new(0., 0., 4.))?;
+        let close = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::new(0., 0., 4.))?;
+        project.actors[close].rotation.y = 90.;
+        let object = project.import(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/triangle.glb"))?;
+        project.place(object)?;
+        project.sequence.set_cut(0, wide, &project.actors)?;
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        app.toggle_sequencer();
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let draw = |app: &mut Editor, events| {
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1500., 900.))),
+                events, ..Default::default()
+            }, |ctx| app.draw(ctx));
+        };
+        let click = |app: &mut Editor, widget: &str| {
+            draw(app, vec![]);
+            draw(app, vec![]);
+            let rect = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(widget))).unwrap();
+            for pressed in [true, false] {
+                draw(app, vec![
+                    egui::Event::PointerMoved(rect.center()),
+                    egui::Event::PointerButton {
+                        pos: rect.center(), button: egui::PointerButton::Primary,
+                        pressed, modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+        };
+        click(&mut app, "test-seq-duration");
+        click(&mut app, "test-seq-duration-minute");
+        click(&mut app, "test-seq-duration-apply");
+        assert_eq!(app.project.sequence.duration_frames(), 1440, "{}", app.status.1);
+        assert_eq!(app.movie.last, 1439);
+        app.run_sequence_shortcut(crate::editor::commands::Action::SeqEnd);
+        assert_eq!(app.transport.frame(), 1439);
+
+        app.transport.seek(720);
+        click(&mut app, "test-time-view-menu");
+        click(&mut app, "test-time-view-1s");
+        draw(&mut app, vec![]);
+        let range = ctx.data(|d| d.get_temp::<(u32, u32)>(egui::Id::new("test-time-view-range")));
+        assert_eq!(range, Some((708, 24)));
+        assert_eq!(app.transport.frame(), 720);
+
+        app.project.sequence.set_cut(720, close, &app.project.actors)?;
+        let mut end = crate::sequence::Pose::capture(&app.project.actors[close]);
+        end.position.y = 1.0;
+        app.project.sequence.key(close, 1439, end)?;
+        app.project.actors[close].lens_keys.focus.insert(1439, 12.);
+        let dialogue = dir.path().join("Cue.wav");
+        std::fs::write(&dialogue, crate::audio::fixture_wave())?;
+        app.project.sequence.dialogue = Some(crate::audio::Dialogue::import(&app.project.root, &dialogue, 720)?);
+        assert!(app.project.sequence.set_duration(240, &app.project.actors).is_err());
+        app.project.save()?;
+        let project = Project::open_existing(&app.project.root)?;
+        assert_eq!(project.sequence.last_frame(), 1439);
+        assert_eq!(project.sequence.cut_at(719), Some(wide));
+        assert_eq!(project.sequence.cut_at(720), Some(close));
+        assert_eq!(project.sequence.sample(close, 1439), Some(end));
+        assert_eq!(project.actors[close].lens_keys.focus[&1439], 12.);
+        assert_eq!(project.sequence.dialogue.as_ref().unwrap().start, 720);
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        app.run_sequence_shortcut(crate::editor::commands::Action::SeqEnd);
+        assert_eq!(app.transport.frame(), 1439);
+        assert_eq!(app.movie.last, 1439);
+        let root = app.project.root.clone();
+        let opts = Options::new(&root, "Minute.mp4", [160, 90], 0, app.movie.last)?;
+        assert!(app.start_movie(Options::new(&root, "Invalid.mp4", [160, 90], 1439, 1440)?, &ctx).is_err());
+        app.start_movie(opts.clone(), &ctx)?;
+        let job = app.movie.job.as_ref().context("missing export worker")?;
+        let done = job.finished.recv_timeout(Duration::from_secs(240))??;
+        assert_eq!(done, opts.path);
+        assert_eq!(job.counts.written.load(Relaxed), 1440);
+        let info = Command::new("ffprobe").args([
+            "-v", "error", "-count_frames", "-show_entries",
+            "stream=codec_type,width,height,r_frame_rate,nb_read_frames,duration:format=duration",
+            "-of", "json",
+        ]).arg(&done).output()?;
+        ensure!(info.status.success(), "ffprobe failed: {}", String::from_utf8_lossy(&info.stderr));
+        let info: serde_json::Value = serde_json::from_slice(&info.stdout)?;
+        let video = &info["streams"][0];
+        assert_eq!(video["r_frame_rate"], "24/1");
+        assert_eq!(video["nb_read_frames"], "1440");
+        assert_eq!(info["format"]["duration"], "60.000000");
+        assert_eq!(info["streams"][1]["codec_type"], "audio");
+
+        let ffmpeg = std::env::var_os("RE5_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
+        let peak = |seek: &str| -> Result<u16> {
+            let out = Command::new(&ffmpeg).args(["-v", "error", "-ss", seek, "-i"])
+                .arg(&done).args(["-t", "0.1", "-vn", "-ac", "1", "-f", "s16le", "pipe:1"]).output()?;
+            ensure!(out.status.success(), "Could not decode late dialogue");
+            Ok(out.stdout.chunks_exact(2).map(|s| i16::from_le_bytes([s[0],s[1]]).unsigned_abs()).max().unwrap_or(0))
+        };
+        assert!(peak("29.5")? < 100 && peak("30.0")? > 3000, "Audio did not land at the cut");
+        eprintln!("One native timeline: 1440 decoded frames, 60 seconds, camera switch and AAC cue at 30 seconds.");
+        Ok(())
+    }
 
     #[test]
     #[ignore = "native wgpu adapter required"]
@@ -1844,7 +1962,7 @@ mod tests {
         assert_eq!(opts.total(), 3);
         assert!(Options::new(root, "shot.png", [1920, 1080], 0, 2).is_err());
         assert!(Options::new(root, "shot.mp4", [1920, 1080], 3, 2).is_err());
-        assert!(Options::new(root, "shot.mp4", [1920, 1080], 0, LAST_FRAME + 1).is_err());
+        assert!(Options::new(root, "shot.mp4", [1920, 1080], 0, MAX_LAST_FRAME + 1).is_err());
         assert!(Options::new(root, "shot.mp4", [1921, 1080], 0, 2).is_err());
         std::fs::write(&opts.path, "existing video")?;
         assert!(validate_destination(&opts.path).is_err());
@@ -1870,7 +1988,7 @@ mod tests {
             (2, 1.5, 2.5),
             (3, 3., 3.5),
             (4, 4., 4.5),
-            (LAST_FRAME, 238.5, 239.),
+            (DEFAULT_LAST_FRAME, 238.5, 239.),
         ] {
             let (times, n) = shutter.times(&project.sequence, frame);
             assert_eq!(n, 8);

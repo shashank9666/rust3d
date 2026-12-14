@@ -511,7 +511,7 @@ impl Editor {
                     if play.clicked() {
                         self.show_sequencer = true;
                         if !self.transport.playing
-                            && self.transport.frame() >= crate::sequence::LAST_FRAME
+                            && self.transport.frame() >= self.project.sequence.last_frame()
                         {
                             self.transport.seek(0);
                         }

@@ -4,7 +4,13 @@ use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const LAST_FRAME: u32 = 239;
+pub const DEFAULT_DURATION_FRAMES: u32 = 240;
+pub const MAX_DURATION_FRAMES: u32 = 36_000;
+pub const MAX_LAST_FRAME: u32 = MAX_DURATION_FRAMES - 1;
+pub const DEFAULT_LAST_FRAME: u32 = DEFAULT_DURATION_FRAMES - 1;
+
+fn default_duration() -> u32 { DEFAULT_DURATION_FRAMES }
+fn is_default_duration(value: &u32) -> bool { *value == DEFAULT_DURATION_FRAMES }
 pub const RATES: [u32; 4] = [24, 25, 30, 60];
 const MAX_KEYS: usize = 2048;
 
@@ -31,14 +37,14 @@ impl LensKeys {
         .into_iter()
         .all(|(keys, bounds)| {
             keys.iter()
-                .all(|(&frame, value)| frame <= LAST_FRAME && bounds.contains(value))
+                .all(|(&frame, value)| frame <= MAX_LAST_FRAME && bounds.contains(value))
         })
     }
     fn sample(keys: &BTreeMap<u32, f32>, frame: f32) -> Option<f32> {
         if !frame.is_finite() {
             return None;
         }
-        let t = frame.clamp(0., LAST_FRAME as f32);
+        let t = frame.clamp(0., MAX_LAST_FRAME as f32);
         match (
             keys.range(..=t.floor() as u32).next_back(),
             keys.range(t.ceil() as u32..).next(),
@@ -156,6 +162,8 @@ impl Pose {
 #[serde(deny_unknown_fields)]
 pub struct Sequence {
     pub fps: u32,
+    #[serde(default = "default_duration", skip_serializing_if = "is_default_duration")]
+    duration_frames: u32,
     pub tracks: BTreeMap<usize, BTreeMap<u32, Pose>>,
     /// Each section runs from its first frame until the next cut or sequence end.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -168,6 +176,7 @@ impl Default for Sequence {
     fn default() -> Self {
         Self {
             fps: 24,
+            duration_frames: DEFAULT_DURATION_FRAMES,
             tracks: BTreeMap::new(),
             camera_cuts: BTreeMap::new(),
             dialogue: None,
@@ -176,20 +185,58 @@ impl Default for Sequence {
 }
 
 impl Sequence {
+    pub fn duration_frames(&self) -> u32 { self.duration_frames }
+
+    pub fn last_frame(&self) -> u32 { self.duration_frames.saturating_sub(1) }
+
+    pub(crate) fn set_duration(&mut self, frames: u32, actors: &[Actor]) -> Result<()> {
+        let old = self.duration_frames;
+        self.duration_frames = frames;
+        if let Err(error) = self.validate(actors) {
+            self.duration_frames = old;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn validate_duration(&self, actors: &[Actor]) -> Result<()> {
+        anyhow::ensure!(
+            (2..=MAX_DURATION_FRAMES).contains(&self.duration_frames),
+            "Duration must be between 2 and {MAX_DURATION_FRAMES} frames"
+        );
+        let last = self.last_frame();
+        anyhow::ensure!(
+            self.camera_cuts.last_key_value().is_none_or(|(&f, _)| f <= last)
+                && self.tracks.values().all(|keys| keys.last_key_value().is_none_or(|(&f, _)| f <= last))
+                && self.dialogue.as_ref().is_none_or(|d| d.start <= last)
+                && actors.iter().all(|a| {
+                    a.playback.is_none_or(|p| p.start_frame <= last)
+                        && a.animation_sections.iter().all(|s| s.end <= self.duration_frames)
+                        && a.mouth_keys.last_key_value().is_none_or(|(&f, _)| f <= last)
+                        && a.left_hand_keys.last_key_value().is_none_or(|(&f, _)| f <= last)
+                        && [&a.lens_keys.focal, &a.lens_keys.focus, &a.lens_keys.aperture]
+                            .into_iter().all(|keys| keys.last_key_value().is_none_or(|(&f, _)| f <= last))
+                }),
+            "Move or remove keys, cuts or clip starts/sections past the new end (frame {last}) first"
+        );
+        Ok(())
+    }
+
     pub fn validate(&self, actors: &[Actor]) -> Result<()> {
+        self.validate_duration(actors)?;
         if let Some(dialogue) = &self.dialogue {
             dialogue.validate()?;
         }
         if !RATES.contains(&self.fps)
             || self.camera_cuts.iter().any(|(&frame, &camera)| {
-                frame > LAST_FRAME || !actors.get(camera).is_some_and(Actor::is_camera)
+                frame > self.last_frame() || !actors.get(camera).is_some_and(Actor::is_camera)
             })
             || self.tracks.values().map(BTreeMap::len).sum::<usize>() > MAX_KEYS
             || self.tracks.iter().any(|(&actor, keys)| {
                 actor >= actors.len()
                     || keys
                         .iter()
-                        .any(|(&f, pose)| f > LAST_FRAME || !pose.valid())
+                        .any(|(&f, pose)| f > self.last_frame() || !pose.valid())
             })
         {
             bail!("invalid animation sequence");
@@ -205,7 +252,7 @@ impl Sequence {
         if !replacing && self.tracks.values().map(BTreeMap::len).sum::<usize>() >= MAX_KEYS {
             bail!("This sequence supports up to {MAX_KEYS} keys");
         }
-        if frame > LAST_FRAME || !pose.valid() {
+        if frame > self.last_frame() || !pose.valid() {
             bail!("Invalid keyframe");
         }
         let keys = self.tracks.entry(actor).or_default();
@@ -240,7 +287,7 @@ impl Sequence {
         if !frame.is_finite() {
             return None;
         }
-        let frame = frame.clamp(0., LAST_FRAME as f32);
+        let frame = frame.clamp(0., self.last_frame() as f32);
         let keys = self.tracks.get(&actor)?;
         match (
             keys.range(..=frame.floor() as u32).next_back(),
@@ -267,7 +314,7 @@ impl Sequence {
     }
 
     pub fn set_cut(&mut self, frame: u32, camera: usize, actors: &[Actor]) -> Result<()> {
-        if frame > LAST_FRAME || !actors.get(camera).is_some_and(Actor::is_camera) {
+        if frame > self.last_frame() || !actors.get(camera).is_some_and(Actor::is_camera) {
             bail!("Choose a camera and a frame within the sequence");
         }
         self.camera_cuts.insert(frame, camera);
@@ -275,7 +322,7 @@ impl Sequence {
     }
 
     pub fn move_cut(&mut self, from: u32, to: u32) -> bool {
-        if from == to || to > LAST_FRAME || self.camera_cuts.contains_key(&to) {
+        if from == to || to > self.last_frame() || self.camera_cuts.contains_key(&to) {
             return false;
         }
         let Some(camera) = self.camera_cuts.remove(&from) else {
@@ -308,8 +355,8 @@ impl Sequence {
     }
 }
 
-#[derive(Default)]
 pub struct Transport {
+    last_frame: u32,
     pub frame: f64,
     pub playing: bool,
     pub looping: bool,
@@ -317,18 +364,31 @@ pub struct Transport {
     shuttle: i8,
 }
 
+impl Default for Transport {
+    fn default() -> Self { Self::with_last_frame(DEFAULT_LAST_FRAME) }
+}
+
 impl Transport {
+    pub(crate) fn with_last_frame(last_frame: u32) -> Self {
+        Self { frame: 0., playing: false, looping: false, shuttle: 0, last_frame }
+    }
+
+    pub(crate) fn set_last_frame(&mut self, last_frame: u32) {
+        self.last_frame = last_frame;
+        self.seek(self.frame());
+    }
+
     pub fn frame(&self) -> u32 {
         self.frame.floor() as u32
     }
 
     pub fn seek(&mut self, frame: u32) {
-        self.frame = frame.min(LAST_FRAME) as f64;
+        self.frame = frame.min(self.last_frame) as f64;
         self.pause();
     }
 
     pub(crate) fn play(&mut self) {
-        if self.frame() == LAST_FRAME {
+        if self.frame() == self.last_frame {
             self.seek(0);
         }
         self.shuttle = 0;
@@ -347,10 +407,10 @@ impl Transport {
             self.pause();
             return;
         }
-        if next > 0 && self.frame() == LAST_FRAME {
+        if next > 0 && self.frame() == self.last_frame {
             self.seek(0);
         } else if next < 0 && self.frame == 0. {
-            self.seek(LAST_FRAME);
+            self.seek(self.last_frame);
         }
         self.shuttle = next;
         self.playing = true;
@@ -362,12 +422,12 @@ impl Transport {
         }
         let rate = if self.shuttle == 0 { 1 } else { self.shuttle };
         self.frame += seconds.clamp(0., 0.25) as f64 * fps as f64 * f64::from(rate);
-        let end = f64::from(LAST_FRAME + 1);
+        let end = f64::from(self.last_frame + 1);
         if !(0. ..end).contains(&self.frame) {
             if self.looping {
                 self.frame = self.frame.rem_euclid(end);
             } else {
-                self.seek(if rate < 0 { 0 } else { LAST_FRAME });
+                self.seek(if rate < 0 { 0 } else { self.last_frame });
             }
         }
     }
@@ -375,6 +435,36 @@ impl Transport {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn long_duration_is_bounded_reversible_and_legacy_compatible() -> Result<()> {
+        let mut legacy: Sequence = serde_json::from_str(r#"{"fps":24,"tracks":{}}"#)?;
+        assert_eq!(legacy.last_frame(), 239);
+        assert!(!serde_json::to_string(&legacy)?.contains("duration_frames"));
+        for invalid in [0, 1, MAX_DURATION_FRAMES + 1, u32::MAX] {
+            assert!(legacy.set_duration(invalid, &[]).is_err());
+            assert_eq!(legacy.duration_frames(), 240);
+        }
+        legacy.set_duration(1440, &[])?;
+        let roundtrip: Sequence = serde_json::from_slice(&serde_json::to_vec(&legacy)?)?;
+        assert_eq!(roundtrip.duration_frames(), 1440);
+        let mut transport = Transport::with_last_frame(roundtrip.last_frame());
+        transport.seek(1438);
+        transport.play();
+        transport.tick(0.125, 24);
+        assert_eq!(transport.frame(), 1439);
+        assert!(!transport.playing);
+        transport.looping = true;
+        transport.seek(1438);
+        transport.play();
+        transport.tick(0.125, 24);
+        assert_eq!(transport.frame(), 1);
+        transport.seek(u32::MAX);
+        assert_eq!(transport.frame(), 1439);
+        transport.set_last_frame(DEFAULT_LAST_FRAME);
+        assert_eq!(transport.frame(), 239);
+        Ok(())
+    }
+
     use super::*;
 
     #[test]
@@ -445,7 +535,7 @@ mod tests {
         assert!(sequence.set_cut(0, prop, &project.actors).is_err());
         assert!(sequence.set_cut(0, close + 1, &project.actors).is_err());
         assert!(sequence
-            .set_cut(LAST_FRAME + 1, close, &project.actors)
+            .set_cut(DEFAULT_LAST_FRAME + 1, close, &project.actors)
             .is_err());
         sequence.set_cut(12, wide, &project.actors)?;
         sequence.set_cut(72, close, &project.actors)?;
@@ -464,7 +554,7 @@ mod tests {
 
         sequence.actor_removed(prop);
         project.actors.remove(prop);
-        assert_eq!(sequence.cut_at(LAST_FRAME), Some(close - 1));
+        assert_eq!(sequence.cut_at(DEFAULT_LAST_FRAME), Some(close - 1));
         sequence.actor_removed(wide - 1);
         project.actors.remove(wide - 1);
         assert_eq!(sequence.cut_at(79), None);
@@ -483,13 +573,13 @@ mod tests {
     #[test]
     fn stop_loop_and_step_on_whole_frames() {
         let mut t = Transport {
-            frame: LAST_FRAME.into(),
+            frame: DEFAULT_LAST_FRAME.into(),
             playing: true,
             looping: false,
             ..Transport::default()
         };
         t.tick(0.125, 24);
-        assert_eq!(t.frame(), LAST_FRAME);
+        assert_eq!(t.frame(), DEFAULT_LAST_FRAME);
         assert!(!t.playing);
         t.looping = true;
         t.playing = true;

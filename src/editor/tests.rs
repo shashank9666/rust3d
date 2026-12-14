@@ -346,7 +346,7 @@ fn editor_import_place_save_reopen_and_draw() -> Result<()> {
         Pos2::new(
             ruler.left()
                 + 5.
-                + (ruler.width() - 10.) * at as f32 / crate::sequence::LAST_FRAME as f32,
+                + (ruler.width() - 10.) * at as f32 / crate::sequence::DEFAULT_LAST_FRAME as f32,
             ruler.center().y,
         )
     };
@@ -2088,6 +2088,15 @@ fn sequencer_camera_button_and_lock_follow_scrub_and_playback() -> Result<()> {
     assert_eq!(app.project.sequence.cut_at(0), Some(a));
     assert_eq!(app.active_camera_index(), Some(a));
 
+    app.run_command(&ctx, super::commands::Action::Undo);
+    assert_eq!(app.project.sequence.cut_at(0), None);
+    assert!(!app.project.actors.iter().any(|actor| actor.is_camera()));
+    app.run_command(&ctx, super::commands::Action::Redo);
+    assert_eq!(app.project.sequence.cut_at(0), Some(a));
+    assert!(app.project.actors[a].is_camera());
+    click(&mut app, widget("test-seq-cut-lock").center());
+    assert_eq!(app.active_camera_index(), Some(a));
+
     let scrub = |app: &mut Editor, frame: u32| {
         let rect = widget("test-seq-ruler");
         click(
@@ -2095,7 +2104,7 @@ fn sequencer_camera_button_and_lock_follow_scrub_and_playback() -> Result<()> {
             Pos2::new(
                 rect.left()
                     + 5.
-                    + (rect.width() - 10.) * frame as f32 / crate::sequence::LAST_FRAME as f32,
+                    + (rect.width() - 10.) * frame as f32 / crate::sequence::DEFAULT_LAST_FRAME as f32,
                 rect.center().y,
             ),
         );

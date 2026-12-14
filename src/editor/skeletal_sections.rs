@@ -1,10 +1,10 @@
 use super::*;
 use crate::rig::{Playback, Section};
 
-fn slide_section(mut section: Section, delta: i32) -> Section {
+fn slide_section(mut section: Section, delta: i32, last_frame: u32) -> Section {
     let len = section.end - section.start();
     section.playback.start_frame =
-        (section.start() as i32 + delta).clamp(0, (LAST_FRAME + 1 - len) as i32) as u32;
+        (section.start() as i32).saturating_add(delta).clamp(0, (last_frame + 1).saturating_sub(len) as i32) as u32;
     section.end = section.start() + len;
     section
 }
@@ -76,7 +76,7 @@ impl Editor {
         }
         sections.sort_by_key(|s| s.start());
         let rig = self.project.assets[item.asset].mesh.rig.as_ref().unwrap();
-        if !rig.valid_sections(&sections) {
+        if !rig.valid_sections(&sections) || sections.iter().any(|s| s.end > self.project.sequence.duration_frames()) {
             self.status = (false, "Clip not changed: use distinct starts, increasing ends and at most two overlapping clips.".into());
             return false;
         }
@@ -118,6 +118,7 @@ impl Editor {
             .clone();
         let sections = item.animation_sections.clone();
         let frame = self.transport.frame();
+        let last_frame = self.project.sequence.last_frame();
         let rate = self.project.sequence.fps;
         let (row, _) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.), Sense::hover());
@@ -155,7 +156,7 @@ impl Editor {
                             let length = (info.duration * rate as f32).ceil().max(1.) as u32;
                             add = Some(Section {
                                 playback,
-                                end: frame.saturating_add(length).min(LAST_FRAME + 1),
+                                end: frame.saturating_add(length).min(last_frame + 1),
                             });
                             ui.close_menu();
                         }
@@ -223,14 +224,8 @@ impl Editor {
         {
             self.select_actor(actor);
         }
-        let end_x = |end| {
-            if end == LAST_FRAME + 1 {
-                right.right()
-            } else {
-                x(end)
-            }
-        };
-        let px_per_frame = ((x(LAST_FRAME) - x(0)) / LAST_FRAME as f32).max(0.001);
+        let end_x = |end| x(end).min(right.right());
+        let px_per_frame = ((x(last_frame) - x(0)) / last_frame as f32).max(0.001);
         let mut edit = None;
         let mut edit_drag = None;
         let mut seek = None;
@@ -282,6 +277,7 @@ impl Editor {
                     drawn = slide_section(
                         section,
                         ((pointer.x - origin) / px_per_frame).round() as i32,
+                        last_frame,
                     );
                     if hit.drag_stopped_by(egui::PointerButton::Primary) && drawn != section {
                         edit = Some((i, Some(drawn)));
@@ -306,12 +302,12 @@ impl Editor {
                 }
                 let start = ui.add(
                     egui::DragValue::new(&mut change.playback.start_frame)
-                        .range(0..=LAST_FRAME)
+                        .range(0..=last_frame)
                         .prefix("Start "),
                 );
                 let end = ui.add(
                     egui::DragValue::new(&mut change.end)
-                        .range(1..=LAST_FRAME + 1)
+                        .range(1..=last_frame + 1)
                         .prefix("End (exclusive) "),
                 );
                 let speed = ui.add(
@@ -403,7 +399,7 @@ impl Editor {
             if pair[1].start() < pair[0].end {
                 let l = x(pair[1].start());
                 let r = end_x(pair[0].end);
-                ui.painter().line_segment(
+                ui.painter().with_clip_rect(right).line_segment(
                     [
                         Pos2::new(l, row.bottom() - 2.),
                         Pos2::new(r, row.bottom() - 2.),
@@ -412,7 +408,7 @@ impl Editor {
                 );
             }
         }
-        ui.painter().line_segment(
+        ui.painter().with_clip_rect(right).line_segment(
             [
                 Pos2::new(x(frame), row.top()),
                 Pos2::new(x(frame), row.bottom()),
@@ -433,7 +429,7 @@ impl Editor {
                     let length = (installed.clips[index].duration * rate as f32).ceil().max(1.) as u32;
                     add = Some(Section {
                         playback: Playback { start_frame: frame, repeat: false, ..Playback::new(index) },
-                        end: frame.saturating_add(length).min(LAST_FRAME + 1),
+                        end: frame.saturating_add(length).min(last_frame + 1),
                     });
                 }
                 Err(err) => self.status = (false, format!("Retargeting failed: {err:#}")),
@@ -521,7 +517,7 @@ fn sequencer_adds_and_drags_skeletal_sections() -> anyhow::Result<()> {
     assert!(end >= 8);
     let start = end / 2;
     let ruler = widget(egui::Id::new("test-seq-ruler"));
-    let step = (ruler.width() - 10.) / LAST_FRAME as f32;
+    let step = (ruler.width() - 10.) / crate::sequence::DEFAULT_LAST_FRAME as f32;
     click(
         &mut app,
         Pos2::new(ruler.left() + 5. + start as f32 * step, ruler.center().y),

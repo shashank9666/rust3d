@@ -551,7 +551,7 @@ impl Editor {
             }
         }
         if self.terrain_mode.confirm_reset {
-            ui.label("Remove sculpt and paint edits? The base heightmap is retained.");
+            ui.label("Reset Base Surface sculpt and paint? Named sculpt layers and the heightmap are retained.");
             ui.horizontal(|ui| {
                 if ui.button("Reset").clicked() {
                     self.terrain_mode.confirm_reset = false;
@@ -892,6 +892,103 @@ impl Editor {
         Ok(())
     }
 
+    fn sculpt_layers_panel(&mut self, ui: &mut egui::Ui, actor: usize) {
+        let Some(before) = self.project.terrain_edits() else { return; };
+        let mut record = before.clone();
+        let mut change: Option<anyhow::Result<()>> = None;
+        egui::CollapsingHeader::new("Sculpt Edit Layers").default_open(true).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let id = ui.id().with("new-sculpt-layer");
+                let mut name = ui.ctx().data(|d| d.get_temp::<String>(id)).unwrap_or_default();
+                ui.add(egui::TextEdit::singleline(&mut name).char_limit(40)
+                    .hint_text("Layer name").desired_width(130.));
+                let add = ui.add_enabled(record.sculpt_layers().len() < crate::landscape::MAX_SCULPT_LAYERS,
+                    egui::Button::new("Add Layer"));
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-sculpt-layer-add"), add.rect));
+                if add.clicked() {
+                    let generated = (1..=crate::landscape::MAX_SCULPT_LAYERS + 1)
+                        .map(|n| format!("Sculpt Layer {n}"))
+                        .find(|candidate| !record.sculpt_layers().iter().any(|layer|
+                            layer.name.eq_ignore_ascii_case(candidate)))
+                        .unwrap_or_else(|| "New Sculpt Layer".into());
+                    let result = record.add_sculpt_layer(if name.trim().is_empty() { &generated } else { &name });
+                    if result.is_ok() { name.clear(); }
+                    change = Some(result);
+                }
+                ui.ctx().data_mut(|d| d.insert_temp(id, name));
+            });
+            let base = ui.selectable_label(record.active_sculpt_layer().is_none(), "Base Surface");
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-sculpt-layer-base"), base.rect));
+            if base.clicked() && record.active_sculpt_layer().is_some() {
+                change = Some(record.select_sculpt_layer(None));
+            }
+            egui::ScrollArea::vertical().id_salt("sculpt-layer-list").max_height(133.).show(ui, |ui| {
+                for index in 0..record.sculpt_layers().len() {
+                    let layer = &record.sculpt_layers()[index];
+                    let (mut visible, mut weight) = (layer.visible, layer.weight_percent);
+                    let mut rename = None;
+                    let mut select = false;
+                    ui.push_id(index, |ui| ui.horizontal(|ui| {
+                        let toggle = ui.checkbox(&mut visible, "");
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("test-sculpt-layer-visible", index)), toggle.rect));
+                        toggle.on_hover_text("Show this sculpt layer");
+                        let item = ui.selectable_label(record.active_sculpt_layer() == Some(index), &layer.name);
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("test-sculpt-layer-select", index)), item.rect));
+                        select = item.clicked();
+                        ui.menu_button(format!("{}%", layer.weight_percent), |ui| {
+                            ui.weak(format!("{} edited samples", layer.sample_count()));
+                            for percent in [0, 25, 50, 75, 100] {
+                                if ui.selectable_value(&mut weight, percent, format!("{percent}%")).clicked() {
+                                    ui.close_menu();
+                                }
+                            }
+                            ui.separator();
+                            let id = ui.id().with("sculpt-rename");
+                            let mut draft = ui.ctx().data(|d| d.get_temp::<String>(id))
+                                .unwrap_or_else(|| layer.name.clone());
+                            ui.add(egui::TextEdit::singleline(&mut draft).char_limit(40));
+                            ui.ctx().data_mut(|d| d.insert_temp(id, draft.clone()));
+                            if ui.button("Rename").clicked() {
+                                rename = Some(draft);
+                                ui.close_menu();
+                            }
+                        });
+                    }));
+                    if visible != layer.visible || weight != layer.weight_percent || rename.is_some() {
+                        let name = rename.unwrap_or_else(|| layer.name.clone());
+                        change = Some(record.modify_sculpt_layer(index, &name, visible, weight));
+                    } else if select && record.active_sculpt_layer() != Some(index) {
+                        change = Some(record.select_sculpt_layer(Some(index)));
+                    }
+                }
+            });
+            if let Some(index) = record.active_sculpt_layer() {
+                let layer = &record.sculpt_layers()[index];
+                if !layer.visible || layer.weight_percent != 100 {
+                    ui.weak("Unhide the layer and set its weight to 100% to sculpt it.");
+                }
+                ui.weak("Color, material weights and holes are edited separately.");
+            }
+        });
+        if let Some(change) = change {
+            match change.and_then(|()| self.project.restore_terrain(record)) {
+                Ok(()) => {
+                    self.record_terrain_change(Some(before));
+                    self.refresh_terrain(actor);
+                    self.terrain_mode.ramp_start = None;
+                    self.terrain_mode.flatten_height = None;
+                    self.terrain_mode.copy_source = None;
+                    self.status = (true, "Sculpt layers updated".into());
+                }
+                Err(error) => self.status = (false, error.to_string()),
+            }
+        }
+    }
+
     pub(super) fn terrain_panel(&mut self, ui: &mut egui::Ui) {
         if self.project.terrain_actor().is_none() {
             self.terrain_mode.page = Page::Manage;
@@ -920,6 +1017,8 @@ impl Editor {
         }
 
         if self.terrain_mode.page == Page::Sculpt {
+            if let Some(actor) = terrain { self.sculpt_layers_panel(ui, actor); }
+            ui.separator();
             ui.strong("Sculpt Tools");
             let panel_width = ui.available_width();
             let width = ((panel_width - 9.) / 4.).clamp(40., 68.);
@@ -1681,6 +1780,61 @@ mod tests {
                    Some((63, [127, 64])));
         assert_eq!(ComponentLayout { count: [32, 2], ..layout }.dimensions(), None);
         assert_eq!(ComponentLayout { count: [0, 2], ..layout }.dimensions(), None);
+    }
+
+    #[test]
+    #[ignore = "requires native wgpu; clicks a sculpt layer and strokes the real viewport"]
+    fn sculpt_layers_ui_hide_undo_and_reopen() -> anyhow::Result<()> {
+        let gpu = super::super::tests::offscreen_gpu()?;
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::create(dir.path(), "Sculpt Layers")?;
+        let record = TerrainRecord::flat().with_grid(GridSpec::new(65, 65, [1.; 2])?)?;
+        let actor = project.create_terrain_with_record(Some(record))?;
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        app.modes.active = modes::EditorMode::Landscape;
+        app.select_actor(actor);
+        app.camera = OrbitCamera { target: Vec3::ZERO, distance: 14., yaw: 0., pitch: 0.55 };
+        let ctx = egui::Context::default();
+        super::super::theme(&ctx);
+        let refresh = |app: &mut Editor, events| {
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1550., 920.))),
+                events, ..Default::default()
+            }, |ctx| app.draw(ctx));
+        };
+        let click = |app: &mut Editor, id| {
+            for _ in 0..2 { refresh(app, vec![]); }
+            let pos = ctx.data(|d| d.get_temp::<Rect>(id)).unwrap().center();
+            for pressed in [true, false] {
+                refresh(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        };
+        let baseline = app.project.landscape_heightmap_pixels(100., false)?;
+        click(&mut app, egui::Id::new("test-sculpt-layer-add"));
+        assert_eq!(app.project.terrain_record().unwrap().active_sculpt_layer(), Some(0));
+        click(&mut app, egui::Id::new("test-viewport-rect"));
+        let sculpted = app.project.landscape_heightmap_pixels(100., false)?;
+        assert_ne!(sculpted, baseline, "viewport stroke did not edit the active layer");
+        assert!(app.project.terrain_record().unwrap().sculpt_layers()[0].sample_count() > 0);
+        click(&mut app, egui::Id::new(("test-sculpt-layer-visible", 0usize)));
+        assert_eq!(app.project.landscape_heightmap_pixels(100., false)?, baseline);
+        app.terrain_history(false);
+        assert_eq!(app.project.landscape_heightmap_pixels(100., false)?, sculpted);
+        app.terrain_history(true);
+        assert_eq!(app.project.landscape_heightmap_pixels(100., false)?, baseline);
+        assert!(app.save());
+        let mut reopened = Project::open_existing(&app.project.root)?;
+        assert_eq!(reopened.landscape_heightmap_pixels(100., false)?, baseline);
+        let mut record = reopened.terrain_edits().unwrap();
+        let layer = &record.sculpt_layers()[0];
+        assert!(!layer.visible && layer.sample_count() > 0);
+        let name = layer.name.clone();
+        record.modify_sculpt_layer(0, &name, true, 100)?;
+        reopened.restore_terrain(record)?;
+        assert_eq!(reopened.landscape_heightmap_pixels(100., false)?, sculpted);
+        Ok(())
     }
 
     #[test]

@@ -253,6 +253,21 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+pub(crate) const MAX_SCULPT_LAYERS: usize = 8;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SculptLayer {
+    pub(crate) name: String,
+    pub(crate) visible: bool,
+    pub(crate) weight_percent: u8,
+    offsets_cm: BTreeMap<u32, i16>,
+}
+
+impl SculptLayer {
+    pub(crate) fn sample_count(&self) -> usize { self.offsets_cm.len() }
+}
+
 /// Sparse authored data, independent of generated normals, GPU buffers and triangles.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -263,6 +278,10 @@ pub(crate) struct TerrainRecord {
     pub(crate) reference_grid: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     edits: BTreeMap<u32, Sample>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sculpt_layers: Vec<SculptLayer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_sculpt_layer: Option<usize>,
     #[serde(default, skip_serializing_if = "GridSpec::is_legacy")]
     grid: GridSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -289,6 +308,66 @@ impl ImportedBase {
 }
 
 impl TerrainRecord {
+    pub(crate) fn sculpt_layers(&self) -> &[SculptLayer] { &self.sculpt_layers }
+
+    pub(crate) fn active_sculpt_layer(&self) -> Option<usize> { self.active_sculpt_layer }
+
+    fn check_layer_name(&self, name: &str, except: Option<usize>) -> anyhow::Result<()> {
+        anyhow::ensure!(!name.trim().is_empty() && name.trim() == name
+            && name.chars().count() <= 40 && !name.chars().any(char::is_control)
+            && !name.eq_ignore_ascii_case("Base Surface"), "Use a layer name of 1 to 40 characters");
+        anyhow::ensure!(!self.sculpt_layers.iter().enumerate().any(|(i, layer)|
+            Some(i) != except && layer.name.eq_ignore_ascii_case(name)), "Layer name is already used");
+        Ok(())
+    }
+
+    pub(crate) fn add_sculpt_layer(&mut self, name: &str) -> anyhow::Result<()> {
+        let name = name.trim();
+        self.check_layer_name(name, None)?;
+        anyhow::ensure!(self.sculpt_layers.len() < MAX_SCULPT_LAYERS,
+            "Landscape supports up to {MAX_SCULPT_LAYERS} sculpt layers");
+        self.active_sculpt_layer = Some(self.sculpt_layers.len());
+        self.sculpt_layers.push(SculptLayer {
+            name: name.to_owned(), visible: true, weight_percent: 100, offsets_cm: BTreeMap::new()
+        });
+        Ok(())
+    }
+
+    pub(crate) fn select_sculpt_layer(&mut self, selected: Option<usize>) -> anyhow::Result<()> {
+        anyhow::ensure!(selected.is_none_or(|i| i < self.sculpt_layers.len()), "Select a valid sculpt layer");
+        self.active_sculpt_layer = selected;
+        Ok(())
+    }
+
+    pub(crate) fn modify_sculpt_layer(&mut self, index: usize, name: &str, visible: bool, weight: u8) -> anyhow::Result<()> {
+        anyhow::ensure!(index < self.sculpt_layers.len() && weight <= 100, "Invalid sculpt layer controls");
+        self.check_layer_name(name.trim(), Some(index))?;
+        let layer = &mut self.sculpt_layers[index];
+        layer.name = name.trim().to_owned();
+        layer.visible = visible;
+        layer.weight_percent = weight;
+        Ok(())
+    }
+
+    fn sculpt_cm(&self, k: u32) -> f32 {
+        self.sculpt_layers.iter().filter(|layer| layer.visible && layer.weight_percent > 0)
+            .filter_map(|layer| layer.offsets_cm.get(&k).map(|&cm| f32::from(cm) * f32::from(layer.weight_percent) * 0.01))
+            .sum()
+    }
+
+    fn validate_sculpt_layers(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.sculpt_layers.len() <= MAX_SCULPT_LAYERS
+            && self.active_sculpt_layer.is_none_or(|i| i < self.sculpt_layers.len()),
+            "Invalid Landscape sculpt layer list");
+        for (i, layer) in self.sculpt_layers.iter().enumerate() {
+            self.check_layer_name(&layer.name, Some(i))?;
+            anyhow::ensure!(layer.weight_percent <= 100 && layer.offsets_cm.iter().all(|(&k, &cm)|
+                (k as usize) < self.grid.count() && cm != 0 && (-HEIGHT_LIMIT_CM..=HEIGHT_LIMIT_CM).contains(&cm)),
+                "Invalid sculpt layer sample or weight");
+        }
+        Ok(())
+    }
+
     pub const COMPONENT_PRESETS: [u16; 17] =
         [7, 13, 14, 15, 26, 30, 31, 32, 39, 52, 62, 63, 78, 126, 127, 156, 254];
 
@@ -306,7 +385,8 @@ impl TerrainRecord {
         grid.validate()?;
         anyhow::ensure!(
             self.grid.dimensions() == grid.dimensions()
-                || (self.edits.is_empty() && self.weights.is_empty() && self.removed_components.is_empty()),
+                || (self.edits.is_empty() && self.weights.is_empty() && self.removed_components.is_empty()
+                    && self.sculpt_layers.iter().all(|layer| layer.offsets_cm.is_empty())),
             "Changing resolution would remap sculpt edits, holes or painted layers. Export them first, or use Resample to Fit."
         );
         self.grid = grid;
@@ -406,6 +486,8 @@ impl TerrainRecord {
             && !self.flat
             && self.grid.is_legacy()
             && self.edits.is_empty()
+            && self.sculpt_layers.is_empty()
+            && self.active_sculpt_layer.is_none()
             && self.component_quads.is_none()
             && self.removed_components.is_empty()
             && self.weights.is_empty()
@@ -424,6 +506,8 @@ impl TerrainRecord {
             reference_grid: self.reference_grid,
             grid: self.grid,
             edits: BTreeMap::new(),
+            sculpt_layers: self.sculpt_layers.clone(),
+            active_sculpt_layer: self.active_sculpt_layer,
             imported_base: self.imported_base.clone(),
             component_quads: self.component_quads,
             removed_components: self.removed_components.clone(),
@@ -476,6 +560,7 @@ impl Terrain {
             "Invalid deleted Landscape components"
         );
         record.weights.validate(width, depth)?;
+        record.validate_sculpt_layers()?;
         let flat = record.flat;
         let mut base = Vec::with_capacity(g.count());
         let mut grid = Vec::with_capacity(g.count());
@@ -502,7 +587,7 @@ impl Terrain {
                 let color = record.weights.color_at(cell, base_color);
                 base.push(y);
                 grid.push(Vertex {
-                    position: [pos.x, y + f32::from(surface.offset_cm) * 0.01, pos.y],
+                    position: [pos.x, y + (f32::from(surface.offset_cm) + record.sculpt_cm(cell as u32)) * 0.01, pos.y],
                     normal: [0., 1., 0.],
                     color,
                 });
@@ -511,7 +596,8 @@ impl Terrain {
         let mut state = Self { record, base, grid };
         for z in 0..depth {
             for x in 0..width {
-                if !flat || state.record.imported_base.is_some() || !state.record.edits.is_empty() {
+                if !flat || state.record.imported_base.is_some() || !state.record.edits.is_empty()
+                    || !state.record.sculpt_layers.is_empty() {
                     state.update_grid_normal(x, z);
                 }
             }
@@ -569,7 +655,7 @@ impl Terrain {
             return self.interpolate(x, z, |i, j| self.grid_y(i, j));
         }
         let base = if self.record.flat { 0. } else { height(x, z) };
-        if self.record.edits.is_empty() {
+        if self.record.edits.is_empty() && self.record.sculpt_layers.is_empty() {
             return base;
         }
         base + self.interpolate(x, z, |i, j| self.grid_y(i, j) - self.base[self.record.grid.index(i, j)])
@@ -893,6 +979,19 @@ impl Terrain {
             ),
             _ => {}
         }
+        let mut active = self.record.active_sculpt_layer;
+        if active.is_some() {
+            match brush {
+                Brush::Paint(_) | Brush::LayerWeight { .. } => active = None,
+                Brush::Visibility { .. } | Brush::Copy { .. } | Brush::Mirror { .. } =>
+                    anyhow::bail!("Select Base Surface for Visibility, Copy or Mirror"),
+                _ => {
+                    let layer = &self.record.sculpt_layers[active.unwrap()];
+                    anyhow::ensure!(layer.visible && layer.weight_percent == 100,
+                        "Unhide the sculpt layer and set its weight to 100% before editing it");
+                }
+            }
+        }
         let size = settings.radius.clamp(1., 60.);
         let power = settings.strength.clamp(0., 1.);
         if power == 0. {
@@ -988,11 +1087,18 @@ impl Terrain {
                     continue;
                 }
                 let mut new = old;
+                let key = k as u32;
+                let old_layer = active.map(|i| self.record.sculpt_layers[i].offsets_cm.get(&key).copied().unwrap_or(0));
+                let mut layer_delta = old_layer;
+                let layered = self.record.sculpt_cm(key);
+                let underlying = self.base[k] + (layered + if let Some(cm) = old_layer {
+                    f32::from(old.offset_cm) - f32::from(cm)
+                } else { 0. }) * 0.01;
                 let y = self.grid_y(x, z);
                 let mut write_y = |target: f32| {
-                    let cm = ((y + (target - y) * amount - self.base[k]) * 100.).round();
-                    new.offset_cm =
-                        cm.clamp(f32::from(-HEIGHT_LIMIT_CM), f32::from(HEIGHT_LIMIT_CM)) as i16;
+                    let cm = ((y + (target - y) * amount - underlying) * 100.).round();
+                    let cm = cm.clamp(f32::from(-HEIGHT_LIMIT_CM), f32::from(HEIGHT_LIMIT_CM)) as i16;
+                    if layer_delta.is_some() { layer_delta = Some(cm); } else { new.offset_cm = cm; }
                 };
                 let paint = |target: [f32; 3]| {
                     let current = unweighted_color;
@@ -1015,8 +1121,8 @@ impl Terrain {
                         y - 1.8
                     }),
                     Brush::Erase => {
-                        write_y(self.base[k]);
-                        if old.paint.is_some() {
+                        write_y(underlying);
+                        if active.is_none() && old.paint.is_some() {
                             new.paint = paint(DEFAULT_COLOR);
                         }
                     }
@@ -1089,17 +1195,22 @@ impl Terrain {
                         }
                     }
                 }
-                if new != old {
-                    geometry |= new.offset_cm != old.offset_cm || new.hidden != old.hidden;
-                    changes.push((k, new));
+                if new != old || layer_delta != old_layer {
+                    geometry |= new.offset_cm != old.offset_cm || new.hidden != old.hidden
+                        || layer_delta != old_layer;
+                    changes.push((k, new, layer_delta));
                 }
             }
         }
         if changes.is_empty() {
             return Ok(weight_changed);
         }
-        for (k, new) in changes {
-            self.grid[k].position[1] = self.base[k] + f32::from(new.offset_cm) * 0.01;
+        for (k, new, layer_delta) in changes {
+            if let Some((layer, cm)) = active.zip(layer_delta) {
+                let offsets = &mut self.record.sculpt_layers[layer].offsets_cm;
+                if cm == 0 { offsets.remove(&(k as u32)); } else { offsets.insert(k as u32, cm); }
+            }
+            self.grid[k].position[1] = self.base[k] + (f32::from(new.offset_cm) + self.record.sculpt_cm(k as u32)) * 0.01;
             let base_color = new
                 .paint
                 .map(|rgb| rgb.map(|v| f32::from(v) / 255.))
@@ -1161,6 +1272,40 @@ pub fn stage() -> Mesh {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sculpt_layers_compose_hide_erase_and_reopen_without_changing_base() -> anyhow::Result<()> {
+        let mut record = TerrainRecord::flat().with_grid(GridSpec::new(9, 9, [1.; 2])?)?;
+        record.add_sculpt_layer("Hill")?;
+        let mut terrain = Terrain::new(record)?;
+        terrain.dab(Vec3::ZERO, 2., 1., Brush::Raise)?;
+        assert_eq!(terrain.record.sculpt_layers()[0].offsets_cm.get(&40), Some(&180));
+        assert_eq!(terrain.record.edits.get(&40), None);
+        terrain.record.add_sculpt_layer("Cut")?;
+        terrain.dab(Vec3::ZERO, 2., 1., Brush::Lower)?;
+        assert!(terrain.surface_height(0., 0.).unwrap().abs() < 1e-4);
+        let mut record = terrain.record.clone();
+        assert!(record.clone().with_grid(GridSpec::new(10, 9, [1.; 2])?).is_err());
+        record.modify_sculpt_layer(1, "Cut", false, 100)?;
+        let mut hidden = Terrain::new(record.clone())?;
+        assert!((hidden.surface_height(0., 0.).unwrap() - 1.8).abs() < 1e-4);
+        assert!(hidden.dab(Vec3::ZERO, 2., 1., Brush::Raise).is_err());
+        record.modify_sculpt_layer(1, "Cut", true, 50)?;
+        let mut faded = Terrain::new(record.clone())?;
+        assert!((faded.surface_height(0., 0.).unwrap() - 0.9).abs() < 1e-4);
+        assert!(faded.dab(Vec3::ZERO, 2., 1., Brush::Raise).is_err());
+        let saved = serde_json::to_string(&faded.record)?;
+        let mut decoded: TerrainRecord = serde_json::from_str(&saved)?;
+        assert_eq!(decoded.active_sculpt_layer(), Some(1));
+        assert_eq!(decoded.sculpt_layers()[1].weight_percent, 50);
+        assert!(decoded.add_sculpt_layer("hill").is_err());
+        decoded.modify_sculpt_layer(1, "Cut", true, 100)?;
+        let mut reopened = Terrain::new(decoded)?;
+        reopened.dab(Vec3::ZERO, 2., 1., Brush::Erase)?;
+        assert!((reopened.surface_height(0., 0.).unwrap() - 1.8).abs() < 1e-4);
+        assert_eq!(reopened.record.sculpt_layers()[1].offsets_cm.get(&40), None);
+        Ok(())
+    }
+
     #[test]
     fn rectangular_grid_round_trips_wide_edit_keys_and_rejects_lossy_resize() -> anyhow::Result<()> {
         let w = 257;

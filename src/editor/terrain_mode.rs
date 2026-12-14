@@ -94,6 +94,60 @@ enum ManageTool {
     Mesh,
 }
 
+// Section layout computes creation dimensions only. Runtime draw components
+// still use the existing whole-component mesh, not subsection LOD.
+#[derive(Clone, Copy)]
+struct ComponentLayout {
+    section_quads: u16,
+    sections_per_axis: u16,
+    count: [usize; 2],
+}
+
+impl Default for ComponentLayout {
+    fn default() -> Self {
+        Self { section_quads: 63, sections_per_axis: 2, count: [2; 2] }
+    }
+}
+
+impl ComponentLayout {
+    fn dimensions(self) -> Option<(u16, [usize; 2])> {
+        if ![7, 15, 31, 63, 127].contains(&self.section_quads)
+            || ![1, 2].contains(&self.sections_per_axis)
+            || self.count.contains(&0)
+        { return None; }
+        let component = self.section_quads * self.sections_per_axis;
+        let n = usize::from(component);
+        let [x, z] = self.count;
+        let x = n.checked_mul(x)?.checked_add(1)?;
+        let z = n.checked_mul(z)?.checked_add(1)?;
+        (x <= MAX_EDITABLE_SIDE && z <= MAX_EDITABLE_SIDE).then_some((component, [x, z]))
+    }
+
+    fn controls(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Section Size");
+            egui::ComboBox::from_id_salt("section-quad-size")
+                .selected_text(format!("{} quads", self.section_quads))
+                .show_ui(ui, |ui| {
+                    for quads in [7, 15, 31, 63, 127] {
+                        ui.selectable_value(&mut self.section_quads, quads, format!("{quads} quads"));
+                    }
+                });
+        });
+        ui.horizontal(|ui| {
+            ui.label("Sections per Component");
+            ui.selectable_value(&mut self.sections_per_axis, 1, "1 × 1");
+            ui.selectable_value(&mut self.sections_per_axis, 2, "2 × 2");
+        });
+        ui.horizontal(|ui| {
+            ui.label("Number of Components");
+            for (label, value) in ["X ", "Z "].into_iter().zip(&mut self.count) {
+                ui.add(egui::DragValue::new(value).prefix(label).range(1..=32));
+            }
+        });
+    }
+}
+
 pub(super) struct TerrainMode {
     page: Page,
     tool: Sculpt,
@@ -116,6 +170,7 @@ pub(super) struct TerrainMode {
     manage_tool: ManageTool,
     selected_component: Option<[usize; 2]>,
     create_component_size: u16,
+    create_layout: ComponentLayout,
     create_grid_dimensions: [usize; 2],
     sample_spacing_m: [f32; 2],
     heightmap_input: String,
@@ -158,6 +213,7 @@ impl Default for TerrainMode {
             manage_tool: ManageTool::Transfer,
             selected_component: None,
             create_component_size: crate::landscape::COMPONENT_QUADS as u16,
+            create_layout: Default::default(),
             create_grid_dimensions: [WIDTH; 2],
             sample_spacing_m: GridSpec::default().spacing(),
             heightmap_input: String::new(),
@@ -668,6 +724,28 @@ impl Editor {
             });
         }
         if actor.is_none() && (action == HeightmapAction::Create || self.terrain_mode.heightmap_resample && action == HeightmapAction::Import) {
+            let menu = ui.menu_button("Size from Sections", |ui| {
+                self.terrain_mode.create_layout.controls(ui);
+                let calculated = self.terrain_mode.create_layout.dimensions();
+                if let Some((quads, [x, z])) = calculated {
+                    ui.weak(format!("{x} × {z} samples · {quads} quads per component"));
+                } else {
+                    ui.colored_label(ERROR, format!("The layout exceeds {MAX_EDITABLE_SIDE} samples on an axis."));
+                }
+                let apply = ui.add_enabled(calculated.is_some(), egui::Button::new("Use Layout"));
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-land-use-component-layout"), apply.rect));
+                if apply.clicked() {
+                    if let Some((quads, dimensions)) = calculated {
+                        self.terrain_mode.create_component_size = quads;
+                        self.terrain_mode.create_grid_dimensions = dimensions;
+                        ui.close_menu();
+                    }
+                }
+            }).response;
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-land-component-layout"), menu.rect));
+            menu.on_hover_text("Calculate an exact grid from sections and whole components");
             ui.horizontal(|ui| {
                 ui.label("Grid Samples");
                 for (label, n) in ["X ", "Z "].into_iter().zip(&mut self.terrain_mode.create_grid_dimensions) {
@@ -695,6 +773,15 @@ impl Editor {
         let rows = (depth - 1).div_ceil(size);
         ui.label(format!("Overall Resolution: {width} × {depth}"));
         ui.label(format!("Components: {columns} × {rows} ({})", columns * rows));
+        let spacing = if action == HeightmapAction::Export {
+            existing.map(|r| r.grid().spacing()).unwrap_or(self.terrain_mode.sample_spacing_m)
+        } else { self.terrain_mode.sample_spacing_m };
+        let scale = actor.map(|i| self.project.actors[i].effective_scale())
+            .unwrap_or(Vec3::splat(self.terrain_mode.placement_scale));
+        ui.weak(format!("Surface size: {:.1} × {:.1} m",
+            (width - 1) as f32 * spacing[0] * scale.x,
+            (depth - 1) as f32 * spacing[1] * scale.z));
+
         if width > MAX_EDITABLE_SIDE || depth > MAX_EDITABLE_SIDE {
             ui.weak("Source exceeds the editable limit. Choose Resample to Fit to import it.");
         }
@@ -1585,6 +1672,57 @@ fn tool_button(ui: &mut egui::Ui, tool: Sculpt, selected: bool, width: f32) -> e
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn section_layout_has_shared_boundaries_and_rejects_overflow() {
+        let layout = ComponentLayout::default();
+        assert_eq!(layout.dimensions(), Some((126, [253, 253])));
+        assert_eq!(ComponentLayout { count: [2, 1], sections_per_axis: 1, ..layout }.dimensions(),
+                   Some((63, [127, 64])));
+        assert_eq!(ComponentLayout { count: [32, 2], ..layout }.dimensions(), None);
+        assert_eq!(ComponentLayout { count: [0, 2], ..layout }.dimensions(), None);
+    }
+
+    #[test]
+    #[ignore = "requires a native wgpu adapter; tests the new Manage sizing controls"]
+    fn landscape_manage_creates_whole_components_from_sections() -> anyhow::Result<()> {
+        let gpu = super::super::tests::offscreen_gpu()?;
+        let dir = tempfile::tempdir()?;
+        let project = Project::create(dir.path(), "Section Layout")?;
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        app.modes.active = modes::EditorMode::Landscape;
+        app.terrain_mode.sample_spacing_m = [1.; 2];
+        let ctx = egui::Context::default();
+        super::super::theme(&ctx);
+        let draw = |app: &mut Editor, events| {
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1550., 900.))),
+                events, ..Default::default()
+            }, |ctx| app.draw(ctx));
+        };
+        let click = |app: &mut Editor, id| {
+            for _ in 0..2 { draw(app, vec![]); }
+            let pos = ctx.data(|d| d.get_temp::<Rect>(id)).unwrap().center();
+            for pressed in [true, false] {
+                draw(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        };
+        click(&mut app, egui::Id::new("test-land-component-layout"));
+        click(&mut app, egui::Id::new("test-land-use-component-layout"));
+        assert_eq!(app.terrain_mode.create_grid_dimensions, [253; 2]);
+        click(&mut app, egui::Id::new(("test-landscape-manage", "Create")));
+        let terrain = app.project.terrain_record().expect("created terrain");
+        assert_eq!(terrain.component_counts(), [2; 2]);
+        assert_eq!(terrain.component_quads(), 126);
+        assert_eq!(terrain.grid().spacing(), [1.; 2]);
+        assert!(app.save());
+        let saved = Project::open_existing(&app.project.root)?;
+        assert_eq!(saved.terrain_record().unwrap().grid().dimensions(), [253; 2]);
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires a native wgpu adapter; exercises the Landscape Manage panel"]

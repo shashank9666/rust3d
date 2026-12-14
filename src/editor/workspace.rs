@@ -1081,13 +1081,7 @@ impl Editor {
                 strip(ui, TAB, 27., |ui| {
                     if self.project.needs_outdoor_lighting() {
                         if ui.small_button("+ Lighting").on_hover_text("Add the missing outdoor lighting actors without replacing existing actors.").clicked() {
-                            let previous = self.project.actors.len();
-                            let result = self.project.add_outdoor_lighting();
-                            self.dirty |= self.project.actors.len() != previous;
-                            self.status = match result {
-                                Ok(()) => (true, "Outdoor lighting added".into()),
-                                Err(error) => (false, format!("Outdoor lighting: {error:#}")),
-                            };
+                            self.mixer_create(None);
                         }
                     }
                     self.outliner_filters(ui);

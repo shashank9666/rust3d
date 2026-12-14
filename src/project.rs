@@ -776,7 +776,7 @@ struct AssetRef {
     material_overrides: std::collections::BTreeMap<usize, crate::mesh::MaterialParams>,
 }
 
-const OUTDOOR_ACTORS: [(SceneActorKind, &str); 5] = [
+pub(crate) const OUTDOOR_ACTORS: [(SceneActorKind, &str); 5] = [
     (SceneActorKind::DirectionalLight, "DirectionalLight"),
     (SceneActorKind::HeightFog, "ExponentialHeightFog"),
     (SceneActorKind::SkyAtmosphere, "SkyAtmosphere"),
@@ -971,56 +971,59 @@ impl Project {
         Ok(project)
     }
 
-    fn has_outdoor_role(&self, kind: SceneActorKind) -> bool {
-        self.actors.iter().any(|actor| {
-            actor.scene.is_some_and(|scene| match scene {
-                SceneActor::DirectionalLight(light) if kind == SceneActorKind::DirectionalLight => {
-                    light.atmosphere_sun
-                }
-                _ => scene.kind() == kind,
-            })
-        })
+    pub(crate) fn outdoor_role(&self, kind: SceneActorKind) -> Option<usize> {
+        let matches = |actor: &Actor| actor.scene.is_some_and(|scene| match scene {
+            SceneActor::DirectionalLight(light) if kind == SceneActorKind::DirectionalLight => light.atmosphere_sun,
+            _ => scene.kind() == kind,
+        });
+        // The renderer evaluates visible environment actors first.
+        self.actors.iter().position(|actor| actor.visible && matches(actor))
+            .or_else(|| self.actors.iter().position(matches))
     }
 
     pub(crate) fn needs_outdoor_lighting(&self) -> bool {
-        self.outdoor
-            && OUTDOOR_ACTORS
-                .into_iter()
-                .any(|(kind, _)| !self.has_outdoor_role(kind))
+        self.outdoor && OUTDOOR_ACTORS.into_iter().any(|(kind, _)| self.outdoor_role(kind).is_none())
+    }
+
+    pub(crate) fn add_outdoor_role(&mut self, kind: SceneActorKind) -> Result<Option<usize>> {
+        let (_, label) = OUTDOOR_ACTORS.into_iter().find(|(role, _)| *role == kind)
+            .context("Not an environment lighting role")?;
+        if self.outdoor_role(kind).is_some() {
+            return Ok(None);
+        }
+        let name = if kind == SceneActorKind::DirectionalLight
+            && self.actors.iter().any(|a| a.name == label) {
+            "AtmosphereSun"
+        } else { label };
+        let index = self.place_scene_actor(kind, Vec3::ZERO)?;
+        let actor = &mut self.actors[index];
+        actor.name = name.to_owned();
+        match actor.scene.as_mut() {
+            Some(SceneActor::DirectionalLight(sun)) => {
+                sun.atmosphere_sun = true;
+                sun.intensity = 2.15;
+                actor.rotation = Vec3::new(25., 147., 0.);
+            }
+            Some(SceneActor::HeightFog(fog)) => {
+                fog.density = 0.0015;
+                fog.falloff = 0.065;
+                fog.color = [0.52, 0.63, 0.73];
+            }
+            Some(SceneActor::SkyLight(light)) => {
+                light.intensity = 0.33;
+                light.color = [0.64, 0.75, 0.96];
+            }
+            _ => {}
+        }
+        Ok(Some(index))
     }
 
     pub(crate) fn add_outdoor_lighting(&mut self) -> Result<()> {
-        for (kind, label) in OUTDOOR_ACTORS {
-            if self.has_outdoor_role(kind) {
-                continue;
-            }
-            let name = if kind == SceneActorKind::DirectionalLight
-                && self.actors.iter().any(|a| a.name == label)
-            {
-                "AtmosphereSun"
-            } else {
-                label
-            };
-            let index = self.place_scene_actor(kind, Vec3::ZERO)?;
-            let actor = &mut self.actors[index];
-            actor.name = name.to_owned();
-            match actor.scene.as_mut() {
-                Some(SceneActor::DirectionalLight(sun)) => {
-                    sun.atmosphere_sun = true;
-                    sun.intensity = 2.15;
-                    actor.rotation = Vec3::new(25., 147., 0.);
-                }
-                Some(SceneActor::HeightFog(fog)) => {
-                    fog.density = 0.0015;
-                    fog.falloff = 0.065;
-                    fog.color = [0.52, 0.63, 0.73];
-                }
-                Some(SceneActor::SkyLight(light)) => {
-                    light.intensity = 0.33;
-                    light.color = [0.64, 0.75, 0.96];
-                }
-                _ => {}
-            }
+        let missing = OUTDOOR_ACTORS.into_iter()
+            .filter(|(kind, _)| self.outdoor_role(*kind).is_none()).count();
+        ensure!(self.actors.len() + missing <= 1024, "Not enough room for the missing environment actors");
+        for (kind, _) in OUTDOOR_ACTORS {
+            self.add_outdoor_role(kind)?;
         }
         Ok(())
     }

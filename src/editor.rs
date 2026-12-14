@@ -8,6 +8,7 @@ mod blueprint_ui;
 mod camera_menu;
 pub(crate) mod commands;
 mod details_panel;
+mod environment_mixer;
 mod gizmo;
 mod file_menu;
 mod landscape_weights;
@@ -228,6 +229,7 @@ pub struct Editor {
     command_ui: commands::CommandUi,
     file_ui: file_menu::FileUi,
     window_ui: window_menu::WindowUi,
+    environment_mixer: environment_mixer::EnvironmentMixer,
     preferences: Option<EditorSettings>,
     preferences_error: Option<String>,
     project_settings: project_settings::ProjectSettingsUi,
@@ -814,6 +816,7 @@ impl Editor {
             command_ui: Default::default(),
             file_ui: Default::default(),
             window_ui: Default::default(),
+            environment_mixer: Default::default(),
             preferences: None,
             preferences_error: None,
             project_settings: Default::default(),
@@ -3229,6 +3232,7 @@ impl Editor {
         if !self.exit_prompt && self.project_prompt.is_none() {
             self.show_camera_preferences(ctx);
             self.media_plate_prompt(ctx);
+            self.environment_mixer_window(ctx);
         }
         if self.preferences.is_some() && !self.exit_prompt {
             self.preferences_dialog(ctx);

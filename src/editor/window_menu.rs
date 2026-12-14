@@ -182,7 +182,10 @@ impl Editor {
                     if button(ui, "Color Grading", false, "window-color") { self.open_color_grading_settings(); }
                 }
                 if m(&["Level Editor", "Console Variables"]) { unavailable(ui, "Console Variables"); }
-                if m(&["Level Editor", "Environment Light Mixer"]) { unavailable(ui, "Environment Light Mixer"); }
+                if m(&["Level Editor", "Environment Light Mixer"])
+                    && button(ui, "Environment Light Mixer", self.environment_mixer.open, "window-environment-mixer") {
+                    self.environment_mixer.open = !self.environment_mixer.open;
+                }
                 if m(&["Level Editor", "Hierarchical LOD Outliner"]) { unavailable(ui, "Hierarchical LOD Outliner"); }
                 if m(&["Level Editor", "Layers"]) { unavailable(ui, "Layers"); }
                 if m(&["Level Editor", "Levels"]) {
@@ -467,5 +470,63 @@ fn window_menu_opens_panels_and_persists_layout_after_reopen() -> Result<()> {
     reopened.remove_named_layout("Review")?;
     assert!(!reopened.settings.layouts.contains_key("Review"));
     assert!(root.join("review.layout.json").is_file());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "native wgpu verifies actual Window menu and environment actor editing"]
+fn environment_mixer_creates_missing_roles_and_preserves_authored_fog() -> Result<()> {
+    use crate::project::{SceneActor, SceneActorKind, OUTDOOR_ACTORS};
+    let gpu = super::tests::offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let mut project = Project::create(dir.path(), "Lighting Setup")?;
+    let local = project.place_scene_actor(SceneActorKind::DirectionalLight, Vec3::ZERO)?;
+    let fog = project.place_scene_actor(SceneActorKind::HeightFog, Vec3::new(0., 9., 0.))?;
+    let Some(SceneActor::HeightFog(settings)) = &mut project.actors[fog].scene else { unreachable!() };
+    settings.density = 0.042;
+    let original = project.actors[fog].scene;
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1380., 850.))),
+            events, ..Default::default()
+        }, |ctx| app.draw(ctx));
+    };
+    let click = |app: &mut Editor, id| {
+        for _ in 0..2 { draw(app, vec![]); }
+        let pos = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(id))).expect(id).center();
+        for pressed in [true, false] {
+            draw(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+    };
+    app.window_ui.query = "environment light mixer".into();
+    click(&mut app, "window-menu");
+    click(&mut app, "window-environment-mixer");
+    assert!(app.environment_mixer.open);
+    click(&mut app, "test-env-add-missing");
+    assert_eq!(app.project.actors.len(), 6);
+    assert!(OUTDOOR_ACTORS.into_iter().all(|(kind, _)| app.project.outdoor_role(kind).is_some()));
+    assert_ne!(app.project.outdoor_role(SceneActorKind::DirectionalLight), Some(local));
+    assert_eq!(app.project.actors[fog].scene, original);
+    assert_eq!(app.project.actors[fog].position.y, 9.);
+    click(&mut app, "test-env-select-fog");
+    draw(&mut app, vec![]);
+    assert!(ctx.data(|d| d.get_temp::<Rect>(egui::Id::new("test-env-fog-height"))).is_some());
+    click(&mut app, "test-env-fog-visible");
+    assert!(!app.project.actors[fog].visible);
+    app.run_command(&ctx, commands::Action::Undo);
+    assert!(app.project.actors[fog].visible);
+    app.run_command(&ctx, commands::Action::Redo);
+    assert!(!app.project.actors[fog].visible);
+    assert!(app.save());
+    let reopened = Project::open_existing(&app.project.root)?;
+    assert_eq!(reopened.actors[fog].scene, original);
+    assert!(!reopened.actors[fog].visible);
+    assert_eq!(reopened.actors.len(), 6);
     Ok(())
 }

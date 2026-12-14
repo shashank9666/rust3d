@@ -289,7 +289,8 @@ impl ImportedBase {
 }
 
 impl TerrainRecord {
-    pub const COMPONENT_PRESETS: [u16; 10] = [13, 26, 32, 39, 52, 63, 78, 126, 156, 254];
+    pub const COMPONENT_PRESETS: [u16; 17] =
+        [7, 13, 14, 15, 26, 30, 31, 32, 39, 52, 62, 63, 78, 126, 127, 156, 254];
 
     pub fn component_quads(&self) -> u16 {
         self.component_quads.unwrap_or(COMPONENT_QUADS as u16)

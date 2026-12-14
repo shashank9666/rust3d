@@ -2406,7 +2406,7 @@ fn details_resets_individual_actor_properties() -> Result<()> {
     click(&mut app, "Light Color");
     assert_eq!(light(&app.project).color, [1.;3]);
     app.select_actor(camera);
-    click(&mut app, "Manual Focus Distance");
+    click(&mut app, "Manual Focus Distance (m)");
     assert!(app.save());
     let reopened = Project::open_existing(&app.project.root)?;
     assert_eq!(light(&reopened).intensity, 2.15);
@@ -2429,4 +2429,57 @@ fn toolbar_icon_bounds_align_to_physical_pixels_at_mixed_dpi() {
         }
         assert!(snapped.center().distance(rect.center()) < 1.0 / scale);
     }
+}
+
+#[test]
+#[ignore = "native camera inset, pilot view and saved camera settings"]
+fn camera_dof_and_spatial_aa_survive_low_post_quality() -> Result<()> {
+    use crate::project::{SceneActor, SceneActorKind};
+    let gpu = offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let mut project = Project::open(dir.path())?;
+    let index = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::Z * 20.)?;
+    let mut camera = match project.actors[index].scene {
+        Some(SceneActor::CineCamera(cam)) => cam,
+        _ => unreachable!(),
+    };
+    camera.depth_of_field = true;
+    camera.focus_distance = 19.;
+    camera.fov_deg = 35.78;
+    camera.aperture = 0.7;
+    let optical = camera.focus_blur().unwrap();
+    assert!(optical.normalized_radius * 220. < 0.75, "physical blur is subpixel in the reported setup");
+    camera.focus_blur_scale = 12.;
+    let enhanced = camera.focus_blur().unwrap();
+    assert!(enhanced.normalized_radius * 220. > 2., "artistic blur should be visible in the inset");
+    project.actors[index].scene = Some(SceneActor::CineCamera(camera));
+    project.save()?;
+    let reopened = Project::open_existing(&project.root)?;
+    assert_eq!(reopened.actors[index].scene, Some(SceneActor::CineCamera(camera)));
+    let mut app = Editor::from_project(Viewport::new(&gpu), reopened)?;
+    app.select_actor(index);
+    app.chrome.performance.post_quality = workspace::PreviewQuality::Low;
+    app.chrome.performance.fxaa = true;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let draw = |app: &mut Editor| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1400.,880.))),
+            ..Default::default()
+        }, |ctx| app.draw(ctx));
+    };
+    for _ in 0..3 { draw(&mut app); }
+    let inset = app.camera_inset.as_ref().context("selected camera inset missing")?;
+    assert_eq!(inset.focus_blur, Some(enhanced));
+    assert!(inset.display_grade.fxaa);
+    assert_eq!(inset.display_grade.bloom, 0.);
+    assert_eq!(app.gpu.focus_blur, None, "free editor view should stay sharp");
+    app.pilot_camera = Some(index);
+    draw(&mut app);
+    assert_eq!(app.gpu.focus_blur, Some(enhanced));
+    app.chrome.show.post.depth_of_field = false;
+    draw(&mut app);
+    assert!(app.gpu.focus_blur.is_none());
+    assert!(app.gpu.display_grade.fxaa);
+    Ok(())
 }

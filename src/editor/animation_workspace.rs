@@ -113,7 +113,10 @@ impl Editor {
         ui.painter().rect_filled(panel, 0., BG);
         let shadow = self.active_baked_shadow();
         let exposure = self.viewport_exposure_ev();
-        let grade = self.display_grade();
+        let mut grade = self.display_grade();
+        let performance = self.chrome.performance;
+        grade.edge_aa = performance.edge_aa;
+        grade.fxaa = performance.fxaa;
         // Evaluate actor data once before borrowing the preview renderer.
         let transforms: Vec<_> = self
             .project
@@ -170,7 +173,8 @@ impl Editor {
         preview.exposure_ev = exposure;
         preview.display_grade = grade;
         preview.finish_frame = self.transport.frame();
-        preview.focus_blur = shot.and_then(|i| {
+        preview.temporal_aa = performance.temporal_aa;
+        preview.focus_blur = shot.filter(|_| self.chrome.show.post.depth_of_field).and_then(|i| {
             project
                 .actors
                 .get(i)?

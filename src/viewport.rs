@@ -723,6 +723,7 @@ pub struct DisplayGrade {
     pub bloom_threshold: f32,
     pub bloom_taps: u8,
     pub edge_aa: bool,
+    pub fxaa: bool,
 }
 
 impl Default for DisplayGrade {
@@ -737,6 +738,7 @@ impl Default for DisplayGrade {
             bloom_threshold: 1.,
             bloom_taps: 16,
             edge_aa: false,
+            fxaa: false,
         }
     }
 }
@@ -765,6 +767,11 @@ fn linear_depth(depth: f32) -> f32 {
     return near / max(1.0 - depth * (1.0 - near / far), near / far);
 }
 
+fn circle_radius(pixel: vec2<i32>) -> f32 {
+    let z = linear_depth(textureLoad(scene_depth, pixel, 0));
+    return min(14.0, abs(z - display.lens.z) / max(z, 0.0001) * display.lens.w * display.gate.w);
+}
+
 fn scene_with_focus(pixel: vec2<i32>) -> vec3<f32> {
     let color = max(textureLoad(scene, pixel, 0).rgb, vec3<f32>(0.0));
     if display.lens.w <= 0.0 { return color; }
@@ -773,7 +780,7 @@ fn scene_with_focus(pixel: vec2<i32>) -> vec3<f32> {
     if any(pixel < gate_min) || any(pixel > gate_max) { return color; }
     let z = linear_depth(textureLoad(scene_depth, pixel, 0));
     let focus = display.lens.z;
-    let radius = min(14.0, abs(z - focus) / max(z, 0.0001) * display.lens.w * display.gate.w);
+    let radius = circle_radius(pixel);
     if radius < 0.75 { return color; }
     var color_sum = color * 2.0;
     var weight_sum = 2.0;
@@ -836,11 +843,55 @@ fn edge_luma(rgb: vec3<f32>) -> f32 {
     return sqrt(clamp(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 4.0));
 }
 
+// Avoid injecting sharp source samples into pixels already blurred by the lens.
+// Sharp areas still receive AA even with the camera's DoF switch enabled.
+fn sharp_neighborhood(pixel: vec2<i32>, step: i32) -> bool {
+    if display.lens.w <= 0.0 { return true; }
+    for (var y = -1; y <= 1; y += 1) {
+        for (var x = -1; x <= 1; x += 1) {
+            if circle_radius(pixel + vec2<i32>(x,y) * step) >= 0.75 { return false; }
+        }
+    }
+    return true;
+}
+
+fn aa_sample(pos: vec2<f32>) -> vec3<f32> {
+    let p = vec2<i32>(floor(pos));
+    let t = fract(pos);
+    let a = mix(textureLoad(scene,p,0).rgb, textureLoad(scene,p+vec2<i32>(1,0),0).rgb,t.x);
+    let b = mix(textureLoad(scene,p+vec2<i32>(0,1),0).rgb, textureLoad(scene,p+vec2<i32>(1,1),0).rgb,t.x);
+    return max(mix(a,b,t.y),vec3<f32>(0.));
+}
+
+// Compact native FXAA-style filter: find the edge tangent using diagonal
+// luminance and integrate subpixel samples along it. Retain our fast filter.
+fn directional_spatial_aa(pixel: vec2<i32>, source: vec3<f32>) -> vec3<f32> {
+    let lo = vec2<i32>(display.gate.xy) + 3;
+    let hi = vec2<i32>(display.gate.xy + display.gate.zw) - 4;
+    if any(pixel < lo) || any(pixel > hi) || !sharp_neighborhood(pixel, 2) { return source; }
+    let nw = edge_luma(textureLoad(scene,pixel+vec2<i32>(-1,-1),0).rgb);
+    let ne = edge_luma(textureLoad(scene,pixel+vec2<i32>(1,-1),0).rgb);
+    let sw = edge_luma(textureLoad(scene,pixel+vec2<i32>(-1,1),0).rgb);
+    let se = edge_luma(textureLoad(scene,pixel+vec2<i32>(1,1),0).rgb);
+    let center = edge_luma(source);
+    let low = min(center,min(min(nw,ne),min(sw,se)));
+    let high = max(center,max(max(nw,ne),max(sw,se)));
+    if high-low < max(0.045, high*0.12) { return source; }
+    let edge = vec2<f32>((sw+se)-(nw+ne),(nw+sw)-(ne+se));
+    let direction = edge / max(max(abs(edge.x),abs(edge.y)), 0.001);
+    let base = vec2<f32>(pixel);
+    let short = (aa_sample(base+direction*0.45)+aa_sample(base-direction*0.45))*0.5;
+    let long = short*0.65+(aa_sample(base+direction*1.5)+aa_sample(base-direction*1.5))*0.175;
+    let luma = edge_luma(long);
+    return select(long,short,luma<low || luma>high);
+}
+
 fn spatial_edge(pixel: vec2<i32>, source: vec3<f32>) -> vec3<f32> {
-    if display.finish.w < 0.5 || display.lens.w > 0.0 { return source; }
+    if display.finish.w < 0.5 { return source; }
+    if display.finish.w > 1.5 { return directional_spatial_aa(pixel, source); }
     let lo = vec2<i32>(display.gate.xy) + 1;
     let hi = vec2<i32>(display.gate.xy + display.gate.zw) - 2;
-    if any(pixel < lo) || any(pixel > hi) { return source; }
+    if any(pixel < lo) || any(pixel > hi) || !sharp_neighborhood(pixel, 1) { return source; }
     let dx = vec2<i32>(1, 0);
     let dy = vec2<i32>(0, 1);
     let north = textureLoad(scene, pixel - dy, 0).rgb;
@@ -3181,7 +3232,7 @@ impl Viewport {
                 grade.vignette,
                 grade.film_grain,
                 self.finish_frame as f32,
-                f32::from(grade.edge_aa),
+                if grade.fxaa { 2. } else { f32::from(grade.edge_aa) },
             ],
             [grade.bloom, grade.bloom_threshold, f32::from(grade.bloom_taps), 0.],
         ];
@@ -5170,6 +5221,16 @@ mod tests {
         assert_eq!(&before[center..center+4], &after[center..center+4]);
         assert_eq!(view.taa_samples, 0);
         view.display_grade.edge_aa = false;
+        view.display_grade.fxaa = true;
+        // Effective DoF is below one pixel here: do not disable AA just because a camera enables it.
+        view.focus_blur = Some(FocusBlur { focal_distance: 4., normalized_radius: 0.0001 });
+        view.render([64, 64], &camera, &instances);
+        let directional = read64(&state, &view);
+        let changed = before.chunks_exact(4).zip(directional.chunks_exact(4))
+            .filter(|(a,b)| a[0].abs_diff(b[0]) > 3).count();
+        assert!((20..260).contains(&changed), "FXAA-style filter touched {changed} pixels");
+        assert_eq!(&before[center..center+4], &directional[center..center+4]);
+        view.display_grade.fxaa = false;
         view.render([64, 64], &camera, &instances);
         assert_eq!(before, read64(&state, &view));
     }

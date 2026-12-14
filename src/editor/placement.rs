@@ -590,11 +590,18 @@ impl Editor {
                         }
                         changed |= number(
                             ui,
-                            "Manual Focus Distance",
+                            "Manual Focus Distance (m)",
                             &mut camera.focus_distance,
                             0.01..=10000.,
                             0.5, defaults.focus_distance,
                         );
+                        if kind == SceneActorKind::CineCamera && camera.depth_of_field {
+                            changed |= number(ui, "Blur Amount", &mut camera.focus_blur_scale,
+                                1. ..=24., 0.1, defaults.focus_blur_scale);
+                            if let Some(focus) = camera.focus_blur() {
+                                ui.weak(format!("Infinity blur radius at 1080p: {:.2} px. 1× is optical.", focus.normalized_radius * 1080.));
+                            }
+                        }
                     });
                 if kind == SceneActorKind::CineCamera {
                     let mut tracking = camera.look_at.unwrap_or_default();

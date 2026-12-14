@@ -18,6 +18,8 @@ struct Defaults {
     temporal_aa: bool,
     #[serde(default)]
     edge_aa: bool,
+    #[serde(default, skip_serializing_if = "disabled")]
+    fxaa: bool,
     occlusion: bool,
     screen_percent: Option<u16>,
     draw_distance: Option<f32>,
@@ -36,6 +38,8 @@ struct Defaults {
     bloom_threshold: f32,
 }
 
+fn disabled(value: &bool) -> bool { !*value }
+
 fn default_bloom_threshold() -> f32 { 1. }
 
 impl Default for Defaults {
@@ -44,6 +48,7 @@ impl Default for Defaults {
             realtime: true,
             temporal_aa: false,
             edge_aa: false,
+            fxaa: false,
             occlusion: false,
             screen_percent: None,
             draw_distance: None,
@@ -212,6 +217,7 @@ impl Editor {
         performance.realtime = values.realtime;
         performance.temporal_aa = values.temporal_aa;
         performance.edge_aa = values.edge_aa;
+        performance.fxaa = values.fxaa;
         performance.occlusion_enabled = values.occlusion;
         performance.override_percent = values.screen_percent;
         performance.draw_distance = values.draw_distance;
@@ -674,8 +680,7 @@ fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
                         "Spatial Edge AA",
                         "edge_aa",
                         |ui: &mut egui::Ui| {
-                            ui.checkbox(&mut v.edge_aa, "Enabled")
-                                .on_hover_text("Reduce angled silhouette stair-steps without waiting for temporal samples.");
+                            super::workspace::spatial_aa_picker(ui, &mut v.edge_aa, &mut v.fxaa);
                         }
                     );
                     field!(

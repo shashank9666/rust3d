@@ -70,6 +70,7 @@ impl SceneActorKind {
             focus_distance: 10.,
             lens: None,
             depth_of_field: false,
+            focus_blur_scale: 1.,
             look_at: None,
         };
         let light = LightSettings {
@@ -141,9 +142,15 @@ pub struct CameraSettings {
     pub lens: Option<CineLens>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub depth_of_field: bool,
+    /// Artistic multiplier on physical circle of confusion; 1 is optical.
+    #[serde(default = "default_focus_blur_scale", skip_serializing_if = "is_default_focus_blur_scale")]
+    pub focus_blur_scale: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look_at: Option<LookAtTracking>,
 }
+
+fn default_focus_blur_scale() -> f32 { 1. }
+fn is_default_focus_blur_scale(value: &f32) -> bool { *value == 1. }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -266,7 +273,7 @@ impl CameraSettings {
         let lens = self.lens.unwrap_or_default();
         let focal = lens.focal_length(self.fov_deg) / 1000.;
         let sensor_height = lens.sensor_height_mm / 1000.;
-        let normalized_radius = focal * focal
+        let normalized_radius = self.focus_blur_scale * focal * focal
             / (2. * self.aperture * (self.focus_distance - focal).max(0.001) * sensor_height);
         Some(crate::viewport::FocusBlur {
             focal_distance: self.focus_distance,
@@ -515,6 +522,7 @@ impl SceneActor {
                 (5.0..=170.).contains(&c.fov_deg)
                     && (0.7..=64.).contains(&c.aperture)
                     && (0.01..=100_000.).contains(&c.focus_distance)
+                    && (1. ..=24.).contains(&c.focus_blur_scale)
                     && c.lens.is_none_or(CineLens::valid)
                     && c.look_at.is_none_or(|track| {
                         track.offset.is_finite() && track.offset.abs().max_element() <= 10_000.

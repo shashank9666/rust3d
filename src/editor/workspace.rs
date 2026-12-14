@@ -126,6 +126,7 @@ pub(super) struct Performance {
     pub(super) realtime: bool,
     pub(super) temporal_aa: bool,
     pub(super) edge_aa: bool,
+    pub(super) fxaa: bool,
     pub(super) occlusion_enabled: bool,
     pub(super) draw_distance: Option<f32>,
     pub(super) preset: PreviewQuality,
@@ -144,6 +145,7 @@ impl Default for Performance {
             realtime: true,
             temporal_aa: false,
             edge_aa: false,
+            fxaa: false,
             occlusion_enabled: false,
             draw_distance: None,
             preset: PreviewQuality::Epic,
@@ -155,6 +157,23 @@ impl Default for Performance {
             post_quality: PreviewQuality::Epic,
             monitor: false,
         }
+    }
+}
+
+pub(super) fn spatial_aa_picker(ui: &mut egui::Ui, edge: &mut bool, fxaa: &mut bool) {
+    let old = if *fxaa { 2 } else if *edge { 1 } else { 0 };
+    let mut mode = old;
+    let names = ["Off", "Edge (fast)", "FXAA-style"];
+    egui::ComboBox::from_id_salt("native-spatial-aa")
+        .selected_text(names[old])
+        .show_ui(ui, |ui| {
+            for (i, label) in names.into_iter().enumerate() {
+                ui.selectable_value(&mut mode, i, label);
+            }
+        });
+    if mode != old {
+        *edge = mode == 1;
+        *fxaa = mode == 2;
     }
 }
 
@@ -729,8 +748,8 @@ impl Editor {
             ui.menu_button("Visibility & Anti-Aliasing", |ui| {
                 ui.checkbox(&mut settings.temporal_aa, "Temporal AA (stationary)");
                 ui.weak("Accumulates four jittered samples while the view is still.");
-                ui.checkbox(&mut settings.edge_aa, "Spatial Edge AA");
-                ui.weak("Smooths angled, high-contrast edges even while the camera moves.");
+                spatial_aa_picker(ui, &mut settings.edge_aa, &mut settings.fxaa);
+                ui.weak("Spatial AA works while the camera moves and can be paired with stationary temporal AA.");
                 ui.add_enabled(
                     !settings.temporal_aa,
                     egui::Checkbox::new(
@@ -2582,6 +2601,7 @@ impl Editor {
             self.chrome.show = Default::default();
             self.chrome.performance.temporal_aa = false;
             self.chrome.performance.edge_aa = false;
+            self.chrome.performance.fxaa = false;
             self.settings.show_grid = None;
             self.show_actor_icons = true;
             self.show_actor_guides = true;

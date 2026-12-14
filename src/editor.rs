@@ -2808,13 +2808,14 @@ impl Editor {
                 self.gpu.exposure_ev = self.viewport_exposure_ev();
                 let post_show = self.chrome.show.post;
                 let bloom_taps = performance.bloom_taps();
-                let preview_dof = bloom_taps > 0 && post_show.depth_of_field;
+                let preview_dof = post_show.depth_of_field;
                 self.gpu.display_grade = if bloom_taps > 0 {
                     crate::viewport::DisplayGrade { bloom_taps, ..post_show.apply(self.display_grade()) }
                 } else {
                     Default::default()
                 };
                 self.gpu.display_grade.edge_aa = performance.edge_aa;
+                self.gpu.display_grade.fxaa = performance.fxaa;
                 self.gpu.finish_frame = self.transport.frame();
                 self.gpu.focus_blur = self
                     .active_camera_index()
@@ -2988,6 +2989,7 @@ impl Editor {
                     preview.exposure_ev = self.gpu.exposure_ev;
                     preview.display_grade = self.gpu.display_grade;
                     preview.finish_frame = self.gpu.finish_frame;
+                    preview.temporal_aa = performance.temporal_aa;
                     preview.focus_blur = preview_dof.then(|| lens_settings.focus_blur()).flatten();
                     preview.sensor_aspect = lens_settings
                         .lens
@@ -3047,10 +3049,12 @@ impl Editor {
                         frame_rect.center_bottom() - Vec2::new(0., 10.),
                         egui::Align2::CENTER_CENTER,
                         format!(
-                            "{:.1} mm   f/{:.1}   {:.2}:1",
+                            "{:.1} mm   f/{:.1}   {:.2}:1{}",
                             lens.focal_length(fov),
                             lens_settings.aperture,
-                            lens.aspect()
+                            lens.aspect(),
+                            preview.focus_blur.map_or_else(String::new, |focus|
+                                format!("   DoF {:.1} px ∞", focus.normalized_radius * picture.height() * scale))
                         ),
                         egui::FontId::proportional(11.),
                         DIM,

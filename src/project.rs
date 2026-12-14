@@ -931,7 +931,9 @@ impl Project {
         let mut project = Self::open(&root)?;
         if starter == Starter::Outdoor {
             project.outdoor = true;
-            project.terrain = Some(landscape::Terrain::new(landscape::TerrainRecord::default())?);
+            let mut terrain = landscape::TerrainRecord::default();
+            terrain.reference_grid = true;
+            project.terrain = Some(landscape::Terrain::new(terrain)?);
             project.assets.extend([
                 Builtin::Landscape.asset("Landscape".to_owned(), project.terrain.as_ref()),
                 Builtin::Stage.asset("Tiled Platform".to_owned(), None),
@@ -939,6 +941,19 @@ impl Project {
             project.place(0)?;
             // Keep the optional stage in Content, not in the landscape viewport.
             project.add_outdoor_lighting()?;
+            for actor in &mut project.actors {
+                match actor.scene.as_mut() {
+                    Some(SceneActor::VolumetricCloud(cloud)) => {
+                        cloud.coverage = 0.49;
+                        cloud.altitude = 125.;
+                        cloud.thickness = 48.;
+                    }
+                    Some(SceneActor::DirectionalLight(light)) if light.atmosphere_sun => {
+                        actor.rotation = Vec3::new(29., 145., 0.);
+                    }
+                    _ => {}
+                }
+            }
         } else if starter == Starter::Basic {
             project.assets.push(Builtin::Stage.asset("Studio Floor".to_owned(), None));
             project.place(0)?;
@@ -1986,6 +2001,9 @@ mod tests {
         project.save()?;
         let reopened = Project::open_existing(&project.root)?;
         assert!(reopened.outdoor);
+        assert!(reopened.terrain_record().unwrap().reference_grid);
+        assert!(reopened.assets[0].mesh.reference_grid);
+        assert!(!landscape::TerrainRecord::default().reference_grid);
         assert_eq!(
             reopened.assets[0].mesh.vertices.len(),
             project.assets[0].mesh.vertices.len()

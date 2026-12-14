@@ -2531,7 +2531,7 @@ impl Viewport {
 
     pub fn upload_landscape(&self, mesh: &Mesh, stage: bool) -> GpuMesh {
         let mut gpu = self.upload(mesh);
-        gpu.surface = if stage { 2.0 } else { 1.0 };
+        gpu.surface = if stage { 2.0 } else if mesh.reference_grid { 3.0 } else { 1.0 };
         gpu
     }
 
@@ -4466,6 +4466,9 @@ mod tests {
         let warmth = |pixels: &[u8]| pixels.chunks_exact(4)
             .map(|c| i64::from(c[0]) - i64::from(c[2])).sum::<i64>();
         assert!(warmth(&sunset) > warmth(&noon), "low sun must warm the cloud layer");
+        let after_sunset = draw(&mut viewport, [1.; 3], 2.15, -0.075, true);
+        let after_sunset_off = draw(&mut viewport, [1.; 3], 0., -0.075, true);
+        assert_eq!(after_sunset, after_sunset_off, "a sun below the horizon must not illuminate clouds");
         let fallback = draw(&mut viewport, [1.; 3], 2.15, 0.6, false);
         assert_eq!(draw(&mut viewport, [0.1, 0.15, 1.], 0., 0.6, false), fallback,
             "ordinary directional lights must not recolor clouds");

@@ -11,6 +11,7 @@ pub struct Mesh {
     pub name: String,
     pub vertices: Vec<Vertex>,
     pub draw_sections: Vec<std::ops::Range<u32>>,
+    pub reference_grid: bool,
     pub uvs: Vec<TexCoords>,
     pub primitives: Vec<Primitive>,
     pub materials: Vec<Material>,

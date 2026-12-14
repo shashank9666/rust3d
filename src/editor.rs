@@ -763,7 +763,11 @@ impl Editor {
     pub(crate) fn from_project(mut gpu: Viewport, project: Project) -> anyhow::Result<Self> {
         gpu.outdoor = project.outdoor;
         let camera = if project.outdoor {
-            OrbitCamera::outdoor()
+            if project.terrain_record().is_some_and(|terrain| terrain.reference_grid) {
+                OrbitCamera { target: Vec3::new(1., 0.8, -55.), distance: 48., yaw: 0.11, pitch: 0.28 }
+            } else {
+                OrbitCamera::outdoor()
+            }
         } else {
             OrbitCamera::default()
         };

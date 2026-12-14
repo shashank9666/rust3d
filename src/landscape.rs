@@ -259,6 +259,8 @@ fn is_false(v: &bool) -> bool {
 pub(crate) struct TerrainRecord {
     #[serde(default, skip_serializing_if = "is_false")]
     flat: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) reference_grid: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     edits: BTreeMap<u32, Sample>,
     #[serde(default, skip_serializing_if = "GridSpec::is_legacy")]
@@ -399,7 +401,8 @@ impl TerrainRecord {
         self.imported_base.as_ref().map_or(100., |b| b.z_scale)
     }
     pub fn procedural_default(&self) -> bool {
-        !self.flat
+        !self.reference_grid
+            && !self.flat
             && self.grid.is_legacy()
             && self.edits.is_empty()
             && self.component_quads.is_none()
@@ -417,6 +420,7 @@ impl TerrainRecord {
     pub fn without_edits(&self) -> Self {
         Self {
             flat: self.flat,
+            reference_grid: self.reference_grid,
             grid: self.grid,
             edits: BTreeMap::new(),
             imported_base: self.imported_base.clone(),
@@ -731,6 +735,7 @@ impl Terrain {
             name: "Landscape".into(),
             vertices,
             draw_sections,
+            reference_grid: self.record.reference_grid,
             ..Mesh::default()
         }
     }

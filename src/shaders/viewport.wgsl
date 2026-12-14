@@ -308,7 +308,7 @@ fn live_visibility(world: vec3<f32>, normal: vec3<f32>, cosine: f32, receiver_pl
 
 fn sun_filter(elevation: f32) -> vec3<f32> {
     let daylight = smoothstep(0.015, 0.36, elevation);
-    let visibility = mix(0.12, 1.0, smoothstep(-0.08, 0.08, elevation));
+    let visibility = smoothstep(-0.012, 0.075, elevation);
     return mix(vec3<f32>(1.0, 0.32, 0.13), vec3<f32>(1.0, 0.96, 0.87), daylight) * visibility;
 }
 
@@ -499,8 +499,12 @@ fn atmosphere_color(direction: vec3<f32>) -> vec3<f32> {
     let grad = 1.0 - exp(-h * 4.1);
     let sun_glow = pow(max(dot(direction, scene.sun.xyz), 0.0), 6.0);
     let near_horizon = 1.0 - smoothstep(0.025, 0.50, abs(direction.y));
-    let dusk = mix(vec3<f32>(0.50, 0.30, 0.32), vec3<f32>(0.30, 0.33, 0.53), grad)
-        + vec3<f32>(0.65, 0.43, 0.20) * sky_sun_energy() * near_horizon * sun_glow;
+    // Keep the sunset lobe around the sun, not saturated across the sky.
+    let sunset = smoothstep(-0.15, 0.026, scene.sun.y);
+    let horizon_color = mix(vec3<f32>(0.13, 0.17, 0.26), vec3<f32>(0.43, 0.37, 0.36), sunset);
+    let zenith_color = mix(vec3<f32>(0.043, 0.082, 0.18), vec3<f32>(0.17, 0.25, 0.43), sunset);
+    let dusk = mix(horizon_color, zenith_color, grad)
+        + vec3<f32>(1.06, 0.69, 0.43) * sky_sun_energy() * near_horizon * sun_glow;
     let tint = scene.atmosphere.rgb;
     let daylight = mix(tint * vec3<f32>(1.42, 1.24, 1.08), tint * vec3<f32>(0.36, 0.60, 0.91), grad);
     return mix(dusk, daylight, day);
@@ -561,7 +565,7 @@ fn diagnostic(in: Projected, mode: u32, base: vec3<f32>, n: vec3<f32>, metallic:
         }
         case 14u: { value = vec3<f32>(alpha); }
         case 15u: { value = select(vec3<f32>(0.16,0.51,0.28),vec3<f32>(0.56,0.17,0.70),unlit_material); }
-        case 16u: { value = select(vec3<f32>(0.035),n*0.5+0.5,in.surface > 0.5 && in.surface < 1.5); }
+        case 16u: { value = select(vec3<f32>(0.035),n*0.5+0.5,is_terrain(in.surface)); }
         case 17u: {
             let h = fract(f32(in.actor_id)*0.61803399 + vec3<f32>(0.,0.3333,0.6667));
             value = clamp(abs(h*6.-3.)-1.,vec3<f32>(0.12),vec3<f32>(0.78));
@@ -731,8 +735,23 @@ fn terrain_detail(p: vec2<f32>) -> f32 {
     let weight = 1.0 - smoothstep(0.30, 0.95, max(pixel.x, pixel.y));
     return mix(0.5, terrain_noise(p), weight);
 }
+fn is_terrain(surface: f32) -> bool {
+    return surface == 1. || surface == 3.;
+}
 fn land_base(in:Projected) -> vec3<f32> {
-    if in.surface > 1.5 {
+    if in.surface == 3. {
+        // Neutral reference pattern with a world-sized, area-filtered grid.
+        // Average the cell coverage before lighting, not the resolved pixels.
+        let uv = in.local.xz / 4.8;
+        let cells = check(uv);
+        let dist = 0.5 - abs(fract(uv * 2.) - 0.5);
+        let width = max(fwidth(uv * 2.) * 0.5, vec2<f32>(0.001));
+        let interior = smoothstep(vec2<f32>(0.012)-width, vec2<f32>(0.012)+width, dist);
+        let line = (1. - interior.x * interior.y) * (1. - smoothstep(0.08, 0.44, max(width.x,width.y)));
+        let stone = mix(vec3<f32>(0.42,0.332,0.237), vec3<f32>(0.50,0.411,0.30), 0.5 + cells*0.5);
+        return stone * (1. - 0.19 * line);
+    }
+    if in.surface == 2. {
         // Align tile space with the slab perimeter (the prototype is yawed).
         let p = vec2<f32>(0.991562*in.local.x-0.129634*in.local.z,
                            0.129634*in.local.x+0.991562*in.local.z) / 2.8;
@@ -753,7 +772,7 @@ fn land_base(in:Projected) -> vec3<f32> {
     return in.color * mix(vegetation, mineral, rock) * (0.85 + grain * 0.30);
 }
 fn land_aerial(in: Projected, color: vec3<f32>) -> vec3<f32> {
-    if in.surface <= 0.5 || in.surface >= 1.5 || camera.view_settings.x > 0.5 {
+    if !is_terrain(in.surface) || camera.view_settings.x > 0.5 {
         return color;
     }
     // This fades shading to the exact sky at the finite terrain perimeter.
@@ -772,7 +791,7 @@ fn land_aerial(in: Projected, color: vec3<f32>) -> vec3<f32> {
 fn mesh(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4<f32> {
     // Use the triangle's geometric plane, not the smoothed lighting normal.
     let plane = cross(dpdx(in.world), dpdy(in.world));
-    let receiver = select(vec3<f32>(0.0), plane, in.surface > 0.5 && in.surface < 1.5);
+    let receiver = select(vec3<f32>(0.0), plane, is_terrain(in.surface));
     let magnitude = max(length(in.normal), 0.0001);
     let n = (in.normal / magnitude) * select(-1.0, 1.0, facing);
     let mode = viewport_mode();
@@ -788,7 +807,7 @@ fn mesh(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4
     }
     if in.surface > 0.5 {
         let sun = normalize(vec3<f32>(0.90,0.305,-0.435));
-        let visibility = select(in.sun_visibility, 1.0, in.surface > 1.5);
+        let visibility = select(in.sun_visibility, 1.0, !is_terrain(in.surface));
         let diffuse = max(dot(n,sun),0.0) * visibility;
         let fallback = mix(vec3<f32>(0.095,0.115,0.17),vec3<f32>(0.115,0.145,0.24),clamp(n.y,0.0,1.0));
         let hemi = select(fallback,scene.sky_ambient.rgb*(0.55 + 0.45*max(n.y,0.)),scene.sky_ambient.w > 0.5);
@@ -1006,7 +1025,13 @@ fn sky_radiance(d: vec3<f32>) -> vec3<f32> {
     let top = mix(vec3<f32>(1.03,0.50,0.32), vec3<f32>(1.09,1.05,0.98), day);
     let direct = sky_sun_energy();
     let authored_sun = scene.sun.w > 0.5;
-    let sky_fill = mix(vec3<f32>(0.17,0.17,0.24), vec3<f32>(0.46,0.52,0.62), day);
+    let twilight = smoothstep(-0.17, 0.04, toward_sun.y);
+    let sky_fill = mix(vec3<f32>(0.061,0.095,0.17), vec3<f32>(0.19,0.23,0.32), twilight)
+        + vec3<f32>(0.27,0.29,0.30) * day;
+    // Bounded forward lobe: water droplets brighten most near the light.
+    let phase_cos = clamp(dot(d, toward_sun), -1., 1.);
+    let forward_lobe = 0.72 / pow(1.30 - 1.10 * phase_cos, 1.5);
+    let phase_gain = mix(0.82, 1.26, clamp(forward_lobe * 0.25, 0., 1.));
     // Prefilter the high frequency field as steps get wider. Distant
     // clouds still use the same volume rather than switching to a flat card.
     let detail_weight = 0.24*(1.-smoothstep(6.,26.,step_length));
@@ -1051,7 +1076,7 @@ fn sky_radiance(d: vec3<f32>) -> vec3<f32> {
         // Separate neutral skylight from the directional sun contribution so
         // changing sun power or temperature does not recolor all shadow fill.
         let lit_cloud = sky_fill * (0.57 + 0.26*shade)
-            + direct * (0.11 + 0.63*shade + 0.17*sunward) * direct_visibility;
+            + direct * (0.11 + 0.63*shade + 0.17*sunward) * direct_visibility * phase_gain;
         let cloud_light = mix(select(legacy_cloud,lit_cloud,authored_sun),air,distance_haze);
         light += cloud_light*scatter*transmittance;
         transmittance *= 1.-scatter;

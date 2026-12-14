@@ -475,6 +475,25 @@ impl Editor {
                     .map_or(100., |record| record.heightmap_scale());
             }
         }
+        if let Some(actor) = actor {
+            if let Some(mut record) = self.project.terrain_edits() {
+                let change = ui.checkbox(&mut record.reference_grid, "Neutral Grid Material")
+                    .on_hover_text("Preview the terrain with an anti-aliased neutral grid; sculpting and collision are unchanged.");
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-land-reference-grid"), change.rect));
+                if change.changed() {
+                    let before = self.project.terrain_edits();
+                    match self.project.restore_terrain(record) {
+                        Ok(()) => {
+                            self.record_terrain_change(before);
+                            self.refresh_terrain(actor);
+                            self.status = (true, "Landscape material updated".into());
+                        }
+                        Err(error) => self.status = (false, error.to_string()),
+                    }
+                }
+            }
+        }
         if self.terrain_mode.confirm_reset {
             ui.label("Remove sculpt and paint edits? The base heightmap is retained.");
             ui.horizontal(|ui| {

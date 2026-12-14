@@ -1213,8 +1213,10 @@ impl Editor {
                                                 self.dirty = true;
                                             }
 
-                                            ui.add_space(depth as f32 * 14.);
                                             let branch = terrain && !proxy_cells.is_empty();
+                                            // Leaf rows reserve the disclosure slot so folder children
+                                            // read one level deeper even when they have no arrow.
+                                            ui.add_space(depth as f32 * 14. + if branch { 0. } else { 14. });
                                             if branch {
                                                 let fold = ui.add(egui::Button::new("").min_size(egui::vec2(16.,17.)).frame(false))
                                                     .on_hover_text("Show Landscape mesh blocks");

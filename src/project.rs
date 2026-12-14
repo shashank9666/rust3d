@@ -53,7 +53,16 @@ impl SceneActorKind {
         }
     }
 
-    fn settings(self) -> SceneActor {
+    pub(crate) fn default_rotation(self) -> Vec3 {
+        match self {
+            Self::DirectionalLight => Vec3::new(-50., -30., 0.),
+            Self::SpotLight => Vec3::new(-32., 0., 0.),
+            Self::RectLight => Vec3::new(-25., 0., 0.),
+            _ => Vec3::ZERO,
+        }
+    }
+
+    pub(crate) fn settings(self) -> SceneActor {
         use SceneActorKind as K;
         let camera = CameraSettings {
             fov_deg: 45.,
@@ -1439,12 +1448,7 @@ impl Project {
             self.assets.len() - 1
         };
         let actor = self.place_named(asset, kind.label(), position, Some(kind.settings()))?;
-        self.actors[actor].rotation = match kind {
-            SceneActorKind::DirectionalLight => Vec3::new(-50., -30., 0.),
-            SceneActorKind::SpotLight => Vec3::new(-32., 0., 0.),
-            SceneActorKind::RectLight => Vec3::new(-25., 0., 0.),
-            _ => Vec3::ZERO,
-        };
+        self.actors[actor].rotation = kind.default_rotation();
         Ok(actor)
     }
 

@@ -1356,7 +1356,7 @@ impl Editor {
                         }
                     });
                 }
-                ui.small("Location");
+                changed |= reset_vector_header(ui, "Location", &mut actor.position, Vec3::ZERO);
                 changed |= gizmo_xyz(
                     ui,
                     &mut actor.position,
@@ -1366,7 +1366,13 @@ impl Editor {
                         .translation_snap
                         .then_some(self.settings.translation_step),
                 );
-                ui.small("Rotation (degrees)");
+                let default_rotation = match actor.scene {
+                    Some(crate::project::SceneActor::DirectionalLight(light))
+                        if self.project.outdoor && light.atmosphere_sun => Vec3::new(29., 145., 0.),
+                    Some(scene) => scene.kind().default_rotation(),
+                    None => Vec3::ZERO,
+                };
+                changed |= reset_vector_header(ui, "Rotation (degrees)", &mut actor.rotation, default_rotation);
                 changed |= gizmo_xyz(
                     ui,
                     &mut actor.rotation,
@@ -1376,7 +1382,7 @@ impl Editor {
                         .rotation_snap
                         .then_some(self.settings.rotation_step),
                 );
-                ui.small("Scale (local axes)");
+                changed |= reset_vector_header(ui, "Scale (local axes)", &mut actor.scale_axes, Vec3::ONE);
                 let mut scale = actor.effective_scale();
                 if gizmo_xyz(ui, &mut scale, 0.001..=1000., 0.01,
                     self.settings.scale_snap.then_some(self.settings.scale_step)) {
@@ -1403,6 +1409,7 @@ impl Editor {
                         );
                         changed = true;
                     }
+                    changed |= placement::reset_value(ui, "Uniform multiplier", &mut actor.scale, 1.);
                 });
                 if detail_page != DetailPage::All && actor.scene.is_none() && self.project.assets[actor.asset].builtin.is_none() {
                     self.physics_controls(ui, &mut actor);
@@ -1518,12 +1525,25 @@ impl Editor {
             }
             if !room { ui.weak("Physics body limit reached."); }
             if let Some(body) = &mut actor.physics {
-                ui.add(egui::Slider::new(&mut body.restitution, 0.0..=1.).text("Bounciness"));
+                let defaults = crate::physics::PhysicsSettings::default();
+                ui.horizontal(|ui| {
+                    ui.add(egui::Slider::new(&mut body.restitution, 0.0..=1.).text("Bounciness"));
+                    placement::reset_value(ui, "Bounciness", &mut body.restitution, defaults.restitution);
+                });
                 if body.enabled {
-                    ui.add(egui::DragValue::new(&mut body.mass).range(0.01..=100_000.).prefix("Mass ").speed(0.1));
-                    ui.add(egui::Slider::new(&mut body.gravity_scale, 0.0..=8.).text("Gravity Scale"));
-                    ui.add(egui::DragValue::new(&mut body.floor_height).range(-100_000.0..=100_000.).prefix("Floor Y ").speed(0.1));
-                    ui.label("Initial velocity (units/sec)");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut body.mass).range(0.01..=100_000.).prefix("Mass ").speed(0.1));
+                        placement::reset_value(ui, "Mass", &mut body.mass, defaults.mass);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Slider::new(&mut body.gravity_scale, 0.0..=8.).text("Gravity Scale"));
+                        placement::reset_value(ui, "Gravity Scale", &mut body.gravity_scale, defaults.gravity_scale);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut body.floor_height).range(-100_000.0..=100_000.).prefix("Floor Y ").speed(0.1));
+                        placement::reset_value(ui, "Floor Y", &mut body.floor_height, defaults.floor_height);
+                    });
+                    reset_vector_header(ui, "Initial velocity (units/sec)", &mut body.linear_velocity, defaults.linear_velocity);
                     xyz(ui, &mut body.linear_velocity, -250.0..=250., 0.1, None);
                     ui.weak("Starts from the authored pose at frame 0. Simulated positions override transform keys.");
                 }
@@ -3435,6 +3455,13 @@ fn menu_section(ui: &mut egui::Ui, name: &str) {
 fn snapped(value: f32, step: Option<f32>, range: std::ops::RangeInclusive<f32>) -> f32 {
     step.map_or(value, |step| (value / step).round() * step)
         .clamp(*range.start(), *range.end())
+}
+
+fn reset_vector_header(ui: &mut egui::Ui, label: &str, value: &mut Vec3, default: Vec3) -> bool {
+    ui.horizontal(|ui| {
+        ui.small(label);
+        placement::reset_value(ui, label, value, default)
+    }).inner
 }
 
 fn gizmo_xyz(

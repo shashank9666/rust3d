@@ -445,6 +445,34 @@ impl Editor {
         }
     }
 
+    fn default_scene_details(&self, index: usize, kind: SceneActorKind) -> SceneActor {
+        let mut defaults = kind.settings();
+        if self.project.outdoor && self.project.outdoor_role(kind) == Some(index) {
+            match &mut defaults {
+                SceneActor::DirectionalLight(light) => {
+                    light.atmosphere_sun = true;
+                    light.intensity = 2.15;
+                }
+                SceneActor::SkyLight(light) => {
+                    light.intensity = 0.33;
+                    light.color = [0.64, 0.75, 0.96];
+                }
+                SceneActor::HeightFog(fog) => {
+                    fog.density = 0.0015;
+                    fog.falloff = 0.065;
+                    fog.color = [0.52, 0.63, 0.73];
+                }
+                SceneActor::VolumetricCloud(cloud) => {
+                    cloud.coverage = 0.49;
+                    cloud.altitude = 125.;
+                    cloud.thickness = 48.;
+                }
+                _ => {}
+            }
+        }
+        defaults
+    }
+
     pub(super) fn scene_actor_properties(
         &mut self,
         ui: &mut egui::Ui,
@@ -455,11 +483,12 @@ impl Editor {
         ui.strong(scene.kind().label());
         let mut changed = false;
         let kind = scene.kind();
-        match scene {
-            SceneActor::Camera(camera) | SceneActor::CineCamera(camera) => {
+        match (scene, self.default_scene_details(index, kind)) {
+            (SceneActor::Camera(camera), SceneActor::Camera(defaults)) | (SceneActor::CineCamera(camera), SceneActor::CineCamera(defaults)) => {
                 if kind == SceneActorKind::CineCamera {
                     let mut lens = camera.lens.unwrap_or_default();
                     let old = lens;
+                    let default_lens = defaults.lens.unwrap_or_default();
                     let mut focal = old.focal_length(camera.fov_deg);
                     let old_focal = focal;
                     ui.strong("Current Camera Settings");
@@ -484,14 +513,14 @@ impl Editor {
                                 "Sensor Width (mm)",
                                 &mut lens.sensor_width_mm,
                                 1. ..=100.,
-                                0.05,
+                                0.05, default_lens.sensor_width_mm,
                             );
                             number(
                                 ui,
                                 "Sensor Height (mm)",
                                 &mut lens.sensor_height_mm,
                                 1. ..=100.,
-                                0.05,
+                                0.05, default_lens.sensor_height_mm,
                             );
                             ui.small(format!("Sensor Aspect Ratio: {:.3}", lens.aspect()));
                         });
@@ -503,27 +532,27 @@ impl Editor {
                                 "Min Focal Length (mm)",
                                 &mut lens.min_focal_mm,
                                 1. ..=lens.max_focal_mm,
-                                0.25,
+                                0.25, default_lens.min_focal_mm,
                             );
                             number(
                                 ui,
                                 "Max Focal Length (mm)",
                                 &mut lens.max_focal_mm,
                                 lens.min_focal_mm..=2000.,
-                                0.25,
+                                0.25, default_lens.max_focal_mm,
                             );
-                            number(ui, "Squeeze Factor", &mut lens.squeeze, 1. ..=3., 0.025);
+                            number(ui, "Squeeze Factor", &mut lens.squeeze, 1. ..=3., 0.025, default_lens.squeeze);
                         });
                     number(
                         ui,
                         "Current Focal Length (mm)",
                         &mut focal,
                         lens.min_focal_mm..=lens.max_focal_mm,
-                        0.25,
+                        0.25, default_lens.focal_length(defaults.fov_deg),
                     );
                     let enabled_gate = camera.lens.is_some_and(|l| !l.unconstrained);
                     let mut gate = enabled_gate;
-                    if ui.checkbox(&mut gate, "Constrain Aspect Ratio").changed() {
+                    if checkbox(ui, "Constrain Aspect Ratio", &mut gate, !default_lens.unconstrained) {
                         lens.unconstrained = !gate;
                         camera.lens = Some(lens);
                         changed = true;
@@ -535,22 +564,20 @@ impl Editor {
                     }
                     ui.small(format!("Vertical Field of View: {:.2}°", camera.fov_deg));
                 } else {
-                    changed |= number(ui, "Field of View", &mut camera.fov_deg, 5. ..=170., 0.3);
+                    changed |= number(ui, "Field of View", &mut camera.fov_deg, 5. ..=170., 0.3, defaults.fov_deg);
                 }
                 changed |= number(
                     ui,
                     "Current Aperture (f-stop)",
                     &mut camera.aperture,
                     0.7..=64.,
-                    0.1,
+                    0.1, defaults.aperture,
                 );
                 egui::CollapsingHeader::new("Focus Settings")
                     .default_open(true)
                     .show(ui, |ui| {
                         if kind == SceneActorKind::CineCamera {
-                            changed |= ui
-                                .checkbox(&mut camera.depth_of_field, "Enable Depth of Field")
-                                .changed();
+                            changed |= checkbox(ui, "Enable Depth of Field", &mut camera.depth_of_field, defaults.depth_of_field);
                             if ui.button("Pick Focus in Viewport").on_hover_text(
                                 "Pilot this camera and click geometry to set manual focus distance. Esc cancels."
                             ).clicked() {
@@ -566,7 +593,7 @@ impl Editor {
                             "Manual Focus Distance",
                             &mut camera.focus_distance,
                             0.01..=10000.,
-                            0.5,
+                            0.5, defaults.focus_distance,
                         );
                     });
                 if kind == SceneActorKind::CineCamera {
@@ -574,7 +601,7 @@ impl Editor {
                     egui::CollapsingHeader::new("Look-at Tracking Settings")
                         .default_open(true)
                         .show(ui, |ui| {
-                            ui.checkbox(&mut tracking.enabled, "Enable Look-at Tracking");
+                            checkbox(ui, "Enable Look-at Tracking", &mut tracking.enabled, false);
                             let label = tracking.target
                                 .and_then(|i| self.project.actors.get(i))
                                 .map_or_else(|| "None".into(), |actor| actor.name.clone());
@@ -594,12 +621,13 @@ impl Editor {
                                             }
                                         }
                                     });
+                                reset_value(ui, "Actor to Track", &mut tracking.target, None);
                             });
                             ui.small("Relative Offset (target-local, metres)");
                             // Keep the same display axes as Transform Details.
-                            number(ui, "X", &mut tracking.offset.x, -10_000. ..=10_000., 0.05);
-                            number(ui, "Y", &mut tracking.offset.z, -10_000. ..=10_000., 0.05);
-                            number(ui, "Z", &mut tracking.offset.y, -10_000. ..=10_000., 0.05);
+                            number(ui, "X", &mut tracking.offset.x, -10_000. ..=10_000., 0.05, 0.);
+                            number(ui, "Y", &mut tracking.offset.z, -10_000. ..=10_000., 0.05, 0.);
+                            number(ui, "Z", &mut tracking.offset.y, -10_000. ..=10_000., 0.05, 0.);
                             if tracking.enabled && tracking.target.and_then(|i| self.project.actors.get(i)).is_none() {
                                 ui.small("Choose an actor. Until then, the camera uses its authored rotation.");
                             }
@@ -622,140 +650,136 @@ impl Editor {
                     self.pilot_camera = if active { None } else { Some(index) };
                 }
             }
-            SceneActor::LevelSequence => {
+            (SceneActor::LevelSequence, _) => {
                 if ui.button("Open Sequencer").clicked() && !self.show_sequencer {
                     self.toggle_sequencer();
                 }
             }
-            SceneActor::DirectionalLight(light) | SceneActor::SkyLight(light) => {
+            (SceneActor::DirectionalLight(light), SceneActor::DirectionalLight(defaults)) | (SceneActor::SkyLight(light), SceneActor::SkyLight(defaults)) => {
                 if kind == SceneActorKind::DirectionalLight {
-                    changed |= ui
-                        .checkbox(&mut light.atmosphere_sun, "Atmosphere Sun Light")
-                        .on_hover_text(
-                            "Rotation drives the sky, cloud lighting and aerial perspective.",
-                        )
-                        .changed();
+                    changed |= checkbox(ui, "Atmosphere Sun Light", &mut light.atmosphere_sun, defaults.atmosphere_sun);
                     changed |= live_shadow_control(ui, &mut light.live_shadows);
                     changed |= shadow_optics_control(ui, light, kind == SceneActorKind::DirectionalLight);
                 }
-                changed |= number(ui, "Intensity", &mut light.intensity, 0. ..=64., 0.05);
-                changed |= color(ui, "Light Color", &mut light.color);
+                changed |= number(ui, "Intensity", &mut light.intensity, 0. ..=64., 0.05, defaults.intensity);
+                changed |= color(ui, "Light Color", &mut light.color, defaults.color);
                 if kind == SceneActorKind::DirectionalLight {
                     let mut enabled = light.temperature_kelvin.is_some();
-                    if ui.checkbox(&mut enabled, "Use Temperature").changed() {
+                    if checkbox(ui, "Use Temperature", &mut enabled, defaults.temperature_kelvin.is_some()) {
                         light.temperature_kelvin = enabled.then_some(6500.);
                         changed = true;
                     }
                     if let Some(k) = &mut light.temperature_kelvin {
-                        changed |= number(ui, "Temperature (K)", k, 1500. ..=20_000., 25.);
+                        changed |= number(ui, "Temperature (K)", k, 1500. ..=20_000., 25., 6500.);
                     }
                 }
             }
-            SceneActor::PointLight(light)
-            | SceneActor::SpotLight(light)
-            | SceneActor::RectLight(light) => {
-                changed |= number(ui, "Intensity", &mut light.intensity, 0. ..=64., 0.05);
-                changed |= color(ui, "Light Color", &mut light.color);
+            (SceneActor::PointLight(light), SceneActor::PointLight(defaults))
+            | (SceneActor::SpotLight(light), SceneActor::SpotLight(defaults))
+            | (SceneActor::RectLight(light), SceneActor::RectLight(defaults)) => {
+                changed |= number(ui, "Intensity", &mut light.intensity, 0. ..=64., 0.05, defaults.intensity);
+                changed |= color(ui, "Light Color", &mut light.color, defaults.color);
                 changed |= number(
                     ui,
                     "Attenuation Radius",
                     &mut light.range,
                     0.1..=1000.,
-                    0.25,
+                    0.25, defaults.range,
                 );
                 if kind == SceneActorKind::SpotLight {
-                    changed |= number(ui, "Outer Cone Angle", &mut light.cone_deg, 1. ..=89., 0.2);
+                    changed |= number(ui, "Outer Cone Angle", &mut light.cone_deg, 1. ..=89., 0.2, defaults.cone_deg);
                     changed |= live_shadow_control(ui, &mut light.live_shadows);
                     changed |= shadow_optics_control(ui, light, kind == SceneActorKind::DirectionalLight);
                 }
                 if kind == SceneActorKind::RectLight {
-                    changed |= number(ui, "Source Width", &mut light.width, 0.05..=100., 0.1);
-                    changed |= number(ui, "Source Height", &mut light.height, 0.05..=100., 0.1);
+                    changed |= number(ui, "Source Width", &mut light.width, 0.05..=100., 0.1, defaults.width);
+                    changed |= number(ui, "Source Height", &mut light.height, 0.05..=100., 0.1, defaults.height);
                 }
             }
-            SceneActor::HeightFog(fog) => {
-                changed |= number(ui, "Fog Density", &mut fog.density, 0. ..=2., 0.005);
-                changed |= number(ui, "Height Falloff", &mut fog.falloff, 0. ..=4., 0.01);
-                changed |= color(ui, "Fog Color", &mut fog.color);
+            (SceneActor::HeightFog(fog), SceneActor::HeightFog(defaults)) => {
+                changed |= number(ui, "Fog Density", &mut fog.density, 0. ..=2., 0.005, defaults.density);
+                changed |= number(ui, "Height Falloff", &mut fog.falloff, 0. ..=4., 0.01, defaults.falloff);
+                changed |= color(ui, "Fog Color", &mut fog.color, defaults.color);
             }
-            SceneActor::SkyAtmosphere(sky) => {
-                changed |= number(ui, "Strength", &mut sky.strength, 0. ..=4., 0.03);
-                changed |= color(ui, "Sky Color", &mut sky.color);
+            (SceneActor::SkyAtmosphere(sky), SceneActor::SkyAtmosphere(defaults)) => {
+                changed |= number(ui, "Strength", &mut sky.strength, 0. ..=4., 0.03, defaults.strength);
+                changed |= color(ui, "Sky Color", &mut sky.color, defaults.color);
             }
-            SceneActor::WaterLake(lake) => {
+            (SceneActor::WaterLake(lake), SceneActor::WaterLake(defaults)) => {
                 ui.strong("Water Surface");
                 if !self.gpu.supports_lakes() {
                     ui.colored_label(ERROR,"Water rendering is disabled on this backend. On Windows, restart Rust3D with DirectX 12.");
                 }
-                changed |= number(ui, "Width", &mut lake.width, 0.5..=4000., 0.2);
-                changed |= number(ui, "Length", &mut lake.length, 0.5..=4000., 0.2);
-                changed |= number(ui, "Ripple Strength", &mut lake.ripple, 0. ..=1., 0.01);
-                changed |= number(ui, "Wave Speed", &mut lake.speed, 0. ..=6., 0.05);
-                changed |= number(ui, "Depth / Clarity", &mut lake.clarity, 0.1..=30., 0.05);
-                changed |= color(ui, "Shallow Color", &mut lake.shallow);
-                changed |= color(ui, "Deep Color", &mut lake.deep);
+                changed |= number(ui, "Width", &mut lake.width, 0.5..=4000., 0.2, defaults.width);
+                changed |= number(ui, "Length", &mut lake.length, 0.5..=4000., 0.2, defaults.length);
+                changed |= number(ui, "Ripple Strength", &mut lake.ripple, 0. ..=1., 0.01, defaults.ripple);
+                changed |= number(ui, "Wave Speed", &mut lake.speed, 0. ..=6., 0.05, defaults.speed);
+                changed |= number(ui, "Depth / Clarity", &mut lake.clarity, 0.1..=30., 0.05, defaults.clarity);
+                changed |= color(ui, "Shallow Color", &mut lake.shallow, defaults.shallow);
+                changed |= color(ui, "Deep Color", &mut lake.deep, defaults.deep);
                 ui.small("Move vertically to set water level. Yaw rotates the lake; it stays horizontal.");
             }
-            SceneActor::VolumetricCloud(cloud) => {
-                changed |= number(ui, "Coverage", &mut cloud.coverage, 0. ..=1., 0.01);
-                changed |= number(ui, "Opacity", &mut cloud.opacity, 0. ..=1., 0.01);
+            (SceneActor::VolumetricCloud(cloud), SceneActor::VolumetricCloud(defaults)) => {
+                changed |= number(ui, "Coverage", &mut cloud.coverage, 0. ..=1., 0.01, defaults.coverage);
+                changed |= number(ui, "Opacity", &mut cloud.opacity, 0. ..=1., 0.01, defaults.opacity);
                 changed |= number(
                     ui,
                     "Layer Bottom Altitude (m)",
                     &mut cloud.altitude,
                     5. ..=5000.,
-                    1.,
+                    1., defaults.altitude,
                 );
                 changed |= number(
                     ui,
                     "Layer Height (m)",
                     &mut cloud.thickness,
                     5. ..=1000.,
-                    1.,
+                    1., defaults.thickness,
                 );
                 changed |= number(
                     ui,
                     "Wind Speed (m/s)",
                     &mut cloud.wind_speed,
                     0. ..=150.,
-                    0.25,
+                    0.25, defaults.wind_speed,
                 );
                 changed |= number(
                     ui,
                     "Wind Heading",
                     &mut cloud.wind_heading_deg,
                     -360. ..=360.,
-                    1.,
+                    1., defaults.wind_heading_deg,
                 );
                 ui.small("Native ray-marched cloud layer. Animate with Realtime Viewport or Sequencer time.");
             }
-            SceneActor::Volume(volume) => {
+            (SceneActor::Volume(volume), SceneActor::Volume(defaults)) => {
                 ui.small("Editor bounds only. Does not affect physics or rendering.");
+                changed |= super::reset_vector_header(ui, "Bounds Size", &mut volume.size, defaults.size);
                 changed |= xyz(ui, &mut volume.size, 0.05..=1000., 0.1, None);
             }
-            SceneActor::ParticleEmitter(emitter) => {
+            (SceneActor::ParticleEmitter(emitter), SceneActor::ParticleEmitter(defaults)) => {
                 ui.strong("Emission");
-                changed |= number(ui, "Rate / sec", &mut emitter.rate, 0.0..=96., 1.);
-                changed |= number(ui, "Lifetime (sec)", &mut emitter.lifetime, 0.05..=8., 0.05);
-                changed |= number(ui, "Speed", &mut emitter.speed, 0.0..=50., 0.1);
+                changed |= number(ui, "Rate / sec", &mut emitter.rate, 0.0..=96., 1., defaults.rate);
+                changed |= number(ui, "Lifetime (sec)", &mut emitter.lifetime, 0.05..=8., 0.05, defaults.lifetime);
+                changed |= number(ui, "Speed", &mut emitter.speed, 0.0..=50., 0.1, defaults.speed);
                 changed |= number(
                     ui,
                     "Spread (degrees)",
                     &mut emitter.spread_deg,
                     0.0..=90.,
-                    1.,
+                    1., defaults.spread_deg,
                 );
-                changed |= number(ui, "Size", &mut emitter.size, 0.01..=5., 0.02);
-                changed |= number(ui, "Gravity", &mut emitter.gravity, -30.0..=30., 0.1);
+                changed |= number(ui, "Size", &mut emitter.size, 0.01..=5., 0.02, defaults.size);
+                changed |= number(ui, "Gravity", &mut emitter.gravity, -30.0..=30., 0.1, defaults.gravity);
+                changed |= color(ui, "Color", &mut emitter.color, defaults.color);
                 ui.horizontal(|ui| {
-                    ui.label("Color");
-                    changed |= ui.color_edit_button_rgb(&mut emitter.color).changed();
                     ui.label("Seed");
                     changed |= ui.add(egui::DragValue::new(&mut emitter.seed)).changed();
+                    changed |= reset_value(ui, "Seed", &mut emitter.seed, defaults.seed);
                 });
                 ui.small("Scrub or play Sequencer to preview the effect.");
             }
-            SceneActor::Empty => {}
+            _ => {}
         }
         changed
     }
@@ -940,25 +964,54 @@ fn selected_actor_guides_follow_editable_dimensions() {
     );
 }
 
+pub(super) fn reset_value<T: PartialEq + Copy + std::fmt::Debug>(
+    ui: &mut egui::Ui, label: &str, value: &mut T, default: T,
+) -> bool {
+    ui.push_id(("reset-detail", label), |ui| {
+        let reset = ui.add_enabled(*value != default, egui::Button::new("↶").small())
+            .on_hover_text(format!("Reset {label} to default: {default:?}"));
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(egui::Id::new(("test-details-reset", label)), reset.rect)
+        });
+        if reset.clicked() { *value = default; return true; }
+        false
+    }).inner
+}
+
+fn checkbox(ui: &mut egui::Ui, label: &str, value: &mut bool, default: bool) -> bool {
+    ui.horizontal(|ui| {
+        ui.checkbox(value, label).changed() | reset_value(ui, label, value, default)
+    }).inner
+}
+
 fn number(
     ui: &mut egui::Ui,
     label: &str,
     v: &mut f32,
     range: std::ops::RangeInclusive<f32>,
     speed: f32,
+    default: f32,
 ) -> bool {
-    ui.horizontal(|ui| {
+    // Related min/max controls constrain a reset just as they constrain a drag.
+    let default = default.clamp(*range.start(), *range.end());
+    ui.horizontal_wrapped(|ui| {
         ui.label(label);
-        ui.add(egui::DragValue::new(v).range(range).speed(speed))
-            .changed()
+        ui.add(egui::DragValue::new(v).range(range).speed(speed)).changed()
+            | reset_value(ui, label, v, default)
     })
     .inner
 }
 
-fn color(ui: &mut egui::Ui, label: &str, value: &mut [f32; 3]) -> bool {
+fn color(ui: &mut egui::Ui, label: &str, value: &mut [f32; 3], default: [f32; 3]) -> bool {
     ui.horizontal(|ui| {
         ui.label(label);
-        ui.color_edit_button_rgb(value).changed()
+        // The picker converts through its display color space. Don't round an
+        // authored color just because an unrelated field was edited this frame.
+        let mut draft = *value;
+        let changed = ui.color_edit_button_rgb(&mut draft).changed();
+        if changed { *value = draft; }
+        changed | reset_value(ui, label, value, default)
     })
     .inner
 }
@@ -989,6 +1042,7 @@ fn live_shadow_control(ui: &mut egui::Ui, value: &mut Option<bool>) -> bool {
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-light-shadows-menu"), control.response.rect));
         #[cfg(not(test))]
         let _ = control;
+        reset_value(ui, "Live Shadows", value, None);
     });
     previous != *value
 }
@@ -1001,8 +1055,8 @@ fn shadow_optics_control(ui: &mut egui::Ui, light: &mut crate::project::LightSet
     } else {
         ("Shadow Source Radius (m)", 1., 0.01)
     };
-    let source_changed = number(ui, label, &mut source, 0. ..=max, speed);
-    let length_changed = number(ui, "Contact Shadow Length (m)", &mut length, 0. ..=1., 0.01);
+    let source_changed = number(ui, label, &mut source, 0. ..=max, speed, 0.);
+    let length_changed = number(ui, "Contact Shadow Length (m)", &mut length, 0. ..=1., 0.01, 0.);
     if source_changed { light.shadow_source_size = (source > 0.).then_some(source); }
     if length_changed { light.contact_shadow_length = (length > 0.).then_some(length); }
     source_changed || length_changed

@@ -2345,3 +2345,75 @@ fn spotlight_details_live_shadow_setting_saves_and_reopens() -> Result<()> {
     assert_eq!(get(&Project::open(dir.path())?), Some(true));
     Ok(())
 }
+
+#[test]
+#[ignore = "native Details property controls, undo/redo and save/reopen"]
+fn details_resets_individual_actor_properties() -> Result<()> {
+    use crate::project::{SceneActor, SceneActorKind, Starter};
+    let gpu = offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let mut project = Project::create_with_starter(dir.path(), "Reset Preview", Starter::Outdoor)?;
+    let sun = project.outdoor_role(SceneActorKind::DirectionalLight).unwrap();
+    project.actors[sun].rotation = Vec3::new(4., 150., 0.);
+    if let Some(SceneActor::DirectionalLight(light)) = &mut project.actors[sun].scene {
+        light.intensity = 4.25;
+        light.color = [0.2, 0.45, 0.7];
+        light.live_shadows = Some(false);
+    }
+    let camera = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::ZERO)?;
+    if let Some(SceneActor::CineCamera(cam)) = &mut project.actors[camera].scene {
+        cam.focus_distance = 37.;
+        cam.aperture = 6.3;
+    }
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(780., 980.))),
+            events, ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.actor_details(ui));
+        });
+    };
+    let click = |app: &mut Editor, property: &str| {
+        for _ in 0..2 { draw(app, vec![]); }
+        let pos = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(("test-details-reset",property))))
+            .expect(property).center();
+        for pressed in [true, false] {
+            draw(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+    };
+    let light = |p: &Project| match p.actors[sun].scene {
+        Some(SceneActor::DirectionalLight(s)) => s,
+        _ => unreachable!(),
+    };
+    app.select_actor(sun);
+    click(&mut app, "Intensity");
+    assert_eq!(light(&app.project).intensity, 2.15);
+    assert_eq!(light(&app.project).color, [0.2,0.45,0.7]);
+    assert_eq!(app.project.actors[sun].rotation, Vec3::new(4.,150.,0.));
+    click(&mut app, "Rotation (degrees)");
+    assert_eq!(app.project.actors[sun].rotation, Vec3::new(29.,145.,0.));
+    app.run_command(&ctx, commands::Action::Undo);
+    assert_eq!(app.project.actors[sun].rotation, Vec3::new(4.,150.,0.));
+    app.run_command(&ctx, commands::Action::Redo);
+    assert_eq!(app.project.actors[sun].rotation, Vec3::new(29.,145.,0.));
+    click(&mut app, "Live Shadows");
+    assert_eq!(light(&app.project).live_shadows, None);
+    click(&mut app, "Light Color");
+    assert_eq!(light(&app.project).color, [1.;3]);
+    app.select_actor(camera);
+    click(&mut app, "Manual Focus Distance");
+    assert!(app.save());
+    let reopened = Project::open_existing(&app.project.root)?;
+    assert_eq!(light(&reopened).intensity, 2.15);
+    assert_eq!(light(&reopened).live_shadows, None);
+    assert_eq!(reopened.actors[sun].rotation, Vec3::new(29.,145.,0.));
+    let Some(SceneActor::CineCamera(cam)) = reopened.actors[camera].scene else { unreachable!() };
+    assert_eq!(cam.focus_distance, 10.);
+    assert_eq!(cam.aperture, 6.3);
+    Ok(())
+}

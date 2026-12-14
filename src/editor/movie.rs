@@ -21,6 +21,8 @@ use std::{
 
 #[path = "movie_spatial_aa.rs"]
 mod spatial_aa;
+#[path = "movie_widget_overlay.rs"]
+mod widget_overlay;
 
 const SAMPLE_COUNTS: [u32; 4] = [1, 2, 4, 8];
 
@@ -127,6 +129,8 @@ struct RenderPreset {
     shutter: Shutter,
     #[serde(default)]
     supersample: bool,
+    #[serde(default)]
+    widget_overlay: bool,
 }
 
 impl RenderPreset {
@@ -206,6 +210,7 @@ pub(in crate::editor) struct MovieUi {
     presets: RenderPresets,
     preset_name: String,
     supersample: bool,
+    widget_overlay: bool,
     preset_notice: Option<(bool, String)>,
     shot_edit: bool,
     source_range: Option<(u32, u32)>,
@@ -221,6 +226,7 @@ impl MovieUi {
             self.size = size;
             self.shutter = preset.shutter;
             self.supersample = preset.supersample;
+            self.widget_overlay = preset.widget_overlay;
         }
     }
 
@@ -230,6 +236,7 @@ impl MovieUi {
             size: SIZES[self.size].0,
             shutter: self.shutter,
             supersample: self.supersample,
+            widget_overlay: self.widget_overlay,
         };
         self.preset_notice = Some(match RenderPresets::store(root, name, preset, replace) {
             Ok(presets) => {
@@ -273,6 +280,7 @@ impl Default for MovieUi {
             presets: RenderPresets::default(),
             preset_name: String::new(),
             supersample: false,
+            widget_overlay: false,
             preset_notice: None,
             shot_edit: false,
             source_range: None,
@@ -307,6 +315,7 @@ struct Options {
     last: u32,
     shutter: Shutter,
     supersample: bool,
+    widget_overlay: bool,
     shot_edit: bool,
 }
 
@@ -351,6 +360,7 @@ impl Options {
             last,
             shutter: Shutter::default(),
             supersample: false,
+            widget_overlay: false,
             shot_edit: false,
         })
     }
@@ -374,6 +384,7 @@ struct MovieScene {
     rigs: Vec<Option<Arc<crate::rig::Rig>>>,
     sequence: Sequence,
     blueprint: crate::blueprint::Blueprint,
+    widget_blueprint: crate::widget_blueprint::WidgetBlueprint,
     camera: OrbitCamera,
     view: ViewConfig,
     exposure_ev: f32,
@@ -732,6 +743,12 @@ impl Editor {
                     let [w, h] = capture_size(SIZES[self.movie.size].0, true);
                     ui.weak(format!("Capture {w} × {h}; output resolution stays unchanged."));
                 }
+                let widget_overlay = ui.checkbox(&mut self.movie.widget_overlay, "Render Widget Overlay")
+                    .on_hover_text("Composite the authored Widget Blueprint after camera effects. Runs Preview Start once; interactive events are not played.");
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-export-widget-overlay"), widget_overlay.rect));
+                #[cfg(not(test))]
+                let _ = widget_overlay;
                 ui.horizontal(|ui| {
                     ui.label("Frames");
                     let last_frame = if self.movie.shot_edit {
@@ -865,6 +882,7 @@ impl Editor {
             .and_then(|mut opts| {
                 opts.shutter = self.movie.shutter;
                 opts.supersample = self.movie.supersample;
+                opts.widget_overlay = self.movie.widget_overlay;
                 opts.shot_edit = self.movie.shot_edit;
                 self.start_movie(opts, ctx)
             });
@@ -936,6 +954,7 @@ impl Editor {
                 .collect(),
             sequence: self.project.sequence.clone(),
             blueprint: self.project.blueprint.clone(),
+            widget_blueprint: if opts.widget_overlay { self.project.widget_blueprint.clone() } else { Default::default() },
             camera: self.camera,
             view: self.free_view_config(),
             exposure_ev: self.viewport_exposure_ev(),
@@ -1036,6 +1055,8 @@ fn render_png_sequence(
     let pending = tempfile::Builder::new().prefix(".rust3d-png-").tempdir_in(parent)?;
     let mut frames = Vec::new();
     let mut pixels = Vec::new();
+    let mut composited = Vec::new();
+    let overlay = opts.widget_overlay.then(|| widget_overlay::Overlay::new(&scene.widget_blueprint, opts.size)).transpose()?.flatten();
     let mut spatial = (size != opts.size).then(|| spatial_aa::Resolve::new(size, opts.size)).transpose()?;
     render_frames(scene, viewport, opts, progress, size, |viewport, staging, frame| {
         pixels.clear();
@@ -1046,6 +1067,12 @@ fn render_png_sequence(
         } else {
             pixels.as_slice()
         };
+        let image = if let Some(overlay) = &overlay {
+            composited.clear();
+            composited.extend_from_slice(image);
+            overlay.composite(&mut composited)?;
+            composited.as_slice()
+        } else { image };
         let mut file = tempfile::NamedTempFile::new_in(pending.path())?;
         image::codecs::png::PngEncoder::new(file.as_file_mut()).write_image(
             image,
@@ -1121,6 +1148,8 @@ fn export_movie(
     let mut spatial = (render_size != opts.size)
         .then(|| spatial_aa::Resolve::new(render_size, opts.size)).transpose()?;
     let mut pixels = Vec::new();
+    let mut composited = Vec::new();
+    let overlay = opts.widget_overlay.then(|| widget_overlay::Overlay::new(&scene.widget_blueprint, opts.size)).transpose()?.flatten();
     let mut command = Command::new(ffmpeg);
     #[cfg(target_os = "windows")]
     {
@@ -1196,14 +1225,20 @@ fn export_movie(
     let rendering = (|| -> Result<()> {
         let mut input = child.stdin.take().context("FFmpeg input unavailable")?;
         render_frames(scene, &mut viewport, opts, progress, render_size, |viewport, staging, _| {
-            if let Some(resolve) = &mut spatial {
-                pixels.clear();
-                viewport.read_rgba(render_size, staging, &mut pixels)?;
-                check_cancel(progress)?;
-                input.write_all(resolve.frame(&pixels)?).context("send resolved frame to FFmpeg")
-            } else {
-                viewport.read_rgba(render_size, staging, &mut input).context("send frame to FFmpeg")
+            if spatial.is_none() && overlay.is_none() {
+                return viewport.read_rgba(render_size, staging, &mut input).context("send frame to FFmpeg");
             }
+            pixels.clear();
+            viewport.read_rgba(render_size, staging, &mut pixels)?;
+            check_cancel(progress)?;
+            let image = if let Some(resolve) = &mut spatial { resolve.frame(&pixels)? } else { pixels.as_slice() };
+            let image = if let Some(overlay) = &overlay {
+                composited.clear();
+                composited.extend_from_slice(image);
+                overlay.composite(&mut composited)?;
+                composited.as_slice()
+            } else { image };
+            input.write_all(image).context("send resolved frame to FFmpeg")
         })
     })();
     if rendering.is_err() {
@@ -1481,6 +1516,60 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "native wgpu adapter and FFmpeg required"]
+    fn widget_overlay_survives_png_and_mp4_output_resolve() -> Result<()> {
+        use crate::widget_blueprint::{Op, WidgetKind, Wire};
+        let gpu = offscreen_gpu()?;
+        let folder = tempfile::tempdir()?;
+        let mut project = Project::create_with_starter(folder.path(), "Overlay Test", Starter::Outdoor)?;
+        let doc = &mut project.widget_blueprint;
+        let id = doc.add_widget(WidgetKind::Panel).unwrap();
+        doc.widgets[0].rect = [0.,0.,200.,120.];
+        doc.widgets[0].color = [208,30,36];
+        doc.widgets[0].text.clear();
+        doc.widgets[0].visible = false;
+        let start = doc.add_node(Op::OnStart).unwrap();
+        let show = doc.add_node(Op::SetVisible { widget: Some(id), value: true }).unwrap();
+        let text = doc.add_node(Op::SetText { widget: Some(id), text: "Scene 1".into() }).unwrap();
+        doc.connect(Wire { from:start, port:0, to:show })?;
+        doc.connect(Wire { from:show, port:0, to:text })?;
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        let ctx = egui::Context::default();
+        let output = |app: &mut Editor, format, name, enabled| -> Result<PathBuf> {
+            let mut opts = Options::for_format(folder.path(), name, [320, 180], 0, 0, format)?;
+            opts.supersample = true;
+            opts.widget_overlay = enabled;
+            opts.shutter.samples = 2;
+            app.start_movie(opts, &ctx)?;
+            let job = app.movie.job.take().context("export worker did not start")?;
+            job.finished.recv_timeout(Duration::from_secs(90))?
+        };
+        let actual = output(&mut app, ExportFormat::PngSequence, "with-overlay", true)?;
+        let baseline = output(&mut app, ExportFormat::PngSequence, "without-overlay", false)?;
+        let read = |path: PathBuf| -> Result<image::RgbaImage> {
+            Ok(image::open(path.join("frame_0000.png"))?.into_rgba8())
+        };
+        let actual = read(actual)?;
+        let baseline = read(baseline)?;
+        assert_eq!(actual.get_pixel(30,10).0, [208,30,36,255]);
+        assert_ne!(actual.get_pixel(30,10), baseline.get_pixel(30,10));
+        assert_eq!(actual.get_pixel(180,120), baseline.get_pixel(180,120));
+        assert!((20..46).any(|y| (3..35).any(|x| {
+            let p = actual.get_pixel(x,y).0;
+            p[0] > 220 && p[1] > 180 && p[2] > 180
+        })), "startup text glyphs are absent");
+        assert!(!app.project.widget_blueprint.widgets[0].visible, "export changed authored state");
+        let mp4 = output(&mut app, ExportFormat::Mp4, "overlay.mp4", true)?;
+        let ffmpeg = std::env::var_os("RE5_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
+        let decoded = Command::new(ffmpeg).args(["-v","error","-i"]).arg(mp4)
+            .args(["-frames:v","1","-f","rawvideo","-pix_fmt","rgba","pipe:1"]).output()?;
+        ensure!(decoded.status.success(), "Could not decode widget-overlay MP4: {}", String::from_utf8_lossy(&decoded.stderr));
+        let pixel = &decoded.stdout[(10*320+30)*4..][..4];
+        assert!(pixel[0] > 175 && pixel[1] < 70 && pixel[2] < 70, "encoded overlay missing: {pixel:?}");
+        Ok(())
+    }
+
+    #[test]
     fn named_movie_presets_round_trip_and_do_not_change_shot_range_or_path() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
@@ -1488,6 +1577,7 @@ mod tests {
         movie.preset_name = "Review".into();
         movie.size = 0;
         movie.supersample = true;
+        movie.widget_overlay = true;
         movie.shutter = Shutter { angle: 90., samples: 2, timing: ShutterTiming::Open };
         movie.save_preset(root, false);
         assert!(movie.preset_notice.as_ref().unwrap().0);
@@ -1508,8 +1598,10 @@ mod tests {
         reopened.apply_preset(restored);
         assert_eq!(reopened.size, 0);
         assert!(reopened.supersample);
+        assert!(reopened.widget_overlay);
         let old: RenderPreset = serde_json::from_str(r#"{"size":[1920,1080],"shutter":{"angle":180,"samples":4}}"#)?;
         assert!(!old.supersample);
+        assert!(!old.widget_overlay);
         assert_eq!(old.shutter.timing, ShutterTiming::Center);
         assert_eq!(capture_size([1280, 720], true), [1600, 900]);
         assert_eq!(capture_size([1920, 1080], true), [2400, 1350]);
@@ -1605,6 +1697,7 @@ mod tests {
             rigs: vec![None; editor.project.actors.len()],
             sequence: editor.project.sequence.clone(),
             blueprint: Default::default(),
+            widget_blueprint: Default::default(),
             camera: OrbitCamera::default(),
             view: ViewConfig::default(),
             exposure_ev: 0.,

@@ -4,6 +4,17 @@ The original repository builds the root desktop editor. The experimental rendere
 
 See the [preview documentation and setup guides](https://github.com/shashank9666/rust3d-public/blob/main/documentation/renderer-preview.md). Use a copy of an important project before opening it in the preview. The preview is not required to build the root editor and may save fields the root editor does not accept.
 
+## Material texture memory
+
+Enable **Show > Viewport Stats**. Material texture bytes are the unpadded RGBA8
+payload owned by that viewport's uploaded mesh materials. The display splits
+base levels from smaller mips, and tracks the live map count, peak live
+bytes, and cumulative uploaded bytes. Shared maps in one mesh upload and
+pose-only mesh variants do not double-count. A separate asset upload can
+allocate its own copy. These are not OS GPU residency or total VRAM:
+render targets, depth maps, staging, postponed GPU destruction, and driver
+overhead are not included. This is measurement only, not a streaming budget.
+
 ## Live shadows per light
 
 Select a Directional Light or Spot Light and use **Details > Live Shadows**.

@@ -2915,9 +2915,12 @@ impl Editor {
                     let bloom = if work.bloom_taps == 0 { "off".into() } else {
                         format!("{} samples/px", work.bloom_taps)
                     };
+                    let tex = self.gpu.texture_memory();
+                    let mib = |bytes| bytes as f64 / (1024. * 1024.);
                     let info = format!(
-                        "{fps:.0} UI FPS | {label}\nRender {rw}x{rh} / Display {dw}x{dh}\n{} geometry draws | {} triangles | Bloom: {bloom}",
-                        work.mesh_draws, work.triangles
+                        "{fps:.0} UI FPS | {label}\nRender {rw}x{rh} / Display {dw}x{dh}\n{} geometry draws | {} triangles | Bloom: {bloom}\nMaterial textures (estimate, not VRAM): {:.2} MiB | {} maps\nBase {:.2} + mips {:.2} MiB | Peak {:.2} | Uploaded {:.2} MiB",
+                        work.mesh_draws, work.triangles, mib(tex.live.bytes()), tex.live.textures,
+                        mib(tex.live.base_bytes), mib(tex.live.mip_bytes), mib(tex.peak_bytes), mib(tex.uploaded_bytes)
                     );
                     let pos = rect.min + egui::vec2(8., 8.);
                     let galley = painter.layout_no_wrap(info, egui::FontId::monospace(12.), C::WHITE);

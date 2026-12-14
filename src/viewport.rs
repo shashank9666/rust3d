@@ -335,6 +335,7 @@ struct TexturedMesh {
     primitives: Vec<Primitive>,
     blend_centers: Vec<Option<Vec3>>,
     materials: Vec<wgpu::BindGroup>,
+    _texture_lease: Option<std::sync::Arc<crate::texture_telemetry::TextureLease>>,
 }
 
 struct MaterialResources {
@@ -342,6 +343,7 @@ struct MaterialResources {
     white: wgpu::TextureView,
     flat_normal: wgpu::TextureView,
     sampler: wgpu::Sampler,
+    texture_meter: crate::texture_telemetry::TextureMeter,
 }
 
 #[repr(C)]
@@ -403,6 +405,7 @@ impl MaterialResources {
                 false,
             ),
             sampler: device.create_sampler(&Default::default()),
+            texture_meter: Default::default(),
         }
     }
 
@@ -439,10 +442,11 @@ impl MaterialResources {
             usage: wgpu::BufferUsages::VERTEX,
         });
         let mut textures = std::collections::HashMap::new();
+        let mut footprint = crate::texture_telemetry::TextureFootprint::default();
         let materials = mesh
             .materials
             .iter()
-            .map(|mat| self.bind_material(device, queue, mat, &mut textures))
+            .map(|mat| self.bind_material(device, queue, mat, &mut textures, &mut footprint))
             .collect();
         Some(TexturedMesh {
             uv,
@@ -471,6 +475,7 @@ impl MaterialResources {
                 })
                 .collect(),
             materials,
+            _texture_lease: self.texture_meter.track(footprint),
         })
     }
 
@@ -480,8 +485,9 @@ impl MaterialResources {
         queue: &wgpu::Queue,
         mat: &Material,
         textures: &mut std::collections::HashMap<(*const ImportedImage, bool, MipKind), wgpu::TextureView>,
+        footprint: &mut crate::texture_telemetry::TextureFootprint,
     ) -> wgpu::BindGroup {
-        let upload_map = |map: Option<&TextureMap>,
+        let mut upload_map = |map: Option<&TextureMap>,
                           srgb,
                           kind: MipKind,
                           fallback: &wgpu::TextureView,
@@ -498,7 +504,7 @@ impl MaterialResources {
                     let view = textures
                         .entry(key)
                         .or_insert_with(|| {
-                            texture_view_with_mips(
+                            let (view, levels, payload_bytes) = texture_view_with_mips(
                                 device,
                                 queue,
                                 &image.name,
@@ -507,7 +513,9 @@ impl MaterialResources {
                                 &image.rgba,
                                 srgb,
                                 kind,
-                            )
+                            );
+                            footprint.add_rgba8(image.width, image.height, levels, payload_bytes);
+                            view
                         })
                         .clone();
                     let address = |wrap| match wrap {
@@ -649,7 +657,7 @@ fn texture_view(
     rgba: &[u8],
     srgb: bool,
 ) -> wgpu::TextureView {
-    texture_view_with_mips(device, queue, label, width, height, rgba, srgb, MipKind::None)
+    texture_view_with_mips(device, queue, label, width, height, rgba, srgb, MipKind::None).0
 }
 
 fn texture_view_with_mips(
@@ -661,7 +669,7 @@ fn texture_view_with_mips(
     rgba: &[u8],
     srgb: bool,
     kind: MipKind,
-) -> wgpu::TextureView {
+) -> (wgpu::TextureView, u32, usize) {
     let mips = (kind != MipKind::None && (width > 1 || height > 1)).then(|| crate::material_mips::chain(width, height, rgba, kind));
     let (levels, data) = mips.as_ref().map_or((1, rgba), |(n, data)| (*n, data.as_slice()));
     let texture = device.create_texture_with_data(
@@ -687,7 +695,7 @@ fn texture_view_with_mips(
         wgpu::util::TextureDataOrder::LayerMajor,
         data,
     );
-    texture.create_view(&Default::default())
+    (texture.create_view(&Default::default()), levels, data.len())
 }
 
 #[derive(Clone, Copy)]
@@ -2532,6 +2540,10 @@ impl Viewport {
         }
     }
 
+    pub(crate) fn texture_memory(&self) -> crate::texture_telemetry::TextureMemory {
+        self.materials.texture_meter.snapshot()
+    }
+
     pub fn upload(&self, mesh: &Mesh) -> GpuMesh {
         let mut gpu = upload_vertices(&self.state.device, &mesh.vertices, &mesh.name);
 
@@ -3617,6 +3629,63 @@ mod tests {
             queue,
             target_format: FORMAT,
         }
+    }
+
+    #[test]
+    #[ignore = "requires a native wgpu adapter and verifies uploaded material texture accounting"]
+    fn texture_telemetry_counts_actual_uploads_and_shares_pose_textures() -> anyhow::Result<()> {
+        use std::sync::Arc;
+        let gpu = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        eprintln!("Texture telemetry adapter: {:?}", gpu.adapter.get_info());
+        let view = Viewport::new(&gpu);
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/material-panels.glb");
+        let mut mesh = crate::import::load(&path)?;
+        let mut material = mesh.materials[0].clone();
+        let mut shared = material.base_color_texture.clone().expect("fixture texture");
+        shared.image = Arc::new(ImportedImage {
+            name: "RGBA8 footprint".to_owned(), width: 4, height: 4, rgba: vec![128; 64],
+        });
+        shared.mip_linear = Some(true);
+        material.alpha_cutoff = None;
+        material.alpha_blend = false;
+        material.base_color_texture = Some(shared.clone());
+        material.emissive_texture = Some(shared.clone()); // same image and same format
+        material.normal_texture = Some(shared); // same bytes, different texture view format/filter contract
+        material.metal_rough_texture = None;
+        material.occlusion_texture = None;
+        mesh.materials.iter_mut().for_each(|slot| *slot = material.clone());
+        let before = view.texture_memory();
+        assert_eq!(before.live.textures, 0);
+        let uploaded = view.upload(&mesh);
+        let actual = view.texture_memory();
+        assert_eq!(actual.live.textures, 2);
+        assert_eq!(actual.live.levels, 6);
+        assert_eq!((actual.live.base_bytes, actual.live.mip_bytes), (128, 40));
+        let posed = view.upload_variant(&uploaded, &mesh.vertices, "borrow material textures");
+        assert_eq!(view.texture_memory(), actual);
+        drop(uploaded);
+        assert_eq!(view.texture_memory(), actual);
+        let separate = view.upload(&mesh);
+        assert_eq!(view.texture_memory().live.bytes(), 336);
+        drop(separate);
+        drop(posed);
+        assert_eq!(view.texture_memory().live.bytes(), 0);
+        assert_eq!(view.texture_memory().peak_bytes, 336);
+        assert_eq!(view.texture_memory().uploaded_bytes, 336);
+
+        if let Some(dir) = std::env::var_os("RUST3D_TEXTURE_METRICS_PROJECT") {
+            let project = crate::project::Project::open(std::path::Path::new(&dir))?;
+            let onset = view.texture_memory().uploaded_bytes;
+            let meshes: Vec<_> = project.assets.iter().map(|asset| view.upload(&asset.mesh)).collect();
+            let stats = view.texture_memory();
+            eprintln!("Imported workload: {} asset uploads, {} texture maps, {} levels; base {} B + mips {} B = {} B; newly uploaded {} B",
+                meshes.len(), stats.live.textures, stats.live.levels, stats.live.base_bytes,
+                stats.live.mip_bytes, stats.live.bytes(), stats.uploaded_bytes - onset);
+            assert!(stats.live.textures >= 1);
+            drop(meshes);
+            assert_eq!(view.texture_memory().live.bytes(), 0);
+        }
+        Ok(())
     }
 
     #[test]

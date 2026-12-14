@@ -9,6 +9,7 @@ mod landscape;
 mod launcher;
 mod light_bake;
 mod material_mips;
+mod texture_telemetry;
 mod mesh;
 mod mesh_terrain;
 mod model_export;

@@ -1197,6 +1197,7 @@ impl Project {
         manifest.blueprint.validate(manifest.actors.len())?;
         project.sequence = manifest.sequence;
         manifest.widget_blueprint.validate()?;
+        manifest.widget_blueprint.validate_actors(manifest.actors.len())?;
         project.widget_blueprint = manifest.widget_blueprint;
         project.blueprint = manifest.blueprint;
         project.actors = manifest.actors;
@@ -1731,6 +1732,7 @@ impl Project {
         self.sequence.validate(&self.actors)?;
         self.blueprint.validate(self.actors.len())?;
         self.widget_blueprint.validate()?;
+        self.widget_blueprint.validate_actors(self.actors.len())?;
         let manifest = Manifest {
             version: 1,
             assets: self

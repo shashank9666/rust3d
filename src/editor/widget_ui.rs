@@ -28,6 +28,24 @@ pub(super) struct WidgetUi {
     merge: bool,
 }
 impl WidgetUi {
+    fn active_runtime(&self) -> Option<&Runtime> {
+        if self.open && self.tab == Tab::Preview {
+            self.runtime.as_ref()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn actor_visible(&self, index: usize, authored: bool) -> bool {
+        self.active_runtime()
+            .map_or(authored, |rt| rt.actor_visible(index, authored))
+    }
+
+    pub(super) fn actor_transform(&self, index: usize, authored: glam::Mat4) -> glam::Mat4 {
+        self.active_runtime()
+            .map_or(authored, |rt| rt.actor_transform(index, authored))
+    }
+
     pub(super) fn reset_after_history(&mut self) {
         self.runtime = None;
         self.output = None;
@@ -75,22 +93,26 @@ impl Editor {
                 }
                 ui.separator();
                 if !matches!(state.tab, Tab::Preview) {
-                    state.runtime = None;
+                    if state.runtime.take().is_some() {
+                        ctx.request_repaint();
+                    }
                 }
                 let doc = &mut self.project.widget_blueprint;
                 match state.tab {
                     Tab::Designer => designer(ui, doc, &mut state),
-                    Tab::Graph => graph_editor(ui, doc, &mut state),
+                    Tab::Graph => graph_editor(ui, doc, &mut state, &self.project.actors),
                     Tab::Preview => {
                         if state.runtime.is_none() {
                             let mut rt = Runtime::new(doc);
                             commands.extend(rt.fire(doc, Event::Start));
+                            ctx.request_repaint();
                             state.runtime = Some(rt);
                         }
                         ui.horizontal(|ui| {
                             if ui.button("Restart Preview").clicked() {
                                 let mut rt = Runtime::new(doc);
                                 commands.extend(rt.fire(doc, Event::Start));
+                                ctx.request_repaint();
                                 state.runtime = Some(rt);
                             }
                             ui.weak(format!("Sequence frame {}", self.transport.frame()));
@@ -101,12 +123,17 @@ impl Editor {
                         let rt = state.runtime.as_mut().unwrap();
                         for event in preview_canvas(ui, &mut rt.widgets) {
                             commands.extend(rt.fire(doc, event));
+                            ctx.request_repaint();
                         }
                     }
                 }
             });
         if self.project.widget_blueprint != old {
-            match self.project.widget_blueprint.validate() {
+            match self.project.widget_blueprint.validate().and_then(|()| {
+                self.project
+                    .widget_blueprint
+                    .validate_actors(self.project.actors.len())
+            }) {
                 Ok(()) => {
                     self.dirty = true;
                     let before = self.history_snapshot_with_widgets(&old);
@@ -138,6 +165,7 @@ impl Editor {
         }
         state.open = open;
         if !open {
+            ctx.request_repaint();
             state.reset_after_history();
         }
         self.widget_ui = state;
@@ -412,7 +440,12 @@ fn pick<T: Copy + PartialEq>(
             }
         });
 }
-fn graph_editor(ui: &mut egui::Ui, doc: &mut WidgetBlueprint, state: &mut WidgetUi) {
+fn graph_editor(
+    ui: &mut egui::Ui,
+    doc: &mut WidgetBlueprint,
+    state: &mut WidgetUi,
+    actors: &[crate::project::Actor],
+) {
     let button = doc
         .widgets
         .iter()
@@ -452,6 +485,24 @@ fn graph_editor(ui: &mut egui::Ui, doc: &mut WidgetBlueprint, state: &mut Widget
                     widget: checkbox,
                     variable,
                 },
+                Op::Function {
+                    name: "New Function".into(),
+                },
+                Op::Call { function: None },
+                Op::Return,
+                Op::SetActorVisible {
+                    actor: None,
+                    value: true,
+                },
+                Op::SetActorOffset {
+                    actor: None,
+                    metres: [0.; 3],
+                },
+                Op::SetActorYaw {
+                    actor: None,
+                    degrees: 0.,
+                },
+                Op::ResetActor { actor: None },
                 Op::Play,
                 Op::Pause,
                 Op::Seek { frame: 0 },
@@ -527,6 +578,14 @@ fn graph_editor(ui: &mut egui::Ui, doc: &mut WidgetBlueprint, state: &mut Widget
     });
     if let Some(id) = state.node {
         let mut remove = false;
+        let functions: Vec<_> = doc
+            .nodes
+            .iter()
+            .filter_map(|n| match &n.op {
+                Op::Function { name } => Some((n.id, format!("{name} #{}", n.id))),
+                _ => None,
+            })
+            .collect();
         if let Some(node) = doc.nodes.iter_mut().find(|n| n.id == id) {
             let widgets = |kind: Option<WidgetKind>| -> Vec<_> {
                 doc.widgets
@@ -540,6 +599,22 @@ fn graph_editor(ui: &mut egui::Ui, doc: &mut WidgetBlueprint, state: &mut Widget
                 .iter()
                 .map(|v| (v.id, format!("{} #{}", v.name, v.id)))
                 .collect();
+            let actor_options = || -> Vec<_> {
+                actors
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, actor)| {
+                        !matches!(
+                            actor.scene,
+                            Some(
+                                crate::project::SceneActor::CineCamera(_)
+                                    | crate::project::SceneActor::Camera(_)
+                            )
+                        )
+                    })
+                    .map(|(i, actor)| (i, format!("{} #{}", actor.name, i + 1)))
+                    .collect()
+            };
             ui.push_id(id, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(node.op.label());
@@ -567,6 +642,28 @@ fn graph_editor(ui: &mut egui::Ui, doc: &mut WidgetBlueprint, state: &mut Widget
                             pick(ui, "widget", widget, &widgets(Some(WidgetKind::Checkbox)));
                             pick(ui, "var", variable, &variables);
                         }
+                        Op::Function { name } => capped_text(ui, name),
+                        Op::Call { function } => pick(ui, "function", function, &functions),
+                        Op::SetActorVisible { actor, value } => {
+                            pick(ui, "actor", actor, &actor_options());
+                            ui.checkbox(value, "Visible");
+                        }
+                        Op::SetActorOffset { actor, metres } => {
+                            pick(ui, "actor", actor, &actor_options());
+                            for (v, label) in metres.iter_mut().zip(["X", "Y", "Z"]) {
+                                ui.label(label);
+                                ui.add(egui::DragValue::new(v).speed(0.1).range(-10000. ..=10000.));
+                            }
+                        }
+                        Op::SetActorYaw { actor, degrees } => {
+                            pick(ui, "actor", actor, &actor_options());
+                            ui.add(
+                                egui::DragValue::new(degrees)
+                                    .range(-360. ..=360.)
+                                    .suffix("°"),
+                            );
+                        }
+                        Op::ResetActor { actor } => pick(ui, "actor", actor, &actor_options()),
                         Op::Seek { frame } => {
                             ui.add(
                                 egui::DragValue::new(frame)
@@ -657,7 +754,7 @@ fn graph_editor(ui: &mut egui::Ui, doc: &mut WidgetBlueprint, state: &mut Widget
                     node.pos[0] = (node.pos[0] + delta.x).clamp(0., GRAPH[0] - 172.);
                     node.pos[1] = (node.pos[1] + delta.y).clamp(0., GRAPH[1] - 64.);
                 }
-                if !node.op.is_event() {
+                if node.op.has_input() {
                     let p = inlet(xy);
                     let response = ui.interact(
                         Rect::from_center_size(p + Vec2::new(13., 0.), Vec2::new(33., 16.)),

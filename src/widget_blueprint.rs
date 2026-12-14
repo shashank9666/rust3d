@@ -9,6 +9,7 @@ pub(crate) const MAX_WIDGETS: usize = 48;
 pub(crate) const MAX_NODES: usize = 96;
 pub(crate) const MAX_VARIABLES: usize = 24;
 pub(crate) const MAX_TEXT: usize = 160;
+const MAX_EVENT_STEPS: usize = 4096;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -97,6 +98,28 @@ pub(crate) enum Op {
         widget: Option<u32>,
         variable: Option<u32>,
     },
+    Function {
+        name: String,
+    },
+    Call {
+        function: Option<u32>,
+    },
+    Return,
+    SetActorVisible {
+        actor: Option<usize>,
+        value: bool,
+    },
+    SetActorOffset {
+        actor: Option<usize>,
+        metres: [f32; 3],
+    },
+    SetActorYaw {
+        actor: Option<usize>,
+        degrees: f32,
+    },
+    ResetActor {
+        actor: Option<usize>,
+    },
     Play,
     Pause,
     Seek {
@@ -115,6 +138,13 @@ impl Op {
             Self::SetBool { .. } => "Set Boolean",
             Self::Branch { .. } => "Branch",
             Self::ReadCheckbox { .. } => "Read Checkbox",
+            Self::Function { .. } => "Function Entry",
+            Self::Call { .. } => "Call Function",
+            Self::Return => "Return",
+            Self::SetActorVisible { .. } => "Set Actor Visibility",
+            Self::SetActorOffset { .. } => "Set Actor Offset",
+            Self::SetActorYaw { .. } => "Set Actor Yaw Offset",
+            Self::ResetActor { .. } => "Reset Actor Overrides",
             Self::Play => "Play Sequence",
             Self::Pause => "Pause Sequence",
             Self::Seek { .. } => "Seek to Frame",
@@ -126,6 +156,20 @@ impl Op {
             Self::OnStart | Self::OnClick { .. } | Self::OnChange { .. }
         )
     }
+    pub fn has_input(&self) -> bool {
+        !self.is_event() && !matches!(self, Self::Function { .. })
+    }
+
+    fn actor_binding(&self) -> Option<usize> {
+        match self {
+            Self::SetActorVisible { actor, .. }
+            | Self::SetActorOffset { actor, .. }
+            | Self::SetActorYaw { actor, .. }
+            | Self::ResetActor { actor } => *actor,
+            _ => None,
+        }
+    }
+
     pub fn event(&self) -> Option<Event> {
         match *self {
             Self::OnStart => Some(Event::Start),
@@ -135,7 +179,9 @@ impl Op {
         }
     }
     pub fn outputs(&self) -> &'static [&'static str] {
-        if matches!(self, Self::Branch { .. }) {
+        if matches!(self, Self::Return) {
+            &[]
+        } else if matches!(self, Self::Branch { .. }) {
             &["True", "False"]
         } else {
             &["Next"]
@@ -166,10 +212,18 @@ pub(crate) enum Command {
     Seek(u32),
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct ActorOverride {
+    visible: Option<bool>,
+    metres: [f32; 3],
+    degrees: f32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Runtime {
     pub widgets: Vec<Widget>,
     pub variables: BTreeMap<u32, bool>,
+    actors: BTreeMap<usize, ActorOverride>,
 }
 
 fn next_id(ids: impl Iterator<Item = u32>) -> Option<u32> {
@@ -282,6 +336,41 @@ impl WidgetBlueprint {
     pub fn remove_node(&mut self, id: u32) {
         self.nodes.retain(|n| n.id != id);
         self.wires.retain(|w| w.from != id && w.to != id);
+        for node in &mut self.nodes {
+            if let Op::Call { function } = &mut node.op {
+                if *function == Some(id) {
+                    *function = None;
+                }
+            }
+        }
+    }
+    pub fn actor_removed(&mut self, removed: usize) {
+        for node in &mut self.nodes {
+            match &mut node.op {
+                Op::SetActorVisible { actor, .. }
+                | Op::SetActorOffset { actor, .. }
+                | Op::SetActorYaw { actor, .. }
+                | Op::ResetActor { actor } => {
+                    *actor = actor.and_then(|i| {
+                        if i == removed {
+                            None
+                        } else {
+                            Some(i - usize::from(i > removed))
+                        }
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    pub fn validate_actors(&self, count: usize) -> Result<()> {
+        ensure!(
+            self.nodes
+                .iter()
+                .all(|n| n.op.actor_binding().is_none_or(|i| i < count)),
+            "Widget Blueprint has an invalid actor target"
+        );
+        Ok(())
     }
     pub fn connect(&mut self, wire: Wire) -> Result<()> {
         let mut next = self.clone();
@@ -326,6 +415,11 @@ impl WidgetBlueprint {
             );
         }
         let mut nodes = BTreeMap::new();
+        let functions: BTreeSet<_> = self
+            .nodes
+            .iter()
+            .filter_map(|n| matches!(n.op, Op::Function { .. }).then_some(n.id))
+            .collect();
         let mut events = Vec::new();
         for n in &self.nodes {
             ensure!(
@@ -360,6 +454,12 @@ impl WidgetBlueprint {
                     variable,
                 } => widget(*id, Some(WidgetKind::Checkbox)) && var(*variable),
                 Op::Seek { frame } => *frame < crate::sequence::MAX_DURATION_FRAMES,
+                Op::Function { name } => name.chars().count() <= MAX_TEXT,
+                Op::Call { function } => function.is_none_or(|id| functions.contains(&id)),
+                Op::SetActorOffset { metres, .. } => {
+                    metres.iter().all(|v| (-10000. ..=10000.).contains(v))
+                }
+                Op::SetActorYaw { degrees, .. } => (-360. ..=360.).contains(degrees),
                 _ => true,
             };
             ensure!(valid, "Invalid node parameter or binding");
@@ -375,28 +475,68 @@ impl WidgetBlueprint {
                 nodes
                     .get(&wire.from)
                     .is_some_and(|op| usize::from(wire.port) < op.outputs().len())
-                    && nodes.get(&wire.to).is_some_and(|op| !op.is_event())
+                    && nodes.get(&wire.to).is_some_and(|op| op.has_input())
                     && outputs.insert((wire.from, wire.port)),
                 "Invalid graph connection"
             );
             *indegree.get_mut(&wire.to).unwrap() += 1;
         }
+        // Calls add an implicit edge to a function entry. Include it in cycle
+        // detection even though the editor shows it as a binding, not a wire.
+        let mut edges: Vec<_> = self.wires.iter().map(|w| (w.from, w.to)).collect();
+        for (id, op) in &nodes {
+            if let Op::Call {
+                function: Some(target),
+            } = op
+            {
+                edges.push((*id, *target));
+                *indegree.get_mut(target).unwrap() += 1;
+            }
+        }
         let mut queue: Vec<_> = indegree
             .iter()
             .filter_map(|(id, n)| (*n == 0).then_some(*id))
             .collect();
-        let mut visited = 0;
+        let mut order = Vec::new();
         while let Some(id) = queue.pop() {
-            visited += 1;
-            for edge in self.wires.iter().filter(|e| e.from == id) {
-                let degree = indegree.get_mut(&edge.to).unwrap();
+            order.push(id);
+            for to in edges
+                .iter()
+                .filter_map(|(from, to)| (*from == id).then_some(to))
+            {
+                let degree = indegree.get_mut(to).unwrap();
                 *degree -= 1;
                 if *degree == 0 {
-                    queue.push(edge.to);
+                    queue.push(*to);
                 }
             }
         }
-        ensure!(visited == nodes.len(), "Event graph cannot contain a cycle");
+        ensure!(
+            order.len() == nodes.len(),
+            "Wires or function calls form a cycle"
+        );
+        let mut cost = BTreeMap::new();
+        for id in order.into_iter().rev() {
+            let next = self
+                .wires
+                .iter()
+                .filter(|w| w.from == id)
+                .map(|w| cost[&w.to])
+                .max()
+                .unwrap_or(0);
+            let nested = match nodes[&id] {
+                Op::Call {
+                    function: Some(target),
+                } => cost[target],
+                _ => 0,
+            };
+            let steps = 1 + next + nested;
+            ensure!(
+                steps <= MAX_EVENT_STEPS,
+                "Function calls exceed the event execution budget"
+            );
+            cost.insert(id, steps);
+        }
         Ok(())
     }
 }
@@ -406,15 +546,40 @@ impl Runtime {
         Self {
             widgets: doc.widgets.clone(),
             variables: doc.variables.iter().map(|v| (v.id, v.initial)).collect(),
+            actors: BTreeMap::new(),
         }
+    }
+    pub fn actor_visible(&self, index: usize, authored: bool) -> bool {
+        self.actors
+            .get(&index)
+            .and_then(|a| a.visible)
+            .unwrap_or(authored)
+    }
+    pub fn actor_transform(&self, index: usize, authored: glam::Mat4) -> glam::Mat4 {
+        self.actors.get(&index).map_or(authored, |a| {
+            glam::Mat4::from_translation(glam::Vec3::from_array(a.metres))
+                * authored
+                * glam::Mat4::from_rotation_y(a.degrees.to_radians())
+        })
     }
     pub fn fire(&mut self, doc: &WidgetBlueprint, event: Event) -> Vec<Command> {
         let mut at = doc.nodes.iter().find(|n| n.op.event() == Some(event));
         let mut commands = Vec::new();
-        for _ in 0..MAX_NODES {
-            let Some(node) = at else {
-                break;
-            };
+        let mut continuations = Vec::new();
+        let outgoing = |id, port| {
+            doc.wires
+                .iter()
+                .find(|w| w.from == id && w.port == port)
+                .and_then(|w| doc.nodes.iter().find(|n| n.id == w.to))
+        };
+        for _ in 0..MAX_EVENT_STEPS {
+            while at.is_none() {
+                let Some(return_to) = continuations.pop() else {
+                    return commands;
+                };
+                at = return_to;
+            }
+            let node = at.unwrap();
             let mut port = 0;
             match &node.op {
                 Op::SetText {
@@ -464,16 +629,38 @@ impl Runtime {
                         1
                     }
                 }
+                Op::Call { function: Some(id) } => {
+                    if let Some(entry) = doc
+                        .nodes
+                        .iter()
+                        .find(|n| n.id == *id && matches!(n.op, Op::Function { .. }))
+                    {
+                        continuations.push(outgoing(node.id, 0));
+                        at = Some(entry);
+                        continue;
+                    }
+                }
+                Op::SetActorVisible {
+                    actor: Some(index),
+                    value,
+                } => self.actors.entry(*index).or_default().visible = Some(*value),
+                Op::SetActorOffset {
+                    actor: Some(index),
+                    metres,
+                } => self.actors.entry(*index).or_default().metres = *metres,
+                Op::SetActorYaw {
+                    actor: Some(index),
+                    degrees,
+                } => self.actors.entry(*index).or_default().degrees = *degrees,
+                Op::ResetActor { actor: Some(index) } => {
+                    self.actors.remove(index);
+                }
                 Op::Play => commands.push(Command::Play),
                 Op::Pause => commands.push(Command::Pause),
                 Op::Seek { frame } => commands.push(Command::Seek(*frame)),
                 _ => {}
             }
-            at = doc
-                .wires
-                .iter()
-                .find(|w| w.from == node.id && w.port == port)
-                .and_then(|w| doc.nodes.iter().find(|n| n.id == w.to));
+            at = outgoing(node.id, port);
         }
         commands
     }

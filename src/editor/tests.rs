@@ -2540,3 +2540,90 @@ fn widget_blueprint_design_wire_preview_and_reopen() -> Result<()> {
     assert_eq!(runtime.widgets[1].text, "Button clicked!");
     Ok(())
 }
+#[test]
+fn widget_functions_return_and_actor_targets_remap() -> Result<()> {
+    use crate::widget_blueprint::{Command, Event, Op, Runtime, WidgetBlueprint, Wire};
+    let mut doc = WidgetBlueprint::default();
+    let start = doc.add_node(Op::OnStart).unwrap();
+    let entry = doc.add_node(Op::Function { name: "Move prop".into() }).unwrap();
+    let call = doc.add_node(Op::Call { function: Some(entry) }).unwrap();
+    let offset = doc.add_node(Op::SetActorOffset { actor: Some(2), metres: [1., 2., 3.] }).unwrap();
+    let yaw = doc.add_node(Op::SetActorYaw { actor: Some(2), degrees: 90. }).unwrap();
+    let done = doc.add_node(Op::Return).unwrap();
+    let seek = doc.add_node(Op::Seek { frame: 12 }).unwrap();
+    for (from,to) in [(start,call),(call,seek),(entry,offset),(offset,yaw),(yaw,done)] {
+        doc.connect(Wire {from, port:0, to})?;
+    }
+    assert!(doc.validate_actors(2).is_err());
+    doc.validate_actors(3)?;
+    assert!(doc.connect(Wire {from: yaw, port:0, to:call}).is_err());
+    let mut rt = Runtime::new(&doc);
+    assert_eq!(rt.fire(&doc, Event::Start), [Command::Seek(12)]);
+    let m = rt.actor_transform(2, glam::Mat4::IDENTITY);
+    assert!(m.transform_point3(Vec3::ZERO).abs_diff_eq(Vec3::new(1.,2.,3.), 1e-6));
+    assert!(m.transform_vector3(Vec3::Z).abs_diff_eq(Vec3::X,1e-5));
+    doc.actor_removed(0);
+    doc.validate_actors(2)?;
+    let mut rt = Runtime::new(&doc);
+    rt.fire(&doc, Event::Start);
+    assert_ne!(rt.actor_transform(1, glam::Mat4::IDENTITY), glam::Mat4::IDENTITY);
+    assert_eq!(rt.actor_transform(0, glam::Mat4::IDENTITY), glam::Mat4::IDENTITY);
+    doc.actor_removed(1);
+    doc.validate_actors(1)?;
+    doc.remove_node(entry);
+    doc.validate()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "native actor control via Widget Blueprint Preview"]
+fn widget_blueprint_actor_action_changes_viewport_without_editing_scene() -> Result<()> {
+    use crate::project::{SceneActorKind, Starter};
+    use crate::widget_blueprint::{Op, WidgetKind, Wire};
+    let gpu = offscreen_gpu()?;
+    let temp = tempfile::tempdir()?;
+    let mut project = Project::create_with_starter(temp.path(), "Widget Actor Preview", Starter::Outdoor)?;
+    let sun = project.outdoor_role(SceneActorKind::DirectionalLight).context("starter sun")?;
+    let button = project.widget_blueprint.add_widget(WidgetKind::Button).unwrap();
+    let event = project.widget_blueprint.add_node(Op::OnClick { widget: Some(button) }).unwrap();
+    let node = project.widget_blueprint.add_node(Op::SetActorVisible { actor: Some(sun), value: false }).unwrap();
+    project.widget_blueprint.connect(Wire { from:event, port:0, to:node })?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    app.widget_ui.open = true;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1024., 710.))),
+            events, ..Default::default()
+        }, |ctx| app.draw(ctx));
+    };
+    let click = |app: &mut Editor, key: &str| {
+        for _ in 0..2 { draw(app, vec![]); }
+        let pos = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(key))).expect(key).center();
+        for pressed in [true,false] {
+            draw(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        draw(app, vec![]);
+    };
+    let pixels = |app: &Editor| -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        app.gpu.read_rgba(app.gpu.drawable_extent(), &mut None, &mut bytes)?;
+        Ok(bytes)
+    };
+    click(&mut app, "widget-tab-preview");
+    let before = pixels(&app)?;
+    click(&mut app, "widget-live-1");
+    assert!(!app.widget_ui.actor_visible(sun, true));
+    assert!(app.project.actors[sun].visible);
+    let after = pixels(&app)?;
+    assert_eq!(before.len(), after.len());
+    let changed = before.chunks_exact(4).zip(after.chunks_exact(4)).filter(|(a,b)| a[1].abs_diff(b[1]) > 12).count();
+    assert!(changed > 1000, "lighting visibility did not substantially affect rendered pixels: {changed}");
+    app.widget_ui.open = false;
+    draw(&mut app, vec![]);
+    assert!(app.widget_ui.actor_visible(sun, true));
+    Ok(())
+}

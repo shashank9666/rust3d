@@ -1663,6 +1663,8 @@ impl Editor {
             });
             self.project.sequence.actor_removed(i);
             self.project.blueprint.actor_removed(i);
+            self.project.widget_blueprint.actor_removed(i);
+            self.widget_ui.reset_after_history();
             for actor in &mut self.project.actors {
                 actor.remap_look_at_after_removal(i);
             }
@@ -2751,8 +2753,8 @@ impl Editor {
                     .actors
                     .iter()
                     .enumerate()
-                    .filter(|(_, a)| {
-                        a.visible
+                    .filter(|(i, a)| {
+                        self.widget_ui.actor_visible(*i, a.visible)
                             && (self.chrome.show.particles
                                 || !matches!(
                                     a.scene,
@@ -2762,7 +2764,7 @@ impl Editor {
                     .filter_map(|(i, a)| {
                         a.scene
                             .as_ref()
-                            .map(|scene| (scene, self.actor_visual_transform(i, a)))
+                            .map(|scene| (scene, self.widget_ui.actor_transform(i, self.actor_visual_transform(i, a))))
                     })
                     .collect();
                 self.gpu.particle_time =
@@ -2852,9 +2854,9 @@ impl Editor {
                     .actors
                     .iter()
                     .enumerate()
-                    .filter(|(_, a)| {
+                    .filter(|(i, a)| {
                         let asset = &self.project.assets[a.asset];
-                        a.visible
+                        self.widget_ui.actor_visible(*i, a.visible)
                             && a.scene.is_none()
                             && if asset.builtin == Some(crate::project::Builtin::Landscape) {
                                 self.chrome.show.landscape
@@ -2865,7 +2867,7 @@ impl Editor {
                             }
                     })
                     .map(|(i, a)| {
-                        let mut transform = self.actor_visual_transform(i, a);
+                        let mut transform = self.widget_ui.actor_transform(i, self.actor_visual_transform(i, a));
                         let preview = mode_tools.preview_mesh_for(i);
                         if let Some((_, delta)) = preview {
                             transform = glam::Mat4::from_translation(delta) * transform;

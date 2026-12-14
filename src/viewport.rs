@@ -3509,6 +3509,39 @@ mod tests {
             }
         }
         eprintln!("Verified {checked} authored-light combinations; direct lighting fits linear HDR reference.");
+
+        // Subpixel opposite normal tilts have the same average direction as
+        // a flat normal but should yield a wider, less intense GGX lobe.
+        mesh.uvs = [[0., 0.], [1., 0.], [0.5, 1.]]
+            .map(|normal| TexCoords { normal, ..Default::default() }).to_vec();
+        mesh.materials[0].metallic = 1.0;
+        mesh.materials[0].roughness = 0.24;
+        let template = crate::import::load(&asset).unwrap().materials[0].base_color_texture.clone().unwrap();
+        let render_normal = |v: &mut Viewport, mesh: &mut Mesh, varied: bool, scale: f32, angle: f32| {
+            let pixels = (0..512 * 512).flat_map(|i| {
+                if !varied { [128, 128, 255, 255] }
+                else { [if i % 2 == 0 { 51 } else { 204 }, 128, 230, 255] }
+            }).collect();
+            mesh.materials[0].normal_scale = scale;
+            mesh.materials[0].normal_texture = Some(crate::mesh::TextureMap {
+                image: std::sync::Arc::new(ImportedImage {
+                    name: "Normal variance fixture".into(), width: 512, height: 512, rgba: pixels,
+                }),
+                min_linear: true, mag_linear: true, mip_linear: Some(true),
+                ..template.clone()
+            });
+            let gpu = v.upload(mesh);
+            let actor = SceneActor::DirectionalLight(light);
+            v.set_scene_effects([(&actor, Mat4::from_rotation_y(angle.to_radians()))]);
+            v.render(size, &camera, &[Instance { mesh: &gpu, transform: Mat4::IDENTITY, selected: false }]);
+            read(v)[0]
+        };
+        let peak = [false, true].map(|varied| render_normal(&mut viewport, &mut mesh, varied, 1.0, 0.));
+        let shoulder = [false, true].map(|varied| render_normal(&mut viewport, &mut mesh, varied, 1.0, 42.));
+        let disabled = [false, true].map(|varied| render_normal(&mut viewport, &mut mesh, varied, 0.0, 0.));
+        eprintln!("Normal variance linear HDR red: peak {peak:?}, shoulder {shoulder:?}, disabled {disabled:?}");
+        assert!(peak[1] < peak[0] * 0.5 && shoulder[1] > shoulder[0] * 2.0);
+        assert_eq!(disabled[0], disabled[1]);
     }
 
 

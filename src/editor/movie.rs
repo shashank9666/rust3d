@@ -508,7 +508,8 @@ impl MovieScene {
                 let rig = rig.as_ref()?;
                 let mesh = self.meshes[i].as_ref()?;
                 let actor = &self.actors[i];
-                let sample = actor.rig_sample(rig, subframe, self.sequence.fps);
+                let mut sample = actor.rig_sample(rig, subframe, self.sequence.fps);
+                actor.apply_foot_plants(&mut sample, subframe, || transforms[i]);
                 let data = rig.skin_sample(sample)?;
                 Some((
                     i,
@@ -2256,6 +2257,66 @@ mod tests {
             frames[0], frames[3],
             "the sampled vowel must visibly change the middle frame"
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "native wgpu adapter and FFmpeg required"]
+    fn planted_foot_survives_reopen_preview_and_native_export() -> Result<()> {
+        use crate::pose_ik::{Foot, FootKey};
+        let gpu = offscreen_gpu()?;
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::open(dir.path())?;
+        let file = dir.path().join("leg.vrm");
+        crate::rig::test_foot_avatar(&file)?;
+        let asset = project.import(&file)?;
+        let actor = project.place(asset)?;
+        let start = crate::sequence::Pose::capture(&project.actors[actor]);
+        let end = crate::sequence::Pose { position: Vec3::X * 0.45, ..start };
+        project.sequence.tracks.insert(actor, [(0, start), (5, end)].into());
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        let anchor = Vec3::new(0.2, 1.14, 0.1);
+        assert!(!app.edit_foot_plant(actor, Foot::Right, 0, Some(FootKey::Plant(anchor))));
+        assert!(app.edit_foot_plant(actor, Foot::Left, 0, Some(FootKey::Plant(anchor))));
+        assert!(app.edit_foot_plant(actor, Foot::Left, 5, Some(FootKey::Release)));
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        app.run_command(&ctx, super::super::commands::Action::Undo);
+        assert!(!app.project.actors[actor].foot_keys[&Foot::Left].contains_key(&5));
+        app.run_command(&ctx, super::super::commands::Action::Redo);
+        assert_eq!(app.project.actors[actor].foot_keys[&Foot::Left][&5], FootKey::Release);
+        assert!(app.save());
+        let project = Project::open(&app.project.root)?;
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        app.show_sequencer = true;
+        app.camera = OrbitCamera { target: Vec3::Y * 0.8, distance: 3., yaw: 0., pitch: 0. };
+        for frame in [0, 2, 4, 5] {
+            app.transport.seek(frame);
+            app.refresh_rig_poses(Some(actor));
+            let sample = app.posed_meshes[&actor].sample;
+            let item = &app.project.actors[actor];
+            let world = app.actor_visual_transform(actor, item);
+            let rig = app.project.assets[asset].mesh.rig.as_ref().unwrap();
+            if frame == 5 {
+                assert_eq!(sample.foot_targets, [None; 2]);
+            } else {
+                let p = rig.foot_position(sample, Foot::Left).unwrap();
+                assert!(world.transform_point3(p).distance(anchor) < 1e-4);
+            }
+        }
+        let opts = Options::new(dir.path(), "plant.mp4", [320, 180], 0, 5)?;
+        app.start_movie(opts.clone(), &ctx)?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(50);
+        while app.movie.job.is_some() && std::time::Instant::now() < deadline {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| app.draw(ctx));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(app.movie.job.is_none() && app.status.0, "{}", app.status.1);
+        let ffmpeg = std::env::var_os("RE5_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
+        let result = Command::new(ffmpeg).args(["-v", "error", "-i"]).arg(&opts.path)
+            .args(["-map", "0:v:0", "-f", "framemd5", "-"]).output()?;
+        assert!(result.status.success());
+        assert_eq!(String::from_utf8(result.stdout)?.lines().filter(|l| !l.starts_with('#')).count(), 6);
         Ok(())
     }
 

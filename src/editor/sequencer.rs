@@ -578,7 +578,13 @@ impl Editor {
             .context("Select a rigged actor")?;
         let source = &self.project.assets[actor.asset].mesh;
         let rig = source.rig.as_ref().context("Selected mesh has no skin")?;
-        let sample = actor.rig_sample(rig, frame as f32, self.project.sequence.fps);
+        let mut sample = actor.rig_sample(rig, frame as f32, self.project.sequence.fps);
+        let mut authored = actor.clone();
+        if let Some(pose) = self.project.sequence.sample(index, frame) { pose.apply(&mut authored); }
+        if let Some(adjustment) = self.project.blueprint.adjustment(index, frame, self.project.sequence.fps) {
+            adjustment.apply(&mut authored);
+        }
+        actor.apply_foot_plants(&mut sample, frame as f32, || authored.transform());
         let vertices = rig
             .skin_sample(sample)
             .context("Could not evaluate the current pose")?;
@@ -684,6 +690,62 @@ impl Editor {
         }
     }
 
+    pub(super) fn edit_foot_plant(&mut self, index: usize, foot: crate::pose_ik::Foot, frame: u32, key: Option<crate::pose_ik::FootKey>) -> bool {
+        use crate::pose_ik::{FootKey, valid_target};
+        if frame > self.project.sequence.last_frame()
+            || matches!(key, Some(FootKey::Plant(p)) if !valid_target(p))
+            || !self.project.actors.get(index).and_then(|a| self.project.assets.get(a.asset))
+                .and_then(|a| a.mesh.rig.as_ref()).is_some_and(|r| r.supports_foot(foot))
+        { return false; }
+        let before = self.history_snapshot();
+        let keys = &mut self.project.actors[index].foot_keys;
+        let changed = if let Some(key) = key {
+            keys.entry(foot).or_default().insert(frame, key) != Some(key)
+        } else if let Some(track) = keys.get_mut(&foot) {
+            let removed = track.remove(&frame).is_some();
+            if track.is_empty() { keys.remove(&foot); }
+            removed
+        } else { false };
+        if changed {
+            self.transport.pause();
+            self.dirty = true;
+            self.record_edit("Edit Foot Plant", before);
+        }
+        changed
+    }
+
+    fn foot_plants_menu(&mut self, ui: &mut egui::Ui, index: usize, frame: u32) {
+        use crate::pose_ik::{Foot, FootKey, planted_anchor};
+        let actor = &self.project.actors[index];
+        let Some(rig) = self.project.assets[actor.asset].mesh.rig.as_ref() else { return; };
+        let world = self.widget_ui.actor_transform(index, self.actor_visual_transform(index, actor));
+        let mut edit = None;
+        for foot in Foot::ALL.into_iter().filter(|&f| rig.supports_foot(f)) {
+            ui.push_id(foot.slot(), |ui| {
+                ui.strong(foot.label());
+                let planted = planted_anchor(&actor.foot_keys, foot, frame as f32).is_some();
+                ui.weak(if planted { "Planted in world space" } else { "Following body animation" });
+                ui.horizontal(|ui| {
+                    if ui.button("Plant Current Foot").clicked() {
+                        let mut sample = actor.rig_sample(rig, frame as f32, self.project.sequence.fps);
+                        actor.apply_foot_plants(&mut sample, frame as f32, || world);
+                        if let Some(p) = rig.foot_position(sample, foot) {
+                            edit = Some((foot, Some(FootKey::Plant(world.transform_point3(p)))));
+                        }
+                    }
+                    if ui.add_enabled(planted, egui::Button::new("Release")).clicked() {
+                        edit = Some((foot, Some(FootKey::Release)));
+                    }
+                    let keyed = actor.foot_keys.get(&foot).is_some_and(|k| k.contains_key(&frame));
+                    if ui.add_enabled(keyed, egui::Button::new("Delete Key")).clicked() {
+                        edit = Some((foot, None));
+                    }
+                });
+            });
+        }
+        if let Some((foot, key)) = edit { self.edit_foot_plant(index, foot, frame, key); }
+    }
+
     fn dialogue_menu(&mut self, ui: &mut egui::Ui, frame: u32) {
         let last_frame = self.project.sequence.last_frame();
         ui.strong("Dialogue Audio");
@@ -786,6 +848,7 @@ impl Editor {
                     for &at in actor.mouth_keys.keys()
                         .chain(actor.face_keys.values().flat_map(|keys| keys.keys()))
                         .chain(actor.left_hand_keys.keys())
+                        .chain(actor.foot_keys.values().flat_map(|keys| keys.keys()))
                         .chain(actor.lens_keys.focal.keys())
                         .chain(actor.lens_keys.focus.keys())
                         .chain(actor.lens_keys.aperture.keys())
@@ -1019,6 +1082,7 @@ impl Editor {
                     }
                     ui.separator();
                     self.hand_target_menu(ui, actor, frame);
+                    self.foot_plants_menu(ui, actor, frame);
                 } else {
                     ui.weak("Select a rigged actor.");
                 }
@@ -1292,6 +1356,35 @@ impl Editor {
                         let hit = ui.interact(strip, ui.id().with(("face-row", actor)), Sense::click());
                         if let Some(pos) = hit.interact_pointer_pos().filter(|_| hit.clicked()) {
                             scrub = Some(frames.filter(|&at| (x(at) - pos.x).abs() <= 6.)
+                                .min_by(|a, b| (x(*a) - pos.x).abs().total_cmp(&(x(*b) - pos.x).abs()))
+                                .unwrap_or_else(|| to_frame(pos)));
+                        }
+                    }
+                    for (&foot, keys) in &item.foot_keys {
+                        if !track_matches(&search, &[&item.name, foot.label()]) { continue; }
+                        shown = true;
+                        let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.), Sense::hover());
+                        ui.painter().rect_filled(row, 0., BG);
+                        ui.painter().text(
+                            row.left_center() + egui::vec2(6., 0.), egui::Align2::LEFT_CENTER,
+                            compact_track_label(&item.name, foot.label()),
+                            egui::FontId::proportional(12.), TEXT,
+                        );
+                        let strip = Rect::from_min_max(Pos2::new(time.left(), row.top()), row.max);
+                        let painter = ui.painter().with_clip_rect(strip);
+                        let p = x(frame);
+                        painter.line_segment([Pos2::new(p, row.top()), Pos2::new(p, row.bottom())], Stroke::new(1_f32, color));
+                        for (&at, key) in keys {
+                            let center = Pos2::new(x(at), row.center().y);
+                            if matches!(key, crate::pose_ik::FootKey::Plant(_)) {
+                                painter.circle_filled(center, 3., C::from_rgb(124, 205, 241));
+                            } else {
+                                painter.circle_stroke(center, 3., Stroke::new(1_f32, C::from_rgb(124, 205, 241)));
+                            }
+                        }
+                        let hit = ui.interact(strip, ui.id().with(("foot-row", actor, foot.slot())), Sense::click());
+                        if let Some(pos) = hit.interact_pointer_pos().filter(|_| hit.clicked()) {
+                            scrub = Some(keys.keys().copied().filter(|&at| (x(at) - pos.x).abs() <= 6.)
                                 .min_by(|a, b| (x(*a) - pos.x).abs().total_cmp(&(x(*b) - pos.x).abs()))
                                 .unwrap_or_else(|| to_frame(pos)));
                         }

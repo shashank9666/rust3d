@@ -273,19 +273,19 @@ impl Editor {
             .filter(|(_, a)| a.visible && a.scene.is_none())
         {
             let mesh = &self.project.assets[actor.asset].mesh;
+            let world = self.widget_ui.actor_transform(i, self.actor_visual_transform(i, actor));
             let posed = mesh
                 .rig
                 .as_ref()
                 .filter(|_| actor.has_skeletal_animation())
                 .and_then(|rig| {
-                    rig.skin_sample(actor.rig_sample(
-                        rig,
-                        self.transport.frame() as f32,
-                        self.project.sequence.fps,
-                    ))
+                    let frame = self.transport.frame() as f32;
+                    let mut sample = actor.rig_sample(rig, frame, self.project.sequence.fps);
+                    actor.apply_foot_plants(&mut sample, frame, || world);
+                    rig.skin_sample(sample)
                 });
             let vertices = posed.as_deref().unwrap_or(&mesh.vertices);
-            let inv = self.actor_visual_transform(i, actor).inverse();
+            let inv = world.inverse();
             let origin = inv.transform_point3(eye);
             let direction = inv.transform_vector3(ray);
             let mut scan = |span: &[crate::mesh::Vertex]| {

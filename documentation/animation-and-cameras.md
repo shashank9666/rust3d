@@ -19,6 +19,10 @@ Cine Camera settings cover focal length, filmback, squeeze, aperture, and manual
 5. **Freeze Pose as Static Mesh** saves a separate GLB of the current pose. It does not export timeline animation.
 6. The animation node editor connects time and math to actor transform offsets for procedural motion.
 
+## Foot plants
+
+On a compatible VRM or humanoid GLB, use **Sequencer → Pose → Plant Current Foot** under Left or Right Foot Plant. Move the character with the Transform track, then add **Release** at toe-off. Filled markers plant; hollow markers release. A plant holds the ankle position in world space until release or a new plant, subject to the leg's reach. It does not lock foot rotation, detect ground contact, smooth the release, or move the hips automatically. Rigs need a mapped, consecutive thigh → shin → ankle chain without nonuniform joint scaling.
+
 ## Facial expression keys
 
 Select an imported, rigged VRM with expression presets and open **Face** in Sequencer. Add a zero key before the action, raise the expression at a later frame, then key zero again to return to neutral. The Facial Expressions row marks keyframes; reopen Face at a key to update or delete it. Channels blend independently and can layer over the Mouth track. Facial capture, arbitrary glTF morph names, material-only presets, and VRM expression override rules are not supported by this editor yet.

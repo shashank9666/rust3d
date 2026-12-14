@@ -284,6 +284,7 @@ impl Sequence {
                         && a.animation_sections.iter().all(|s| s.end <= self.duration_frames)
                         && a.face_keys.values().all(|keys| keys.last_key_value().is_none_or(|(&f, _)| f <= last))
                         && a.mouth_keys.last_key_value().is_none_or(|(&f, _)| f <= last)
+                        && a.foot_keys.values().all(|keys| keys.last_key_value().is_none_or(|(&f, _)| f <= last))
                         && a.left_hand_keys.last_key_value().is_none_or(|(&f, _)| f <= last)
                         && [&a.lens_keys.focal, &a.lens_keys.focus, &a.lens_keys.aperture]
                             .into_iter().all(|keys| keys.last_key_value().is_none_or(|(&f, _)| f <= last))

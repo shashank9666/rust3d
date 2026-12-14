@@ -34,6 +34,57 @@ pub(crate) fn test_hand_avatar(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+pub(crate) fn test_foot_avatar(path: &std::path::Path) -> Result<()> {
+    use serde_json::json;
+    test_hand_avatar(path)?;
+    let bytes = std::fs::read(path)?;
+    let mut glb = gltf::binary::Glb::from_slice(&bytes)?;
+    let mut value: serde_json::Value = serde_json::from_slice(&glb.json)?;
+    value["extensions"]["VRMC_vrm"]["humanoid"]["humanBones"] = json!({
+        "leftUpperLeg":{"node":1},"leftLowerLeg":{"node":2},"leftFoot":{"node":3}
+    });
+    glb.json = serde_json::to_vec(&value)?.into();
+    std::fs::write(path, glb.to_vec()?)?;
+    Ok(())
+}
+
+#[test]
+fn translated_and_rotated_character_preserves_world_ankle_through_subframes() -> Result<()> {
+    use crate::{pose_ik::{Foot, FootKey}, project::Project};
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("foot.vrm");
+    test_foot_avatar(&source)?;
+    let mut project = Project::open(dir.path())?;
+    let asset = project.import(&source)?;
+    let index = project.place(asset)?;
+    let actor = &mut project.actors[index];
+    let anchor = Vec3::new(0.24, 1.18, 0.15);
+    actor.foot_keys.insert(Foot::Left, [(0, FootKey::Plant(anchor)), (4, FootKey::Release)].into());
+    project.save()?;
+    let mut reopened = Project::open(&project.root)?;
+    let rig = reopened.assets[asset].mesh.rig.clone().context("missing rig")?;
+    assert!(rig.supports_foot(Foot::Left));
+    assert!(!rig.supports_foot(Foot::Right));
+    let actor = &mut reopened.actors[index];
+    for frame in [0., 0.5, 1., 2.5, 3.99, 4.] {
+        actor.position.x = frame * 0.12;
+        actor.rotation.y = frame * 12.;
+        let world = actor.transform();
+        let mut sample = actor.rig_sample(&rig, frame, 24);
+        let original = world.transform_point3(rig.foot_position(sample, Foot::Left).unwrap());
+        actor.apply_foot_plants(&mut sample, frame, || world);
+        let solved = world.transform_point3(rig.foot_position(sample, Foot::Left).unwrap());
+        if frame < 4. {
+            assert!(solved.distance(anchor) < 1e-4, "frame {frame}: {solved:?}");
+            assert!(original.distance(anchor) > 0.1);
+        } else {
+            assert_eq!(solved, original);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn left_hand_rotation_reaches_target_without_stretching_the_rig() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -606,6 +657,7 @@ pub(crate) struct Sample {
     pub(crate) mouth: [f32; 5],
     pub(crate) face: [f32; crate::mouth::Face::ALL.len()],
     pub(crate) left_hand: Option<Vec3>,
+    pub(crate) foot_targets: [Option<Vec3>; 2],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -700,6 +752,7 @@ pub struct Rig {
     pub source: Vec<Vertex>,
     pub binary_morphs: [bool; crate::mouth::MORPH_COUNT],
     left_arm: Option<[usize; 3]>,
+    legs: [Option<[usize; 3]>; 2],
     humanoid: Bindings,
     vrm_humanoid: bool,
     embedded_count: usize,
@@ -911,6 +964,7 @@ impl Rig {
             source: Vec::new(),
             binary_morphs: [false; crate::mouth::MORPH_COUNT],
             left_arm: None,
+            legs: [None; 2],
         }))
     }
 
@@ -926,6 +980,27 @@ impl Rig {
                 && (value.pointer("/extensions/VRMC_vrm/humanoid/humanBones").is_some()
                 || value.pointer("/extensions/VRM/humanoid/humanBones").is_some());
             self.humanoid = bindings;
+            let bounds = [
+                ["leftUpperLeg", "leftLowerLeg", "leftFoot"],
+                ["rightUpperLeg", "rightLowerLeg", "rightFoot"],
+            ];
+            let global = self.global_poses(&self.local);
+            self.legs = bounds.map(|names| {
+                let [Some(upper), Some(lower), Some(foot)] = names.map(|name| self.humanoid.get(name).copied()) else {
+                    return None;
+                };
+                if self.parents[lower] != Some(upper)
+                    || self.parents[foot] != Some(lower)
+                    || self.local[upper].matrix.is_some()
+                    || self.local[lower].matrix.is_some()
+                    || !self.skins.iter().any(|skin| [upper, lower, foot].iter().all(|joint| skin.joints.contains(joint)))
+                { return None; }
+                let [a, b, c] = [upper, lower, foot].map(|i| global[i].w_axis.truncate());
+                similarity_rotation(global[upper])?;
+                similarity_rotation(global[lower])?;
+                crate::pose_ik::solve(a, b, c, c, None)?;
+                Some([upper, lower, foot])
+            });
         }
     }
 
@@ -1346,8 +1421,22 @@ impl Rig {
         crate::pose_ik::valid_target(position).then_some(position)
     }
 
+    pub(crate) fn supports_foot(&self, foot: crate::pose_ik::Foot) -> bool {
+        self.legs[foot.slot()].is_some()
+    }
+
+    pub(crate) fn foot_position(&self, sample: Sample, foot: crate::pose_ik::Foot) -> Option<Vec3> {
+        let [_, _, ankle] = self.legs[foot.slot()]?;
+        let (_, global) = self.solved_pose(sample);
+        let p = global[ankle].w_axis.truncate();
+        crate::pose_ik::valid_target(p).then_some(p)
+    }
+
     fn apply_left_hand(&self, local: &mut [Pose], global: &[Mat4], target: Vec3) -> Option<()> {
-        let [upper, lower, hand] = self.left_arm?;
+        self.apply_limb(self.left_arm?, local, global, target)
+    }
+
+    fn apply_limb(&self, [upper, lower, hand]: [usize; 3], local: &mut [Pose], global: &[Mat4], target: Vec3) -> Option<()> {
         let point = |i: usize| global[i].w_axis.truncate();
         if point(hand).distance_squared(target) <= 1e-12 {
             return None;
@@ -1378,10 +1467,7 @@ impl Rig {
         Some(())
     }
 
-    pub(crate) fn skin_sample(&self, sample: Sample) -> Option<Vec<Vertex>> {
-        if self.source.is_empty() {
-            return None;
-        }
+    fn solved_pose(&self, sample: Sample) -> (Vec<Pose>, Vec<Mat4>) {
         let mut local = self.blended_pose(sample);
         let mut global = self.global_poses(&local);
         if let Some(target) = sample
@@ -1392,6 +1478,21 @@ impl Rig {
                 global = self.global_poses(&local);
             }
         }
+        for (chain, target) in self.legs.into_iter().zip(sample.foot_targets) {
+            if let (Some(chain), Some(target)) = (chain, target.filter(|&p| crate::pose_ik::valid_target(p))) {
+                if self.apply_limb(chain, &mut local, &global, target).is_some() {
+                    global = self.global_poses(&local);
+                }
+            }
+        }
+        (local, global)
+    }
+
+    pub(crate) fn skin_sample(&self, sample: Sample) -> Option<Vec<Vertex>> {
+        if self.source.is_empty() {
+            return None;
+        }
+        let (_, global) = self.solved_pose(sample);
         let palettes: Vec<Vec<_>> = self
             .skins
             .iter()

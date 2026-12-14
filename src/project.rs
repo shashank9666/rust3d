@@ -617,6 +617,8 @@ pub struct Actor {
     pub(crate) face_keys: crate::mouth::FaceKeys,
     #[serde(default, skip_serializing_if = "crate::pose_ik::HandKeys::is_empty")]
     pub left_hand_keys: crate::pose_ik::HandKeys,
+    #[serde(default, skip_serializing_if = "crate::pose_ik::FootKeys::is_empty")]
+    pub(crate) foot_keys: crate::pose_ik::FootKeys,
     #[serde(default, skip_serializing_if = "crate::sequence::LensKeys::is_empty")]
     pub lens_keys: crate::sequence::LensKeys,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -688,12 +690,30 @@ impl Actor {
         sample
     }
 
+    pub(crate) fn apply_foot_plants(
+        &self,
+        sample: &mut crate::rig::Sample,
+        frame: f32,
+        world: impl FnOnce() -> Mat4,
+    ) {
+        use crate::pose_ik::{Foot, planted_anchor, valid_target};
+        let anchors = Foot::ALL.map(|foot| planted_anchor(&self.foot_keys, foot, frame));
+        if anchors.iter().all(Option::is_none) { return; }
+        let inverse = world().inverse();
+        if inverse.is_finite() {
+            sample.foot_targets = anchors.map(|anchor| {
+                anchor.map(|point| inverse.transform_point3(point)).filter(|&p| valid_target(p))
+            });
+        }
+    }
+
     pub(crate) fn has_skeletal_animation(&self) -> bool {
         self.playback.is_some()
             || !self.animation_sections.is_empty()
             || !self.mouth_keys.is_empty()
             || !self.face_keys.is_empty()
             || !self.left_hand_keys.is_empty()
+            || !self.foot_keys.is_empty()
     }
 
     pub fn is_camera(&self) -> bool {
@@ -1389,6 +1409,15 @@ impl Project {
                         .rig
                         .as_ref()
                         .is_some_and(|r| r.valid_sections(&actor.animation_sections)))
+                && actor.foot_keys.iter().all(|(&foot, keys)| {
+                    !keys.is_empty() && asset.mesh.rig.as_ref().is_some_and(|r| r.supports_foot(foot))
+                        && keys.iter().all(|(&frame, &key)| {
+                            frame <= crate::sequence::MAX_LAST_FRAME && match key {
+                                crate::pose_ik::FootKey::Plant(p) => crate::pose_ik::valid_target(p),
+                                crate::pose_ik::FootKey::Release => true,
+                            }
+                        })
+                })
                 && (actor.left_hand_keys.is_empty()
                     || (asset
                         .mesh
@@ -1513,6 +1542,7 @@ impl Project {
             mouth_keys: Default::default(),
             face_keys: Default::default(),
             left_hand_keys: Default::default(),
+            foot_keys: Default::default(),
             lens_keys: Default::default(),
             scene,
         });

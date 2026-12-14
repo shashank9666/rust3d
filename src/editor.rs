@@ -1254,7 +1254,11 @@ impl Editor {
                 Some((i, sample, rig, base))
             })
             .take(crate::rig::ACTIVE_RIGS);
-        for (slot, (i, sample, rig, base)) in entries.enumerate() {
+        for (slot, (i, mut sample, rig, base)) in entries.enumerate() {
+            let actor = &self.project.actors[i];
+            actor.apply_foot_plants(&mut sample, frame as f32, || {
+                self.widget_ui.actor_transform(i, self.actor_visual_transform(i, actor))
+            });
             active[slot] = i;
             let key = self.gpu.rig_mesh_key(base);
             if self.posed_meshes.get(&i).is_some_and(|old| {

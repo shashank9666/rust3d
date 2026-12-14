@@ -1,5 +1,47 @@
 //! Analytic, fixed-cost two-bone IK for limb targets.
 use glam::{DQuat, DVec3, Quat, Vec3};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) enum Foot {
+    Left,
+    Right,
+}
+
+impl Foot {
+    pub(crate) const ALL: [Self; 2] = [Self::Left, Self::Right];
+    pub(crate) fn slot(self) -> usize { self as usize }
+    pub(crate) fn label(self) -> &'static str {
+        match self { Self::Left => "Left Foot Plant", Self::Right => "Right Foot Plant" }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) enum FootKey {
+    Plant(Vec3),
+    Release,
+}
+
+pub(crate) type FootKeys = std::collections::BTreeMap<Foot, std::collections::BTreeMap<u32, FootKey>>;
+
+pub(crate) fn planted_anchor(keys: &FootKeys, foot: Foot, frame: f32) -> Option<Vec3> {
+    if !frame.is_finite() || frame < 0. { return None; }
+    match keys.get(&foot)?.range(..=frame.floor() as u32).next_back()?.1 {
+        FootKey::Plant(anchor) => Some(*anchor),
+        FootKey::Release => None,
+    }
+}
+
+#[test]
+fn foot_plant_holds_until_the_exact_release_frame() {
+    let keys = FootKeys::from([(Foot::Left, [(4, FootKey::Plant(Vec3::X)), (8, FootKey::Release)].into())]);
+    assert_eq!(planted_anchor(&keys, Foot::Left, 3.99), None);
+    assert_eq!(planted_anchor(&keys, Foot::Left, 4.0), Some(Vec3::X));
+    assert_eq!(planted_anchor(&keys, Foot::Left, 7.99), Some(Vec3::X));
+    assert_eq!(planted_anchor(&keys, Foot::Left, 8.0), None);
+    assert_eq!(planted_anchor(&keys, Foot::Right, 5.0), None);
+}
+
 
 pub(crate) type HandKeys = std::collections::BTreeMap<u32, Vec3>;
 

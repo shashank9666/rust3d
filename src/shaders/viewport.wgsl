@@ -443,14 +443,14 @@ fn direct_brdf(base: vec3<f32>, f0: vec3<f32>, metal: f32, rough: f32,
 }
 
 fn authored_direct_pbr(base: vec3<f32>, f0: vec3<f32>, metal: f32, rough: f32,
-                       n: vec3<f32>, geom: vec3<f32>, v: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
+                       n: vec3<f32>, geom: vec3<f32>, v: vec3<f32>, world: vec3<f32>, receiver_plane: vec3<f32>) -> vec3<f32> {
     var total = vec3<f32>(0.0);
     for (var i = 0u; i < u32(scene.control.x); i += 1u) {
         let light = sample_light(scene.lights[i], world);
         let nl = clamp(dot(n, light.toward), 0.0, 1.0);
         let geometric_nl = dot(geom, light.toward);
         if nl <= 0.0 || geometric_nl <= 0.0 { continue; }
-        let visibility = light_visibility(i, world, geom, geometric_nl, vec3<f32>(0.0));
+        let visibility = light_visibility(i, world, geom, geometric_nl, receiver_plane);
         total += direct_brdf(base, f0, metal, rough, n, v, light.toward, nl)
             * light.radiance * (nl * visibility);
     }
@@ -684,7 +684,7 @@ fn mesh_textured(in: Projected, @builtin(front_facing) facing: bool) -> @locatio
         let analytic_sky = upper_sky * reflectance * scene.sky_ambient.rgb *
             clamp(scene.atmosphere.w, 0.0, 1.0) * mix(0.82, 0.24, rough) *
             (0.28 + 0.72 * smoothstep(-0.20, 0.25, reflection.y));
-        let direct = authored_direct_pbr(reflectance_color, f0, metal, rough, n, geometry_normal, view_dir, in.world);
+        let direct = authored_direct_pbr(reflectance_color, f0, metal, rough, n, geometry_normal, view_dir, in.world, vec3<f32>(0.0));
         let shaded = direct + (diffuse * authored_ambient(n) + analytic_sky) * ao + glow;
         return material_output(authored_fog(select_color(shaded, in.selection), in.world), rgba.a);
     }
@@ -740,18 +740,24 @@ fn terrain_detail(p: vec2<f32>) -> f32 {
 fn is_terrain(surface: f32) -> bool {
     return surface == 1. || surface == 3.;
 }
+// Grayscale, world-aligned reference swatches. Both reflectance and
+// perceptual roughness resolve to their average when cells get sub-pixel.
+fn reference_checker(in: Projected) -> vec2<f32> {
+    // Scene scale: a 100 cm tile is a 1 m tile in the renderer.
+    let uv = in.world.xz;
+    let light_cell = clamp(0.5 + check(uv) * 0.5, 0.0, 1.0);
+    let edge = abs(fract(uv + 0.5) - 0.5);
+    let footprint = max(fwidth(uv), vec2<f32>(0.001));
+    let half_width = footprint * 0.5;
+    let inner = smoothstep(vec2<f32>(0.012) - half_width, vec2<f32>(0.012) + half_width, edge);
+    let line = (1.0 - inner.x * inner.y) * (1.0 - smoothstep(0.10, 0.48, max(footprint.x, footprint.y)));
+    let diffuse = mix(mix(0.239583, 0.291667, light_cell), 0.338542, line);
+    let roughness = mix(0.65, 0.50, light_cell);
+    return vec2<f32>(diffuse, roughness);
+}
 fn land_base(in:Projected) -> vec3<f32> {
     if in.surface == 3. {
-        // Neutral reference pattern with a world-sized, area-filtered grid.
-        // Average the cell coverage before lighting, not the resolved pixels.
-        let uv = in.local.xz / 4.8;
-        let cells = check(uv);
-        let dist = 0.5 - abs(fract(uv * 2.) - 0.5);
-        let width = max(fwidth(uv * 2.) * 0.5, vec2<f32>(0.001));
-        let interior = smoothstep(vec2<f32>(0.012)-width, vec2<f32>(0.012)+width, dist);
-        let line = (1. - interior.x * interior.y) * (1. - smoothstep(0.08, 0.44, max(width.x,width.y)));
-        let stone = mix(vec3<f32>(0.42,0.332,0.237), vec3<f32>(0.50,0.411,0.30), 0.5 + cells*0.5);
-        return stone * (1. - 0.19 * line);
+        return vec3<f32>(reference_checker(in).x);
     }
     if in.surface == 2. {
         // Align tile space with the slab perimeter (the prototype is yawed).
@@ -803,6 +809,18 @@ fn mesh(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4
     if mode == 2u { return wireframe(in); }
     if mode == 3u || mode == 4u { return neutral_lighting(in,n); }
     if mode == 5u { return environment_reflection(in,n); }
+    if in.surface == 3. {
+        let swatch = reference_checker(in);
+        let base = vec3<f32>(swatch.x);
+        if mode >= 6u { return diagnostic(in,mode,base,n,0.,swatch.y,1.,1.,false); }
+        if scene.control.y > 0.5 || legacy_sun() {
+            let delta = camera.eye.xyz - in.world;
+            let view = delta * inverseSqrt(max(dot(delta, delta), 1e-8));
+            let direct = authored_direct_pbr(base, vec3<f32>(0.04), 0., swatch.y, n, n, view, in.world, receiver);
+            let shaded = direct + base * 0.96 * authored_ambient(n);
+            return exposed(land_aerial(in, authored_fog(select_color(shaded, in.selection), in.world)));
+        }
+    }
     if mode >= 6u { return diagnostic(in,mode,in.color,n,0.,0.8,1.,1.,false); }
     if (scene.control.y > 0.5 || legacy_sun()) && !(legacy_sun() && in.surface > 0.5) {
         let base = select_color(select(in.color, land_base(in), in.surface > 0.5), in.selection);

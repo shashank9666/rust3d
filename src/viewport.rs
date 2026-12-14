@@ -1417,6 +1417,8 @@ struct SceneEffects {
     lights: [PreviewLight; MAX_PREVIEW_LIGHTS],
     lake_frame: [f32; 4],
     lakes: [crate::water::LakeGpu; crate::water::MAX_LAKES],
+    // Aerial haze scale and start in metres. Kept separate from sky color/strength.
+    aerial: [f32; 4],
 }
 
 struct LakePass {
@@ -1532,6 +1534,8 @@ impl SceneEffects {
                         atmosphere.color[2],
                         atmosphere.strength.max(0.0),
                     ];
+                    result.aerial[0] = atmosphere.aerial_haze.clamp(0.0, 4.0);
+                    result.aerial[1] = atmosphere.aerial_start_m.clamp(0.0, 10_000.0);
                     atmosphere_seen = true;
                     result.display[2] = 1.;
                     continue;
@@ -1976,11 +1980,25 @@ impl Viewport {
     }
 
     fn with_scene_shader(state: &egui_wgpu::RenderState, display: bool, scene_shader: &str) -> Self {
+        Self::with_scene_shader_progress(state, display, scene_shader, |_| {})
+    }
+
+    pub(crate) fn new_with_progress(state: &egui_wgpu::RenderState, progress: impl Fn(u8)) -> Self {
+        Self::with_scene_shader_progress(state, true, include_str!("shaders/viewport.wgsl"), progress)
+    }
+
+    fn with_scene_shader_progress(
+        state: &egui_wgpu::RenderState,
+        display: bool,
+        scene_shader: &str,
+        progress: impl Fn(u8),
+    ) -> Self {
         let device = &state.device;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("viewport"),
             source: wgpu::ShaderSource::Wgsl(scene_shader.into()),
         });
+        progress(10);
         let camera = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewport camera"),
             size: 144,
@@ -2240,6 +2258,10 @@ impl Viewport {
             bind_group_layouts: &[&camera_layout, &materials.layout],
             push_constant_ranges: &[],
         });
+        progress(20);
+        // The driver does not report progress inside one pipeline compile. Advance
+        // only after a pipeline (or an earlier resource group) actually completes.
+        let completed_pipelines = std::cell::Cell::new(0_u8);
         let pipeline = |label, topology, fragment, writes_depth, sky, textured| {
             let mut buffers = vec![
                 wgpu::VertexBufferLayout {
@@ -2264,7 +2286,7 @@ impl Viewport {
             if sky || grid {
                 buffers.clear();
             }
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            let result = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(if textured { &textured_layout } else { &layout }),
                 vertex: wgpu::VertexState {
@@ -2308,7 +2330,11 @@ impl Viewport {
                 }),
                 multiview: None,
                 cache: None,
-            })
+            });
+            let completed = completed_pipelines.get() + 1;
+            completed_pipelines.set(completed);
+            progress(35 + 6 * completed.min(8));
+            result
         };
         let grade_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("display grade"),
@@ -2411,7 +2437,8 @@ impl Viewport {
                 wgpu::FilterMode::Linear,
             )
         });
-        Self {
+        progress(35);
+        let viewport = Self {
             state: state.clone(),
             meshes: pipeline(
                 "viewport meshes",
@@ -2539,7 +2566,9 @@ impl Viewport {
             work: ViewportWork::default(),
             #[cfg(test)]
             render_passes: 0,
-        }
+        };
+        progress(90);
+        viewport
     }
 
     pub(crate) fn texture_memory(&self) -> crate::texture_telemetry::TextureMemory {
@@ -6368,6 +6397,8 @@ mod tests {
         let atmosphere = SceneActor::SkyAtmosphere(AtmosphereSettings {
             color: [0.8, 0.2, 0.05],
             strength: 2.,
+            aerial_haze: 0.,
+            aerial_start_m: 0.,
         });
         viewport.set_scene_effects([(&atmosphere, Mat4::IDENTITY)]);
         let sky = frame(&mut viewport);
@@ -6375,6 +6406,20 @@ mod tests {
             sky[0] as i32 - sky[2] as i32 > 20,
             "atmosphere should tint uncovered sky"
         );
+        let SceneActor::SkyAtmosphere(mut settings) = atmosphere else { unreachable!() };
+        assert_eq!(baseline, center(sky.clone()), "zero haze must leave the mesh unchanged");
+        settings.aerial_haze = 4.;
+        let hazy = SceneActor::SkyAtmosphere(settings);
+        viewport.set_scene_effects([(&hazy, Mat4::IDENTITY)]);
+        let with_haze = frame(&mut viewport);
+        assert_eq!(&with_haze[..4], &sky[..4], "haze must not recolor the sky");
+        assert_ne!(center(with_haze), baseline, "the same mesh receives haze");
+        settings.aerial_start_m = 12.;
+        let distant = SceneActor::SkyAtmosphere(settings);
+        viewport.set_scene_effects([(&distant, Mat4::IDENTITY)]);
+        assert_eq!(center(frame(&mut viewport)), baseline, "near objects must stay clear");
+        viewport.set_scene_effects([(&atmosphere, Mat4::IDENTITY), (&fog, Mat4::IDENTITY)]);
+        assert_eq!(center(frame(&mut viewport)), fogged, "height fog remains independent");
         viewport.set_scene_effects([]);
         assert_eq!(
             baseline,

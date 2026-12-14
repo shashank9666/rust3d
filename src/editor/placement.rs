@@ -789,6 +789,9 @@ impl Editor {
             (SceneActor::SkyAtmosphere(sky), SceneActor::SkyAtmosphere(defaults)) => {
                 changed |= number(ui, "Strength", &mut sky.strength, 0. ..=4., 0.03, defaults.strength);
                 changed |= color(ui, "Sky Color", &mut sky.color, defaults.color);
+                changed |= number(ui, "Aerial Haze", &mut sky.aerial_haze, 0. ..=4., 0.02, defaults.aerial_haze);
+                changed |= number(ui, "Haze Start Distance (m)", &mut sky.aerial_start_m, 0. ..=10_000., 0.25, defaults.aerial_start_m);
+                ui.weak("Set Aerial Haze to 0 to keep the sky and remove haze from distant objects. Height Fog is separate.");
             }
             (SceneActor::WaterLake(lake), SceneActor::WaterLake(defaults)) => {
                 ui.strong("Water Surface");

@@ -13,7 +13,6 @@ use std::{
 };
 
 pub const EXTENSIONS: &[&str] = &["glb", "vrm", "fbx", "obj"];
-const FILE_LIMIT: u64 = 64 * 1024 * 1024;
 const VERTEX_LIMIT: usize = 3_000_000;
 const ALLOCATOR_LIMIT: usize = 256 * 1024 * 1024;
 const COLOR: [f32; 3] = [0.58, 0.68, 0.78];
@@ -28,19 +27,11 @@ pub fn load(path: &Path) -> Result<Mesh> {
         EXTENSIONS.contains(&ext.as_str()),
         "choose a GLB, VRM, FBX, or OBJ file"
     );
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let metadata = file.metadata()?;
     ensure!(metadata.is_file(), "choose a regular asset file");
-    ensure!(
-        metadata.len() <= FILE_LIMIT,
-        "the asset exceeds the 64 MiB import limit"
-    );
     let mut bytes = Vec::new();
-    file.take(FILE_LIMIT + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= FILE_LIMIT,
-        "the asset exceeds the 64 MiB import limit"
-    );
+    file.read_to_end(&mut bytes)?;
     let mut mesh = Mesh::default();
     match ext.as_str() {
         "glb" | "vrm" => glb(&bytes, &mut mesh)?,
@@ -562,7 +553,6 @@ impl TextureTransform {
 }
 #[derive(Default)]
 struct ImageCache {
-    bytes: usize,
     items: HashMap<usize, Option<Arc<ImportedImage>>>,
 }
 
@@ -642,26 +632,20 @@ impl ImageCache {
         let data = bin
             .get(view.offset()..view.offset() + view.length())
             .context("image view lies outside the GLB buffer")?;
-        const LIMIT: usize = 128 * 1024 * 1024;
+        const MAX_IMAGE_DECODE_BYTES: u64 = 128 * 1024 * 1024;
         let (width, height) =
             image::ImageReader::with_format(Cursor::new(data), format).into_dimensions()?;
         ensure!(
             width > 0 && height > 0 && width <= 4096 && height <= 4096,
             "texture exceeds the 4096 × 4096 limit."
         );
-        let raw_bytes = (width * height * 4) as usize;
-        ensure!(
-            raw_bytes <= LIMIT - self.bytes,
-            "asset exceeds the 128 MiB decoded texture budget."
-        );
         let mut reader = image::ImageReader::with_format(Cursor::new(data), format);
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(4096);
         limits.max_image_height = Some(4096);
-        limits.max_alloc = Some(LIMIT as u64);
+        limits.max_alloc = Some(MAX_IMAGE_DECODE_BYTES);
         reader.limits(limits);
         let rgba = reader.decode()?.into_rgba8().into_raw();
-        self.bytes += raw_bytes;
         Ok(ImportedImage {
             name,
             width,
@@ -823,6 +807,48 @@ pub(crate) fn transformed_material_fixture() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn imports_and_reopens_glb_larger_than_old_file_limit() -> Result<()> {
+        use std::io::Write;
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("Large material panels.glb");
+        let fixture = transformed_material_fixture();
+        let model = gltf::binary::Glb::from_slice(&fixture)?;
+        let mut json: serde_json::Value = serde_json::from_slice(&model.json)?;
+        let bin_bytes = 64_u32 * 1024 * 1024;
+        json["buffers"][0]["byteLength"] = serde_json::json!(bin_bytes);
+        let mut json = serde_json::to_vec(&json)?;
+        json.resize(json.len().next_multiple_of(4), b' ');
+        let json_bytes = u32::try_from(json.len())?;
+        {
+            let mut file = File::create(&source)?;
+            file.write_all(b"glTF")?;
+            file.write_all(&2_u32.to_le_bytes())?;
+            file.write_all(&(28 + json_bytes + bin_bytes).to_le_bytes())?;
+            file.write_all(&json_bytes.to_le_bytes())?;
+            file.write_all(b"JSON")?;
+            file.write_all(&json)?;
+            file.write_all(&bin_bytes.to_le_bytes())?;
+            file.write_all(b"BIN\0")?;
+            file.write_all(model.bin.as_deref().context("fixture has no BIN chunk")?)?;
+            file.set_len(u64::from(28 + json_bytes + bin_bytes))?;
+        }
+        let mut project = crate::project::Project::create(dir.path(), "Large GLB")?;
+        let id = project.import(&source)?;
+        project.place(id)?;
+        project.save()?;
+        let expected = project.assets[id].mesh.vertices.len();
+        let root = project.root.clone();
+        drop(project);
+        std::fs::remove_file(&source)?;
+        let opened = crate::project::Project::open_existing(&root)?;
+        let mesh = &opened.assets[id].mesh;
+        assert_eq!(mesh.vertices.len(), expected);
+        assert!(mesh.warnings.is_empty(), "{:?}", mesh.warnings);
+        assert!(mesh.materials.iter().any(|m| m.base_color_texture.is_some()));
+        Ok(())
+    }
 
     #[test]
     fn transformed_material_import_survives_project_reopen() -> Result<()> {

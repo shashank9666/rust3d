@@ -120,6 +120,8 @@ impl SceneActorKind {
             K::SkyAtmosphere => SceneActor::SkyAtmosphere(AtmosphereSettings {
                 color: [0.41, 0.60, 0.83],
                 strength: 1.,
+                aerial_haze: legacy_aerial_haze(),
+                aerial_start_m: legacy_aerial_start_m(),
             }),
             K::VolumetricCloud => SceneActor::VolumetricCloud(CloudSettings::default()),
             K::WaterLake => SceneActor::WaterLake(crate::water::Lake::default()),
@@ -504,6 +506,26 @@ pub struct FogSettings {
 pub struct AtmosphereSettings {
     pub color: [f32; 3],
     pub strength: f32,
+    #[serde(default = "legacy_aerial_haze")]
+    pub aerial_haze: f32,
+    #[serde(default = "legacy_aerial_start_m")]
+    pub aerial_start_m: f32,
+}
+
+fn legacy_aerial_haze() -> f32 { 1. }
+fn legacy_aerial_start_m() -> f32 { 12. }
+
+#[cfg(test)]
+#[test]
+fn atmosphere_aerial_controls_preserve_legacy_and_explicit_zero() -> Result<()> {
+    let mut sky: AtmosphereSettings =
+        serde_json::from_str(r#"{"color":[0.41,0.60,0.83],"strength":1.0}"#)?;
+    assert_eq!((sky.aerial_haze, sky.aerial_start_m), (1., 12.));
+    sky.aerial_haze = 0.;
+    sky.aerial_start_m = 35.;
+    let reopened: AtmosphereSettings = serde_json::from_slice(&serde_json::to_vec(&sky)?)?;
+    assert_eq!(reopened, sky);
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -1362,23 +1384,15 @@ impl Project {
             bail!("invalid project Content directory");
         }
         let mut input = fs::File::open(source).with_context(|| format!("open {name}"))?;
-        const LIMIT: u64 = 64 * 1024 * 1024;
-        let meta = input.metadata()?;
-        if !meta.is_file() || meta.len() > LIMIT {
-            bail!("choose a regular mesh file no larger than 64 MiB");
+        if !input.metadata()?.is_file() {
+            bail!("choose a regular mesh file");
         }
         let suffix = format!(".{ext}");
         let mut copy = tempfile::Builder::new()
             .prefix(".import-")
             .suffix(&suffix)
             .tempfile_in(&content)?;
-        if std::io::copy(
-            &mut Read::by_ref(&mut input).take(LIMIT + 1),
-            copy.as_file_mut(),
-        )? > LIMIT
-        {
-            bail!("asset exceeds 64 MiB");
-        }
+        std::io::copy(&mut input, copy.as_file_mut())?;
         let mesh = import::load(copy.path()).with_context(|| format!("import {name}"))?;
         for i in 1..=10000 {
             let file = format!("asset-{i:04}.{ext}");

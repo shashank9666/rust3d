@@ -30,6 +30,7 @@ struct SceneEffects {
     lights: array<PreviewLight, 8>,
     lake_frame: vec4<f32>,
     lakes: array<Lake,8>,
+    aerial: vec4<f32>,
 };
 @group(0) @binding(1) var<uniform> scene: SceneEffects;
 struct BakedShadow { world_to_atlas: mat4x4<f32>, params: vec4<f32> };
@@ -615,7 +616,8 @@ fn atmosphere_color(direction: vec3<f32>) -> vec3<f32> {
 }
 
 fn authored_fog(color: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
-    if scene.fog.w <= 0.0 && scene.atmosphere.w <= 0.0 { return color; }
+    let aerial_strength = scene.atmosphere.w * scene.aerial.x;
+    if scene.fog.w <= 0.0 && aerial_strength <= 0.0 { return color; }
     let ray = world - camera.eye.xyz;
     let d = max(length(ray), 0.0001);
     let fog_y = scene.control.z;
@@ -627,10 +629,11 @@ fn authored_fog(color: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
     // Grazing rays stay in the dense lower air longer than steep rays.
     let view_dir = ray / d;
     let horizon_band = exp(-abs(view_dir.y) * 6.0);
-    let aerial_depth = max(d - 12.0, 0.0) * mix(0.0017, 0.0041, horizon_band) * scene.atmosphere.w;
-    let fog_color = mix(scene.fog.rgb, atmosphere_color(view_dir),
-        clamp(scene.atmosphere.w * mix(0.82, 0.98, horizon_band), 0.0, 1.0));
-    return mix(fog_color, color, exp(-height_depth - aerial_depth));
+    let aerial_depth = max(d - scene.aerial.y, 0.0) * mix(0.0017, 0.0041, horizon_band) * aerial_strength;
+    let total_depth = height_depth + aerial_depth;
+    if total_depth <= 0.0 { return color; }
+    let fog_color = mix(scene.fog.rgb, atmosphere_color(view_dir), aerial_depth / total_depth);
+    return mix(fog_color, color, exp(-total_depth));
 }
 
 fn viewport_mode() -> u32 { return u32(scene.display.x); }

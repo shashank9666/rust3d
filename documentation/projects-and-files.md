@@ -22,4 +22,6 @@ Use **File → New/Open Project** to switch projects, or **New/Open Level** to w
 | OBJ | Static geometry; external MTL material behavior is not guaranteed. |
 | WAV | Dialogue: 16-bit PCM, mono/stereo, 8–96 kHz, up to 16 MiB. |
 
+3D model import does not impose a fixed source file-size cap. Large meshes and embedded textures still need enough memory to decode, edit, and render; texture dimensions and geometry validation are checked separately.
+
 **File → Export Model** writes the selected static mesh to GLB or OBJ in local coordinates. GLB keeps supported embedded materials and maps; OBJ is for mesh geometry, normals and base UVs. Model export does not include actor placement, rig or animation.

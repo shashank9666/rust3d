@@ -36,3 +36,9 @@ when adding other actors.
 When several actors share the same role, the mixer shows the first visible one
 (or the first matching hidden one). Other actors can still be edited in the
 Outliner and Details.
+
+### Fog and aerial haze
+
+- Select **Sky Atmosphere** in the Outliner. **Aerial Haze** scales the haze on distant objects without changing the sky. Set it to **0** for a clear comparison, or increase **Haze Start Distance (m)** to keep more of the foreground clear.
+- Select **Exponential Height Fog** to change ground-level fog density, falloff, and color independently. For a fog-free export, set both **Aerial Haze** and **Fog Density** to **0** in the scene, not just in the viewport's Show menu.
+- Older scenes retain their original haze scale and start distance when opened. Both controls are scene settings evaluated by the viewport and movie renderer.

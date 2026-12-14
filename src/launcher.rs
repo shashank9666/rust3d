@@ -817,7 +817,6 @@ fn mark(ui: &mut egui::Ui, size: f32, color: C) {
 enum SplashPhase {
     Starting,
     Compiling,
-    Warming,
     ReadingProject,
     UploadingScene,
     WaitingForGpu,
@@ -826,14 +825,14 @@ enum SplashPhase {
 impl SplashPhase {
     fn heading(self) -> &'static str {
         match self {
-            Self::Starting | Self::Compiling | Self::Warming => "STARTING EDITOR",
+            Self::Starting => "STARTING EDITOR",
             _ => "OPENING PROJECT",
         }
     }
 
     fn steps(self) -> [&'static str; 3] {
         match self {
-            Self::Starting | Self::Compiling | Self::Warming => ["Graphics device", "Pipelines", "GPU warmup"],
+            Self::Starting => ["Graphics device", "Window", "Project browser"],
             _ => ["Project files", "Scene assets", "GPU sync"],
         }
     }
@@ -842,7 +841,7 @@ impl SplashPhase {
         match self {
             Self::Starting | Self::ReadingProject => 0,
             Self::Compiling | Self::UploadingScene => 1,
-            Self::Warming | Self::WaitingForGpu => 2,
+            Self::WaitingForGpu => 2,
         }
     }
 
@@ -850,7 +849,6 @@ impl SplashPhase {
         match self {
             Self::Starting => "Graphics device ready",
             Self::Compiling => "Building viewport pipelines",
-            Self::Warming => "Running the first GPU pass",
             Self::ReadingProject => "Reading the scene and importing assets",
             Self::UploadingScene => "Preparing the editor and uploading meshes",
             Self::WaitingForGpu => "Waiting for the scene's GPU uploads",
@@ -871,7 +869,7 @@ fn splash_art(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     Some(texture)
 }
 
-fn splash(ctx: &egui::Context, phase: SplashPhase) {
+fn splash(ctx: &egui::Context, phase: SplashPhase, percent: u8, started: Instant) {
     use egui::{vec2, Align2, FontId, Rect, Stroke};
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(BG))
@@ -896,24 +894,27 @@ fn splash(ctx: &egui::Context, phase: SplashPhase) {
             p.text(at(20., 310.), Align2::LEFT_TOP, "Rust3D", font(25.), C::WHITE);
             p.text(at(20., 346.), Align2::LEFT_TOP, concat!("EDITOR  /  v", env!("CARGO_PKG_VERSION")), font(10.), muted);
             p.text(at(218., 311.), Align2::LEFT_TOP, phase.heading(), font(10.), amber);
-            p.text(at(218., 327.), Align2::LEFT_TOP, phase.status(), font(15.), C::WHITE);
+            p.text(at(218., 327.), Align2::LEFT_TOP,
+                if percent == 100 { "Ready" } else { phase.status() }, font(15.), C::WHITE);
+            p.text(at(696., 323.), Align2::RIGHT_TOP, format!("{percent}%"), font(19.), amber);
             let active = phase.active();
             for (i, name) in phase.steps().into_iter().enumerate() {
                 let x = 218. + i as f32 * 159.;
-                let color = if i < active { C::from_rgb(115, 169, 147) }
+                let color = if percent == 100 || i < active { C::from_rgb(115, 169, 147) }
                     else if i == active { amber } else { C::from_rgb(58, 64, 77) };
                 let track = Rect::from_min_max(at(x, 352.), at(x + 136., 355.));
                 p.rect_filled(track, 1., color);
                 p.text(at(x, 361.), Align2::LEFT_TOP, name, font(10.), if i == active { C::WHITE } else { muted });
             }
-            // The moving dot shows activity, never a guessed completion percentage.
-            let time = ctx.input(|i| i.time);
-            let x = 218. + active as f32 * 159. + ((time * 1.2).fract() as f32) * 136.;
-            p.circle_filled(at(x, 353.5), 2.5 * scale, C::WHITE);
+            if started.elapsed() >= Duration::from_secs(5) && percent < 100 {
+                p.text(at(692., 361.), Align2::RIGHT_TOP,
+                    format!("{}s elapsed", started.elapsed().as_secs()), font(10.), muted);
+            }
             #[cfg(test)]
             ctx.data_mut(|d| {
                 d.insert_temp(egui::Id::new("test-splash-card"), card);
                 d.insert_temp(egui::Id::new("test-splash-phase"), phase);
+                d.insert_temp(egui::Id::new("test-splash-percent"), percent);
             });
         });
 }
@@ -921,12 +922,6 @@ struct Load {
     result: mpsc::Receiver<Result<(editor::Editor, PathBuf)>>,
     stage: Arc<AtomicU8>,
     started: Instant,
-}
-
-struct Warmup {
-    shown_at: Instant,
-    result: Option<mpsc::Receiver<Viewport>>,
-    stage: Arc<AtomicU8>,
 }
 
 pub struct Launcher {
@@ -938,8 +933,7 @@ pub struct Launcher {
     recovery_prompt: Option<Request>,
     direct: Option<PathBuf>,
     starting: bool,
-    warmup: Option<Warmup>,
-    prepared_viewport: Option<Viewport>,
+    startup_ready: bool,
     load_profile: bool,
     first_browser: bool,
     draw_editor: bool,
@@ -971,8 +965,7 @@ impl Launcher {
             recovery_prompt: None,
             direct,
             starting: true,
-            warmup: None,
-            prepared_viewport: None,
+            startup_ready: false,
             load_profile: true,
             first_browser: true,
             draw_editor: true,
@@ -1024,7 +1017,6 @@ impl Launcher {
         let repaint = ctx.clone();
         let started = Instant::now();
         let renderer = self.gpu.clone();
-        let viewport = self.prepared_viewport.take();
         let stage = Arc::new(AtomicU8::new(0));
         let job_stage = stage.clone();
         let timing = self.timing;
@@ -1042,15 +1034,24 @@ impl Launcher {
                         );
                     }
                     let root = project.root.clone();
-                    job_stage.store(1, Ordering::Relaxed);
+                    job_stage.store(10, Ordering::Relaxed);
+                    repaint.request_repaint();
+                    if let Some(log) = &startup_log { log.write("INFO", "Building viewport pipelines", started); }
+                    let mut viewport = Viewport::new_with_progress(&renderer, |percent| {
+                        job_stage.store(10 + (u16::from(percent) * 60 / 90) as u8, Ordering::Relaxed);
+                        repaint.request_repaint();
+                    });
+                    job_stage.store(73, Ordering::Relaxed);
                     if let Some(log) = &startup_log { log.write("INFO", "Preparing scene and uploading assets", started); }
                     repaint.request_repaint();
-                    let viewport = viewport.unwrap_or_else(|| Viewport::new(&renderer));
+                    viewport.outdoor = true;
+                    viewport.render([192, 108], &crate::viewport::OrbitCamera::outdoor(), &[]);
+                    viewport.outdoor = false;
                     let mut editor = editor::Editor::from_project(viewport, project)?;
                     if recovering {
                         editor.resume_recovery();
                     }
-                    job_stage.store(2, Ordering::Relaxed);
+                    job_stage.store(90, Ordering::Relaxed);
                     if let Some(log) = &startup_log { log.write("INFO", "Waiting for GPU uploads", started); }
                     repaint.request_repaint();
                     let submitted = renderer.queue.submit([]);
@@ -1136,67 +1137,15 @@ impl Launcher {
     fn frame(&mut self, ctx: &egui::Context) {
         if self.starting {
             self.log("Splash UI frame", self.launch_time);
-            splash(ctx, SplashPhase::Starting);
+            splash(ctx, SplashPhase::Starting, 0, self.launch_time);
             self.starting = false;
-            self.warmup = Some(Warmup {
-                shown_at: Instant::now(),
-                result: None,
-                stage: Arc::new(AtomicU8::new(0)),
-            });
-            ctx.request_repaint_after(Duration::from_millis(32));
+            ctx.request_repaint();
             return;
         }
-        if let Some(mut warmup) = self.warmup.take() {
-            if warmup.result.is_none() && self.prepared_viewport.is_none() {
-                let (tx, rx) = mpsc::channel();
-                let gpu = self.gpu.clone();
-                let repaint = ctx.clone();
-                let stage = warmup.stage.clone();
-                let startup_log = self.startup_log.clone();
-                let shown = warmup.shown_at;
-                match std::thread::Builder::new()
-                    .name("viewport-warmup".into())
-                    .spawn(move || {
-                        if let Some(log) = &startup_log { log.write("INFO", "Building viewport pipelines", shown); }
-                        let mut viewport = Viewport::new(&gpu);
-                        stage.store(1, Ordering::Relaxed);
-                        if let Some(log) = &startup_log { log.write("INFO", "Running first GPU pass", shown); }
-                        repaint.request_repaint();
-                        viewport.outdoor = true;
-                        viewport.render([192, 108], &crate::viewport::OrbitCamera::outdoor(), &[]);
-                        let submitted = gpu.queue.submit([]);
-                        let _ = gpu
-                            .device
-                            .poll(wgpu::Maintain::WaitForSubmissionIndex(submitted));
-                        viewport.outdoor = false;
-                        let _ = tx.send(viewport);
-                        repaint.request_repaint();
-                    }) {
-                    Ok(_) => warmup.result = Some(rx),
-                    Err(err) => {
-                        self.startup_error(format!("Renderer warmup could not start: {err}"))
-                    }
-                }
-            }
-            if let Some(rx) = &warmup.result {
-                match rx.try_recv() {
-                    Ok(viewport) => {
-                        self.prepared_viewport = Some(viewport);
-                        warmup.result = None;
-                        self.log("Viewport shaders and pipelines ready", warmup.shown_at);
-                    }
-                    Err(mpsc::TryRecvError::Empty) => {
-                        let warming = warmup.stage.load(Ordering::Relaxed) == 1;
-                        self.warmup = Some(warmup);
-                        splash(ctx, if warming { SplashPhase::Warming } else { SplashPhase::Compiling });
-                        ctx.request_repaint_after(Duration::from_millis(32));
-                        return;
-                    }
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        self.startup_error("Renderer warmup stopped unexpectedly".into());
-                    }
-                }
-            }
+        // Opening the browser only needs the UI device. Build expensive scene
+        // pipelines on the project loader after a project has been selected.
+        if !self.startup_ready {
+            self.startup_ready = true;
             use egui::ViewportCommand::{Decorations, InnerSize, Maximized, MinInnerSize, Resizable};
             ctx.send_viewport_cmd(MinInnerSize(egui::vec2(800., 570.)));
             ctx.send_viewport_cmd(InnerSize(egui::vec2(1136., 680.)));
@@ -1204,6 +1153,9 @@ impl Launcher {
             ctx.send_viewport_cmd(Resizable(true));
             // Let the OS fit the main window to its monitor work area, not fullscreen.
             ctx.send_viewport_cmd(Maximized(true));
+            splash(ctx, SplashPhase::Starting, 100, self.launch_time);
+            ctx.request_repaint();
+            return;
         }
         if self.load_profile {
             self.recents = Recents::load(profile_path());
@@ -1219,11 +1171,11 @@ impl Launcher {
         if let Some(load) = &self.load {
             let stage = load.stage.load(Ordering::Relaxed);
             let phase = match stage {
-                0 => SplashPhase::ReadingProject,
-                1 => SplashPhase::UploadingScene,
+                0..=9 => SplashPhase::ReadingProject,
+                10..=70 => SplashPhase::Compiling,
+                71..=89 => SplashPhase::UploadingScene,
                 _ => SplashPhase::WaitingForGpu,
             };
-            splash(ctx, phase);
             let started = load.started;
             match load.result.try_recv() {
                 Ok(result) => {
@@ -1240,6 +1192,7 @@ impl Launcher {
                             self.switching_project = false;
                             self.draw_editor = true;
                             self.log("Project ready", started);
+                            splash(ctx, phase, 100, started);
                         }
                         Err(error) => self.startup_error(format!("{error:#}")),
                     }
@@ -1251,7 +1204,8 @@ impl Launcher {
                     ctx.request_repaint();
                 }
                 Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(32))
+                    splash(ctx, phase, stage, started);
+                    ctx.request_repaint_after(Duration::from_millis(200));
                 }
             }
             return;
@@ -1470,8 +1424,7 @@ mod tests {
             recovery_prompt: None,
             direct: None,
             starting: true,
-            warmup: None,
-            prepared_viewport: None,
+            startup_ready: false,
             load_profile: false,
             first_browser: true,
             draw_editor: true,
@@ -1525,6 +1478,7 @@ mod tests {
         };
 
         let first = frame(&mut app, vec![]);
+        assert_eq!(ctx.data(|d| d.get_temp::<u8>(egui::Id::new("test-splash-percent"))), Some(0));
         assert!(app.editor.is_none() && app.load.is_none() && !app.starting);
         let card = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("test-splash-card"))).unwrap();
         assert_eq!(card.center(), egui::pos2(width as f32 / 2., height as f32 / 2.));
@@ -1542,13 +1496,10 @@ mod tests {
             )?;
         }
         frame(&mut app, vec![]);
-        assert!(app.first_browser == app.warmup.is_some());
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while app.first_browser && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-            frame(&mut app, vec![]);
-        }
-        assert!(!app.first_browser && app.prepared_viewport.is_some());
+        assert!(app.startup_ready && app.first_browser);
+        assert_eq!(ctx.data(|d| d.get_temp::<u8>(egui::Id::new("test-splash-percent"))), Some(100));
+        frame(&mut app, vec![]);
+        assert!(!app.first_browser, "project browser must not wait for viewport pipelines");
         click(&mut frame, &mut app, "manager-new");
         assert!(app.browser.page == Page::New);
         frame(&mut app, vec![]);

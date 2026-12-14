@@ -1678,6 +1678,92 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "opt-in fixed-shot diagnostic; requires project, baseline shader, and output directory"]
+    fn compare_imported_character_contact_shadow_frames() -> Result<()> {
+        use anyhow::Context;
+        let project_dir = std::env::var_os("R3D_CONTACT_PROJECT").context("R3D_CONTACT_PROJECT")?;
+        let output = PathBuf::from(std::env::var_os("R3D_CONTACT_OUTPUT").context("R3D_CONTACT_OUTPUT")?);
+        let shader_path = std::env::var_os("R3D_CONTACT_BASELINE").context("R3D_CONTACT_BASELINE")?;
+        let original_shader = std::fs::read_to_string(shader_path)?;
+        let gpu = super::super::tests::offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;
+        eprintln!("Contact comparison adapter: {:?}", gpu.adapter.get_info());
+        let project = Project::open(std::path::Path::new(&project_dir))?;
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        app.prepare_asset_modes(false);
+        let physics = super::super::physics_inputs(&app.project.actors, |_, a| app.meshes.get(a.asset));
+        let meshes: Vec<_> = app.project.actors.iter().map(|a| {
+            (a.visible && a.scene.is_none()).then(|| app.meshes.get(a.asset).cloned()).flatten()
+        }).collect();
+        let rigs = app.project.actors.iter().map(|a| {
+            (a.visible && a.scene.is_none() && a.has_skeletal_animation())
+                .then(|| app.project.assets[a.asset].mesh.rig.clone()).flatten()
+        }).collect();
+        let mut scene = MovieScene {
+            actors: app.project.actors.clone(), meshes, rigs,
+            sequence: app.project.sequence.clone(), blueprint: app.project.blueprint.clone(),
+            widget_blueprint: Default::default(), camera: app.camera,
+            view: app.free_view_config(), exposure_ev: app.viewport_exposure_ev(),
+            display_grade: app.display_grade(), outdoor: app.project.outdoor, unlit: false,
+            baked_shadow: app.active_baked_shadow(), physics, dialogue: None,
+        };
+        if let Ok(raw) = std::env::var("R3D_CONTACT_FOOT_ACTOR") {
+            let index: usize = raw.parse()?;
+            let actor = scene.actors.get(index).context("foot actor index")?;
+            let position = |frame| scene.sequence.sample(index, frame).map_or(actor.position, |p| p.position);
+            let centre = (position(252) + position(316)) * 0.5;
+            let cuts: Vec<_> = scene.sequence.camera_cuts().keys().copied().collect();
+            for frame in cuts { scene.sequence.remove_cut(frame); }
+            scene.camera = OrbitCamera {
+                target: centre + glam::Vec3::Y * 0.47,
+                distance: 3.9, yaw: -0.22, pitch: 0.23,
+            };
+            scene.view.fov_deg = 34.;
+        }
+        let mut sun_index = None;
+        for (i, actor) in scene.actors.iter_mut().enumerate() {
+            if let Some(SceneActor::DirectionalLight(light)) = &mut actor.scene {
+                if light.atmosphere_sun {
+                    sun_index = Some(i);
+                    break;
+                }
+            }
+        }
+        let sun_index = sun_index.context("matching directional light")?;
+        // Render identical authored camera, geometry, body pose, exposure and grade.
+        // Turn on the same short contact length in both variants, not in the source project.
+        std::fs::create_dir_all(&output)?;
+        let render = |scene: &MovieScene, viewport: &mut Viewport, frame, suffix: &str| -> Result<Vec<u8>> {
+            let size = [960, 540];
+            scene.render(viewport, size, frame, frame as f32, None);
+            let mut rgba = Vec::new();
+            viewport.read_rgba(size, &mut None, &mut rgba)?;
+            image::save_buffer(output.join(format!("{frame:04}-{suffix}.png")), &rgba, size[0], size[1], image::ColorType::Rgba8)?;
+            Ok(rgba)
+        };
+        let mut old = Viewport::capture_with_shader(&gpu, &original_shader);
+        let mut new = Viewport::new_capture(&gpu);
+        for frame in [252, 272, 316] {
+            let change_contact = |scene: &mut MovieScene, length| {
+                if let Some(SceneActor::DirectionalLight(light)) = &mut scene.actors[sun_index].scene {
+                    light.contact_shadow_length = length;
+                }
+            };
+            change_contact(&mut scene, None);
+            let before_off = render(&scene, &mut old, frame, "old-off")?;
+            let after_off = render(&scene, &mut new, frame, "new-off")?;
+            assert_eq!(before_off, after_off, "contact disabled must preserve the frame");
+            change_contact(&mut scene, Some(0.24));
+            let before = render(&scene, &mut old, frame, "old-on")?;
+            let after = render(&scene, &mut new, frame, "new-on")?;
+            let count = |a: &[u8], b: &[u8]| a.chunks_exact(4).zip(b.chunks_exact(4))
+                .filter(|(p, q)| p.iter().zip(q.iter()).take(3).any(|(&a, &b)| a.abs_diff(b) >= 3)).count();
+            eprintln!("Frame {frame}: old gain {} pixels; new gain {} pixels; solver difference {} pixels",
+                count(&before_off, &before), count(&after_off, &after), count(&before, &after));
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "native wgpu adapter required"]
     fn tracked_cine_focus_matches_preview_and_movie_subframes() -> Result<()> {
         let gpu = offscreen_gpu()?;

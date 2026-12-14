@@ -1961,6 +1961,11 @@ impl Viewport {
         Self::with_scene_shader(state, display, include_str!("shaders/viewport.wgsl"))
     }
 
+    #[cfg(test)]
+    pub(crate) fn capture_with_shader(state: &egui_wgpu::RenderState, scene_shader: &str) -> Self {
+        Self::with_scene_shader(state, false, scene_shader)
+    }
+
     fn with_scene_shader(state: &egui_wgpu::RenderState, display: bool, scene_shader: &str) -> Self {
         let device = &state.device;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {

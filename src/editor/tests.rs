@@ -439,9 +439,16 @@ fn editor_import_place_save_reopen_and_draw() -> Result<()> {
 }
 
 pub(crate) fn offscreen_gpu() -> Result<egui_wgpu::RenderState> {
+    offscreen_gpu_preferred(wgpu::PowerPreference::default())
+}
+
+pub(crate) fn offscreen_gpu_preferred(power_preference: wgpu::PowerPreference) -> Result<egui_wgpu::RenderState> {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
     let adapter =
-        pollster::block_on(instance.request_adapter(&Default::default())).context("adapter")?;
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference,
+            ..Default::default()
+        })).context("adapter")?;
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default(), None))?;
     let format = wgpu::TextureFormat::Rgba8Unorm;
     Ok(egui_wgpu::RenderState {

@@ -403,7 +403,11 @@ fn contact_visibility(world: vec3<f32>, normal: vec3<f32>, light: PreviewLight) 
                         -light.direction_range.xyz, light.position_kind.w == 1.0);
     let travel = select(min(distance, length(light.position_kind.xyz - world)), distance, light.position_kind.w == 1.0);
     for (var step = 1; step <= 12; step++) {
-        let along = f32(step) / 12.0;
+        // Quadratic spacing keeps the same sample budget and reach while
+        // resolving the first centimetres around feet and small props.
+        let t = f32(step) / 12.0;
+        let grounding = normal.y > 0.65;
+        let along = select(t, t * (0.20 + 0.80 * t), grounding);
         let sample_world = start + toward * (travel * along);
         let clip = camera.view_projection * vec4<f32>(sample_world, 1.0);
         if clip.w <= 0.0 { break; }
@@ -421,7 +425,31 @@ fn contact_visibility(world: vec3<f32>, normal: vec3<f32>, light: PreviewLight) 
                              * select(view_z, 1.0, ortho);
         if dot(sample_surface - world, normal) > 0.012 {
             let edge = smoothstep(0.90, 1.0, max(abs(ndc.x), abs(ndc.y)));
-            return 1.0 - 0.85 * (1.0 - edge) * (1.0 - smoothstep(0.7, 1.0, along));
+            if !grounding {
+                return 1.0 - 0.85 * (1.0 - edge) * (1.0 - smoothstep(0.7, 1.0, along));
+            }
+            // Verify a candidate in the same depth neighbourhood instead of
+            // letting a single silhouette texel stamp a dark spot. Only pay
+            // for these taps once the primary depth ray finds a plausible hit.
+            var supported = 1.0;
+            let offsets = array<vec2<i32>, 4>(
+                vec2<i32>(-1, 0), vec2<i32>(1, 0), vec2<i32>(0, -1), vec2<i32>(0, 1));
+            for (var tap = 0u; tap < 4u; tap += 1u) {
+                let p = pixel + offsets[tap];
+                if any(p < vec2<i32>(0)) || any(vec2<f32>(p) >= size) { continue; }
+                let depth = textureLoad(contact_depth_map, p, 0);
+                if depth >= 1.0 { continue; }
+                let z = select(depth_in_metres(depth, near, far), mix(near, far, depth), ortho);
+                let neighbour_gap = dot(sample_world - eye, forward) - z;
+                if neighbour_gap <= 0.003 || neighbour_gap > max(0.045, travel * 0.12) { continue; }
+                let ray = ((vec2<f32>(p) + 0.5) / size - 0.5) * vec2<f32>(2.0, -2.0) - ndc_shift;
+                let point = eye + forward * z + (camera.ray_x.xyz * ray.x + camera.ray_y.xyz * ray.y)
+                            * select(z, 1.0, ortho);
+                supported += select(0.0, 1.0, dot(point - world, normal) > 0.012);
+            }
+            let coverage = smoothstep(0.2, 0.9, supported * 0.2);
+            if coverage <= 0.0 { continue; }
+            return 1.0 - 0.85 * coverage * (1.0 - edge) * (1.0 - smoothstep(0.7, 1.0, along));
         }
     }
     return 1.0;
@@ -438,7 +466,13 @@ fn light_visibility(i: u32, world: vec3<f32>, normal: vec3<f32>, cosine: f32, re
         visibility = baked_visibility(world, normal);
     }
     if visibility > 0.001 {
-        visibility = min(visibility, contact_visibility(world, normal, light));
+        // The actual triangle plane prevents smooth terrain normals from
+        // making the same surface look like a blocker at grazing angles.
+        let plane_length = length(receiver_plane);
+        let plane = receiver_plane / max(plane_length, 1e-12);
+        let facing = select(-plane, plane, dot(plane, normal) >= 0.0);
+        let contact_normal = select(normal, facing, plane_length > 1e-12 && facing.y > 0.65 && normal.y > 0.65);
+        visibility = min(visibility, contact_visibility(world, contact_normal, light));
     }
     return visibility;
 }

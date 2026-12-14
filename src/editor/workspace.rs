@@ -5,6 +5,12 @@ const STRIP: C = C::from_rgb(21, 21, 21);
 const TAB: C = C::from_rgb(37, 37, 37);
 const COLUMN: C = C::from_rgb(46, 46, 46);
 const ACCENT: C = C::from_rgb(38, 175, 233);
+const OUTLINER_ROW: f32 = 21.;
+const OUTLINER_HEADER: f32 = 24.;
+const OUTLINER_SEARCH: f32 = 30.;
+const OUTLINER_COLUMNS: f32 = 23.;
+const OUTLINER_COUNT: f32 = 24.;
+const OUTLINER_CHROME: f32 = OUTLINER_HEADER + OUTLINER_SEARCH + OUTLINER_COLUMNS + OUTLINER_COUNT;
 
 fn parse_view_mode(input: &str) -> Option<crate::viewport::ViewMode> {
     use crate::viewport::ViewMode as V;
@@ -478,7 +484,7 @@ impl Editor {
             .frame(egui::Frame::new().fill(STRIP))
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.;
-                strip(ui, STRIP, 22., |ui| {
+                strip(ui, STRIP, 24., |ui| {
                     glyph(ui, Icon::Mesh, 20., TEXT);
                     egui::menu::bar(ui, |ui| {
                         self.editor_menus(ui);
@@ -490,8 +496,8 @@ impl Editor {
                         });
                     });
                 });
-                strip(ui, STRIP, 24., |ui| {
-                    ui.add_space(16.);
+                strip(ui, STRIP, 27., |ui| {
+                    ui.add_space(12.);
                     if icon_action(ui, Icon::Folder, "Project Browser", true).clicked() {
                         self.leave_for(Page::Recent);
                     }
@@ -505,7 +511,7 @@ impl Editor {
                             ui.add_space(14.);
                         });
                 });
-                strip(ui, TOOL, 37., |ui| {
+                strip(ui, TOOL, 40., |ui| {
                     let shortcut = self.shortcut_display(super::commands::Action::Save);
                     if icon_action(ui, Icon::Save, &format!("Save Project ({shortcut})"), true)
                         .clicked()
@@ -1081,8 +1087,8 @@ impl Editor {
             .default_width((ctx.screen_rect().width() * 0.265).clamp(235., 560.))
             .width_range(210. ..=600.)
             .frame(egui::Frame::new().fill(TAB).inner_margin(egui::Margin {
-                left: 3,
-                right: 2,
+                left: 4,
+                right: 4,
                 top: 2,
                 bottom: 0,
             }))
@@ -1091,9 +1097,9 @@ impl Editor {
                 let region_height = ui.available_height();
                 let split = self.chrome.outliner_fraction.unwrap_or(0.38);
                 let type_x = ui.max_rect().left() + (ui.available_width() * 0.735).max(120.);
-                ui.spacing_mut().interact_size.y = 18.;
+                ui.spacing_mut().interact_size.y = OUTLINER_ROW;
                 if !self.window_ui.hide_outliner {
-                strip(ui, STRIP, 23., |ui| {
+                strip(ui, STRIP, OUTLINER_HEADER, |ui| {
                     glyph(ui, Icon::Scene, 13., TEXT);
                     let title = ui.label(RichText::new("Outliner").strong());
                     ui.painter().line_segment([
@@ -1102,7 +1108,7 @@ impl Editor {
                     ], Stroke::new(1_f32, BLUE));
                 });
 
-                strip(ui, TAB, 27., |ui| {
+                strip(ui, TAB, OUTLINER_SEARCH, |ui| {
                     if self.project.needs_outdoor_lighting() {
                         if ui.small_button("+ Lighting").on_hover_text("Add the missing outdoor lighting actors without replacing existing actors.").clicked() {
                             self.mixer_create(None);
@@ -1114,7 +1120,7 @@ impl Editor {
                         egui::TextEdit::singleline(&mut self.actors_search)
                             .hint_text("Search...")
                             .desired_width((ui.available_width() - 65.).max(20.))
-                            .margin(egui::vec2(6., 1.)),
+                            .margin(egui::vec2(7., 3.)),
                     );
                     record(ui, "test-workspace-outliner-search", &search);
                     if ui.small_button("+").on_hover_text("Create Folder").clicked() {
@@ -1122,7 +1128,7 @@ impl Editor {
                     }
                     self.outliner_options(ui);
                 });
-                strip(ui, COLUMN, 21., |ui| {
+                strip(ui, COLUMN, OUTLINER_COLUMNS, |ui| {
                     glyph(ui, Icon::Eye, 13., DIM);
                     ui.separator();
                     ui.add_space(15.);
@@ -1133,9 +1139,9 @@ impl Editor {
                 });
                 let filter = self.actors_search.trim().to_lowercase();
                 let height = if self.window_ui.hide_details {
-                    (region_height - 94.).max(55.)
+                    (region_height - OUTLINER_CHROME).max(55.)
                 } else {
-                    (region_height * split - 94.).clamp(55., (region_height - 158.).max(55.))
+                    (region_height * split - OUTLINER_CHROME).clamp(55., (region_height - 158.).max(55.))
                 };
                 egui::Frame::new().fill(C::from_gray(26)).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -1181,7 +1187,7 @@ impl Editor {
                                 let proxy_matches = |cell| filter.is_empty() ||
                                     Self::landscape_proxy_label(cell).to_lowercase().contains(&filter);
                                 let matches_filter = |a: &crate::project::Actor| matches_actor_search(a, &filter);
-                                let rows = self.outliner_rows(0, 0, !filter.is_empty());
+                                let rows = self.outliner_rows(&filter);
                                 let mut action = None;
                                 for (node, depth) in rows {
                                     let i = match node {
@@ -1328,7 +1334,7 @@ impl Editor {
                                             });
                                             align_outliner_type(ui, type_x);
                                             let kind = ui.add_sized(
-                                                [ui.available_width().max(0.), 18.],
+                                                [ui.available_width().max(0.), OUTLINER_ROW],
                                                 egui::Label::new(
                                                     RichText::new(
                                                         if let Some(scene) = a.scene {
@@ -1368,7 +1374,7 @@ impl Editor {
                                             let fill = if selected_proxy == Some((i,cell)) {
                                                 C::from_rgb(56,84,111)
                                             } else if order%2==0 { C::from_gray(26) } else { C::from_gray(22) };
-                                            strip(ui,fill,18.,|ui|{
+                                            strip(ui,fill,OUTLINER_ROW,|ui|{
                                                 ui.add_space(38.);
                                                 glyph(ui,Icon::Mesh,12.,DIM);
                                                 let label=outliner_name(ui, type_x, egui::Label::new(&title).sense(Sense::click()));
@@ -1415,7 +1421,7 @@ impl Editor {
                 });
                 self.outliner_rename_ui(ui);
                 let n = self.project.actors.len();
-                strip(ui, COLUMN, 23., |ui| {
+                strip(ui, COLUMN, OUTLINER_COUNT, |ui| {
                     let total = format!("{n} actor{}", if n == 1 { "" } else { "s" });
                     let detail = if self.selected_actor.is_some() || self.chrome.hlod_selected.is_some() {
                         "1 selected".to_owned()
@@ -1426,10 +1432,12 @@ impl Editor {
                 });
                 if !self.window_ui.hide_details {
                 let (divider, drag) =
-                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 5.), Sense::drag());
+                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 7.), Sense::drag());
                 let drag = drag.on_hover_cursor(egui::CursorIcon::ResizeVertical);
                 ui.painter()
-                    .rect_filled(divider, 0., if drag.hovered() { BLUE } else { BG });
+                    .rect_filled(divider, 0., if drag.hovered() || drag.dragged() { COLUMN } else { BG });
+                ui.painter().hline(divider.center().x - 12. ..=divider.center().x + 12.,
+                    divider.center().y, Stroke::new(1_f32, if drag.hovered() || drag.dragged() { ACCENT } else { DIM }));
                 if drag.dragged() && region_height > 0. {
                     self.chrome.outliner_fraction =
                         Some((split + drag.drag_delta().y / region_height).clamp(0.30, 0.78));
@@ -1450,8 +1458,8 @@ impl Editor {
                         self.chrome.world = true;
                     }
                 });
-                egui::Frame::new().inner_margin(6).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.;
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(9, 7)).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 5.;
                     if self.chrome.world {
                         self.world_settings_details(ui);
                     } else {
@@ -1854,37 +1862,70 @@ impl Editor {
             .collect()
     }
 
-    fn outliner_folder_has_selected_actor(&self, id: u32) -> bool {
-        Self::outliner_children(&self.project, id).into_iter().any(|node| match node {
-            OutlinerNode::Actor(i) => self.outliner_actor_visible(i),
-            OutlinerNode::Folder(child) => self.outliner_folder_has_selected_actor(child),
-        })
-    }
-
-    fn outliner_rows(&self, parent: u32, depth: usize, search: bool) -> Vec<(OutlinerNode, usize)> {
-        let mut rows = Vec::new();
-        for item in Self::outliner_children(&self.project, parent) {
-            if let OutlinerNode::Folder(id) = item {
-                let children = Self::outliner_children(&self.project, id);
-                if self.chrome.outliner_hide_empty && children.is_empty() {
-                    continue;
-                }
-                if self.chrome.outliner_only_selected && !self.outliner_folder_has_selected_actor(id) {
-                    continue;
-                }
-                rows.push((item, depth));
-                if search || self.chrome.outliner_only_selected
-                    || (id == 1 && !self.chrome.lighting_collapsed)
-                    || (id != 1 && !self.chrome.folder_closed.contains(&id))
-                {
-                    rows.extend(self.outliner_rows(id, depth + 1, search));
-                }
-            } else if !self.chrome.outliner_only_selected
-                || matches!(item, OutlinerNode::Actor(i) if self.outliner_actor_visible(i))
-            {
-                rows.push((item, depth));
-            }
+    fn outliner_rows(&self, filter: &str) -> Vec<(OutlinerNode, usize)> {
+        let mut children = std::collections::BTreeMap::<u32, Vec<(i32, OutlinerNode)>>::new();
+        for folder in &self.project.outliner_folders {
+            children.entry(folder.parent).or_default().push((folder.order, OutlinerNode::Folder(folder.id)));
         }
+        for (i, actor) in self.project.actors.iter().enumerate() {
+            children.entry(outliner_parent(actor)).or_default()
+                .push((actor.outliner_order.unwrap_or(1000 + i as i32), OutlinerNode::Actor(i)));
+        }
+        for siblings in children.values_mut() { siblings.sort_by_key(|&(order, _)| order); }
+        // The built-in Lighting folder always precedes authored root entries.
+        children.entry(0).or_default().insert(0, (i32::MIN, OutlinerNode::Folder(1)));
+        let names: std::collections::BTreeMap<_, _> = self.project.outliner_folders.iter()
+            .map(|folder| (folder.id, folder.name.as_str())).collect();
+        fn visit(
+            editor: &Editor,
+            parent: u32,
+            depth: usize,
+            filter: &str,
+            names: &std::collections::BTreeMap<u32, &str>,
+            children: &std::collections::BTreeMap<u32, Vec<(i32, OutlinerNode)>>,
+            rows: &mut Vec<(OutlinerNode, usize)>,
+        ) -> (bool, bool) {
+            let mut has_selected = false;
+            let mut matches_search = false;
+            for &(_, node) in children.get(&parent).map_or(&[][..], Vec::as_slice) {
+                match node {
+                    OutlinerNode::Actor(i) => {
+                        let shown = !editor.chrome.outliner_only_selected || editor.outliner_actor_visible(i);
+                        if shown {
+                            rows.push((node, depth));
+                            has_selected = true;
+                            matches_search |= !filter.is_empty() && matches_actor_search(&editor.project.actors[i], filter);
+                        }
+                    }
+                    OutlinerNode::Folder(id) => {
+                        if editor.chrome.outliner_hide_empty && !children.contains_key(&id) { continue; }
+                        let start = rows.len();
+                        rows.push((node, depth));
+                        let open = !filter.is_empty() || editor.chrome.outliner_only_selected
+                            || (id == 1 && !editor.chrome.lighting_collapsed)
+                            || (id != 1 && !editor.chrome.folder_closed.contains(&id));
+                        let (selected, nested_match) = if open {
+                            visit(editor, id, depth + 1, filter, names, children, rows)
+                        } else { (false, false) };
+                        let own_match = !filter.is_empty() && (if id == 1 { "Lighting" } else {
+                            names.get(&id).copied().unwrap_or_default()
+                        }).to_lowercase().contains(filter);
+                        let matched = own_match || nested_match;
+                        if editor.chrome.outliner_only_selected && !selected {
+                            rows.truncate(start);
+                        } else if !filter.is_empty() && !matched {
+                            // Preserve actor rows: terrain proxy names are filtered in the painter.
+                            rows.remove(start);
+                        }
+                        has_selected |= selected;
+                        matches_search |= matched && (!editor.chrome.outliner_only_selected || selected);
+                    }
+                }
+            }
+            (has_selected, matches_search)
+        }
+        let mut rows = Vec::new();
+        visit(self, 0, 0, filter, &names, &children, &mut rows);
         rows
     }
 
@@ -1951,22 +1992,6 @@ impl Editor {
             };
             f.name.clone()
         };
-        if !filter.is_empty()
-            && !name.to_lowercase().contains(filter)
-            && !self
-                .outliner_rows(id, 0, true)
-                .into_iter()
-                .any(|(n, _)| match n {
-                    OutlinerNode::Actor(i) => matches_actor_search(&self.project.actors[i], filter),
-                    OutlinerNode::Folder(f) => self
-                        .project
-                        .outliner_folders
-                        .iter()
-                        .any(|item| item.id == f && item.name.to_lowercase().contains(filter)),
-                })
-        {
-            return;
-        }
         let closed = if id == 1 {
             self.chrome.lighting_collapsed
         } else {
@@ -1977,7 +2002,7 @@ impl Editor {
         } else {
             C::from_gray(28)
         };
-        strip(ui, fill, 18., |ui| {
+        strip(ui, fill, OUTLINER_ROW, |ui| {
             let offset = 9. + depth as f32 * 14.;
             ui.add_space(offset);
             let arrow = ui.add(
@@ -3367,13 +3392,21 @@ fn only_selected_outliner_reveals_the_selected_actor_ancestors() -> anyhow::Resu
     app.select_actor(actor);
     app.chrome.folder_closed.extend([parent, child]);
     app.chrome.outliner_only_selected = true;
-    let rows = app.outliner_rows(0, 0, false);
+    let rows = app.outliner_rows("");
     assert_eq!(rows.len(), 3);
     assert!(matches!(rows[0], (OutlinerNode::Folder(id), 0) if id == parent));
     assert!(matches!(rows[1], (OutlinerNode::Folder(id), 1) if id == child));
     assert!(matches!(rows[2], (OutlinerNode::Actor(id), 2) if id == actor));
     app.chrome.outliner_only_selected = false;
-    let unfiltered = app.outliner_rows(0, 0, false);
+    let named = app.project.actors[actor].name.clone();
+    app.project.actors[actor].name = "Hero character".to_owned();
+    let filtered = app.outliner_rows("hero");
+    assert!(filtered.contains(&(OutlinerNode::Folder(parent), 0)));
+    assert!(filtered.contains(&(OutlinerNode::Folder(child), 1)));
+    assert!(filtered.contains(&(OutlinerNode::Actor(actor), 2)));
+    assert!(!filtered.contains(&(OutlinerNode::Folder(unrelated), 0)));
+    app.project.actors[actor].name = named;
+    let unfiltered = app.outliner_rows("");
     assert!(unfiltered.iter().any(|row| matches!(row, (OutlinerNode::Folder(id), 0) if *id == unrelated)));
     assert!(!unfiltered.iter().any(|row| matches!(row, (OutlinerNode::Actor(id), _) if *id == actor)));
     Ok(())

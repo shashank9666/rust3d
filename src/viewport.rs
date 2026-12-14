@@ -2903,7 +2903,9 @@ impl Viewport {
             || !taa
                 && !self.previous_taa
                 && temporal.is_none()
-                && !self.realtime
+                // A live editor still animates when camera, scene time, or
+                // material state changes. Static UI repaints can reuse color.
+                && (self.texture.is_some() || !self.realtime)
                 && unchanged
                 && !reduce_depth
         {
@@ -5302,6 +5304,37 @@ mod tests {
             center(&movie) > 240,
             "preview limit must not be applied to capture"
         );
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn realtime_editor_reuses_static_frames_and_redraws_changed_views() {
+        let state = gpu_fixture();
+        let mut viewport = Viewport::new(&state);
+        viewport.realtime = true;
+        viewport.temporal_aa = false;
+        viewport.occlusion_enabled = false;
+        let camera = OrbitCamera::default();
+        viewport.draw([64, 64], &camera, &[]);
+        let first = viewport.render_passes;
+        assert!(!viewport.work.reused);
+        for _ in 0..24 {
+            viewport.draw([64, 64], &camera, &[]);
+            assert!(viewport.work.reused);
+        }
+        assert_eq!(viewport.render_passes, first);
+        viewport.draw([80, 64], &camera, &[]);
+        assert!(!viewport.work.reused);
+        viewport.draw([80, 64], &OrbitCamera { yaw: 0.4, ..camera }, &[]);
+        assert!(!viewport.work.reused);
+        let moved = viewport.render_passes;
+        viewport.outdoor = true;
+        viewport.cloud_time = 0.;
+        viewport.draw([80, 64], &camera, &[]);
+        viewport.cloud_time = 1.;
+        viewport.draw([80, 64], &camera, &[]);
+        assert!(!viewport.work.reused, "cloud advection must invalidate the cached frame");
+        assert_eq!(viewport.render_passes, moved + 2);
     }
 
     #[test]

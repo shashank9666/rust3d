@@ -3508,6 +3508,44 @@ mod tests {
         eprintln!("Verified {checked} authored-light combinations; direct lighting fits linear HDR reference.");
     }
 
+
+    #[test]
+    #[ignore = "requires a wgpu adapter; tests viewport and capture mapping after reopen"]
+    fn transformed_glb_matches_viewport_and_capture_after_reopen() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("Transformed panels.glb");
+        std::fs::write(&source, crate::import::transformed_material_fixture())?;
+        let mut project = crate::project::Project::create(dir.path(), "UV render")?;
+        let idx = project.import(&source)?;
+        project.place(idx)?;
+        let state = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        eprintln!("GLB mapping adapter: {:?}", state.adapter.get_info());
+        let camera = OrbitCamera { target: Vec3::ZERO, distance: 4.4, yaw: 0., pitch: 0. };
+        let draw = |v: &mut Viewport, mesh: &Mesh| {
+            v.show_grid = false;
+            v.unlit = true;
+            let mesh = v.upload(mesh);
+            v.render([64,64], &camera, &[Instance {
+                mesh: &mesh, transform: Mat4::IDENTITY, selected: false,
+            }]);
+            read64(&state,v)
+        };
+        let mut editor = Viewport::new(&state);
+        let transformed = draw(&mut editor, &project.assets[idx].mesh);
+        let raw = crate::import::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/import/material-panels.glb"))?;
+        let baseline = draw(&mut editor, &raw);
+        let visible_changes = baseline.chunks_exact(4).zip(transformed.chunks_exact(4))
+            .filter(|(a,b)| a[..3].iter().zip(&b[..3]).any(|(a,b)| a.abs_diff(*b)>25)).count();
+        assert!(visible_changes > 100, "the imported mapping had no visible effect: {visible_changes}");
+        project.save()?;
+        let reopened = crate::project::Project::open_existing(&project.root)?;
+        let mut capture = Viewport::new_capture(&state);
+        assert_eq!(transformed, draw(&mut capture, &reopened.assets[idx].mesh));
+        eprintln!("Transformed GLB: {visible_changes} visibly changed pixels; viewport and capture match after reopening.");
+        Ok(())
+    }
+
     fn read64(state: &egui_wgpu::RenderState, viewport: &Viewport) -> Vec<u8> {
         assert_eq!(viewport.target.size, [64, 64]);
         let data = state.device.create_buffer(&wgpu::BufferDescriptor {
@@ -4341,7 +4379,8 @@ mod tests {
             image: std::sync::Arc::new(ImportedImage {
                 name: "native foliage cutout fixture".into(), width: 512, height: 512, rgba: bytes,
             }),
-            tex_coord: 0, wrap_u: Wrap::Clamp, wrap_v: Wrap::Clamp,
+            tex_coord: 0,
+            uv_transform: glam::Affine2::IDENTITY, wrap_u: Wrap::Clamp, wrap_v: Wrap::Clamp,
             min_linear: true, mag_linear: true, mip_linear: None,
         });
         let mut mesh = Mesh {
@@ -4561,6 +4600,7 @@ mod tests {
                 rgba: vec![0, 0, 0, 255],
             }),
             tex_coord: 0,
+            uv_transform: glam::Affine2::IDENTITY,
             wrap_u: Wrap::Clamp,
             wrap_v: Wrap::Clamp,
             min_linear: false,

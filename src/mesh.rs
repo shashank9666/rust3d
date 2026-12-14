@@ -54,6 +54,8 @@ pub enum Wrap {
 pub struct TextureMap {
     pub image: std::sync::Arc<ImportedImage>,
     pub tex_coord: u32,
+    /// GLB-authored transform, baked into the per-slot mesh coordinates on import.
+    pub uv_transform: glam::Affine2,
     pub wrap_u: Wrap,
     pub wrap_v: Wrap,
     pub min_linear: bool,

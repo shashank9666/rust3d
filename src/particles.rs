@@ -85,6 +85,7 @@ fn sprite() -> TextureMap {
     TextureMap {
         image: Arc::clone(image),
         tex_coord: 0,
+        uv_transform: glam::Affine2::IDENTITY,
         wrap_u: Wrap::Clamp,
         wrap_v: Wrap::Clamp,
         min_linear: true,

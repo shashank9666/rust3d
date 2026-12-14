@@ -2,7 +2,7 @@
 //! Y-up triangle list. GLB materials use embedded PNG/JPEG maps.
 use crate::mesh::{ImportedImage, Material, Mesh, Primitive, TexCoords, TextureMap, Vertex, Wrap};
 use anyhow::{anyhow, ensure, Context, Result};
-use glam::{Mat4, Vec3};
+use glam::{Affine2, Mat4, Vec2, Vec3};
 use gltf::{buffer::Source, mesh::Mode};
 use std::{
     collections::HashMap,
@@ -127,6 +127,7 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
                 | "VRMC_springBone"
                 | "VRMC_node_constraint"
                 | "KHR_materials_unlit"
+                | UV_TRANSFORM
         )
     });
     let asset = gltf::Document::from_json(json).context("validate binary glTF")?;
@@ -299,13 +300,8 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
                     if values.len() == positions.len() {
                         return values
                             .map(|uv| {
-                                uv.map(|v| {
-                                    if v.is_finite() {
-                                        v.clamp(-1.0e6, 1.0e6)
-                                    } else {
-                                        0.
-                                    }
-                                })
+                                let uv = Vec2::from_array(uv.map(bounded_uv));
+                                map.uv_transform.transform_point2(uv).to_array().map(bounded_uv)
                             })
                             .collect();
                     }
@@ -523,6 +519,47 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
     Ok(())
 }
 
+const UV_TRANSFORM: &str = "KHR_texture_transform";
+
+fn bounded_uv(value: f32) -> f32 {
+    if value.is_finite() { value.clamp(-1.0e6, 1.0e6) } else { 0.0 }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct TextureTransform {
+    offset: [f32; 2],
+    scale: [f32; 2],
+    rotation: f32,
+    tex_coord: Option<u32>,
+}
+
+impl Default for TextureTransform {
+    fn default() -> Self {
+        Self { offset: [0., 0.], scale: [1., 1.], rotation: 0., tex_coord: None }
+    }
+}
+
+impl TextureTransform {
+    fn from_extension(extension: Option<&serde_json::Value>, warnings: &mut Vec<String>) -> Self {
+        match extension {
+            None => Self::default(),
+            Some(value) => match serde_json::from_value::<Self>(value.clone()) {
+                Ok(transform) if transform.offset.into_iter().chain(transform.scale)
+                    .chain([transform.rotation]).all(f32::is_finite) => transform,
+                _ => {
+                    let message = "Ignored invalid KHR_texture_transform; used the original UV set and mapping.";
+                    if !warnings.iter().any(|warning| warning == message) { warnings.push(message.into()); }
+                    Self::default()
+                }
+            },
+        }
+    }
+
+    fn affine(&self) -> Affine2 {
+        Affine2::from_scale_angle_translation(Vec2::from_array(self.scale), self.rotation, Vec2::from_array(self.offset))
+    }
+}
 #[derive(Default)]
 struct ImageCache {
     bytes: usize,
@@ -534,6 +571,7 @@ impl ImageCache {
         &mut self,
         texture: gltf::Texture<'_>,
         tex_coord: u32,
+        extension: Option<&serde_json::Value>,
         bin: &[u8],
         warnings: &mut Vec<String>,
     ) -> Option<TextureMap> {
@@ -562,9 +600,11 @@ impl ImageCache {
             WrappingMode::Repeat => Wrap::Repeat,
         };
         let sampler = texture.sampler();
+        let transform = TextureTransform::from_extension(extension, warnings);
         Some(TextureMap {
             image,
-            tex_coord,
+            tex_coord: transform.tex_coord.unwrap_or(tex_coord),
+            uv_transform: transform.affine(),
             wrap_u: wrap(sampler.wrap_s()),
             wrap_v: wrap(sampler.wrap_t()),
             min_linear: !matches!(
@@ -645,25 +685,25 @@ fn read_material(
     let pbr = material.pbr_metallic_roughness();
     let base_color_texture = pbr
         .base_color_texture()
-        .and_then(|t| cache.map(t.texture(), t.tex_coord(), bin, warnings));
+        .and_then(|t| cache.map(t.texture(), t.tex_coord(), t.extension_value(UV_TRANSFORM), bin, warnings));
     let metal_rough_texture = pbr
         .metallic_roughness_texture()
-        .and_then(|t| cache.map(t.texture(), t.tex_coord(), bin, warnings));
+        .and_then(|t| cache.map(t.texture(), t.tex_coord(), t.extension_value(UV_TRANSFORM), bin, warnings));
     let normal = material.normal_texture();
     let normal_texture = normal
         .as_ref()
-        .and_then(|t| cache.map(t.texture(), t.tex_coord(), bin, warnings));
+        .and_then(|t| cache.map(t.texture(), t.tex_coord(), t.extension_value(UV_TRANSFORM), bin, warnings));
     let normal_scale = normal.map_or(1., |t| t.scale()).clamp(-16., 16.);
     use gltf::material::AlphaMode;
     let alpha_cutoff =
         (material.alpha_mode() == AlphaMode::Mask).then(|| material.alpha_cutoff().unwrap_or(0.5));
     let emissive_texture = material
         .emissive_texture()
-        .and_then(|t| cache.map(t.texture(), t.tex_coord(), bin, warnings));
+        .and_then(|t| cache.map(t.texture(), t.tex_coord(), t.extension_value(UV_TRANSFORM), bin, warnings));
     let occlusion = material.occlusion_texture();
     let occlusion_texture = occlusion
         .as_ref()
-        .and_then(|t| cache.map(t.texture(), t.tex_coord(), bin, warnings));
+        .and_then(|t| cache.map(t.texture(), t.tex_coord(), t.extension_value(UV_TRANSFORM), bin, warnings));
     Material {
         name,
         base_color: pbr.base_color_factor(),
@@ -759,8 +799,66 @@ fn fbx_or_obj(bytes: &[u8], format: ufbx::FileFormat, out: &mut Vec<Vertex>) -> 
     Ok(())
 }
 
+
+#[cfg(test)]
+pub(crate) fn transformed_material_fixture() -> Vec<u8> {
+    use serde_json::json;
+    let bytes = include_bytes!("../fixtures/import/material-panels.glb");
+    let mut glb = gltf::binary::Glb::from_slice(bytes).unwrap();
+    let mut doc: serde_json::Value = serde_json::from_slice(&glb.json).unwrap();
+    doc["extensionsUsed"] = json!([UV_TRANSFORM]);
+    doc["extensionsRequired"] = json!([UV_TRANSFORM]);
+    let m = &mut doc["materials"][0];
+    let pbr = &mut m["pbrMetallicRoughness"];
+    pbr["baseColorTexture"]["extensions"][UV_TRANSFORM] = json!({
+        "texCoord": 1, "offset": [0.21,0.41], "scale": [0.35,0.53], "rotation": std::f32::consts::FRAC_PI_2
+    });
+    pbr["metallicRoughnessTexture"]["extensions"][UV_TRANSFORM] = json!({ "offset": [0.33,0.11] });
+    m["normalTexture"]["extensions"][UV_TRANSFORM] = json!({ "texCoord": 0, "scale":[-0.5,0.75] });
+    m["emissiveTexture"] = json!({ "index": 0, "extensions": { (UV_TRANSFORM): { "offset": [0.64,0.17] } } });
+    m["occlusionTexture"] = json!({ "index": 0, "extensions": { (UV_TRANSFORM): { "texCoord": 1, "scale": [0.5,0.25] } } });
+    glb.json = std::borrow::Cow::Owned(serde_json::to_vec(&doc).unwrap());
+    glb.to_vec().unwrap()
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn transformed_material_import_survives_project_reopen() -> Result<()> {
+        let input = transformed_material_fixture();
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("Tiled panels.glb");
+        std::fs::write(&source, &input)?;
+        let mut project = crate::project::Project::create(dir.path(), "UV Mapping")?;
+        let idx = project.import(&source)?;
+        let i = project.place(idx)?;
+        project.save()?;
+        let reopened = crate::project::Project::open_existing(&project.root)?;
+        let mesh = &reopened.assets[reopened.actors[i].asset].mesh;
+        assert!(mesh.warnings.is_empty(), "{:?}", mesh.warnings);
+        assert_eq!(std::fs::read(reopened.root.join("Content").join(&reopened.assets[idx].file))?, input);
+        let baseline = load(&fixture("material-panels.glb"))?;
+        let first = &baseline.primitives[0];
+        let m = &mesh.materials[mesh.primitives[0].material];
+        assert_eq!(m.base_color_texture.as_ref().unwrap().tex_coord, 1);
+        assert_eq!(m.normal_texture.as_ref().unwrap().tex_coord, 0);
+        assert!(mesh.uvs.len() >= 6 && mesh.uvs.len() == baseline.uvs.len());
+        let verify = |a: [f32;2], b: [f32;2]| assert!(Vec2::from_array(a).abs_diff_eq(Vec2::from_array(b), 1e-6), "{a:?} != {b:?}");
+        for i in first.first as usize..(first.first+first.count) as usize {
+            let a = baseline.uvs[i];
+            let b = mesh.uvs[i];
+            let [u0,v0] = a.base;
+            let [u1,v1] = a.metal_rough;
+            verify(b.base, [0.21 - 0.53*v1, 0.41 + 0.35*u1]);
+            verify(b.metal_rough, [u1+0.33,v1+0.11]);
+            verify(b.normal, [-0.5*u0, 0.75*v0]);
+            verify(b.emissive, [u0+0.64,v0+0.17]);
+            verify(b.occlusion, [0.5*u1,0.25*v1]);
+        }
+        Ok(())
+    }
+
     use super::*;
     fn fixture(file: &str) -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))

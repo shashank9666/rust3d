@@ -213,7 +213,7 @@ fn baked_visibility(world: vec3<f32>, normal: vec3<f32>) -> f32 {
 // In an orthographic shadow map each matrix row is an orthogonal world
 // axis scaled into clip space. Tilt the comparison plane per filter tap
 // instead of comparing neighboring texels to the center pixel's depth.
-fn terrain_shadow_slope(plane: vec3<f32>) -> vec2<f32> {
+fn receiver_shadow_slope(plane: vec3<f32>) -> vec2<f32> {
     let m = live_shadow.world_to_atlas;
     let rx = vec3<f32>(m[0].x, m[1].x, m[2].x);
     let ry = vec3<f32>(m[0].y, m[1].y, m[2].y);
@@ -279,7 +279,7 @@ fn live_visibility(world: vec3<f32>, normal: vec3<f32>, cosine: f32, receiver_pl
     let pixel = vec2<i32>(texel);
     var depth_step = vec2<f32>(0.0);
     if any(receiver_plane != vec3<f32>(0.0)) {
-        depth_step = terrain_shadow_slope(receiver_plane) * vec2<f32>(2.0, -2.0) / vec2<f32>(size);
+        depth_step = receiver_shadow_slope(receiver_plane) * vec2<f32>(2.0, -2.0) / vec2<f32>(size);
     }
     let bias = mix(0.00028, 0.00009, cosine);
     if source > 0.0 {
@@ -636,6 +636,8 @@ fn mapped_normal(in: Projected, n: vec3<f32>) -> vec4<f32> {
 
 @fragment
 fn mesh_textured(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4<f32> {
+    // Directional depth taps follow the actual triangle, never the normal map.
+    let receiver_plane = cross(dpdx(in.world), dpdy(in.world));
     let rgba = textureSample(base_map, base_sampler, in.uv_base) * material.base;
     // Main viewport preview tiers. Offscreen capture keeps the defaults (Epic).
     let quality = camera.view_settings.w;
@@ -663,7 +665,7 @@ fn mesh_textured(in: Projected, @builtin(front_facing) facing: bool) -> @locatio
     if material.flags.y > 0.5 { return material_output(authored_fog(select_color(base + glow, in.selection), in.world), rgba.a); }
     if quality > 2.5 {
         var light = vec3<f32>(0.34 + 0.82 * max(dot(n, normalize(vec3<f32>(0.5, 0.9, 0.65))), 0.0));
-        if scene.control.y > 0.5 || legacy_sun() { light = authored_light(n, in.world, ao); }
+        if scene.control.y > 0.5 || legacy_sun() { light = authored_light_on_plane(n, in.world, ao, receiver_plane); }
         return material_output(authored_fog(select_color(base * light + glow, in.selection), in.world), rgba.a);
     }
     let metal = clamp(material.params.x * mr.b, 0.0, 1.0);
@@ -684,7 +686,7 @@ fn mesh_textured(in: Projected, @builtin(front_facing) facing: bool) -> @locatio
         let analytic_sky = upper_sky * reflectance * scene.sky_ambient.rgb *
             clamp(scene.atmosphere.w, 0.0, 1.0) * mix(0.82, 0.24, rough) *
             (0.28 + 0.72 * smoothstep(-0.20, 0.25, reflection.y));
-        let direct = authored_direct_pbr(reflectance_color, f0, metal, rough, n, geometry_normal, view_dir, in.world, vec3<f32>(0.0));
+        let direct = authored_direct_pbr(reflectance_color, f0, metal, rough, n, geometry_normal, view_dir, in.world, receiver_plane);
         let shaded = direct + (diffuse * authored_ambient(n) + analytic_sky) * ao + glow;
         return material_output(authored_fog(select_color(shaded, in.selection), in.world), rgba.a);
     }
@@ -801,8 +803,7 @@ fn land_aerial(in: Projected, color: vec3<f32>) -> vec3<f32> {
 @fragment
 fn mesh(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4<f32> {
     // Use the triangle's geometric plane, not the smoothed lighting normal.
-    let plane = cross(dpdx(in.world), dpdy(in.world));
-    let receiver = select(vec3<f32>(0.0), plane, is_terrain(in.surface));
+    let receiver = cross(dpdx(in.world), dpdy(in.world));
     let magnitude = max(length(in.normal), 0.0001);
     let n = (in.normal / magnitude) * select(-1.0, 1.0, facing);
     let mode = viewport_mode();

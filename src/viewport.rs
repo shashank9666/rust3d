@@ -5451,6 +5451,86 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn grazing_sun_keeps_box_faces_lit_without_erasing_cast_shadows() -> anyhow::Result<()> {
+        use crate::project::{LightSettings, SceneActor};
+
+        let state = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        eprintln!("Box shadow adapter: {:?}", state.adapter.get_info());
+        let current_shader = include_str!("shaders/viewport.wgsl");
+        let old_shader = current_shader.replace(
+            "let receiver = cross(dpdx(in.world), dpdy(in.world));",
+            "let plane = cross(dpdx(in.world), dpdy(in.world)); let receiver = select(vec3<f32>(0.0), plane, is_terrain(in.surface));",
+        );
+        assert_ne!(old_shader, current_shader);
+        let mut prior = Viewport::with_scene_shader(&state, false, &old_shader);
+        let mut current = Viewport::new_capture(&state);
+        let plane = |r: f32| Mesh {
+            vertices: [[-r,-r,0.],[r,-r,0.],[r,r,0.],[-r,-r,0.],[r,r,0.],[-r,r,0.]]
+                .into_iter()
+                .map(|position| Vertex { position, normal: [0.,0.,1.], color: [0.7;3] })
+                .collect(),
+            ..Mesh::default()
+        };
+        let face = current.upload(&plane(3.));
+        let caster = current.upload(&plane(0.35));
+        let sun = LightSettings {
+            color: [1.;3], intensity: 2.0, range: 25., cone_deg: 45., width: 1., height: 1.,
+            atmosphere_sun: true, live_shadows: Some(true), shadow_source_size: None,
+            contact_shadow_length: None, temperature_kelvin: None,
+        };
+        let camera = OrbitCamera { target: Vec3::new(0., 0., -44.), distance: 48., yaw: 0., pitch: 0. };
+        let light_dir = Vec3::new(0.96, 0.18, 0.20).normalize();
+        let light = Mat4::from_quat(glam::Quat::from_rotation_arc(Vec3::Z, light_dir));
+        let size = [512, 320];
+        let capture = |v: &mut Viewport, enabled: bool, angle, occluded: bool| -> anyhow::Result<Vec<u8>> {
+            let key = SceneActor::DirectionalLight(LightSettings {
+                live_shadows: Some(enabled), shadow_source_size: angle, ..sun
+            });
+            v.show_grid = false;
+            v.set_scene_effects([(&key, light)]);
+            let mut instances = vec![Instance { mesh: &face, transform: Mat4::IDENTITY, selected: false }];
+            if occluded {
+                instances.push(Instance {
+                    mesh: &caster,
+                    transform: Mat4::from_translation(light_dir * 1.65),
+                    selected: false,
+                });
+            }
+            v.render(size, &camera, &instances);
+            let mut rgba = Vec::new();
+            v.read_rgba(size, &mut None, &mut rgba)?;
+            Ok(rgba)
+        };
+        let reference = capture(&mut current, false, None, false)?;
+        let darkened = |a: &[u8], b: &[u8]| {
+            a.chunks_exact(4).zip(b.chunks_exact(4))
+                .filter(|(a,b)| a[1] > b[1].saturating_add(4)).count()
+        };
+        for (label, angle) in [("PCF", None), ("PCSS", Some(0.7357))] {
+            let before = capture(&mut prior, true, angle, false)?;
+            let after = capture(&mut current, true, angle, false)?;
+            let real = capture(&mut current, true, angle, true)?;
+            let real_off = capture(&mut current, false, angle, true)?;
+            let original_acne = darkened(&reference, &before);
+            let remaining_acne = darkened(&reference, &after);
+            let real_shadow = darkened(&real_off, &real);
+            eprintln!("{label}: spurious dark pixels {original_acne} -> {remaining_acne}; real shadow {real_shadow}");
+            if let Some(folder) = std::env::var_os("RUST3D_BOX_SHADOW_QA") {
+                let folder = std::path::PathBuf::from(folder);
+                for (kind, img) in [("before", &before), ("after", &after), ("cast shadow", &real)] {
+                    image::save_buffer(folder.join(format!("{label} {kind}.png")), img,
+                        size[0],size[1],image::ColorType::Rgba8)?;
+                }
+            }
+            assert!(original_acne > 1000, "{label} did not reproduce self-shadowing");
+            assert!(remaining_acne * 10 < original_acne, "{label} failed to remove acne");
+            assert!(real_shadow > 150, "{label} removed the real cast shadow");
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires a GPU adapter and optionally a baseline shader"]
     fn terrain_shadow_taps_keep_planar_hills_lit() -> anyhow::Result<()> {
         use crate::project::{LightSettings, SceneActor};

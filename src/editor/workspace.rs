@@ -248,6 +248,10 @@ fn icon_action(ui: &mut egui::Ui, icon: Icon, text: &str, enabled: bool) -> egui
     shell_icon(ui, icon, text, enabled, None, TEXT, 28.)
 }
 
+pub(super) fn detail_reset_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
+    shell_icon(ui, Icon::Reset, text, enabled, None, TEXT, 22.)
+}
+
 fn shell_icon(
     ui: &mut egui::Ui,
     icon: Icon,
@@ -264,10 +268,11 @@ fn shell_icon(
         None => egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, text),
     });
     let selected = active == Some(true);
-    if enabled && (response.hovered() || selected || response.is_pointer_button_down_on()) {
+    let hover = ui.ctx().animate_bool_with_time(response.id.with("hover"), enabled && response.hovered(), 0.09);
+    if enabled && (hover > 0. || selected || response.is_pointer_button_down_on()) {
         let fill = if response.is_pointer_button_down_on() { C::from_rgb(43, 68, 87) }
             else if selected { C::from_rgb(39, 55, 69) }
-            else { C::from_gray(48) };
+            else { C::from_gray(48).gamma_multiply(hover) };
         ui.painter().rect_filled(response.rect, 4., fill);
     }
     if response.has_focus() {

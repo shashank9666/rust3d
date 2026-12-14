@@ -2417,3 +2417,16 @@ fn details_resets_individual_actor_properties() -> Result<()> {
     assert_eq!(cam.aperture, 6.3);
     Ok(())
 }
+
+#[test]
+fn toolbar_icon_bounds_align_to_physical_pixels_at_mixed_dpi() {
+    let rect = Rect::from_center_size(egui::pos2(30.23, 51.61), Vec2::splat(16.));
+    for scale in [1., 1.25, 1.5, 1.75, 2.] {
+        let snapped = aligned_icon_rect(rect, scale);
+        for v in [snapped.min.x, snapped.min.y, snapped.max.x, snapped.max.y] {
+            let p = v * scale;
+            assert!((p - p.round()).abs() < 0.0001);
+        }
+        assert!(snapped.center().distance(rect.center()) < 1.0 / scale);
+    }
+}

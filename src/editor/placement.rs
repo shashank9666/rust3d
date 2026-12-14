@@ -968,8 +968,9 @@ pub(super) fn reset_value<T: PartialEq + Copy + std::fmt::Debug>(
     ui: &mut egui::Ui, label: &str, value: &mut T, default: T,
 ) -> bool {
     ui.push_id(("reset-detail", label), |ui| {
-        let reset = ui.add_enabled(*value != default, egui::Button::new("↶").small())
-            .on_hover_text(format!("Reset {label} to default: {default:?}"));
+        let enabled = *value != default;
+        let help = format!("Reset {label} to default: {default:?}");
+        let reset = super::workspace::detail_reset_button(ui, &help, enabled);
         #[cfg(test)]
         ui.ctx().data_mut(|d| {
             d.insert_temp(egui::Id::new(("test-details-reset", label)), reset.rect)

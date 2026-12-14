@@ -299,6 +299,7 @@ fn surface(fill: C, margin: i8) -> egui::Frame {
 
 #[derive(Clone, Copy)]
 enum Icon {
+    Reset,
     Eye,
     Hidden,
     Camera,
@@ -365,7 +366,17 @@ fn glyph(ui: &mut egui::Ui, icon: Icon, size: f32, color: C) {
     paint_glyph(ui.painter(), rect, icon, color);
 }
 
+fn aligned_icon_rect(rect: Rect, pixels_per_point: f32) -> Rect {
+    let size = rect.size() * pixels_per_point;
+    let size = egui::vec2(size.x.round().max(1.), size.y.round().max(1.));
+    let center = rect.center().to_vec2() * pixels_per_point;
+    let origin = center - size * 0.5;
+    let min = egui::pos2(origin.x.round(), origin.y.round());
+    Rect::from_min_size(min / pixels_per_point, size / pixels_per_point)
+}
+
 fn paint_glyph(p: &egui::Painter, rect: Rect, icon: Icon, color: C) {
+    let rect = aligned_icon_rect(rect, p.ctx().pixels_per_point());
     let pt = |x: f32, y: f32| rect.min + egui::vec2(x * rect.width(), y * rect.height());
     let pen = Stroke::new((rect.width() * 0.075).clamp(1.15, 2.0), color);
     let path = |points: &[(f32, f32)]| {
@@ -374,7 +385,17 @@ fn paint_glyph(p: &egui::Painter, rect: Rect, icon: Icon, color: C) {
             pen,
         ));
     };
+    let curve = |points: [(f32, f32); 4]| {
+        p.add(egui::epaint::CubicBezierShape::from_points_stroke(
+            points.map(|(x,y)| pt(x,y)), false, C::TRANSPARENT, pen,
+        ));
+    };
     match icon {
+        Icon::Reset => {
+            curve([(0.25, 0.35), (0.48, 0.02), (0.89, 0.22), (0.86, 0.56)]);
+            curve([(0.86, 0.56), (0.83, 0.86), (0.51, 0.92), (0.35, 0.75)]);
+            path(&[(0.20, 0.14), (0.19, 0.41), (0.46, 0.39)]);
+        }
         Icon::Play => {
             p.add(egui::Shape::convex_polygon(
                 vec![pt(0.25, 0.15), pt(0.84, 0.5), pt(0.25, 0.85)],
@@ -545,20 +566,10 @@ fn paint_glyph(p: &egui::Painter, rect: Rect, icon: Icon, color: C) {
             }
         }
         Icon::Cloud | Icon::Fog => {
-            path(&[
-                (0.16, 0.63),
-                (0.10, 0.54),
-                (0.15, 0.42),
-                (0.31, 0.38),
-                (0.37, 0.24),
-                (0.50, 0.19),
-                (0.65, 0.25),
-                (0.72, 0.38),
-                (0.86, 0.42),
-                (0.91, 0.54),
-                (0.86, 0.63),
-                (0.16, 0.63),
-            ]);
+            curve([(0.19, 0.65), (0.02, 0.65), (0.08, 0.36), (0.30, 0.38)]);
+            curve([(0.30, 0.38), (0.36, 0.11), (0.66, 0.12), (0.73, 0.38)]);
+            curve([(0.73, 0.38), (0.95, 0.35), (1.00, 0.65), (0.82, 0.65)]);
+            path(&[(0.82, 0.65), (0.19, 0.65)]);
             if matches!(icon, Icon::Fog) {
                 path(&[(0.08, 0.76), (0.86, 0.76)]);
                 path(&[(0.22, 0.89), (0.95, 0.89)]);

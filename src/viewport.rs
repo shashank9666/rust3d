@@ -5451,6 +5451,69 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires native GPU; compares PCF coverage at an angled cast-shadow edge"]
+    fn fractional_sun_filter_smooths_cast_shadow_without_erasing_it() -> anyhow::Result<()> {
+        use crate::project::{LightSettings, SceneActor};
+        let state = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        eprintln!("Shadow edge adapter: {:?}", state.adapter.get_info());
+        let shader = include_str!("shaders/viewport.wgsl");
+        let old_shader = shader.replace("const FRACTIONAL_SUN_PCF: bool = true;",
+            "const FRACTIONAL_SUN_PCF: bool = false;");
+        assert_ne!(old_shader, shader);
+        let mut old = Viewport::with_scene_shader(&state, false, &old_shader);
+        let mut current = Viewport::new_capture(&state);
+        let plane = |r: f32, tint: f32| Mesh {
+            vertices: [[-r,-r,0.],[r,-r,0.],[r,r,0.],[-r,-r,0.],[r,r,0.],[-r,r,0.]]
+                .into_iter().map(|position| Vertex { position, normal: [0.,0.,1.], color: [tint;3] })
+                .collect(),
+            ..Mesh::default()
+        };
+        let receiver = current.upload(&plane(3., 0.65));
+        let caster = current.upload(&plane(0.45, 0.11));
+        let light = Vec3::new(0.64, 0.35, 0.68).normalize();
+        let key = SceneActor::DirectionalLight(LightSettings {
+            color: [1.;3], intensity: 1.1, range: 25., cone_deg: 45., width: 1., height: 1.,
+            atmosphere_sun: false, live_shadows: Some(true), shadow_source_size: None,
+            contact_shadow_length: None, temperature_kelvin: None,
+        });
+        let pose = Mat4::from_quat(glam::Quat::from_rotation_arc(Vec3::Z, light));
+        let camera = OrbitCamera { target: Vec3::new(0., 0., -44.), distance: 48., yaw: 0., pitch: 0. };
+        let size = [512, 320];
+        let render = |v: &mut Viewport| -> anyhow::Result<Vec<u8>> {
+            v.show_grid = false;
+            v.set_scene_effects([(&key, pose)]);
+            v.render(size, &camera, &[
+                Instance { mesh: &receiver, transform: Mat4::IDENTITY, selected: false },
+                Instance { mesh: &caster, transform: Mat4::from_translation(light * 1.9)
+                    * Mat4::from_rotation_z(0.32), selected: false },
+            ]);
+            let mut rgba = Vec::new();
+            v.read_rgba(size, &mut None, &mut rgba)?;
+            Ok(rgba)
+        };
+        let before = render(&mut old)?;
+        let after = render(&mut current)?;
+        let pixel = |a: &[u8], x: usize, y: usize| a[(y * size[0] as usize + x) * 4 + 1];
+        let levels = |a: &[u8]| (70..250).flat_map(|y| (155..323).map(move |x| pixel(a,x,y)))
+            .collect::<std::collections::BTreeSet<_>>();
+        let a = levels(&before);
+        let b = levels(&after);
+        assert_eq!(pixel(&before, 256, 160), pixel(&after, 256, 160), "shadow core");
+        assert_eq!(pixel(&before, 45, 160), pixel(&after, 45, 160), "lit region");
+        assert!(pixel(&after, 45, 160) > pixel(&after, 256, 160) + 50, "real shadow remains");
+        assert!(b.len() >= a.len() * 2, "distinct edge intensities: {} -> {}", a.len(), b.len());
+        eprintln!("Distinct edge intensity levels: {} -> {}", a.len(), b.len());
+        if let Some(folder) = std::env::var_os("RUST3D_EDGE_QA") {
+            let folder = std::path::PathBuf::from(folder);
+            for (label, rgba) in [("Before", before), ("Fractional", after)] {
+                image::save_buffer(folder.join(format!("Shadow Edge {label}.png")),
+                    &rgba, size[0], size[1], image::ColorType::Rgba8)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires a native GPU adapter"]
     fn grazing_sun_keeps_box_faces_lit_without_erasing_cast_shadows() -> anyhow::Result<()> {
         use crate::project::{LightSettings, SceneActor};

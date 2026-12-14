@@ -271,6 +271,14 @@ fn soft_visibility(map: texture_depth_2d, texel: vec2<f32>, depth: f32,
     return visible / 25.0;
 }
 
+const FRACTIONAL_SUN_PCF: bool = true;
+
+fn directional_kernel(offset: vec2<i32>, radius: i32, tier: u32) -> f32 {
+    let a = abs(offset);
+    if max(a.x, a.y) > radius || (tier == 3u && a.x + a.y > 1) { return 0.; }
+    return select(1., f32((3 - a.x) * (3 - a.y)), radius == 2);
+}
+
 fn live_visibility(world: vec3<f32>, normal: vec3<f32>, cosine: f32, receiver_plane: vec3<f32>, source: f32) -> f32 {
     let p = (live_shadow.world_to_atlas * vec4<f32>(world + normal * 0.045, 1.0)).xyz;
     if max(abs(p.x), abs(p.y)) >= 1.0 || p.z < 0.0 || p.z >= 1.0 { return 1.0; }
@@ -293,13 +301,28 @@ fn live_visibility(world: vec3<f32>, normal: vec3<f32>, cosine: f32, receiver_pl
     // Same bounded 1024 map on all tiers. Spend more taps on the edge,
     // rather than allocating larger textures on limited-VRAM adapters.
     let radius = select(select(1, 0, tier == 2u), 2, tier >= 5u);
+    // Filter comparisons, not depth. Fold four shifted PCF kernels into one
+    // neighborhood (16 taps instead of 36 for the default 3x3 filter).
+    // The receiver plane is still evaluated at each individual texel.
+    let fractional = FRACTIONAL_SUN_PCF && radius > 0;
+    let grid = texel - 0.5;
+    let base_pixel = select(pixel, vec2<i32>(floor(grid)), fractional);
+    let fraction = fract(grid);
+    let last = radius + select(0, 1, fractional);
     var passes = 0.0;
     var total = 0.0;
-    for (var y = -radius; y <= radius; y += 1) {
-        for (var x = -radius; x <= radius; x += 1) {
-            if tier == 3u && abs(x)+abs(y) > 1 { continue; }
-            let q = clamp(pixel + vec2<i32>(x, y), vec2<i32>(0), size - 1);
-            let weight = select(1., f32((3-abs(x))*(3-abs(y))), radius == 2);
+    for (var y = -radius; y <= last; y += 1) {
+        for (var x = -radius; x <= last; x += 1) {
+            let k = vec2<i32>(x, y);
+            var weight = directional_kernel(k, radius, tier);
+            if fractional {
+                let row0 = mix(weight, directional_kernel(k - vec2<i32>(1, 0), radius, tier), fraction.x);
+                let row1 = mix(directional_kernel(k - vec2<i32>(0, 1), radius, tier),
+                    directional_kernel(k - vec2<i32>(1, 1), radius, tier), fraction.x);
+                weight = mix(row0, row1, fraction.y);
+            }
+            if weight <= 0. { continue; }
+            let q = clamp(base_pixel + k, vec2<i32>(0), size - 1);
             let dz = clamp(dot(depth_step, vec2<f32>(q) + 0.5 - texel), -0.014, 0.014);
             passes += select(0.0, weight, p.z + dz - bias <= textureLoad(live_shadow_map, q, 0));
             total += weight;

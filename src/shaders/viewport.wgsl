@@ -599,7 +599,7 @@ fn mesh_textured_unlit(in: Projected) -> @location(0) vec4<f32> {
     return material_output(select_color(color.rgb * in.color, in.selection), color.a);
 }
 
-fn mapped_normal(in: Projected, n: vec3<f32>) -> vec3<f32> {
+fn mapped_normal(in: Projected, n: vec3<f32>) -> vec4<f32> {
     // Build the local tangent frame from world-space and UV derivatives, so
     // normal maps work on static files without authored tangents.
     let dx = dpdx(in.world);
@@ -609,16 +609,23 @@ fn mapped_normal(in: Projected, n: vec3<f32>) -> vec3<f32> {
     let tex = textureSample(normal_map, normal_sampler, in.uv_normal).xyz * 2.0 - 1.0;
     let value = vec3<f32>(tex.xy * material.params.z, tex.z);
     let determinant = ux.x * uy.y - ux.y * uy.x;
-    if material.params.w < 0.5 || abs(determinant) < 1e-10 { return n; }
+    if material.params.w < 0.5 || abs(determinant) < 1e-10 { return vec4<f32>(n, 0.0); }
     let inv = 1.0 / determinant;
     let tangent = (dx * uy.y - dy * ux.y) * inv;
     let v_dir = (dy * ux.x - dx * uy.x) * inv;
     let along = tangent - n * dot(n, tangent);
-    if dot(along, along) < 1e-10 || dot(value, value) < 1e-10 { return n; }
+    if dot(along, along) < 1e-10 { return vec4<f32>(n, 0.0); }
     let t = normalize(along);
     let cross_nt = cross(n, t);
     let b = cross_nt * select(-1.0, 1.0, dot(cross_nt, v_dir) >= 0.0);
-    return normalize(mat3x3<f32>(t, b, n) * value);
+    // Minification averages tangent-space normals before we normalize them.
+    // Preserve the missing length as a variation estimate. A small dead zone
+    // prevents normal-map encoding and quantization from dulling smooth maps.
+    let variance = clamp(1.0 - dot(tex, tex) - 0.016, 0.0, 1.0);
+    let scale_sq = material.params.z * material.params.z;
+    let spread = min(0.22, 0.25 * variance * scale_sq);
+    if dot(value, value) < 1e-10 { return vec4<f32>(n, spread); }
+    return vec4<f32>(normalize(mat3x3<f32>(t, b, n) * value), spread);
 }
 
 @fragment
@@ -631,8 +638,9 @@ fn mesh_textured(in: Projected, @builtin(front_facing) facing: bool) -> @locatio
     var mr = vec4<f32>(1.0);
     if quality < 1.5 || mode >= 6u { mr = textureSample(mr_map, mr_sampler, in.uv_mr); }
     let geometry_normal = in.normal / max(length(in.normal), 1e-6) * select(-1.0, 1.0, facing);
-    var n = geometry_normal;
-    if quality < 0.5 || mode == 3u || mode == 5u || mode == 11u { n = mapped_normal(in, geometry_normal); }
+    var surface = vec4<f32>(geometry_normal, 0.0);
+    if quality < 0.5 || mode == 3u || mode == 5u || mode == 11u { surface = mapped_normal(in, geometry_normal); }
+    let n = surface.xyz;
     if mode != 14u && material.flags.x >= 0.0 && rgba.a < material.flags.x { discard; }
     let base = rgba.rgb * in.color;
     var ao = 1.0;
@@ -655,6 +663,8 @@ fn mesh_textured(in: Projected, @builtin(front_facing) facing: bool) -> @locatio
     let metal = clamp(material.params.x * mr.b, 0.0, 1.0);
     let rough = clamp(material.params.y * mr.g, 0.07, 1.0);
     if scene.control.y > 0.5 || legacy_sun() {
+        // Filter in GGX alpha-squared space (alpha = perceptual roughness²).
+        let rough = select(rough, sqrt(sqrt(min(1.0, rough * rough * rough * rough + surface.w))), surface.w > 0.0);
         let displacement = camera.eye.xyz - in.world;
         let view_dir = displacement * inverseSqrt(max(dot(displacement, displacement), 1e-8));
         let fresnel = pow(1.0 - clamp(dot(n, view_dir), 0.0, 1.0), 5.0);

@@ -340,6 +340,24 @@ fn tab(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
     )
 }
 
+// One physical column anchor for world, folder, actor, and terrain rows.
+fn outliner_label_width(ui: &egui::Ui, type_x: f32) -> f32 {
+    (type_x - ui.cursor().min.x - ui.spacing().item_spacing.x).max(14.)
+}
+
+fn outliner_name(ui: &mut egui::Ui, type_x: f32, label: egui::Label) -> egui::Response {
+    let width = outliner_label_width(ui, type_x);
+    ui.allocate_ui_with_layout(Vec2::new(width, 18.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.set_min_width(width);
+        ui.set_max_width(width);
+        ui.add(label.halign(egui::Align::LEFT).truncate())
+    }).inner
+}
+
+fn align_outliner_type(ui: &mut egui::Ui, type_x: f32) {
+    ui.add_space((type_x - ui.cursor().min.x).max(0.));
+}
+
 fn matches_actor_search(actor: &crate::project::Actor, filter: &str) -> bool {
     actor.name.to_lowercase().contains(filter)
         || actor.scene.is_some_and(|scene| {
@@ -1036,7 +1054,7 @@ impl Editor {
             }
         }
         egui::SidePanel::right("scene_inspector")
-            .default_width((ctx.screen_rect().width() * 0.275).clamp(235., 560.))
+            .default_width((ctx.screen_rect().width() * 0.265).clamp(235., 560.))
             .width_range(210. ..=600.)
             .frame(egui::Frame::new().fill(TAB).inner_margin(egui::Margin {
                 left: 3,
@@ -1047,14 +1065,20 @@ impl Editor {
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.;
                 let region_height = ui.available_height();
-                let split = self.chrome.outliner_fraction.unwrap_or(if self.project.outdoor { 0.66 } else { 0.43 });
+                let split = self.chrome.outliner_fraction.unwrap_or(0.38);
+                let type_x = ui.max_rect().left() + (ui.available_width() * 0.735).max(120.);
+                ui.spacing_mut().interact_size.y = 18.;
                 if !self.window_ui.hide_outliner {
-                strip(ui, STRIP, 25., |ui| {
-                    glyph(ui, Icon::Scene, 14., DIM);
-                    ui.label("Outliner");
+                strip(ui, STRIP, 23., |ui| {
+                    glyph(ui, Icon::Scene, 13., TEXT);
+                    let title = ui.label(RichText::new("Outliner").strong());
+                    ui.painter().line_segment([
+                        title.rect.left_bottom() + egui::vec2(-20., 2.),
+                        title.rect.right_bottom() + egui::vec2(7., 2.),
+                    ], Stroke::new(1_f32, BLUE));
                 });
 
-                strip(ui, TAB, 31., |ui| {
+                strip(ui, TAB, 27., |ui| {
                     if self.project.needs_outdoor_lighting() {
                         if ui.small_button("+ Lighting").on_hover_text("Add the missing outdoor lighting actors without replacing existing actors.").clicked() {
                             let previous = self.project.actors.len();
@@ -1068,32 +1092,32 @@ impl Editor {
                     }
                     self.outliner_filters(ui);
                     glyph(ui, Icon::Search, 15., DIM);
-                    ui.add(
+                    let search = ui.add(
                         egui::TextEdit::singleline(&mut self.actors_search)
-                            .hint_text("Search…")
-                            .desired_width((ui.available_width() - 116.).max(20.))
-                            .margin(egui::vec2(7., 2.)),
+                            .hint_text("Search...")
+                            .desired_width((ui.available_width() - 65.).max(20.))
+                            .margin(egui::vec2(6., 1.)),
                     );
+                    record(ui, "test-workspace-outliner-search", &search);
                     if ui.small_button("+").on_hover_text("Create Folder").clicked() {
                         self.add_outliner_folder(0, false);
                     }
                     self.outliner_options(ui);
                 });
-                let label_col = (ui.available_width() * 0.67).max(110.);
-                strip(ui, COLUMN, 23., |ui| {
-                    ui.set_min_height(20.);
-                    ui.add_space(2.);
-                    glyph(ui, Icon::Eye, 14., DIM);
+                strip(ui, COLUMN, 21., |ui| {
+                    glyph(ui, Icon::Eye, 13., DIM);
                     ui.separator();
+                    ui.add_space(15.);
                     ui.label("Item Label");
-                    ui.add_space((label_col - 94.).max(0.));
-                    ui.label("Type");
+                    align_outliner_type(ui, type_x);
+                    let kind = ui.label("Type");
+                    record(ui, "test-outliner-type-header", &kind);
                 });
                 let filter = self.actors_search.trim().to_lowercase();
                 let height = if self.window_ui.hide_details {
-                    (region_height - 105.).max(55.)
+                    (region_height - 94.).max(55.)
                 } else {
-                    (region_height * split - 105.).clamp(55., (region_height - 169.).max(55.))
+                    (region_height * split - 94.).clamp(55., (region_height - 158.).max(55.))
                 };
                 egui::Frame::new().fill(C::from_gray(26)).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -1117,16 +1141,15 @@ impl Editor {
                                 }
                                 glyph(ui, Icon::Scene, 13., DIM);
                                 let txt = format!("{} (Editor)", self.project.level_name());
-                                ui.add_sized(
-                                    [label_col - 58., 19.],
-                                    egui::Label::new(txt).halign(egui::Align::LEFT).truncate(),
-                                );
-                                ui.label(RichText::new("World").color(DIM));
+                                let world = outliner_name(ui, type_x, egui::Label::new(txt));
+                                record(ui, "test-outliner-world-label", &world);
+                                align_outliner_type(ui, type_x);
+                                ui.add(egui::Label::new(RichText::new("World").color(DIM)).truncate());
                             });
                             r.response.on_hover_text("Current scene");
                             if !self.chrome.collapsed || !filter.is_empty() {
 
-                                if matches!(self.chrome.outliner_type, 0 | 1) && !self.chrome.outliner_only_selected { self.hlod_rows(ui, label_col, &filter); }
+                                if matches!(self.chrome.outliner_type, 0 | 1) && !self.chrome.outliner_only_selected { self.hlod_rows(ui, type_x, &filter); }
                                 let mut select = None;
                                 let mut select_proxy = None;
                                 let proxy_cells: Vec<_> = if self.settings.show_landscape_streaming_proxies {
@@ -1145,7 +1168,7 @@ impl Editor {
                                 for (node, depth) in rows {
                                     let i = match node {
                                         OutlinerNode::Folder(id) => {
-                                            self.outliner_folder_row(ui, id, depth, label_col, &filter, &mut action);
+                                            self.outliner_folder_row(ui, id, depth, type_x, &filter, &mut action);
                                             continue;
                                         }
                                         OutlinerNode::Actor(index) => index,
@@ -1160,7 +1183,7 @@ impl Editor {
                                         continue;
                                     }
                                     let fill = if (self.selected_actor == Some(i) && selected_proxy.is_none()) || self.chrome.group_selection.contains(&i) {
-                                        C::from_rgb(27, 72, 112)
+                                        C::from_rgb(0, 93, 184)
                                     } else if i % 2 == 0 {
                                         C::from_gray(30)
                                     } else {
@@ -1205,16 +1228,8 @@ impl Editor {
                                             let row_icon = a.scene.map_or(Icon::Mesh, |s| scene_icon(s.kind()));
                                             glyph(ui, row_icon, 13., DIM);
 
-                                            let width = (label_col - (if branch { 76. } else { 55. }) - depth as f32 * 14.).max(25.);
-                                            let r = ui.allocate_ui_with_layout(
-                                                Vec2::new(width, 19.),
-                                                egui::Layout::left_to_right(egui::Align::Center),
-                                                |ui| {
-                                                    ui.set_min_width(width);
-                                                    ui.set_max_width(width);
-                                                    ui.add(egui::Label::new(&a.name).truncate().sense(Sense::click()))
-                                                }
-                                            ).inner;
+                                            let r = outliner_name(ui, type_x,
+                                                egui::Label::new(&a.name).sense(Sense::click()));
                                             if r.clicked() {
                                                 select = Some(i);
                                             }
@@ -1291,8 +1306,9 @@ impl Editor {
                                                     }
                                                 }
                                             });
+                                            align_outliner_type(ui, type_x);
                                             let kind = ui.add_sized(
-                                                [ui.available_width().max(0.), 19.],
+                                                [ui.available_width().max(0.), 18.],
                                                 egui::Label::new(
                                                     RichText::new(
                                                         if let Some(scene) = a.scene {
@@ -1332,13 +1348,13 @@ impl Editor {
                                             let fill = if selected_proxy == Some((i,cell)) {
                                                 C::from_rgb(56,84,111)
                                             } else if order%2==0 { C::from_gray(26) } else { C::from_gray(22) };
-                                            strip(ui,fill,21.,|ui|{
+                                            strip(ui,fill,18.,|ui|{
                                                 ui.add_space(38.);
                                                 glyph(ui,Icon::Mesh,12.,DIM);
-                                                let label=ui.add_sized([(label_col-74.).max(26.),19.],
-                                                    egui::Label::new(&title).halign(egui::Align::LEFT).truncate().sense(Sense::click()));
+                                                let label=outliner_name(ui, type_x, egui::Label::new(&title).sense(Sense::click()));
                                                 #[cfg(test)]
                                                 ctx.data_mut(|d|d.insert_temp(egui::Id::new(("test-outliner-proxy",i,cell)),label.rect));
+                                                align_outliner_type(ui, type_x);
                                                 let kind=ui.add(egui::Label::new(RichText::new("LandscapeStreamingProxy").color(DIM)).truncate().sense(Sense::click()));
                                                 if label.clicked() || kind.clicked() { select_proxy=Some((i,cell)); }
                                                 label.on_hover_text(&title);
@@ -1379,7 +1395,7 @@ impl Editor {
                 });
                 self.outliner_rename_ui(ui);
                 let n = self.project.actors.len();
-                strip(ui, COLUMN, 25., |ui| {
+                strip(ui, COLUMN, 23., |ui| {
                     let total = format!("{n} actor{}", if n == 1 { "" } else { "s" });
                     let detail = if self.selected_actor.is_some() || self.chrome.hlod_selected.is_some() {
                         "1 selected".to_owned()
@@ -1607,7 +1623,7 @@ impl Editor {
         cells
     }
 
-    fn hlod_rows(&mut self, ui: &mut egui::Ui, label_col: f32, filter: &str) {
+    fn hlod_rows(&mut self, ui: &mut egui::Ui, type_x: f32, filter: &str) {
         let cells = self.hlod_cells();
         if cells.is_empty() {
             return;
@@ -1629,7 +1645,7 @@ impl Editor {
             (9., "HLOD", &mut self.chrome.hlod_open),
             (24., "HLOD0_Instancing", &mut self.chrome.hlod_layer_open),
         ] {
-            strip(ui, C::from_gray(28), 21., |ui| {
+            strip(ui, C::from_gray(28), 18., |ui| {
                 ui.add_space(depth);
                 let toggle = ui.add(
                     egui::Button::new("")
@@ -1638,14 +1654,9 @@ impl Editor {
                 );
                 triangle(ui, toggle.rect.center(), !*open && !searching, DIM);
                 glyph(ui, Icon::Folder, 13., C::from_rgb(202, 167, 106));
-                let label = ui.add_sized(
-                    [(label_col - depth - 51.).max(25.), 19.],
-                    egui::Label::new(title)
-                        .halign(egui::Align::LEFT)
-                        .truncate()
-                        .sense(Sense::click()),
-                );
-                ui.label(RichText::new("Folder").color(DIM));
+                let label = outliner_name(ui, type_x, egui::Label::new(title).sense(Sense::click()));
+                align_outliner_type(ui, type_x);
+                ui.add(egui::Label::new(RichText::new("Folder").color(DIM)).truncate());
                 if toggle.clicked() || label.clicked() {
                     *open = !*open;
                 }
@@ -1664,13 +1675,8 @@ impl Editor {
             strip(ui, fill, 21., |ui| {
                 ui.add_space(51.);
                 glyph(ui, Icon::Mesh, 12., DIM);
-                let label = ui.add_sized(
-                    [(label_col - 81.).max(25.), 19.],
-                    egui::Label::new(&title)
-                        .halign(egui::Align::LEFT)
-                        .truncate()
-                        .sense(Sense::click()),
-                );
+                let label = outliner_name(ui, type_x, egui::Label::new(&title).sense(Sense::click()));
+                align_outliner_type(ui, type_x);
                 let kind = ui.add(
                     egui::Label::new(RichText::new("WorldPartitionHLOD").color(DIM))
                         .truncate()
@@ -1913,7 +1919,7 @@ impl Editor {
         ui: &mut egui::Ui,
         id: u32,
         depth: usize,
-        col: f32,
+        type_x: f32,
         filter: &str,
         action: &mut Option<OutlinerAction>,
     ) {
@@ -1951,7 +1957,7 @@ impl Editor {
         } else {
             C::from_gray(28)
         };
-        strip(ui, fill, 21., |ui| {
+        strip(ui, fill, 18., |ui| {
             let offset = 9. + depth as f32 * 14.;
             ui.add_space(offset);
             let arrow = ui.add(
@@ -1961,14 +1967,9 @@ impl Editor {
             );
             triangle(ui, arrow.rect.center(), closed && filter.is_empty() && !self.chrome.outliner_only_selected, DIM);
             glyph(ui, Icon::Folder, 13., C::from_rgb(202, 167, 106));
-            let label = ui.add_sized(
-                [(col - offset - 51.).max(25.), 19.],
-                egui::Label::new(&name)
-                    .halign(egui::Align::LEFT)
-                    .truncate()
-                    .sense(Sense::click()),
-            );
-            ui.label(RichText::new("Folder").color(DIM));
+            let label = outliner_name(ui, type_x, egui::Label::new(&name).sense(Sense::click()));
+            align_outliner_type(ui, type_x);
+            ui.add(egui::Label::new(RichText::new("Folder").color(DIM)).truncate());
             if label.clicked() {
                 self.select_outliner_folder(id);
             }

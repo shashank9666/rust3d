@@ -937,7 +937,7 @@ impl Project {
                 Builtin::Stage.asset("Tiled Platform".to_owned(), None),
             ]);
             project.place(0)?;
-            project.place(1)?;
+            // Keep the optional stage in Content, not in the landscape viewport.
             project.add_outdoor_lighting()?;
         } else if starter == Starter::Basic {
             project.assets.push(Builtin::Stage.asset("Studio Floor".to_owned(), None));
@@ -1954,7 +1954,8 @@ mod tests {
             Project::create_with_starter(dir.path(), "Landscape test", Starter::Outdoor)?;
         assert!(project.outdoor);
         assert_eq!(project.assets.len(), 3);
-        assert_eq!(project.actors.len(), 7);
+        assert_eq!(project.actors.len(), 6);
+        assert!(!project.actors.iter().any(|actor| project.assets[actor.asset].builtin == Some(Builtin::Stage)));
         assert_eq!(
             project
                 .actors

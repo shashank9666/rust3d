@@ -593,7 +593,7 @@ impl Browser {
                         let (title, description) = match self.template {
                             Starter::Outdoor => (
                                 "Landscape",
-                                "An elevated outdoor view of rolling terrain under a daylight sky.",
+                                "Rolling terrain and a daylight Lighting folder, with no props placed over the landscape.",
                             ),
                             Starter::Blank => (
                                 "Blank",

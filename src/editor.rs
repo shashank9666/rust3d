@@ -2840,6 +2840,10 @@ impl Editor {
                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
                     C::WHITE,
                 );
+                if !self.window_ui.hide_viewport_ui && !self.window_ui.hide_viewport_toolbar && !cinematic {
+                    painter.line_segment([rect.left_top() + Vec2::new(0., 0.5),
+                        rect.right_top() + Vec2::new(0., 0.5)], Stroke::new(1_f32, BLUE));
+                }
                 if !self.window_ui.hide_viewport_ui && !cinematic && !piloting && self.chrome.show.stats {
                     let fps = 1. / ctx.input(|i| i.stable_dt).max(0.001);
                     let [rw, rh] = self.gpu.drawable_extent();

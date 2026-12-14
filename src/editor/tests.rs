@@ -1192,11 +1192,16 @@ fn outdoor_workspace_starts_with_the_starter_view() -> Result<()> {
     let context = egui::Context::default();
     theme(&context);
     let dir = tempfile::tempdir()?;
-    let project = Project::create_with_starter(
-        dir.path(),
-        "Outdoor Stage",
-        crate::project::Starter::Outdoor,
-    )?;
+    let preview = std::env::var_os("RUST3D_BASE_PREVIEW_DIR").map(PathBuf::from);
+    let (parent, name) = if let Some(path) = preview.as_deref() {
+        (path.parent().context("preview parent")?, path.file_name().and_then(|n| n.to_str()).context("preview name")?)
+    } else {
+        (dir.path(), "Outdoor Stage")
+    };
+    let project = Project::create_with_starter(parent, name, crate::project::Starter::Outdoor)?;
+    assert_eq!(project.actors.len(), 6);
+    assert!(!project.actors.iter().any(|actor| project.assets[actor.asset].builtin == Some(crate::project::Builtin::Stage)));
+
 
     let mut app = Editor::from_project(Viewport::new(&state), project)?;
     let sun = app.project.actors.iter().position(|a| matches!(a.scene, Some(crate::project::SceneActor::DirectionalLight(light)) if light.atmosphere_sun))
@@ -1208,7 +1213,7 @@ fn outdoor_workspace_starts_with_the_starter_view() -> Result<()> {
     assert!(app.gpu.outdoor);
     assert!(app.selected_actor.is_none());
     assert!(!app.drawer_open && !app.show_sequencer);
-    let size = [1500, 800];
+    let size = [1280, 680];
     let mut textures = egui::TexturesDelta::default();
     let mut shapes = Vec::new();
     for _ in 0..4 {
@@ -1227,10 +1232,18 @@ fn outdoor_workspace_starts_with_the_starter_view() -> Result<()> {
     let rect = |name| context.data(|d| d.get_temp::<Rect>(egui::Id::new(name)).unwrap());
     let viewport = rect("test-viewport-rect");
     let split = (rect("test-outliner-divider").center().y - viewport.top()) / viewport.height();
-    assert!(
-        (0.58..0.72).contains(&split),
-        "outdoor default split was {split}"
-    );
+    assert!((0.28..0.44).contains(&split), "outdoor default split was {split}");
+    let right_share = (size[0] as f32 - viewport.right()) / size[0] as f32;
+    assert!((0.24..0.30).contains(&right_share), "inspector width share was {right_share}");
+    let world_label = rect("test-outliner-world-label");
+    let lighting_label = rect("test-outliner-lighting");
+    let sun_label = context.data(|d| d.get_temp::<Rect>(egui::Id::new(("test-outliner-actor", sun)))).unwrap();
+    assert!(world_label.left() < lighting_label.left() && lighting_label.left() < sun_label.left(),
+        "World, folder, and actor indentations must be ordered: {world_label:?}, {lighting_label:?}, {sun_label:?}");
+    let header = rect("test-outliner-type-header");
+    let sun_type = context.data(|d| d.get_temp::<Rect>(egui::Id::new(("test-outliner-type", sun)))).unwrap();
+    assert!((header.left() - sun_type.left()).abs() <= 3.0,
+        "Type header and sun row drifted: {header:?} instead of {sun_type:?}");
     if let Some(file) = std::env::var_os("RE5_LANDSCAPE_CAPTURE") {
         snapshot(
             &state,

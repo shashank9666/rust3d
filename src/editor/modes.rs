@@ -680,6 +680,7 @@ impl Editor {
             actor.playback = None;
             actor.animation_sections.clear();
             actor.mouth_keys.clear();
+            actor.face_keys.clear();
             actor.left_hand_keys.clear();
             actor.position += preview.delta;
             self.selected_actor = Some(index);
@@ -859,6 +860,7 @@ impl Editor {
             self.project.actors[index].playback = None;
             self.project.actors[index].animation_sections.clear();
             self.project.actors[index].mouth_keys.clear();
+            self.project.actors[index].face_keys.clear();
             self.project.actors[index].left_hand_keys.clear();
             self.status = (true, format!("Rebuilt {}", self.project.actors[index].name));
         } else {

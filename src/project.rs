@@ -613,6 +613,8 @@ pub struct Actor {
     pub animation_sections: Vec<crate::rig::Section>,
     #[serde(default, skip_serializing_if = "crate::mouth::Keys::is_empty")]
     pub mouth_keys: crate::mouth::Keys,
+    #[serde(default, skip_serializing_if = "crate::mouth::FaceKeys::is_empty")]
+    pub(crate) face_keys: crate::mouth::FaceKeys,
     #[serde(default, skip_serializing_if = "crate::pose_ik::HandKeys::is_empty")]
     pub left_hand_keys: crate::pose_ik::HandKeys,
     #[serde(default, skip_serializing_if = "crate::sequence::LensKeys::is_empty")]
@@ -679,6 +681,9 @@ impl Actor {
     ) -> crate::rig::Sample {
         let mut sample = rig.sample(self.playback, &self.animation_sections, frame, fps);
         sample.mouth = crate::mouth::sample(&self.mouth_keys, frame);
+        for (&face, keys) in &self.face_keys {
+            sample.face[face.slot()] = crate::mouth::face_value(keys, frame);
+        }
         sample.left_hand = crate::pose_ik::sample_hand(&self.left_hand_keys, frame);
         sample
     }
@@ -687,6 +692,7 @@ impl Actor {
         self.playback.is_some()
             || !self.animation_sections.is_empty()
             || !self.mouth_keys.is_empty()
+            || !self.face_keys.is_empty()
             || !self.left_hand_keys.is_empty()
     }
 
@@ -1393,6 +1399,11 @@ impl Project {
                             frame <= crate::sequence::MAX_LAST_FRAME
                                 && crate::pose_ik::valid_target(target)
                         })))
+                && actor.face_keys.iter().all(|(&face, keys)| {
+                    !keys.is_empty()
+                        && asset.mesh.rig.as_ref().is_some_and(|r| r.supports_face(face))
+                        && keys.iter().all(|(&f, &v)| f <= crate::sequence::MAX_LAST_FRAME && (0.0..=1.0).contains(&v))
+                })
                 && actor.mouth_keys.iter().all(|(&frame, &shape)| {
                     frame <= crate::sequence::MAX_LAST_FRAME
                         && asset
@@ -1500,6 +1511,7 @@ impl Project {
             playback: None,
             animation_sections: Vec::new(),
             mouth_keys: Default::default(),
+            face_keys: Default::default(),
             left_hand_keys: Default::default(),
             lens_keys: Default::default(),
             scene,

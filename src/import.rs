@@ -394,7 +394,7 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
             } else {
                 Default::default()
             };
-            let mut expanded: [Vec<[Vec3; 2]>; 5] = Default::default();
+            let mut expanded: [Vec<[Vec3; 2]>; crate::mouth::MORPH_COUNT] = Default::default();
             let mut influences = Vec::new();
             let first = out.vertices.len();
             let mut triangle = |mut ids: [u32; 3]| -> Result<()> {
@@ -488,7 +488,7 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
                         first,
                         skin,
                         vertices: influences,
-                        mouth: expanded,
+                        morphs: expanded,
                     });
                 }
             }
@@ -502,7 +502,7 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
         }
     }
     if let Some(mut rig) = rig.filter(|value| !value.spans.is_empty()) {
-        rig.binary_mouth = mouth.binary;
+        rig.binary_morphs = mouth.binary;
         rig.read_humanoid(&asset, &container.json);
         if asset
             .extensions_used()

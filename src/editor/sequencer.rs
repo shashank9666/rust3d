@@ -376,6 +376,62 @@ impl Editor {
         };
     }
 
+    pub(super) fn edit_face_key(&mut self, actor: usize, face: crate::mouth::Face, frame: u32, value: Option<f32>) -> bool {
+        if frame > self.project.sequence.last_frame()
+            || value.is_some_and(|v| !(0.0..=1.0).contains(&v))
+            || !self.project.actors.get(actor).and_then(|a| self.project.assets.get(a.asset)).and_then(|a| a.mesh.rig.as_ref()).is_some_and(|r| r.supports_face(face))
+        {
+            return false;
+        }
+        let before = self.history_snapshot();
+        let keys = &mut self.project.actors[actor].face_keys;
+        let changed = if let Some(v) = value {
+            keys.entry(face).or_default().insert(frame, v) != Some(v)
+        } else if let Some(track) = keys.get_mut(&face) {
+            let removed = track.remove(&frame).is_some();
+            if track.is_empty() { keys.remove(&face); }
+            removed
+        } else { false };
+        if changed {
+            self.transport.pause();
+            self.dirty = true;
+            self.record_edit("Edit Face Key", before);
+        }
+        changed
+    }
+
+    fn face_keys_menu(&mut self, ui: &mut egui::Ui, actor: usize, frame: u32) {
+        use crate::mouth::{Face, face_value};
+        let item = &self.project.actors[actor];
+        let Some(rig) = self.project.assets[item.asset].mesh.rig.as_ref() else {
+            ui.weak("Select a rigged VRM with expression presets.");
+            return;
+        };
+        ui.strong(format!("Facial Expressions at {frame:04}"));
+        let mut edit = None;
+        let mut supported = false;
+        for face in Face::ALL.into_iter().filter(|&face| rig.supports_face(face)) {
+            supported = true;
+            let keys = item.face_keys.get(&face);
+            let keyed = keys.is_some_and(|k| k.contains_key(&frame));
+            let mut weight = keys.map_or(0., |keys| face_value(keys, frame as f32));
+            ui.push_id(face.slot(), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(face.label());
+                    let input = ui.add(egui::DragValue::new(&mut weight).range(0.0..=1.0).speed(0.02).max_decimals(3));
+                    let key = ui.button(if keyed { "Keyed" } else { "Add Key" });
+                    if ui.add_enabled(keyed, egui::Button::new("Delete")).clicked() {
+                        edit = Some((face, None));
+                    } else if key.clicked() || input.changed() {
+                        edit = Some((face, Some(weight)));
+                    }
+                });
+            });
+        }
+        if !supported { ui.weak("This VRM has no supported expression presets."); }
+        if let Some((face, weight)) = edit { self.edit_face_key(actor, face, frame, weight); }
+    }
+
     fn mouth_keys_menu(&mut self, ui: &mut egui::Ui, actor: usize, frame: u32) {
         use crate::mouth::Shape;
         let item = &self.project.actors[actor];
@@ -728,6 +784,7 @@ impl Editor {
                 }
                 for actor in &self.project.actors {
                     for &at in actor.mouth_keys.keys()
+                        .chain(actor.face_keys.values().flat_map(|keys| keys.keys()))
                         .chain(actor.left_hand_keys.keys())
                         .chain(actor.lens_keys.focal.keys())
                         .chain(actor.lens_keys.focus.keys())
@@ -964,6 +1021,13 @@ impl Editor {
                     self.hand_target_menu(ui, actor, frame);
                 } else {
                     ui.weak("Select a rigged actor.");
+                }
+            });
+            ui.menu_button("Face", |ui| {
+                if let Some(actor) = selected {
+                    self.face_keys_menu(ui, actor, frame);
+                } else {
+                    ui.weak("Select a rigged VRM character.");
                 }
             });
             ui.menu_button("Mouth", |ui| {
@@ -1207,6 +1271,31 @@ impl Editor {
                     }
                 }
                 for (actor, item) in self.project.actors.iter().enumerate() {
+                    if !item.face_keys.is_empty() && track_matches(&search, &[&item.name, "Facial Expressions"]) {
+                        shown = true;
+                        let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.), Sense::hover());
+                        ui.painter().rect_filled(row, 0., BG);
+                        ui.painter().text(
+                            row.left_center() + egui::vec2(6., 0.), egui::Align2::LEFT_CENTER,
+                            compact_track_label(&item.name, "Facial Expressions"),
+                            egui::FontId::proportional(12.), TEXT,
+                        );
+                        let strip = Rect::from_min_max(Pos2::new(time.left(), row.top()), row.max);
+                        let painter = ui.painter().with_clip_rect(strip);
+                        let p = x(frame);
+                        painter.line_segment([Pos2::new(p, row.top()), Pos2::new(p, row.bottom())], Stroke::new(1_f32, color));
+                        let frames = item.face_keys.values().flat_map(|keys| keys.keys().copied())
+                            .filter(|&at| (strip.left() - 6. ..= strip.right() + 6.).contains(&x(at)));
+                        for at in frames.clone() {
+                            painter.circle_filled(Pos2::new(x(at), row.center().y), 3., if at == frame { C::WHITE } else { C::from_rgb(223, 153, 221) });
+                        }
+                        let hit = ui.interact(strip, ui.id().with(("face-row", actor)), Sense::click());
+                        if let Some(pos) = hit.interact_pointer_pos().filter(|_| hit.clicked()) {
+                            scrub = Some(frames.filter(|&at| (x(at) - pos.x).abs() <= 6.)
+                                .min_by(|a, b| (x(*a) - pos.x).abs().total_cmp(&(x(*b) - pos.x).abs()))
+                                .unwrap_or_else(|| to_frame(pos)));
+                        }
+                    }
                     if !item.left_hand_keys.is_empty() && track_matches(&search, &[&item.name, "Left Hand IK"])
                     {
                         shown = true;

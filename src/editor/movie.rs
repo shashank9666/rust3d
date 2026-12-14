@@ -2124,6 +2124,72 @@ mod tests {
 
     #[test]
     #[ignore = "native wgpu adapter and FFmpeg required"]
+    fn facial_expression_keys_round_trip_and_render_without_body_animation() -> Result<()> {
+        use crate::mouth::{Face, Shape};
+        let gpu = offscreen_gpu()?;
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::open(dir.path())?;
+        let source = dir.path().join("face.vrm");
+        crate::mouth::test_avatar(&source)?;
+        let asset = project.import(&source)?;
+        let actor = project.place(asset)?;
+        let mut draft = Editor::from_project(Viewport::new(&gpu), project)?;
+        assert!(!draft.edit_face_key(actor, Face::Blink, 1, Some(1.)));
+        assert!(!draft.edit_face_key(actor, Face::Happy, 1, Some(f32::NAN)));
+        assert!(draft.edit_face_key(actor, Face::Happy, 0, Some(0.)));
+        assert!(draft.edit_face_key(actor, Face::Happy, 2, Some(1.)));
+        assert!(draft.edit_face_key(actor, Face::Happy, 4, Some(0.)));
+        assert!(draft.edit_face_key(actor, Face::Happy, 4, None));
+        assert!(draft.edit_face_key(actor, Face::Happy, 4, Some(0.)));
+        assert!(draft.save());
+        let saved = Project::open(&draft.project.root)?;
+        assert_eq!(saved.actors[actor].face_keys, draft.project.actors[actor].face_keys);
+        let rig = saved.assets[asset].mesh.rig.as_ref().unwrap();
+        let item = &saved.actors[actor];
+        assert!(item.playback.is_none() && item.mouth_keys.is_empty());
+        assert!(rig.supports_mouth(Shape::A));
+        assert_eq!(item.rig_sample(rig, 1., 24).face[Face::Happy.slot()], 0.5);
+        let neutral = rig.skin_sample(item.rig_sample(rig, 0., 24)).unwrap();
+        let half_weight = rig.skin_sample(item.rig_sample(rig, 1., 24)).unwrap();
+        let full_weight = rig.skin_sample(item.rig_sample(rig, 2., 24)).unwrap();
+        let distances: Vec<_> = [half_weight, full_weight].iter().map(|pose| {
+            neutral.iter().zip(pose).map(|(a, b)| {
+                Vec3::from_array(a.position).distance(Vec3::from_array(b.position))
+            }).fold(0_f32, f32::max)
+        }).collect();
+        assert!(distances[0] > 0.01 && (distances[1] - distances[0] * 2.).abs() < 1e-4);
+
+        let mut app = Editor::from_project(Viewport::new(&gpu), saved)?;
+        app.camera = OrbitCamera { target: Vec3::new(0., 0.8, 0.), distance: 3., yaw: 0., pitch: 0. };
+        app.transport.seek(1);
+        app.refresh_rig_poses(Some(actor));
+        assert_eq!(app.posed_meshes[&actor].sample.face[Face::Happy.slot()], 0.5);
+        app.transport.seek(0);
+        let opts = Options::new(dir.path(), "face.mp4", [320, 180], 0, 4)?;
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        app.start_movie(opts.clone(), &ctx)?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(45);
+        while app.movie.job.is_some() && std::time::Instant::now() < deadline {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| app.draw(ctx));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(app.movie.job.is_none() && app.status.0, "{}", app.status.1);
+        let ffmpeg = std::env::var_os("RE5_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
+        let decoded = Command::new(ffmpeg)
+            .args(["-v", "error", "-i"]).arg(&opts.path)
+            .args(["-map", "0:v:0", "-f", "framemd5", "-"]).output()?;
+        assert!(decoded.status.success());
+        let text = String::from_utf8(decoded.stdout)?;
+        let frames: Vec<_> = text.lines().filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.rsplit(',').next().map(str::trim)).collect();
+        assert_eq!(frames.len(), 5);
+        assert_ne!(frames[0], frames[2], "the expression must visibly change the movie");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "native wgpu adapter and FFmpeg required"]
     fn imported_dialogue_mouth_cues_render_to_mp4_without_a_body_clip() -> Result<()> {
         use crate::mouth::Shape;
         let gpu = offscreen_gpu()?;

@@ -2,7 +2,7 @@
 
 ## Sequencer
 
-The timeline supports frames **0–239** at **24, 25, 30 or 60 fps**. Set a Transform key, change the actor at another frame, and set a second key. Use Linear, Hold, or Ease In/Out on a segment. **Curves** displays transform channels, which share their key times. Open **Window → Cinematics → Animation Editor** for the separate shot preview and timeline.
+The timeline defaults to frames **0–239** at **24, 25, 30 or 60 fps**. Set a Transform key, change the actor at another frame, and set a second key. Use Linear, Hold, or Ease In/Out on a segment. **Curves** displays transform channels, which share their key times. Open **Window → Cinematics → Animation Editor** for the separate shot preview and timeline.
 
 Use **Camera** at the playhead to create and bind a camera from the current view, or use the **Camera Cuts** track to bind an existing camera. Move cuts to change shot timing. Cuts are hard switches; **Lock** only changes how the main viewport previews them.
 
@@ -18,3 +18,7 @@ Cine Camera settings cover focal length, filmback, squeeze, aperture, and manual
 4. Use **Audio → Add or replace WAV** to place dialogue. MP4 mixes the audio when the export overlaps the section. The editor preview for this dialogue track is silent.
 5. **Freeze Pose as Static Mesh** saves a separate GLB of the current pose. It does not export timeline animation.
 6. The animation node editor connects time and math to actor transform offsets for procedural motion.
+
+## Facial expression keys
+
+Select an imported, rigged VRM with expression presets and open **Face** in Sequencer. Add a zero key before the action, raise the expression at a later frame, then key zero again to return to neutral. The Facial Expressions row marks keyframes; reopen Face at a key to update or delete it. Channels blend independently and can layer over the Mouth track. Facial capture, arbitrary glTF morph names, material-only presets, and VRM expression override rules are not supported by this editor yet.

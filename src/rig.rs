@@ -604,6 +604,7 @@ pub(crate) struct Sample {
     primary: Option<Moment>,
     blend: Option<(Moment, f32)>,
     pub(crate) mouth: [f32; 5],
+    pub(crate) face: [f32; crate::mouth::Face::ALL.len()],
     pub(crate) left_hand: Option<Vec3>,
 }
 
@@ -685,7 +686,7 @@ pub struct Span {
     pub first: usize,
     pub skin: usize,
     pub vertices: Vec<Influence>,
-    pub mouth: [Vec<[Vec3; 2]>; 5],
+    pub morphs: [Vec<[Vec3; 2]>; crate::mouth::MORPH_COUNT],
 }
 
 #[derive(Clone, Debug)]
@@ -697,7 +698,7 @@ pub struct Rig {
     pub clips: Vec<Clip>,
     pub spans: Vec<Span>,
     pub source: Vec<Vertex>,
-    pub binary_mouth: [bool; 5],
+    pub binary_morphs: [bool; crate::mouth::MORPH_COUNT],
     left_arm: Option<[usize; 3]>,
     humanoid: Bindings,
     vrm_humanoid: bool,
@@ -908,7 +909,7 @@ impl Rig {
             vrm_humanoid: false,
             spans: Vec::new(),
             source: Vec::new(),
-            binary_mouth: [false; 5],
+            binary_morphs: [false; crate::mouth::MORPH_COUNT],
             left_arm: None,
         }))
     }
@@ -1296,12 +1297,16 @@ impl Rig {
 
     pub fn supports_mouth(&self, shape: crate::mouth::Shape) -> bool {
         match shape.slot() {
-            Some(slot) => self.spans.iter().any(|s| !s.mouth[slot].is_empty()),
+            Some(slot) => self.spans.iter().any(|s| !s.morphs[slot].is_empty()),
             None => self
                 .spans
                 .iter()
-                .any(|s| s.mouth.iter().any(|d| !d.is_empty())),
+                .any(|s| s.morphs[..5].iter().any(|d| !d.is_empty())),
         }
+    }
+
+    pub(crate) fn supports_face(&self, face: crate::mouth::Face) -> bool {
+        self.spans.iter().any(|s| !s.morphs[5 + face.slot()].is_empty())
     }
 
     fn blended_pose(&self, sample: Sample) -> Vec<Pose> {
@@ -1403,22 +1408,15 @@ impl Rig {
             })
             .collect();
         let mut out = self.source.clone();
-        let weights = std::array::from_fn::<_, 5, _>(|i| {
-            if self.binary_mouth[i] {
-                if sample.mouth[i] >= 0.5 {
-                    1.
-                } else {
-                    0.
-                }
-            } else {
-                sample.mouth[i]
-            }
+        let weights = std::array::from_fn::<_, { crate::mouth::MORPH_COUNT }, _>(|i| {
+            let w = if i < 5 { sample.mouth[i] } else { sample.face[i - 5] };
+            if self.binary_morphs[i] { if w >= 0.5 { 1. } else { 0. } } else { w }
         });
         for span in &self.spans {
             let matrices = &palettes[span.skin];
             let expanded = out.get_mut(span.first..span.first + span.vertices.len())?;
             let active_morphs: Vec<_> = span
-                .mouth
+                .morphs
                 .iter()
                 .zip(weights)
                 .filter(|(d, w)| !d.is_empty() && *w > 0.)

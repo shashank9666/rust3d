@@ -127,6 +127,34 @@ pub fn sample(keys: &Keys, frame: f32) -> [f32; 5] {
     out
 }
 
+/// Independent, normalized animation channels, layered with the dialogue vowels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Face {
+    Happy, Angry, Sad, Relaxed, Surprised, Blink, BlinkLeft, BlinkRight,
+}
+
+impl Face {
+    pub const ALL: [Self; 8] = [
+        Self::Happy, Self::Angry, Self::Sad, Self::Relaxed, Self::Surprised,
+        Self::Blink, Self::BlinkLeft, Self::BlinkRight,
+    ];
+    pub fn slot(self) -> usize { self as usize }
+    pub fn label(self) -> &'static str {
+        ["Happy", "Angry", "Sad", "Relaxed", "Surprised", "Blink", "Blink Left", "Blink Right"][self.slot()]
+    }
+}
+
+pub const MORPH_COUNT: usize = 5 + Face::ALL.len();
+pub type FaceKeys = BTreeMap<Face, BTreeMap<u32, f32>>;
+
+pub fn face_value(keys: &BTreeMap<u32, f32>, frame: f32) -> f32 {
+    if !frame.is_finite() || frame < 0. { return 0.; }
+    let Some((&left, &a)) = keys.range(..=frame.floor() as u32).next_back() else { return 0.; };
+    use std::ops::Bound::{Excluded, Unbounded};
+    let Some((&right, &b)) = keys.range((Excluded(left), Unbounded)).next() else { return a; };
+    a + (b - a) * ((frame - left as f32) / (right - left) as f32).clamp(0., 1.)
+}
+
 #[derive(Clone, Copy)]
 struct Binding {
     target: usize,
@@ -136,8 +164,8 @@ struct Binding {
 
 #[derive(Default)]
 pub struct Bindings {
-    by_shape: [Vec<Binding>; 5],
-    pub binary: [bool; 5],
+    by_shape: [Vec<Binding>; MORPH_COUNT],
+    pub binary: [bool; MORPH_COUNT],
     by_node: bool,
 }
 
@@ -147,12 +175,22 @@ impl Bindings {
         let vrm = &root["extensions"];
         if let Some(presets) = vrm["VRMC_vrm"]["expressions"]["preset"].as_object() {
             out.by_node = true;
+            for (i, name) in ["happy", "angry", "sad", "relaxed", "surprised", "blink", "blinkLeft", "blinkRight"].iter().enumerate() {
+                if let Some(v) = presets.get(*name) {
+                    out.read_shape(i + 5, v, "morphTargetBinds", "node", 1.);
+                }
+            }
             for (slot, name) in ["aa", "ih", "ou", "ee", "oh"].iter().enumerate() {
                 if let Some(v) = presets.get(*name) {
                     out.read_shape(slot, v, "morphTargetBinds", "node", 1.);
                 }
             }
         } else if let Some(groups) = vrm["VRM"]["blendShapeMaster"]["blendShapeGroups"].as_array() {
+            for (i, name) in ["joy", "angry", "sorrow", "fun", "", "blink", "blink_l", "blink_r"].iter().enumerate() {
+                if let Some(v) = groups.iter().find(|v| !name.is_empty() && v["presetName"].as_str() == Some(*name)) {
+                    out.read_shape(i + 5, v, "binds", "mesh", 100.);
+                }
+            }
             for (slot, name) in ["a", "i", "u", "e", "o"].iter().enumerate() {
                 if let Some(v) = groups
                     .iter()
@@ -191,7 +229,7 @@ impl Bindings {
         prim: gltf::Primitive<'_>,
         bytes: &[u8],
         count: usize,
-    ) -> [Vec<[Vec3; 2]>; 5] {
+    ) -> [Vec<[Vec3; 2]>; MORPH_COUNT] {
         let target = if self.by_node { node } else { mesh };
         let reader = prim.reader(|_| Some(bytes));
         std::array::from_fn(|slot| {
@@ -247,7 +285,7 @@ pub(crate) fn test_avatar(path: &std::path::Path) -> anyhow::Result<()> {
     accessors.push(json!({"bufferView":view,"componentType":5126,"count":6,"type":"VEC3","min":[0,0,0],"max":[0.85,0,0]}));
     v["meshes"][0]["primitives"][0]["targets"] = json!([{"POSITION":index}]);
     v["extensionsUsed"] = json!(["VRMC_vrm"]);
-    v["extensions"] = json!({"VRMC_vrm":{"specVersion":"1.0","expressions":{"preset":{"aa":{"morphTargetBinds":[{"node":0,"index":0,"weight":1}]}}}}});
+    v["extensions"] = json!({"VRMC_vrm":{"specVersion":"1.0","expressions":{"preset":{"aa":{"morphTargetBinds":[{"node":0,"index":0,"weight":1}]},"happy":{"morphTargetBinds":[{"node":0,"index":0,"weight":0.5}]}}}}});
     glb.json = serde_json::to_vec(&v)?.into();
     std::fs::write(path, glb.to_vec()?)?;
     Ok(())

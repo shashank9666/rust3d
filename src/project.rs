@@ -72,6 +72,8 @@ impl SceneActorKind {
             height: 3.,
             atmosphere_sun: false,
             live_shadows: None,
+            shadow_source_size: None,
+            contact_shadow_length: None,
             temperature_kelvin: None,
         };
         match self {
@@ -362,6 +364,12 @@ pub struct LightSettings {
     /// None preserves the legacy atmosphere-sun shadow selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_shadows: Option<bool>,
+    /// Directional full angle (degrees), or spotlight source radius (metres).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_source_size: Option<f32>,
+    /// Length of the screen-space contact ray in metres.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact_shadow_length: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature_kelvin: Option<f32>,
 }
@@ -512,6 +520,11 @@ impl SceneActor {
                     && color(l.color)
                     && l.temperature_kelvin
                         .is_none_or(|k| (1500. ..=20_000.).contains(&k))
+                    && l.shadow_source_size.is_none_or(|value| {
+                        let max = if matches!(self, Self::DirectionalLight(_)) { 12. } else { 1. };
+                        (0. ..=max).contains(&value)
+                    })
+                    && l.contact_shadow_length.is_none_or(|value| (0. ..=1.).contains(&value))
                     && (0.05..=10_000.).contains(&l.range)
                     && (1.0..=89.).contains(&l.cone_deg)
                     && (0.01..=10_000.).contains(&l.width)
@@ -1791,6 +1804,27 @@ mod tests {
             .zip(&project.actors)
             .all(|(a, b)| a.scene == b.scene && a.position == b.position));
         assert_eq!(reopened.actors[1].scene, Some(SceneActor::Camera(lens)));
+        Ok(())
+    }
+
+    #[test]
+    fn light_optics_reopen_and_reject_out_of_range_values() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut project = Project::create(temp.path(), "light-optics")?;
+        let index = project.place_scene_actor(SceneActorKind::SpotLight, Vec3::ZERO)?;
+        let Some(SceneActor::SpotLight(mut light)) = project.actors[index].scene else { unreachable!() };
+        light.shadow_source_size = Some(0.2);
+        light.contact_shadow_length = Some(0.45);
+        project.actors[index].scene = Some(SceneActor::SpotLight(light));
+        project.save()?;
+        assert_eq!(Project::open_existing(&project.root)?.actors[index].scene, Some(SceneActor::SpotLight(light)));
+        light.shadow_source_size = Some(1.1);
+        project.actors[index].scene = Some(SceneActor::SpotLight(light));
+        assert!(project.save().is_err());
+        light.shadow_source_size = Some(0.2);
+        light.contact_shadow_length = Some(-0.1);
+        project.actors[index].scene = Some(SceneActor::SpotLight(light));
+        assert!(project.save().is_err());
         Ok(())
     }
 

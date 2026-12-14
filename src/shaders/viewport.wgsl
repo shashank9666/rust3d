@@ -9,6 +9,7 @@ struct PreviewLight {
     direction_range: vec4<f32>,
     color_power: vec4<f32>,
     shape: vec4<f32>,
+    shadow_optics: vec4<f32>,
 };
 struct Lake {
     center_ripple: vec4<f32>,
@@ -40,6 +41,7 @@ struct BakedShadow { world_to_atlas: mat4x4<f32>, params: vec4<f32> };
 @group(0) @binding(5) var live_shadow_map: texture_depth_2d;
 @group(0) @binding(6) var<uniform> spot_shadow: BakedShadow;
 @group(0) @binding(7) var spot_shadow_map: texture_depth_2d;
+@group(0) @binding(8) var contact_depth_map: texture_depth_2d;
 
 struct Material {
     base: vec4<f32>, params: vec4<f32>, flags: vec4<f32>, emissive: vec4<f32>,
@@ -220,7 +222,54 @@ fn terrain_shadow_slope(plane: vec3<f32>) -> vec2<f32> {
         * dot(rz, rz) / denom;
 }
 
-fn live_visibility(world: vec3<f32>, normal: vec3<f32>, cosine: f32, receiver_plane: vec3<f32>) -> f32 {
+fn depth_in_metres(depth: f32, near: f32, far: f32) -> f32 {
+    return near * far / max(far - depth * (far - near), 0.000001);
+}
+
+// Search a bounded footprint for blockers, then grow the filter with
+// receiver-to-blocker separation. Directional maps store linear depth;
+// perspective maps must be linearized before measuring that separation.
+fn soft_visibility(map: texture_depth_2d, texel: vec2<f32>, depth: f32,
+                   bias: f32, slope: vec2<f32>, pixels_per_metre: f32,
+                   source: f32, near_far: vec2<f32>) -> f32 {
+    let size = vec2<i32>(textureDimensions(map));
+    let perspective = near_far.x > 0.0;
+    let span = near_far.y;
+    let receiver = select(depth * span, depth_in_metres(depth, near_far.x, span), perspective);
+    let search = clamp(source * pixels_per_metre, 2.0, 8.0);
+    var sum = 0.0;
+    var count = 0.0;
+    for (var y = -2; y <= 2; y++) {
+        for (var x = -2; x <= 2; x++) {
+            let q = clamp(vec2<i32>(texel + vec2<f32>(f32(x), f32(y)) * (search * 0.5)),
+                          vec2<i32>(0), size - 1);
+            let dz = clamp(dot(slope, vec2<f32>(q) + 0.5 - texel), -0.014, 0.014);
+            let z = textureLoad(map, q, 0);
+            if z < depth + dz - bias {
+                let blocker_z = z - dz;
+                sum += select(blocker_z * span, depth_in_metres(blocker_z, near_far.x, span), perspective);
+                count += 1.0;
+            }
+        }
+    }
+    if count == 0.0 { return 1.0; }
+    let blocker = sum / count;
+    let separation = max(receiver - blocker, 0.0);
+    let width = source * separation / select(1.0, max(blocker, near_far.x), perspective);
+    let radius = clamp(width * pixels_per_metre, 1.0, 10.0);
+    var visible = 0.0;
+    for (var y = -2; y <= 2; y++) {
+        for (var x = -2; x <= 2; x++) {
+            let delta = vec2<f32>(f32(x), f32(y)) * (radius * 0.5);
+            let q = clamp(vec2<i32>(texel + delta), vec2<i32>(0), size - 1);
+            let dz = clamp(dot(slope, vec2<f32>(q) + 0.5 - texel), -0.014, 0.014);
+            visible += select(0.0, 1.0, depth + dz - bias <= textureLoad(map, q, 0));
+        }
+    }
+    return visible / 25.0;
+}
+
+fn live_visibility(world: vec3<f32>, normal: vec3<f32>, cosine: f32, receiver_plane: vec3<f32>, source: f32) -> f32 {
     let p = (live_shadow.world_to_atlas * vec4<f32>(world + normal * 0.045, 1.0)).xyz;
     if max(abs(p.x), abs(p.y)) >= 1.0 || p.z < 0.0 || p.z >= 1.0 { return 1.0; }
     let size = vec2<i32>(textureDimensions(live_shadow_map));
@@ -231,6 +280,13 @@ fn live_visibility(world: vec3<f32>, normal: vec3<f32>, cosine: f32, receiver_pl
         depth_step = terrain_shadow_slope(receiver_plane) * vec2<f32>(2.0, -2.0) / vec2<f32>(size);
     }
     let bias = mix(0.00028, 0.00009, cosine);
+    if source > 0.0 {
+        let m = live_shadow.world_to_atlas;
+        let px_per_m = length(vec3<f32>(m[0].x, m[1].x, m[2].x)) * f32(size.x) * 0.5;
+        let visibility = soft_visibility(live_shadow_map, texel, p.z, bias, depth_step,
+                                         px_per_m, source, vec2<f32>(0.0, 384.0));
+        return mix(visibility, 1.0, smoothstep(0.83, 1.0, max(abs(p.x), abs(p.y))));
+    }
     let tier = (u32(scene.display.w) >> 3u) & 7u;
     // Same bounded 1024 map on all tiers. Spend more taps on the edge,
     // rather than allocating larger textures on limited-VRAM adapters.
@@ -283,6 +339,14 @@ fn spot_visibility(world: vec3<f32>, normal: vec3<f32>, cosine: f32, light: Prev
     if max(abs(p.x), abs(p.y)) >= 1.0 || p.z < 0.0 || p.z >= 1.0 { return 1.0; }
     let size = vec2<i32>(textureDimensions(spot_shadow_map));
     let uv = p.xy * vec2<f32>(0.5, -0.5) + 0.5;
+    if light.shadow_optics.x > 0.0 {
+        let far = light.direction_range.w;
+        let near = min(clamp(far * 0.01, 0.005, 0.05), far * 0.5);
+        let c = light.shape.x;
+        let px_per_m = c * inverseSqrt(max(1.0 - c * c, 0.00001)) * f32(size.x) * 0.5 / clip.w;
+        return soft_visibility(spot_shadow_map, uv * vec2<f32>(size), p.z, 0.0,
+                               vec2<f32>(0.0), px_per_m, light.shadow_optics.x, vec2<f32>(near, far));
+    }
     let pixel = vec2<i32>(uv * vec2<f32>(size));
     var sum = 0.0;
     for (var y = -1; y <= 1; y += 1) {
@@ -294,17 +358,64 @@ fn spot_visibility(world: vec3<f32>, normal: vec3<f32>, cosine: f32, light: Prev
     return sum / 9.0;
 }
 
-fn light_visibility(i: u32, world: vec3<f32>, normal: vec3<f32>, cosine: f32, receiver_plane: vec3<f32>) -> f32 {
-    if u32(spot_shadow.params.x) == i + 1u {
-        return spot_visibility(world, normal, cosine, scene.lights[i]);
+// Short screen-space ray. A depth hit must lie above the receiver tangent
+// plane; a thickness window rejects unrelated foreground silhouettes.
+fn contact_visibility(world: vec3<f32>, normal: vec3<f32>, light: PreviewLight) -> f32 {
+    let distance = light.shadow_optics.y;
+    if distance <= 0.0 || scene.display.x != 0.0 || ((u32(scene.display.w) >> 3u) & 7u) == 1u {
+        return 1.0;
     }
-    if u32(live_shadow.params.x) == i + 1u {
-        return live_visibility(world, normal, cosine, receiver_plane);
-    }
-    if u32(shadow.params.x) == i + 1u {
-        return baked_visibility(world, normal);
+    let eye = camera.eye.xyz;
+    let forward = camera.ray_forward.xyz;
+    let centre = camera.view_projection * vec4<f32>(eye + forward, 1.0);
+    let ndc_shift = centre.xy / centre.w;
+    let ortho = camera.view_settings.x > 0.5;
+    let near = scene.lake_frame.z;
+    let far = scene.lake_frame.w;
+    let size = vec2<f32>(textureDimensions(contact_depth_map));
+    let start = world + normal * 0.008;
+    let toward = select(normalize(light.position_kind.xyz - world),
+                        -light.direction_range.xyz, light.position_kind.w == 1.0);
+    let travel = select(min(distance, length(light.position_kind.xyz - world)), distance, light.position_kind.w == 1.0);
+    for (var step = 1; step <= 12; step++) {
+        let along = f32(step) / 12.0;
+        let sample_world = start + toward * (travel * along);
+        let clip = camera.view_projection * vec4<f32>(sample_world, 1.0);
+        if clip.w <= 0.0 { break; }
+        let ndc = clip.xyz / clip.w;
+        if max(abs(ndc.x), abs(ndc.y)) >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0 { break; }
+        let uv = ndc.xy * vec2<f32>(0.5, -0.5) + 0.5;
+        let pixel = vec2<i32>(uv * size);
+        let stored = textureLoad(contact_depth_map, pixel, 0);
+        if stored >= 1.0 { continue; }
+        let view_z = select(depth_in_metres(stored, near, far), mix(near, far, stored), ortho);
+        let gap = dot(sample_world - eye, forward) - view_z;
+        if gap <= 0.003 || gap > max(0.045, travel * 0.12) { continue; }
+        let q = ((vec2<f32>(pixel) + 0.5) / size - 0.5) * vec2<f32>(2.0, -2.0) - ndc_shift;
+        let sample_surface = eye + forward * view_z + (camera.ray_x.xyz * q.x + camera.ray_y.xyz * q.y)
+                             * select(view_z, 1.0, ortho);
+        if dot(sample_surface - world, normal) > 0.012 {
+            let edge = smoothstep(0.90, 1.0, max(abs(ndc.x), abs(ndc.y)));
+            return 1.0 - 0.85 * (1.0 - edge) * (1.0 - smoothstep(0.7, 1.0, along));
+        }
     }
     return 1.0;
+}
+
+fn light_visibility(i: u32, world: vec3<f32>, normal: vec3<f32>, cosine: f32, receiver_plane: vec3<f32>) -> f32 {
+    let light = scene.lights[i];
+    var visibility = 1.0;
+    if u32(spot_shadow.params.x) == i + 1u {
+        visibility = spot_visibility(world, normal, cosine, light);
+    } else if u32(live_shadow.params.x) == i + 1u {
+        visibility = live_visibility(world, normal, cosine, receiver_plane, light.shadow_optics.x);
+    } else if u32(shadow.params.x) == i + 1u {
+        visibility = baked_visibility(world, normal);
+    }
+    if visibility > 0.001 {
+        visibility = min(visibility, contact_visibility(world, normal, light));
+    }
+    return visibility;
 }
 
 // Single-scatter GGX with height-correlated Smith visibility. Visibility

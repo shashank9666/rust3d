@@ -1280,6 +1280,7 @@ struct PreviewLight {
     direction_range: [f32; 4],
     color_power: [f32; 4],
     shape: [f32; 4],
+    shadow_optics: [f32; 4],
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1531,6 +1532,17 @@ impl SceneEffects {
                     (settings.height * scale).max(0.01),
                     f32::from(use_sun),
                 ],
+                shadow_optics: [
+                    if kind == 1. {
+                        (settings.shadow_source_size.unwrap_or(0.).clamp(0., 12.).to_radians() * 0.5).tan()
+                    } else if kind == 3. {
+                        settings.shadow_source_size.unwrap_or(0.).clamp(0., 1.)
+                    } else { 0. },
+                    if kind == 1. || kind == 3. {
+                        settings.contact_shadow_length.unwrap_or(0.).clamp(0., 1.)
+                    } else { 0. },
+                    0., 0.,
+                ],
             };
         }
         result
@@ -1540,6 +1552,7 @@ impl SceneEffects {
 // One compact, non-virtual directional depth map shared by viewport and capture.
 const LIVE_SHADOW_EDGE: u32 = 1024;
 const LIVE_SPOT_SHADOW_EDGE: u32 = 512;
+const CONTACT_DEPTH_EDGE: u32 = 512;
 
 impl SceneEffects {
     fn live_shadow_slot(&self, kind: f32) -> Option<usize> {
@@ -1839,6 +1852,7 @@ pub struct Viewport {
     shadow_texture: wgpu::Texture,
     live_sun: LiveDepthShadow,
     live_spot: LiveDepthShadow,
+    contact_depth: LiveDepthShadow,
     baked_shadow: Option<std::sync::Arc<crate::light_bake::Shadow>>,
     scene_effects: SceneEffects,
     lake_camera_layout: wgpu::BindGroupLayout,
@@ -1977,6 +1991,29 @@ impl Viewport {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let contact_view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("contact camera depth map"),
+                size: wgpu::Extent3d {
+                    width: CONTACT_DEPTH_EDGE,
+                    height: CONTACT_DEPTH_EDGE,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let contact_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("contact camera transform"),
+            size: 144,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("viewport camera layout"),
             entries: &[
@@ -2062,6 +2099,16 @@ impl Viewport {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let camera_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2100,6 +2147,10 @@ impl Viewport {
                     binding: 7,
                     resource: wgpu::BindingResource::TextureView(&spot_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&contact_view),
+                },
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2112,6 +2163,8 @@ impl Viewport {
             LiveDepthShadow::new(device, live_view, live_buffer, &shader, &materials.layout);
         let live_spot =
             LiveDepthShadow::new(device, spot_view, spot_buffer, &shader, &materials.layout);
+        let contact_depth =
+            LiveDepthShadow::new(device, contact_view, contact_buffer, &shader, &materials.layout);
         let textured_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("textured viewport pipeline layout"),
             bind_group_layouts: &[&camera_layout, &materials.layout],
@@ -2394,6 +2447,7 @@ impl Viewport {
             shadow_texture,
             live_sun,
             live_spot,
+            contact_depth,
             baked_shadow: None,
             scene_effects: SceneEffects::zeroed(),
             lake_camera_layout: camera_layout,
@@ -2683,10 +2737,10 @@ impl Viewport {
         } else {
             0
         };
+        self.scene_effects.lake_frame[2] = camera_basis.near;
+        self.scene_effects.lake_frame[3] = camera_basis.far;
         if lake_count > 0 {
             self.scene_effects.lake_frame[1] = self.cloud_time.max(0.);
-            self.scene_effects.lake_frame[2] = camera_basis.near;
-            self.scene_effects.lake_frame[3] = camera_basis.far;
             let distance = |lake: &crate::water::LakeGpu| {
                 let [x, y, z, _] = lake.center_ripple;
                 (Vec3::new(x, y, z) - camera_basis.eye).dot(-camera_basis.back)
@@ -2904,6 +2958,17 @@ impl Viewport {
             Some((slot, live_sun_projection(&basis, camera.distance, toward)))
         }).flatten();
         let spot_projection = live_enabled.then(|| self.scene_effects.live_spot_projection()).flatten();
+        let contact_enabled = live_enabled && mode == ViewMode::Lit
+            && self.scene_effects.lights.iter().any(|light| {
+                light.color_power[3] > 0. && light.shadow_optics[1] > 0.
+            });
+        self.contact_depth.render(
+            queue,
+            &mut encoder,
+            contact_enabled.then_some((0, view_projection)),
+            &self.instance_buffer,
+            instances,
+        );
         self.live_spot.render(
             queue,
             &mut encoder,
@@ -3519,6 +3584,8 @@ mod tests {
             intensity: 0.7, color: [1.,0.8,0.6], range: 10.,
             cone_deg: 45., width: 5., height: 3., atmosphere_sun: false,
             live_shadows: None,
+            shadow_source_size: None,
+            contact_shadow_length: None,
             temperature_kelvin: None,
         };
         let device = &state.device;
@@ -4149,6 +4216,8 @@ mod tests {
             width: 5.,
             height: 3.,
             live_shadows: None,
+            shadow_source_size: None,
+            contact_shadow_length: None,
             temperature_kelvin: None,
         });
         let sun_transform = Mat4::from_quat(glam::Quat::from_rotation_arc(
@@ -4246,6 +4315,8 @@ mod tests {
                 width: 5.,
                 height: 3.,
                 live_shadows: None,
+                shadow_source_size: None,
+                contact_shadow_length: None,
                 temperature_kelvin: None,
             });
             v.set_scene_effects([(&clouds, Mat4::IDENTITY), (&sun, transform(elev))]);
@@ -5247,7 +5318,7 @@ mod tests {
             .map(|s| Viewport::with_scene_shader(&state, false, &s));
         let sun = SceneActor::DirectionalLight(LightSettings {
             color: [1.; 3], intensity: 1.5, range: 10., cone_deg: 45.,
-            width: 1., height: 1., atmosphere_sun: true, live_shadows: None, temperature_kelvin: None,
+            width: 1., height: 1., atmosphere_sun: true, live_shadows: None, shadow_source_size: None, contact_shadow_length: None, temperature_kelvin: None,
         });
         let tilt = 0.32;
         let points = [[-60., -60. * tilt, -60.], [-60., -60. * tilt, 60.],
@@ -5310,6 +5381,8 @@ mod tests {
             height: 1.,
             atmosphere_sun: true,
             live_shadows: None,
+            shadow_source_size: None,
+            contact_shadow_length: None,
             temperature_kelvin: None,
         });
         let rotation = Mat4::from_rotation_x(-0.45);
@@ -5391,6 +5464,8 @@ mod tests {
             height: 1.,
             atmosphere_sun: false,
             live_shadows: Some(true),
+            shadow_source_size: None,
+            contact_shadow_length: None,
             temperature_kelvin: None,
         };
         let spot = SceneActor::SpotLight(key);
@@ -5484,11 +5559,89 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a wgpu adapter and reads rendered shadow pixels"]
+    fn variable_penumbra_and_screen_contact_shadow_pixels() -> anyhow::Result<()> {
+        use crate::project::{LightSettings, SceneActor};
+        const EDGE: usize = 256;
+        let state = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        eprintln!("Optical shadow test adapter: {:?}", state.adapter.get_info());
+        let light = LightSettings {
+            color: [1., 0., 0.], intensity: 1.6, range: 10., cone_deg: 45.,
+            width: 1., height: 1., atmosphere_sun: false, live_shadows: Some(true),
+            shadow_source_size: None, contact_shadow_length: None, temperature_kelvin: None,
+        };
+        let fill = SceneActor::DirectionalLight(LightSettings {
+            color: [0., 0., 1.], intensity: 0.6, live_shadows: Some(false), ..light
+        });
+        let pose = Mat4::from_translation(Vec3::new(0., 1., 3.));
+        let camera = OrbitCamera {
+            target: Vec3::new(0., -0.483, 0.), distance: 4., yaw: 0., pitch: 0.,
+        };
+        let plane = |r: f32| Mesh {
+            vertices: [[-r,-r,0.], [r,-r,0.], [r,r,0.], [-r,-r,0.], [r,r,0.], [-r,r,0.]]
+                .into_iter().map(|position| Vertex { position, normal: [0., 0., 1.], color: [0.55; 3] })
+                .collect(),
+            ..Mesh::default()
+        };
+        let mut viewport = Viewport::new_capture(&state);
+        viewport.show_grid = false;
+        let ground = viewport.upload(&plane(2.));
+        let caster = viewport.upload(&plane(0.28));
+        let detail = viewport.upload(&plane(0.045));
+        let mut staging = None;
+        let mut sample = |light, caster, location| -> anyhow::Result<Vec<u8>> {
+            let spot = SceneActor::SpotLight(light);
+            viewport.set_scene_effects([(&fill, Mat4::IDENTITY), (&spot, pose)]);
+            let mut instances = vec![Instance { mesh: &ground, transform: Mat4::IDENTITY, selected: false }];
+            if let Some(mesh) = caster {
+                instances.push(Instance { mesh, transform: Mat4::from_translation(location), selected: false });
+            }
+            viewport.render([EDGE as u32; 2], &camera, &instances);
+            let mut pixels = Vec::new();
+            viewport.read_rgba([EDGE as u32; 2], &mut staging, &mut pixels)?;
+            Ok(pixels)
+        };
+
+        let lit = sample(light, None, Vec3::ZERO)?;
+        let fixed = sample(light, Some(&caster), Vec3::Z)?;
+        let with_source = LightSettings { shadow_source_size: Some(0.85), ..light };
+        let softened = sample(with_source, Some(&caster), Vec3::Z)?;
+        let centre = (EDGE / 2 * EDGE + EDGE / 2) * 4;
+        let partial = |pixels: &[u8]| (48..208).filter(|x| {
+            let i = (EDGE / 2 * EDGE + x) * 4;
+            pixels[i] > fixed[centre] + 12 && pixels[i].saturating_add(12) < lit[i]
+        }).count();
+        assert!(partial(&softened) > partial(&fixed),
+            "area source should broaden the penumbra: {} -> {}", partial(&fixed), partial(&softened));
+        assert_eq!(fixed[centre], softened[centre], "umbra should stay dark");
+        assert_eq!(lit[centre + 2], softened[centre + 2], "filter must not dim fill");
+
+        let no_maps = LightSettings { live_shadows: Some(false), ..light };
+        let contact = LightSettings { contact_shadow_length: Some(0.65), ..no_maps };
+        let clear = sample(contact, None, Vec3::ZERO)?;
+        assert_eq!(clear, lit, "flat receiver must not self-occlude");
+        let position = Vec3::new(0., -0.325, 0.32);
+        let no_contact = sample(no_maps, Some(&detail), position)?;
+        let grounded = sample(contact, Some(&detail), position)?;
+        assert_eq!(no_contact[centre], lit[centre]);
+        assert!(grounded[centre] + 20 < no_contact[centre],
+            "small visible blocker should cast contact shadow: {} -> {}", no_contact[centre], grounded[centre]);
+        assert_eq!(grounded[centre + 2], no_contact[centre + 2], "contact must not dim fill");
+        let short = sample(LightSettings { contact_shadow_length: Some(0.10), ..no_maps }, Some(&detail), position)?;
+        assert_eq!(short[centre], no_contact[centre], "blocker beyond contact reach");
+        let saved = serde_json::to_string(&LightSettings { contact_shadow_length: Some(0.65), ..with_source })?;
+        let restored: LightSettings = serde_json::from_str(&saved)?;
+        assert_eq!(restored.contact_shadow_length, Some(0.65));
+        assert_eq!(restored.shadow_source_size, Some(0.85));
+        Ok(())
+    }
+
+    #[test]
     fn live_shadow_choices_preserve_legacy_and_ignore_atmosphere_when_explicit() {
         use crate::project::{LightSettings, SceneActor};
         let mut light = LightSettings {
             intensity: 1., color: [1.; 3], range: 10., cone_deg: 45.,
-            width: 1., height: 1., atmosphere_sun: true, live_shadows: None,
+            width: 1., height: 1., atmosphere_sun: true, live_shadows: None, shadow_source_size: None, contact_shadow_length: None,
             temperature_kelvin: None,
         };
         let legacy = serde_json::to_value(light).unwrap();
@@ -5496,6 +5649,8 @@ mod tests {
         let legacy = serde_json::from_value(legacy).unwrap();
         let ordinary = SceneActor::DirectionalLight(crate::project::LightSettings {
             live_shadows: Some(true),
+            shadow_source_size: None,
+            contact_shadow_length: None,
             atmosphere_sun: false,
             ..light
         });
@@ -5556,6 +5711,8 @@ mod tests {
                 height: 1.,
                 atmosphere_sun: false,
                 live_shadows: None,
+                shadow_source_size: None,
+                contact_shadow_length: None,
                 temperature_kelvin: None,
             })
         };
@@ -5662,6 +5819,8 @@ mod tests {
             height: 3.,
             atmosphere_sun: false,
             live_shadows: None,
+            shadow_source_size: None,
+            contact_shadow_length: None,
             temperature_kelvin: None,
         };
         let front = Mat4::from_translation(Vec3::Z * 3.);

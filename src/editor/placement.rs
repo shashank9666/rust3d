@@ -628,6 +628,7 @@ impl Editor {
                         )
                         .changed();
                     changed |= live_shadow_control(ui, &mut light.live_shadows);
+                    changed |= shadow_optics_control(ui, light, kind == SceneActorKind::DirectionalLight);
                 }
                 changed |= number(ui, "Intensity", &mut light.intensity, 0. ..=64., 0.05);
                 changed |= color(ui, "Light Color", &mut light.color);
@@ -657,6 +658,7 @@ impl Editor {
                 if kind == SceneActorKind::SpotLight {
                     changed |= number(ui, "Outer Cone Angle", &mut light.cone_deg, 1. ..=89., 0.2);
                     changed |= live_shadow_control(ui, &mut light.live_shadows);
+                    changed |= shadow_optics_control(ui, light, kind == SceneActorKind::DirectionalLight);
                 }
                 if kind == SceneActorKind::RectLight {
                     changed |= number(ui, "Source Width", &mut light.width, 0.05..=100., 0.1);
@@ -981,4 +983,19 @@ fn live_shadow_control(ui: &mut egui::Ui, value: &mut Option<bool>) -> bool {
         let _ = control;
     });
     previous != *value
+}
+
+fn shadow_optics_control(ui: &mut egui::Ui, light: &mut crate::project::LightSettings, directional: bool) -> bool {
+    let mut source = light.shadow_source_size.unwrap_or(0.);
+    let mut length = light.contact_shadow_length.unwrap_or(0.);
+    let (label, max, speed) = if directional {
+        ("Shadow Source Angle (°)", 12., 0.1)
+    } else {
+        ("Shadow Source Radius (m)", 1., 0.01)
+    };
+    let source_changed = number(ui, label, &mut source, 0. ..=max, speed);
+    let length_changed = number(ui, "Contact Shadow Length (m)", &mut length, 0. ..=1., 0.01);
+    if source_changed { light.shadow_source_size = (source > 0.).then_some(source); }
+    if length_changed { light.contact_shadow_length = (length > 0.).then_some(length); }
+    source_changed || length_changed
 }

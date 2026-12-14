@@ -15,6 +15,16 @@ the light itself or an existing baked directional shadow.
 The viewport and movie renderer share the same budget: one directional map
 (1024 x 1024) and one perspective spotlight map (512 x 512). If multiple
 eligible lights of the same type request a map, the active atmosphere sun
-has directional priority, then scene order decides. The spotlight uses a
-fixed 3 x 3 depth filter; it does not provide variable penumbra, point-light
-shadows, or contact shadows.
+has directional priority, then scene order decides.
+
+Use **Shadow Source Angle (degrees)** for a directional light or **Shadow Source
+Radius (m)** for a spot light. At zero the existing fixed filters are unchanged.
+A positive value estimates blocker distance before choosing the filter width.
+This affects shadow visibility only, not the direct light's highlight or falloff.
+
+**Contact Shadow Length (m)** is a separate, short camera-depth trace for
+directional and spot lights in the Lit view, on or off independently of their
+live map. At zero it is disabled. It only darkens the light that owns it, and
+uses a shared 512 x 512 opaque and alpha-tested depth pass when needed. It
+does not see transparent, occluded or off-screen blockers, and is not ambient
+occlusion. The added passes have not been performance-budgeted in large scenes.

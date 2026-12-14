@@ -24,11 +24,38 @@ mod spatial_aa;
 
 const SAMPLE_COUNTS: [u32; 4] = [1, 2, 4, 8];
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ShutterTiming {
+    Open,
+    #[default]
+    Center,
+    Close,
+}
+
+impl ShutterTiming {
+    const ALL: [Self; 3] = [Self::Open, Self::Center, Self::Close];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Open => "Frame Open",
+            Self::Center => "Frame Center",
+            Self::Close => "Frame Close",
+        }
+    }
+
+    fn is_center(&self) -> bool {
+        *self == Self::Center
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Shutter {
     angle: f32,
     samples: u32,
+    #[serde(default, skip_serializing_if = "ShutterTiming::is_center")]
+    timing: ShutterTiming,
 }
 
 impl Default for Shutter {
@@ -36,6 +63,7 @@ impl Default for Shutter {
         Self {
             angle: 180.,
             samples: 1,
+            timing: ShutterTiming::Center,
         }
     }
 }
@@ -61,11 +89,16 @@ impl Shutter {
             .range((frame + 1)..)
             .next()
             .map_or(last, |(&f, _)| f.min(last));
-        // Centered shutter, restricted to this shot and sequence. Exporting a smaller
-        // frame range doesn't change the exposure window for the remaining frames.
-        let half = self.angle / 720.;
-        let open = (frame as f32 - half).max(start as f32);
-        let close = (frame as f32 + half).min(end as f32);
+        // Choose the exposure window relative to the output frame, then trim it
+        // against sequence and shot boundaries, not the requested export range.
+        let exposure = self.angle / 360.;
+        let (before, after) = match self.timing {
+            ShutterTiming::Open => (0., exposure),
+            ShutterTiming::Center => (exposure * 0.5, exposure * 0.5),
+            ShutterTiming::Close => (exposure, 0.),
+        };
+        let open = (frame as f32 - before).max(start as f32);
+        let close = (frame as f32 + after).min(end as f32);
         if close <= open {
             return (times, 1);
         }
@@ -233,6 +266,7 @@ impl Default for MovieUi {
             shutter: Shutter {
                 angle: 180.,
                 samples: 4,
+                timing: ShutterTiming::Center,
             },
             error: None,
             job: None,
@@ -742,6 +776,20 @@ impl Editor {
                             .suffix("°")
                             .speed(1.),
                     );
+                });
+                ui.add_enabled_ui(self.movie.shutter.samples > 1 && self.movie.shutter.angle > 0.0, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Shutter Timing");
+                        egui::ComboBox::from_id_salt("movie-shutter-timing")
+                            .selected_text(self.movie.shutter.timing.label())
+                            .show_ui(ui, |ui| {
+                                for timing in ShutterTiming::ALL {
+                                    ui.selectable_value(&mut self.movie.shutter.timing, timing, timing.label());
+                                }
+                            })
+                            .response
+                            .on_hover_text("Sample after (Open), around (Center), or before (Close) each frame. Samples never cross a cut.");
+                    });
                 });
                 ui.weak("Export only. 4 samples at 180° is a good starting point.");
             });
@@ -1440,7 +1488,7 @@ mod tests {
         movie.preset_name = "Review".into();
         movie.size = 0;
         movie.supersample = true;
-        movie.shutter = Shutter { angle: 90., samples: 2 };
+        movie.shutter = Shutter { angle: 90., samples: 2, timing: ShutterTiming::Open };
         movie.save_preset(root, false);
         assert!(movie.preset_notice.as_ref().unwrap().0);
         movie.shutter.samples = 8;
@@ -1462,6 +1510,7 @@ mod tests {
         assert!(reopened.supersample);
         let old: RenderPreset = serde_json::from_str(r#"{"size":[1920,1080],"shutter":{"angle":180,"samples":4}}"#)?;
         assert!(!old.supersample);
+        assert_eq!(old.shutter.timing, ShutterTiming::Center);
         assert_eq!(capture_size([1280, 720], true), [1600, 900]);
         assert_eq!(capture_size([1920, 1080], true), [2400, 1350]);
         assert_eq!(capture_size([1080, 1920], true), [1350, 2400]);
@@ -1470,7 +1519,7 @@ mod tests {
         movie.save_preset(root, false);
         reopened.apply_preset(RenderPresets::load(root)?.0["Reel"]);
         assert_eq!(SIZES[reopened.size].0, [1080, 1920]);
-        assert_eq!(reopened.shutter, Shutter { angle: 90., samples: 8 });
+        assert_eq!(reopened.shutter, Shutter { angle: 90., samples: 8, timing: ShutterTiming::Open });
         assert_eq!((reopened.first, reopened.last), (12, 25));
         assert_eq!(reopened.destination, "Shot 7.mp4");
         std::fs::write(root.join(PRESET_FILE), "corrupt")?;
@@ -1774,7 +1823,7 @@ mod tests {
             for f in [30,110,190] {
                 let mut opts=Options::for_format(&path,&format!("Preview {f}"),[1280,720],f,f,ExportFormat::PngSequence)?;
                 opts.supersample=true;
-                opts.shutter=Shutter{angle:0.,samples:1};
+                opts.shutter=Shutter{angle:0.,samples:1, timing: ShutterTiming::Center};
                 render(opts)?;
             }
             return Ok(());
@@ -1782,12 +1831,12 @@ mod tests {
         for (label,ss) in [("AA Check Native",false),("AA Check Supersampled",true)] {
             let mut opts=Options::for_format(&path,label,[1920,1080],111,111,ExportFormat::PngSequence)?;
             opts.supersample=ss;
-            opts.shutter=Shutter{angle:0.,samples:1};
+            opts.shutter=Shutter{angle:0.,samples:1, timing: ShutterTiming::Center};
             render(opts)?;
         }
         let mut opts=Options::new(&path,"Signal at Dusk.mp4",[1920,1080],0,239)?;
         opts.supersample=true;
-        opts.shutter=Shutter{angle:0.,samples:1};
+        opts.shutter=Shutter{angle:0.,samples:1, timing: ShutterTiming::Center};
         assert_eq!(capture_size(opts.size,opts.supersample),[2400,1350]);
         render(opts)?;
         app.project.zip_saved(&path.join("Signal at Dusk Project.zip"))?;
@@ -1890,7 +1939,7 @@ mod tests {
         let ctx = egui::Context::default();
         theme(&ctx);
         let mut opts = Options::new(&path, "Ember Basin.mp4", [1280, 720], 0, end)?;
-        opts.shutter = Shutter { angle: 180., samples: 2 };
+        opts.shutter = Shutter { angle: 180., samples: 2, timing: ShutterTiming::Center };
         app.start_movie(opts.clone(), &ctx)?;
         let deadline = std::time::Instant::now() + Duration::from_secs(240);
         while app.movie.job.is_some() && std::time::Instant::now() < deadline {
@@ -1952,7 +2001,7 @@ mod tests {
             assert_eq!(reopened.actors[actor].animation_sections[0].playback.clip, clip);
             let mut app = Editor::from_project(Viewport::new(&gpu), reopened)?;
             let mut opts = Options::new(folder, name, dims, first, last)?;
-            opts.shutter = Shutter { angle: 180., samples: 2 };
+            opts.shutter = Shutter { angle: 180., samples: 2, timing: ShutterTiming::Center };
             progress(&mut app, opts.clone())?;
             let ffmpeg = std::env::var_os("RE5_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
             let decoded = Command::new(ffmpeg).args(["-v", "error", "-i"]).arg(&opts.path)
@@ -2134,6 +2183,37 @@ mod tests {
     }
 
     #[test]
+    fn shutter_timing_moves_exposure_without_crossing_trim_or_cut() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut project = Project::open(tmp.path())?;
+        let camera = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::ZERO)?;
+        project.sequence.set_cut(8, camera, &project.actors)?;
+        let seq = &project.sequence;
+        for (timing, expected) in [
+            (ShutterTiming::Open, [5.125, 5.375]),
+            (ShutterTiming::Center, [4.875, 5.125]),
+            (ShutterTiming::Close, [4.625, 4.875]),
+        ] {
+            let shutter = Shutter { angle: 180., samples: 2, timing };
+            let (times, n) = shutter.times(seq, 5);
+            assert_eq!(n, 2);
+            assert_eq!(&times[..n], &expected);
+            for (frame, first, last) in [(0, 0, 7), (7, 3, 7), (8, 3, 12), (12, 3, 12), (9, 9, 9)] {
+                let (times, n) = shutter.times_in(seq, frame, first, last);
+                let cut = seq.cut_at(frame);
+                assert!(times[..n].iter().all(|t|
+                    *t >= first as f32 && *t <= last as f32 &&
+                    seq.cut_at(t.floor() as u32) == cut));
+            }
+        }
+        let closing = Shutter { angle: 360., samples: 8, timing: ShutterTiming::Close };
+        assert_eq!(closing.times(seq, 8), ([8.; 8], 1));
+        let opening = Shutter { timing: ShutterTiming::Open, ..closing };
+        assert_eq!(opening.times_in(seq, 7, 3, 7), ([7.; 8], 1));
+        Ok(())
+    }
+
+    #[test]
     fn shutter_never_samples_the_adjacent_shot() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let mut project = Project::open(tmp.path())?;
@@ -2143,6 +2223,7 @@ mod tests {
         let shutter = Shutter {
             angle: 360.,
             samples: 8,
+            timing: ShutterTiming::Center,
         };
         for (frame, lo, hi) in [
             (2, 1.5, 2.5),
@@ -2160,7 +2241,8 @@ mod tests {
         assert_eq!(
             Shutter {
                 angle: 0.,
-                samples: 8
+                samples: 8,
+                timing: ShutterTiming::Center,
             }
             .times(&project.sequence, 4)
             .1,
@@ -2253,6 +2335,7 @@ mod tests {
         app.movie.shutter = Shutter {
             angle: 180.,
             samples: 4,
+            timing: ShutterTiming::Open,
         };
         let draw = |app: &mut Editor, events| {
             let _ = ctx.run(

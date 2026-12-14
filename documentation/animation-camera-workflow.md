@@ -28,7 +28,12 @@ This guide covers a single Rust3D sequence, from blocking a shot to exporting it
    focus distance and aperture. Enable Depth of Field on the camera if you want
    focus and aperture changes to affect blur. Scrub before, at and after each cut.
 6. **Save and render.** Open Movie Render Queue from Sequencer and review the frame
-   range, resolution and shutter options. Choose MP4 or PNG frames. H.264 MP4 export
+   range, resolution and shutter options. With multiple temporal samples, **Shutter
+   Timing** places the exposure after (**Frame Open**), around (**Frame Center**),
+   or before (**Frame Close**) each output frame. This is an export setting saved
+   in named render presets. Samples stay inside the current cut and shot trim; if
+   no exposure interval fits, that frame renders at its exact time. Old presets
+   default to Frame Center. Choose MP4 or PNG frames. H.264 MP4 export
    needs FFmpeg; a full-length test export should be decoded and checked, not judged
    only by the presence of an MP4 file.
 

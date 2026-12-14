@@ -269,20 +269,70 @@ fn sky_daylight() -> f32 {
 fn legacy_sun() -> bool {
     return scene.display.y > 0.5 && scene.display.z < 0.5 && scene.sun.w < 0.5;
 }
+
+fn light_visibility(i: u32, world: vec3<f32>, normal: vec3<f32>, cosine: f32, receiver_plane: vec3<f32>) -> f32 {
+    if u32(live_shadow.params.x) == i + 1u {
+        return live_visibility(world, normal, cosine, receiver_plane);
+    }
+    if u32(shadow.params.x) == i + 1u {
+        return baked_visibility(world, normal);
+    }
+    return 1.0;
+}
+
+// Single-scatter GGX with height-correlated Smith visibility. Visibility
+// already includes 1/(4 NoL NoV); do not divide the lobe by that again.
+fn direct_brdf(base: vec3<f32>, f0: vec3<f32>, metal: f32, rough: f32,
+               n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, nl: f32) -> vec3<f32> {
+    let nv = max(dot(n, v), 0.0001);
+    let sum = v + l;
+    let h = sum * inverseSqrt(max(dot(sum, sum), 1e-8));
+    let nh = clamp(dot(n, h), 0.0, 1.0);
+    let vh = clamp(dot(v, h), 0.0, 1.0);
+    let a2 = rough * rough * rough * rough;
+    let spread = max(1.0 - nh * nh, 0.0) + nh * nh * a2;
+    let d_pi = a2 / (spread * spread);
+    let gv = nl * sqrt(nv * nv * (1.0 - a2) + a2);
+    let gl = nv * sqrt(nl * nl * (1.0 - a2) + a2);
+    let visibility = 0.5 / max(gv + gl, 1e-6);
+    let x = 1.0 - vh;
+    let fresnel = f0 + (vec3<f32>(1.0) - f0) * (x * x * x * x * x);
+    // Both lobes share a pi calibration to preserve legacy matte light units.
+    let diffuse_pi = base * (vec3<f32>(1.0) - fresnel) * (1.0 - metal);
+    return diffuse_pi + fresnel * (d_pi * visibility);
+}
+
+fn authored_direct_pbr(base: vec3<f32>, f0: vec3<f32>, metal: f32, rough: f32,
+                       n: vec3<f32>, geom: vec3<f32>, v: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
+    var total = vec3<f32>(0.0);
+    for (var i = 0u; i < u32(scene.control.x); i += 1u) {
+        let light = sample_light(scene.lights[i], world);
+        let nl = clamp(dot(n, light.toward), 0.0, 1.0);
+        let geometric_nl = dot(geom, light.toward);
+        if nl <= 0.0 || geometric_nl <= 0.0 { continue; }
+        let visibility = light_visibility(i, world, geom, geometric_nl, vec3<f32>(0.0));
+        total += direct_brdf(base, f0, metal, rough, n, v, light.toward, nl)
+            * light.radiance * (nl * visibility);
+    }
+    // Retain the default outdoor key in legacy worlds lacking an atmosphere sun.
+    if legacy_sun() {
+        let l = normalize(vec3<f32>(0.90, 0.305, -0.435));
+        let nl = clamp(dot(n, l), 0.0, 1.0);
+        if nl > 0.0 && dot(geom, l) > 0.0 {
+            total += direct_brdf(base, f0, metal, rough, n, v, l, nl) * vec3<f32>(1.18,1.10,0.99) * nl;
+        }
+    }
+    return total;
+}
+
 fn direct_lighting(normal: vec3<f32>, world: vec3<f32>, receiver_plane: vec3<f32>) -> vec3<f32> {
     var total = vec3<f32>(0.0);
     for (var i = 0u; i < u32(scene.control.x); i += 1u) {
         let light = sample_light(scene.lights[i], world);
         let cosine = max(dot(normal, light.toward), 0.0);
-        var visibility = 1.0;
         if cosine > 0.0 {
-            if u32(live_shadow.params.x) == i + 1u {
-                visibility = live_visibility(world, normal, cosine, receiver_plane);
-            } else if u32(shadow.params.x) == i + 1u {
-                visibility = baked_visibility(world, normal);
-            }
+            total += light.radiance * cosine * light_visibility(i, world, normal, cosine, receiver_plane);
         }
-        total += light.radiance * cosine * visibility;
     }
     return total;
 }
@@ -292,10 +342,14 @@ fn authored_light(normal: vec3<f32>, world: vec3<f32>, occlusion: f32) -> vec3<f
     return authored_light_on_plane(normal, world, occlusion, vec3<f32>(0.0));
 }
 
-fn authored_light_on_plane(normal: vec3<f32>, world: vec3<f32>, occlusion: f32, receiver_plane: vec3<f32>) -> vec3<f32> {
+fn authored_ambient(normal: vec3<f32>) -> vec3<f32> {
     let ambient = mix(vec3<f32>(0.56, 0.37, 0.55), vec3<f32>(1.0), sky_daylight());
     let sky = select(scene.sky_ambient.rgb,vec3<f32>(0.16,0.21,0.31),legacy_sun() && scene.sky_ambient.w < 0.5);
-    let base = (vec3<f32>(0.035) + sky * ambient * (0.55 + 0.45 * max(normal.y, 0.0))) * occlusion;
+    return vec3<f32>(0.035) + sky * ambient * (0.55 + 0.45 * max(normal.y, 0.0));
+}
+
+fn authored_light_on_plane(normal: vec3<f32>, world: vec3<f32>, occlusion: f32, receiver_plane: vec3<f32>) -> vec3<f32> {
+    let base = authored_ambient(normal) * occlusion;
     let sun = normalize(vec3<f32>(0.90,0.305,-0.435));
     let fallback = select(vec3<f32>(0.), vec3<f32>(1.18,1.10,0.99)*max(dot(normal,sun),0.), legacy_sun());
     return base + fallback + direct_lighting(normal, world, receiver_plane);
@@ -463,20 +517,21 @@ fn mesh_textured(in: Projected, @builtin(front_facing) facing: bool) -> @locatio
     let metal = clamp(material.params.x * mr.b, 0.0, 1.0);
     let rough = clamp(material.params.y * mr.g, 0.07, 1.0);
     if scene.control.y > 0.5 || legacy_sun() {
-        let l = authored_light(n, in.world, ao);
-        let view_dir = normalize(camera.eye.xyz - in.world);
-        let fresnel = pow(1.0 - max(dot(n, view_dir), 0.0), 5.0);
-        let diffuse = base * (1.0 - metal * 0.60);
-        let gloss = mix(vec3<f32>(0.03), base, metal) * (1.0 - rough) * (0.10 + 0.34 * fresnel);
+        let displacement = camera.eye.xyz - in.world;
+        let view_dir = displacement * inverseSqrt(max(dot(displacement, displacement), 1e-8));
+        let fresnel = pow(1.0 - clamp(dot(n, view_dir), 0.0, 1.0), 5.0);
+        let reflectance_color = clamp(base, vec3<f32>(0.0), vec3<f32>(1.0));
+        let diffuse = reflectance_color * ((1.0 - metal) * 0.96);
         let reflection = reflect(-view_dir, n);
         let upper_sky = atmosphere_color(normalize(mix(
             vec3<f32>(reflection.x, max(reflection.y, 0.015), reflection.z), vec3<f32>(0.0, 1.0, 0.0), rough * rough * 0.72)));
-        let f0 = mix(vec3<f32>(0.04), base, metal);
+        let f0 = mix(vec3<f32>(0.04), reflectance_color, metal);
         let reflectance = f0 + (1.0 - f0) * fresnel;
         let analytic_sky = upper_sky * reflectance * scene.sky_ambient.rgb *
             clamp(scene.atmosphere.w, 0.0, 1.0) * mix(0.82, 0.24, rough) *
             (0.28 + 0.72 * smoothstep(-0.20, 0.25, reflection.y));
-        let shaded = (diffuse + gloss) * l + analytic_sky * ao + glow;
+        let direct = authored_direct_pbr(reflectance_color, f0, metal, rough, n, geometry_normal, view_dir, in.world);
+        let shaded = direct + (diffuse * authored_ambient(n) + analytic_sky) * ao + glow;
         return material_output(authored_fog(select_color(shaded, in.selection), in.world), rgba.a);
     }
     let v = normalize(camera.eye.xyz - in.world);

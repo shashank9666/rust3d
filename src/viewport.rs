@@ -1217,7 +1217,8 @@ impl Target {
         let hdr = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("linear HDR scene"),
             format: HDR_FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | if cfg!(test) { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
             ..desc
         });
         let hdr_view = hdr.create_view(&Default::default());
@@ -3385,6 +3386,128 @@ mod tests {
             target_format: FORMAT,
         }
     }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter; validates authored-light RGB in linear HDR"]
+    fn authored_light_ggx_matches_linear_hdr_reference() {
+        use crate::project::{LightSettings, SceneActor};
+        let state = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        eprintln!("PBR adapter: {:?}", state.adapter.get_info());
+        let mut viewport = Viewport::new_capture(&state);
+        viewport.show_grid = false;
+        let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0. };
+        let size = [65, 65];
+        let asset = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/import/material-panels.glb");
+        let mut material = crate::import::load(&asset).unwrap().materials[0].clone();
+        const BASE: [f32; 3] = [0.55, 0.26, 0.10];
+        material.base_color = [BASE[0], BASE[1], BASE[2], 1.];
+        material.base_color_texture = None;
+        material.metal_rough_texture = None;
+        material.normal_texture = None;
+        material.occlusion_texture = None;
+        material.emissive_texture = None;
+        material.emissive = [0.; 3];
+        material.alpha_cutoff = None;
+        material.alpha_blend = false;
+        material.unlit = false;
+        let mut mesh = Mesh {
+            vertices: [[-2., -2., 0.], [2., -2., 0.], [0., 2., 0.]]
+                .map(|position| Vertex { position, normal: [0.,0.,1.], color: [1.;3] })
+                .to_vec(),
+            uvs: vec![TexCoords::default(); 3],
+            primitives: vec![Primitive { first: 0, count: 3, material: 0 }],
+            materials: vec![material],
+            ..Mesh::default()
+        };
+        let light = LightSettings {
+            intensity: 0.7, color: [1.,0.8,0.6], range: 10.,
+            cone_deg: 45., width: 5., height: 3., atmosphere_sun: false,
+            temperature_kelvin: None,
+        };
+        let device = &state.device;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("linear PBR test readback"), size: 8,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let read = |v: &Viewport| -> [f32; 3] {
+            let mut cmd = device.create_command_encoder(&Default::default());
+            cmd.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo { texture: &v.target._hdr, mip_level: 0,
+                    origin: wgpu::Origin3d {x:32,y:32,z:0}, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: Default::default() },
+                wgpu::Extent3d {width:1, height:1, depth_or_array_layers:1});
+            state.queue.submit([cmd.finish()]);
+            let slice = buffer.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| tx.send(res).unwrap());
+            let _ = device.poll(wgpu::Maintain::Wait);
+            rx.recv().unwrap().unwrap();
+            let data = slice.get_mapped_range();
+            let values = std::array::from_fn(|i| {
+                let bits = u16::from_le_bytes([data[2*i],data[2*i+1]]);
+                let e = i32::from((bits >> 10) & 31);
+                let m = f32::from(bits & 1023) / 1024.0;
+                assert_eq!(bits >> 15, 0, "negative HDR output");
+                assert_ne!(e, 31, "nonfinite HDR output");
+                if e == 0 { m * 2.0f32.powi(-14) } else { (1.0+m) * 2.0f32.powi(e-15) }
+            });
+            drop(data);
+            buffer.unmap();
+            values
+        };
+        let mut checked = 0;
+        for metal in [0.0, 0.5, 1.0] {
+            for rough in [0.26, 0.43, 0.82] {
+                mesh.materials[0].metallic = metal;
+                mesh.materials[0].roughness = rough;
+                let gpu = viewport.upload(&mesh);
+                for degrees in [0.0_f32, 27.0, 58.0, 94.0] {
+                    let rotation = Mat4::from_rotation_y(degrees.to_radians());
+                    let direction = rotation.transform_vector3(Vec3::Z);
+                    for point in [false, true] {
+                        let (actor, transform) = if point {
+                            (SceneActor::PointLight(light), Mat4::from_translation(direction * 3.))
+                        } else {
+                            (SceneActor::DirectionalLight(light), rotation)
+                        };
+                        viewport.set_scene_effects([(&actor, transform)]);
+                        viewport.render(size, &camera, &[Instance {
+                            mesh: &gpu, transform: Mat4::IDENTITY, selected: false
+                        }]);
+                        let rgb = read(&viewport);
+                        // Independent reference using Smith's Lambda and the full BRDF
+                        // denominator instead of the shader's reduced visibility form.
+                        let nl = direction.z.max(0.0);
+                        let expected = std::array::from_fn::<_, 3, _>(|i| {
+                            let base = BASE[i];
+                            let ambient = 0.035 * base * (1.0-metal) * 0.96;
+                            if nl <= 0.0 { return ambient; }
+                            let h = (direction+Vec3::Z).normalize();
+                            let a2 = rough.powi(4);
+                            let d = a2 / (std::f32::consts::PI * (1.0 + (a2-1.0)*h.z*h.z).powi(2));
+                            let lambda = ((1.0 + a2 * (1.0-nl*nl)/(nl*nl)).sqrt()-1.0)*0.5;
+                            let f0 = 0.04 * (1.0-metal)+base*metal;
+                            let f = f0 + (1.0-f0)*(1.0-h.z).powi(5);
+                            let fr = f*d / (4.0*nl*(1.0+lambda));
+                            let fd = base*(1.0-f)*(1.0-metal) / std::f32::consts::PI;
+                            let attenuation = if point { (1.0_f32-9.0/100.0).powi(2)/(1.0+0.9) } else { 1.0 };
+                            ambient + (fr+fd)*std::f32::consts::PI*light.color[i]*light.intensity*attenuation*nl
+                        });
+                        for i in 0..3 {
+                            let eps = 0.0015_f32.max(expected[i].abs() * 0.008);
+                            assert!((rgb[i]-expected[i]).abs() < eps,
+                                "metal={metal} rough={rough} angle={degrees} point={point}: got {rgb:?}, expected {expected:?}");
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        eprintln!("Verified {checked} authored-light combinations; direct lighting fits linear HDR reference.");
+    }
+
     fn read64(state: &egui_wgpu::RenderState, viewport: &Viewport) -> Vec<u8> {
         assert_eq!(viewport.target.size, [64, 64]);
         let data = state.device.create_buffer(&wgpu::BufferDescriptor {

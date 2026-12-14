@@ -383,6 +383,31 @@ impl Editor {
         }
     }
 
+    fn paint_camera_rail(&self, painter: &egui::Painter, rect: Rect, view: Mat4, actor: usize) {
+        use crate::sequence::Interpolation;
+        let sequence = &self.project.sequence;
+        let Some(keys) = sequence.tracks.get(&actor) else { return; };
+        let color = C::from_rgb(194, 150, 248);
+        for ((&start, from), (&end, to)) in keys.iter().zip(keys.iter().skip(1))
+            .filter(|((_, pose), _)| pose.interpolation == Interpolation::Spline).take(128)
+        {
+            let mut a = from.position;
+            for i in 1..=12 {
+                let time = start as f32 + (end - start) as f32 * (i as f32 / 12.);
+                let b = sequence.sample_subframe(actor, time).map_or(to.position, |p| p.position);
+                if let Some([a, b]) = clipped_guide_line(rect, view, a, b) {
+                    painter.line_segment([a, b], Stroke::new(1.5_f32, color));
+                }
+                a = b;
+            }
+            for key in [from, to] {
+                if let Some((pos, _)) = Self::marker_projection(rect, self.camera, self.free_view_config(), key.position) {
+                    if rect.contains(pos) { painter.circle_filled(pos, 3., color); }
+                }
+            }
+        }
+    }
+
     pub(super) fn paint_scene_markers(&self, ui: &egui::Ui, rect: Rect) {
         if self.active_scene_camera().is_some()
             || (!self.show_actor_icons && !self.show_actor_guides)
@@ -418,6 +443,9 @@ impl Editor {
                 } else {
                     None
                 };
+                if actor.is_camera() {
+                    self.paint_camera_rail(&painter, rect, view, i);
+                }
                 for (a, b) in guide_segments(*scene, matrix, camera) {
                     if let Some([p, q]) = clipped_guide_line(rect, view, a, b) {
                         painter.line_segment(

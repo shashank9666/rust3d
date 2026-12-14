@@ -167,10 +167,14 @@ pub(super) enum Shape {
     Sphere,
     Ramp,
     Prism,
+    Stairs,
+    CameraBody,
+    CameraDolly,
+    CameraCrane,
 }
 
 impl Shape {
-    const MODEL: [Self; 7] = [
+    const MODEL: [Self; 11] = [
         Self::Box,
         Self::Plane,
         Self::Cylinder,
@@ -178,6 +182,10 @@ impl Shape {
         Self::Sphere,
         Self::Ramp,
         Self::Prism,
+        Self::Stairs,
+        Self::CameraBody,
+        Self::CameraDolly,
+        Self::CameraCrane,
     ];
     const BRUSH: [Self; 3] = [Self::Box, Self::Ramp, Self::Prism];
 
@@ -190,6 +198,10 @@ impl Shape {
             Self::Sphere => "Sphere",
             Self::Ramp => "Ramp",
             Self::Prism => "Triangular Prism",
+            Self::Stairs => "Straight Stairs",
+            Self::CameraBody => "Film Camera Prop",
+            Self::CameraDolly => "Camera Dolly Prop",
+            Self::CameraCrane => "Camera Crane Prop",
         }
     }
 }
@@ -271,6 +283,7 @@ struct ModelForm {
     shape: Shape,
     size: Vec3,
     sides: u32,
+    steps: u32,
 }
 
 impl Default for ModelForm {
@@ -279,6 +292,7 @@ impl Default for ModelForm {
             shape: Shape::Box,
             size: Vec3::splat(2.),
             sides: 24,
+            steps: 8,
         }
     }
 }
@@ -542,6 +556,11 @@ impl Editor {
                 ui.label("Segments");
                 ui.add(egui::DragValue::new(&mut form.sides).range(8..=64));
             });
+        } else if form.shape == Shape::Stairs {
+            ui.horizontal(|ui| {
+                ui.label("Steps");
+                ui.add(egui::DragValue::new(&mut form.steps).range(2..=32));
+            });
         }
         ui.separator();
         let r = ui.button("Create and Place").on_hover_text(
@@ -552,7 +571,7 @@ impl Editor {
             self.author_mesh(
                 self.modes.model.shape,
                 self.modes.model.size,
-                self.modes.model.sides,
+                if self.modes.model.shape == Shape::Stairs { self.modes.model.steps } else { self.modes.model.sides },
                 false,
                 None,
             );
@@ -943,6 +962,7 @@ fn primitive(shape: Shape, size: Vec3, sides: u32) -> Geometry {
     let x = size.x * 0.5;
     let y = size.y;
     let z = size.z * 0.5;
+    let steps = sides.clamp(2, 32) as usize;
     let sides = sides.clamp(8, 64) as usize;
     let inside = Some(Vec3::Y * y * 0.5);
     match shape {
@@ -1032,6 +1052,68 @@ fn primitive(shape: Shape, size: Vec3, sides: u32) -> Geometry {
                 }
             }
         }
+        Shape::Stairs => {
+            // Extrude a single stepped profile: no stacked-box interior faces.
+            // The tall end's bottom corner sees every part of the monotone
+            // profile, so the two caps can use a shared-vertex fan.
+            let mut profile = vec![(0., z), (0., -z)];
+            for i in 0..steps {
+                let h = y * (i + 1) as f32 / steps as f32;
+                let a = -z + 2. * z * i as f32 / steps as f32;
+                let b = -z + 2. * z * (i + 1) as f32 / steps as f32;
+                profile.extend([(h, a), (h, b)]);
+            }
+            let n = profile.len();
+            for side in [-x, x] {
+                g.v.extend(profile.iter().map(|&(height, run)| Vec3::new(side, height, run)));
+            }
+            g.push_face(&(0..n).collect::<Vec<_>>(), Some(Vec3::ZERO));
+            g.push_face(&(n..2*n).collect::<Vec<_>>(), Some(Vec3::ZERO));
+            for i in 0..n {
+                let j = (i + 1) % n;
+                let inward = if i == 0 { Vec3::Y } else if j == 0 { -Vec3::Z }
+                    else if profile[i].0 == profile[j].0 { -Vec3::Y } else { Vec3::Z };
+                let inner = (g.v[i] + g.v[j]) * 0.5 + inward;
+                g.push_face(&[i, j, j + n, i + n], Some(inner));
+            }
+        }
+        Shape::CameraBody | Shape::CameraDolly | Shape::CameraCrane => {
+            // Original low-detail equipment for blocking, independent of the camera rig.
+            let mut part = |part_shape, dimensions: [f32; 3], offset: [f32; 3], pitch: f32, roll: f32| {
+                let part = primitive(part_shape, Vec3::from_array(dimensions), 16);
+                let r = glam::Quat::from_rotation_z(roll) * glam::Quat::from_rotation_x(pitch);
+                let start = g.v.len();
+                let pivot = Vec3::Y * dimensions[1] * 0.5;
+                let centre = Vec3::from_array(offset);
+                g.v.extend(part.v.into_iter().map(|v| (r * (v - pivot) + centre) * size));
+                g.f.extend(part.f.into_iter().map(|face| face.map(|i| i + start)));
+            };
+            let turn = std::f32::consts::FRAC_PI_2;
+            match shape {
+                Shape::CameraBody => {
+                    part(Shape::Box, [0.62, 0.64, 0.58], [0., 0.42, -0.12], 0., 0.);
+                    part(Shape::Cylinder, [0.47, 0.32, 0.47], [0., 0.44, 0.29], turn, 0.);
+                    part(Shape::Cylinder, [0.55, 0.07, 0.55], [0., 0.44, 0.46], turn, 0.);
+                    part(Shape::Box, [0.44, 0.10, 0.22], [0., 0.85, -0.10], 0., 0.);
+                    part(Shape::Box, [0.26, 0.20, 0.13], [-0.33, 0.61, -0.29], 0., 0.);
+                }
+                Shape::CameraDolly => {
+                    part(Shape::Box, [0.82, 0.14, 0.85], [0., 0.27, 0.], 0., 0.);
+                    part(Shape::Cylinder, [0.13, 0.37, 0.13], [0., 0.50, 0.], 0., 0.);
+                    part(Shape::Box, [0.34, 0.08, 0.30], [0., 0.72, 0.], 0., 0.);
+                    for x in [-0.44, 0.44] { for z in [-0.29, 0.29] {
+                        part(Shape::Cylinder, [0.24, 0.12, 0.24], [x, 0.125, z], 0., turn);
+                    }}
+                }
+                _ => {
+                    part(Shape::Box, [0.80, 0.12, 0.62], [0., 0.06, -0.13], 0., 0.);
+                    part(Shape::Cylinder, [0.20, 0.45, 0.20], [0., 0.33, -0.13], 0., 0.);
+                    part(Shape::Box, [0.12, 0.10, 0.94], [0., 0.64, 0.03], -0.34, 0.);
+                    part(Shape::Box, [0.29, 0.15, 0.20], [0., 0.50, -0.37], 0., 0.);
+                    part(Shape::Box, [0.20, 0.06, 0.15], [0., 0.81, 0.43], 0., 0.);
+                }
+            }
+        }
         Shape::Sphere => {
             let stacks = sides / 2;
             for k in 1..stacks {
@@ -1110,6 +1192,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn stair_and_cinema_props_have_closed_nondegenerate_geometry() {
+        let size = Vec3::new(3., 2., 4.);
+        for shape in [Shape::Stairs, Shape::CameraBody, Shape::CameraDolly, Shape::CameraCrane] {
+            let geometry = primitive(shape, size, 8);
+            let mut edges = std::collections::BTreeMap::<(usize, usize), (u32, i32)>::new();
+            for [a, b, c] in geometry.f {
+                let [p, q, r] = [a, b, c].map(|i| geometry.v[i]);
+                assert!((q - p).cross(r - p).length_squared() > 1e-12, "degenerate {shape:?}");
+                for (i, j) in [(a, b), (b, c), (c, a)] {
+                    let pair = edges.entry((i.min(j), i.max(j))).or_default();
+                    pair.0 += 1;
+                    pair.1 += if i < j { 1 } else { -1 };
+                }
+            }
+            assert!(!edges.is_empty() && edges.values().all(|&pair| pair == (2, 0)), "open mesh {shape:?}");
+        }
+        let stairs = primitive(Shape::Stairs, size, 8);
+        let levels: std::collections::BTreeSet<_> = stairs.v.iter().map(|v| (v.y * 4.) as u32).collect();
+        assert_eq!(levels, (0..=8).collect());
     }
 
     #[test]

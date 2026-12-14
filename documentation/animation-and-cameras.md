@@ -6,6 +6,12 @@ The timeline defaults to frames **0–239** at **24, 25, 30 or 60 fps**. Set a T
 
 Use **Camera** at the playhead to create and bind a camera from the current view, or use the **Camera Cuts** track to bind an existing camera. Move cuts to change shot timing. Cuts are hard switches; **Lock** only changes how the main viewport previews them.
 
+## Camera spline rail
+
+Add at least two camera Transform keys in Sequencer (three or more for a curved move). With the camera selected, choose **Track > Convert Camera Track to Spline Rail**, or right-click an individual Transform key and choose **Spline Position** for its outgoing segment. The purple guide and knots appear on the selected camera in the free viewport when actor guides are enabled. Move a keyed camera position to adjust the path; frame spacing controls timing. Holds, rotation and lens controls stay separate. Preview and movie export use the same curve. This rail does not have a separate progress track, constant-speed travel, or a crane rig.
+
+**Modeling > Create** can place original Film Camera, Camera Dolly, Camera Crane and Straight Stairs meshes. The equipment meshes are staging props, not controls for camera movement. Use the spline rail to animate the camera itself.
+
 ## Lens and focus
 
 Cine Camera settings cover focal length, filmback, squeeze, aperture, and manual focus. Enable **Depth of Field**. In **Details → Focus Settings → Pick Focus in Viewport**, click a subject to set focus. The **Lens** row can key focal length, depth-of-field focus distance, and aperture independently. Look-at tracking aims the camera independently of focus. Under **Focus Settings**, enable Depth of Field and **Track Focus Target**, then select an actor. Adjust Focus Offset to follow a point such as the character's eye height. Preview and movie exports evaluate the same optical depth; the target can move without turning the camera. Manual distance and focus keys are the fallback for an unset, deleted, or behind-camera target. **Pick Focus in Viewport** switches back to manual focus on a successful pick.

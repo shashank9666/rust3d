@@ -1764,6 +1764,69 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a native wgpu adapter"]
+    fn camera_rail_reopens_and_matches_movie_camera_with_native_props() -> Result<()> {
+        use super::super::{commands::Action, modes::Shape};
+        use crate::sequence::{Interpolation, Pose};
+        let gpu = offscreen_gpu()?;
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::open(dir.path())?;
+        let camera = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::ZERO)?;
+        project.actors[camera].rotation = Vec3::ZERO;
+        let pose = |x, z| Pose { position: Vec3::new(x, 1., z), ..Pose::capture(&project.actors[camera]) };
+        project.sequence.tracks.insert(camera, [(0, pose(-2., 5.)), (10, pose(0., 7.)), (20, pose(2., 5.))].into());
+        project.sequence.set_cut(0, camera, &project.actors)?;
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        let ctx = egui::Context::default();
+        app.select_actor(camera);
+        assert!(app.convert_camera_track_to_rail(camera));
+        assert_eq!(app.project.sequence.tracks[&camera][&0].interpolation, Interpolation::Spline);
+        app.run_command(&ctx, Action::Undo);
+        assert_eq!(app.project.sequence.tracks[&camera][&0].interpolation, Interpolation::Linear);
+        app.run_command(&ctx, Action::Redo);
+        assert_eq!(app.project.sequence.tracks[&camera][&0].interpolation, Interpolation::Spline);
+        for (step, shape) in [Shape::Stairs, Shape::CameraBody, Shape::CameraDolly, Shape::CameraCrane].into_iter().enumerate() {
+            let count = app.project.actors.len();
+            app.author_mesh_at(shape, Vec3::splat(0.7), 8, false, None,
+                Some(Vec3::new(step as f32 * 0.93 - 1.4, 0., 0.)));
+            assert_eq!(app.project.actors.len(), count + 1, "{}", app.status.1);
+        }
+        assert!(app.save());
+        let project = Project::open(&app.project.root)?;
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        app.show_sequencer = true;
+        app.transport.seek(5);
+        let (preview, _) = app.scene_camera_at(camera).context("camera preview")?;
+        let scene = MovieScene {
+            actors: app.project.actors.clone(),
+            meshes: app.project.actors.iter().map(|a| a.scene.is_none().then(|| app.meshes[a.asset].clone())).collect(),
+            rigs: vec![None; app.project.actors.len()],
+            sequence: app.project.sequence.clone(), blueprint: Default::default(),
+            widget_blueprint: Default::default(), camera: OrbitCamera::default(),
+            view: ViewConfig::default(), exposure_ev: 0., display_grade: Default::default(),
+            outdoor: false, unlit: true, baked_shadow: None, physics: vec![], dialogue: None,
+        };
+        let camera_at = |time| {
+            let matrices: Vec<_> = (0..scene.actors.len()).map(|i| scene.transform(i, time, None)).collect();
+            scene.view_at(time as u32, time, &matrices).0
+        };
+        let eye = |camera: OrbitCamera| camera.ray_for(1., glam::Vec2::ZERO, Default::default()).0;
+        assert!(eye(preview).abs_diff_eq(Vec3::new(-1., 1., 6.25), 1e-5));
+        assert!(eye(preview).abs_diff_eq(eye(camera_at(5.)), 1e-5));
+        assert!(eye(camera_at(5.5)).x > eye(preview).x);
+        let mut viewport = Viewport::new_capture(&gpu);
+        let mut staging = None;
+        let mut render = |frame, t| -> Result<Vec<u8>> {
+            scene.render(&mut viewport, [128, 80], frame, t, None);
+            let mut pixels = Vec::new();
+            viewport.read_rgba([128, 80], &mut staging, &mut pixels)?;
+            Ok(pixels)
+        };
+        assert_ne!(render(5, 5.)?, render(10, 10.)?);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "native wgpu adapter required"]
     fn tracked_cine_focus_matches_preview_and_movie_subframes() -> Result<()> {
         let gpu = offscreen_gpu()?;

@@ -83,6 +83,7 @@ pub enum Interpolation {
     Linear,
     Hold,
     EaseInOut,
+    Spline,
 }
 
 impl Interpolation {
@@ -92,7 +93,7 @@ impl Interpolation {
 
     fn weight(self, t: f32) -> f32 {
         match self {
-            Self::Linear => t,
+            Self::Linear | Self::Spline => t,
             Self::Hold => 0.,
             Self::EaseInOut => t * t * (3. - 2. * t),
         }
@@ -156,6 +157,43 @@ impl Pose {
             && (0.001..=1000.).contains(&self.scale)
             && crate::project::valid_scale_axes(self.scale_axes)
     }
+}
+
+/// Shape-preserving cubic Hermite in frame time. Rotation and scale remain
+/// independently interpolated by the normal transform track.
+fn rail_position(previous: Option<(u32, Pose)>, (lo, a): (u32, Pose),
+                 (hi, b): (u32, Pose), next: Option<(u32, Pose)>, t: f32) -> Vec3 {
+    let h = (hi - lo) as f32;
+    let slope = (b.position - a.position) / h;
+    let slope_at = |left: Vec3, left_dt: f32, right: Vec3, right_dt: f32| {
+        let w1 = 2. * right_dt + left_dt;
+        let w2 = right_dt + 2. * left_dt;
+        Vec3::from_array(std::array::from_fn(|axis| {
+            let (a, b) = (left[axis], right[axis]);
+            if a * b > 0. { (w1 + w2) / (w1 / a + w2 / b) } else { 0. }
+        }))
+    };
+    let left = previous.map_or(slope, |(f, p)| match p.interpolation {
+        Interpolation::Hold | Interpolation::EaseInOut => Vec3::ZERO,
+        Interpolation::Spline | Interpolation::Linear => {
+            let dt = (lo - f) as f32;
+            slope_at((a.position - p.position) / dt, dt, slope, h)
+        }
+    });
+    let right = next.map_or(slope, |(f, p)| match b.interpolation {
+        Interpolation::Hold | Interpolation::EaseInOut => Vec3::ZERO,
+        Interpolation::Spline | Interpolation::Linear => {
+            let dt = (f - hi) as f32;
+            slope_at(slope, h, (p.position - b.position) / dt, dt)
+        }
+    });
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let p = a.position * (1. + 2. * t3 - 3. * t2)
+        + left * (h * (t3 - 2. * t2 + t))
+        + b.position * (3. * t2 - 2. * t3)
+        + right * (h * (t3 - t2));
+    p.clamp(a.position.min(b.position), a.position.max(b.position))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -332,7 +370,13 @@ impl Sequence {
         let mut pose = pose;
         pose.interpolation = keys
             .get(&frame)
-            .map_or(Interpolation::Linear, |old| old.interpolation);
+            .map_or_else(
+                || match keys.range(..frame).next_back().or_else(|| keys.first_key_value()) {
+                    Some((_, key)) if key.interpolation == Interpolation::Spline => Interpolation::Spline,
+                    _ => Interpolation::Linear,
+                },
+                |old| old.interpolation,
+            );
         keys.insert(frame, pose);
         Ok(())
     }
@@ -368,7 +412,14 @@ impl Sequence {
         ) {
             (Some((&lo, &a)), Some((&hi, &b))) if hi > lo => {
                 let t = (frame - lo as f32) / (hi - lo) as f32;
-                Some(a.lerp(b, a.interpolation.weight(t)))
+                let mut pose = a.lerp(b, a.interpolation.weight(t));
+                if a.interpolation == Interpolation::Spline {
+                    let previous = keys.range(..lo).next_back().map(|(&f, &p)| (f, p));
+                    let next = keys.range((std::ops::Bound::Excluded(hi), std::ops::Bound::Unbounded))
+                        .next().map(|(&f, &p)| (f, p));
+                    pose.position = rail_position(previous, (lo, a), (hi, b), next, t);
+                }
+                Some(pose)
             }
             (Some((_, &pose)), _) | (_, Some((_, &pose))) => Some(pose),
             _ => None,
@@ -569,6 +620,28 @@ mod tests {
         assert!(sequence.validate(&[]).is_err());
         sequence.key(1, 36, start)?;
         assert_eq!(sequence.sample(1, 36), Some(start));
+        Ok(())
+    }
+
+    #[test]
+    fn spline_rail_passes_through_keys_and_smooths_a_corner() -> Result<()> {
+        let point = |x, z| Pose { position: Vec3::new(x, 0., z), rotation: Vec3::ZERO,
+            scale: 1., scale_axes: Vec3::ONE, interpolation: Interpolation::Spline };
+        let mut seq = Sequence::default();
+        seq.tracks.insert(0, [(0, point(-2., 0.)), (10, point(0., 2.)), (20, point(2., 0.))].into());
+        let sample = |seq: &Sequence, frame| seq.sample_subframe(0, frame).unwrap().position;
+        assert_eq!(sample(&seq, 10.), point(0., 2.).position);
+        assert!(sample(&seq, 5.).abs_diff_eq(Vec3::new(-1., 0., 1.25), 1e-6));
+        let a = sample(&seq, 9.99);
+        let b = sample(&seq, 10.);
+        let c = sample(&seq, 10.01);
+        assert!((a + c - 2. * b).length() < 1e-4);
+        assert_eq!(sample(&seq, 0.), point(-2., 0.).position);
+        assert_eq!(sample(&seq, 100.), point(2., 0.).position);
+        let reopened: Sequence = serde_json::from_str(&serde_json::to_string(&seq)?)?;
+        assert_eq!(sample(&reopened, 12.5), sample(&seq, 12.5));
+        assert!(seq.set_interpolation(0, 10, Interpolation::Hold));
+        assert_eq!(sample(&seq, 18.), point(0., 2.).position);
         Ok(())
     }
 

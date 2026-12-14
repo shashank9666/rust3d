@@ -166,11 +166,13 @@ impl Editor {
                     Linear => "Linear",
                     Hold => "Hold",
                     EaseInOut => "Ease In/Out",
+                    Spline => "Spline Position",
                 };
                 egui::ComboBox::from_id_salt("key-interpolation")
                     .selected_text(label(mode))
                     .show_ui(ui, |ui| {
-                        for option in [Linear, Hold, EaseInOut] {
+                        for option in [Linear, Hold, EaseInOut, Spline] {
+                            if option == Spline && !self.project.actors[actor].is_camera() { continue; }
                             ui.selectable_value(&mut mode, option, label(option));
                         }
                     })

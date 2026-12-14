@@ -19,6 +19,30 @@ mod skeletal_sections;
 mod transform_curves;
 
 impl Editor {
+    pub(super) fn convert_camera_track_to_rail(&mut self, index: usize) -> bool {
+        if !self.project.actors.get(index).is_some_and(|actor| actor.is_camera()) {
+            return false;
+        }
+        let before = self.history_snapshot();
+        let Some(keys) = self.project.sequence.tracks.get_mut(&index).filter(|keys| keys.len() >= 2) else {
+            return false;
+        };
+        let mut changed = false;
+        for key in keys.values_mut() {
+            if key.interpolation != Interpolation::Hold && key.interpolation != Interpolation::Spline {
+                key.interpolation = Interpolation::Spline;
+                changed = true;
+            }
+        }
+        if changed {
+            self.pose_draft = None;
+            self.transport.pause();
+            self.dirty = true;
+            self.record_edit("Convert Camera Track to Rail", before);
+        }
+        changed
+    }
+
     pub(super) fn animated_pose(&self, index: usize) -> Option<Pose> {
         if !self.show_sequencer {
             return None;
@@ -1109,6 +1133,17 @@ impl Editor {
             }
             ui.menu_button("Track", |ui| {
                 if let Some(actor) = selected {
+                    if self.project.actors[actor].is_camera() {
+                        let has_keys = self.project.sequence.tracks.get(&actor).is_some_and(|keys| keys.len() >= 2);
+                        let rail = ui.add_enabled(has_keys, egui::Button::new("Convert Camera Track to Spline Rail"))
+                            .on_hover_text("Use keyed camera positions as rail knots. Keep Hold segments and existing lens keys.");
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-convert-camera-rail"), rail.rect));
+                        if rail.clicked() {
+                            self.convert_camera_track_to_rail(actor);
+                            ui.close_menu();
+                        }
+                    }
                     if let Some(keys) = self.project.sequence.tracks.get_mut(&actor) {
                         if ui
                             .add_enabled(
@@ -1642,6 +1677,7 @@ impl Editor {
                                         Interpolation::Linear => DIM,
                                         Interpolation::Hold => C::from_rgb(223, 173, 79),
                                         Interpolation::EaseInOut => C::from_rgb(92, 186, 235),
+                                        Interpolation::Spline => C::from_rgb(194, 150, 248),
                                     }
                                 },
                                 Stroke::NONE,
@@ -1699,7 +1735,9 @@ impl Editor {
                                     (Interpolation::Linear, "Linear"),
                                     (Interpolation::Hold, "Hold"),
                                     (Interpolation::EaseInOut, "Ease In/Out"),
+                                    (Interpolation::Spline, "Spline Position"),
                                 ] {
+                                    if mode == Interpolation::Spline && !self.project.actors[actor].is_camera() { continue; }
                                     let item =
                                         ui.selectable_label(key.interpolation == mode, label);
                                     #[cfg(test)]

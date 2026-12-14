@@ -1,0 +1,9 @@
+# Landscape grids and heightmaps
+
+In **Landscape → Manage**, choose **Create New** or **Import from File**. For a new flat Landscape, set X/Z grid samples and sample spacing. For import, **Original** preserves the input width, depth and 16-bit heights; **Resample to Fit** deliberately fits the input into the current grid, or into the chosen grid for a new Landscape. The spacing fields are local meters. Apply actor scale separately if required.
+
+- Use a 16-bit grayscale PNG for rectangular heightmaps. R16 is also supported for square images. Use RAW with a matching JSON sidecar for importing rectangular raw data.
+- **Heightmap Z Scale** converts sample height to local elevation. Keep the same scale at export to reproduce the input before any sculpt edits. **Flip Y Axis** intentionally reverses file row order.
+- **Component Size** divides the editable grid into regions. The final row or column can be a partial component. Selecting another component size retiles the same samples without resampling their heights.
+- Editing, brushes, picking, paint maps, and export use the actual grid dimensions. To protect authored work, a resolution-changing reimport is rejected if the existing Landscape has sculpt/paint edits, holes, or removed components. Import with **Resample to Fit** to keep those edits on the same sample grid.
+- Legacy projects without grid metadata retain their 157 × 157 terrain at 1.9 m sample spacing. Editable terrain is bounded to 513 samples per axis, with spacing from 0.1 m through 64 m. This build still expands terrain triangles and refreshes the render mesh after brush changes. Larger grids, indexed/LOD rendering and streaming need their own performance work.

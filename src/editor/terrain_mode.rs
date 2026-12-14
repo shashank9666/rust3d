@@ -1,7 +1,8 @@
 //! Landscape editing controls and viewport brush interaction.
 use super::*;
 use crate::landscape::{
-    heightmap, Brush, BrushSettings, BrushShape, Falloff, MirrorAxis, TerrainRecord, WIDTH,
+    heightmap, Brush, BrushSettings, BrushShape, Falloff, GridSpec, MirrorAxis,
+    TerrainRecord, MAX_EDITABLE_SIDE, WIDTH,
 };
 use glam::{Mat4, Quat};
 
@@ -115,6 +116,8 @@ pub(super) struct TerrainMode {
     manage_tool: ManageTool,
     selected_component: Option<[usize; 2]>,
     create_component_size: u16,
+    create_grid_dimensions: [usize; 2],
+    sample_spacing_m: [f32; 2],
     heightmap_input: String,
     heightmap_output: String,
     heightmap_flip: bool,
@@ -155,6 +158,8 @@ impl Default for TerrainMode {
             manage_tool: ManageTool::Transfer,
             selected_component: None,
             create_component_size: crate::landscape::COMPONENT_QUADS as u16,
+            create_grid_dimensions: [WIDTH; 2],
+            sample_spacing_m: GridSpec::default().spacing(),
             heightmap_input: String::new(),
             heightmap_output: String::new(),
             heightmap_flip: false,
@@ -212,12 +217,12 @@ impl Editor {
     fn component_panel(&mut self, ui: &mut egui::Ui, actor: usize) {
         let tool = self.terrain_mode.manage_tool;
         let record = self.project.terrain_record().expect("Landscape record");
-        let count = record.component_count();
+        let [columns, rows] = record.component_counts();
         ui.strong("Landscape Components");
         ui.label(format!(
             "{} x {} components | {} quads per component",
-            count,
-            count,
+            columns,
+            rows,
             record.component_quads()
         ));
         if tool == ManageTool::Resize {
@@ -244,12 +249,13 @@ impl Editor {
             _ => "Click a component in the map or the viewport to select it.",
         });
         let selected = self.terrain_mode.selected_component;
-        let w = ((ui.available_width() - 2. * count as f32) / count as f32).clamp(9., 38.);
+        let w = ((ui.available_width() - 2. * columns as f32) / columns as f32).clamp(9., 38.);
         let mut clicked = None;
-        for z in 0..count {
+        egui::ScrollArea::both().id_salt("terrain-component-grid").max_height(270.).show(ui, |ui| {
+        for z in 0..rows {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(2., 2.);
-                for x in 0..count {
+                for x in 0..columns {
                     let enabled = record.component_enabled(x, z);
                     let color = if selected == Some([x, z]) {
                         BLUE
@@ -270,6 +276,7 @@ impl Editor {
                 }
             });
         }
+        });
         if let Some(cell) = clicked {
             self.component_action(actor, cell);
         }
@@ -457,6 +464,10 @@ impl Editor {
         if self.terrain_mode.heightmap_action != action {
             self.terrain_mode.heightmap_action = action;
             self.terrain_mode.heightmap_message.clear();
+            if action == HeightmapAction::Import {
+                self.terrain_mode.sample_spacing_m = self.project.terrain_record()
+                    .map_or(GridSpec::default(), TerrainRecord::grid).spacing();
+            }
             if action == HeightmapAction::Export {
                 self.terrain_mode.heightmap_scale = self
                     .project
@@ -539,7 +550,7 @@ impl Editor {
                     ui.label("Import Type");
                     egui::ComboBox::from_id_salt("terrain-import-type")
                         .selected_text(if self.terrain_mode.heightmap_resample {
-                            "Resample"
+                            "Resample to Fit"
                         } else {
                             "Original"
                         })
@@ -552,7 +563,7 @@ impl Editor {
                             ui.selectable_value(
                                 &mut self.terrain_mode.heightmap_resample,
                                 true,
-                                "Resample",
+                                "Resample to Fit",
                             );
                         });
                 });
@@ -585,7 +596,7 @@ impl Editor {
             ui.small(if exporting {
                 "Exports the combined local heights as 16-bit PNG or R16."
             } else {
-                "PNG, R8, R16, or RAW + JSON. Existing sculpt, tint and holes stay on top."
+                "Original keeps source samples. Resample to Fit uses the current grid. Export before changing resolution if the terrain has edits."
             });
         }
         if actor.is_none() {
@@ -636,24 +647,38 @@ impl Editor {
                         }
                     });
             });
+        }
+        if actor.is_none() && (action == HeightmapAction::Create || self.terrain_mode.heightmap_resample && action == HeightmapAction::Import) {
             ui.horizontal(|ui| {
-                ui.label("Number of Components");
-                let axis = (WIDTH - 1).div_ceil(self.terrain_mode.create_component_size as usize);
-                ui.monospace(format!("{axis} x {axis}"));
+                ui.label("Grid Samples");
+                for (label, n) in ["X ", "Z "].into_iter().zip(&mut self.terrain_mode.create_grid_dimensions) {
+                    ui.add(egui::DragValue::new(n).prefix(label).range(2..=MAX_EDITABLE_SIDE));
+                }
             });
         }
-        ui.horizontal(|ui| {
-            ui.label("Overall Resolution");
-            ui.monospace(format!("{WIDTH} x {WIDTH}"));
-        });
-        ui.horizontal(|ui| {
-            ui.label("Total Components");
-            let count = self.project.terrain_record().map_or(
-                (WIDTH - 1).div_ceil(self.terrain_mode.create_component_size as usize),
-                TerrainRecord::component_count,
-            );
-            ui.monospace(format!("{}", count * count));
-        });
+        if action != HeightmapAction::Export {
+            ui.horizontal(|ui| {
+                ui.label("Sample Spacing");
+                for (label, m) in ["X ", "Z "].into_iter().zip(&mut self.terrain_mode.sample_spacing_m) {
+                    ui.add(egui::DragValue::new(m).prefix(label).suffix(" m").speed(0.05).range(0.1..=64.));
+                }
+            });
+        }
+        let existing = self.project.terrain_record();
+        let source_size = self.terrain_mode.heightmap_dimensions.map(|[x, z]| [x as usize, z as usize]);
+        let [width, depth] = if action == HeightmapAction::Import && !self.terrain_mode.heightmap_resample {
+            source_size.unwrap_or_else(|| existing.map_or(self.terrain_mode.create_grid_dimensions, |r| r.grid().dimensions()))
+        } else {
+            existing.map_or(self.terrain_mode.create_grid_dimensions, |r| r.grid().dimensions())
+        };
+        let size = existing.map_or(self.terrain_mode.create_component_size, TerrainRecord::component_quads) as usize;
+        let columns = (width - 1).div_ceil(size);
+        let rows = (depth - 1).div_ceil(size);
+        ui.label(format!("Overall Resolution: {width} × {depth}"));
+        ui.label(format!("Components: {columns} × {rows} ({})", columns * rows));
+        if width > MAX_EDITABLE_SIDE || depth > MAX_EDITABLE_SIDE {
+            ui.weak("Source exceeds the editable limit. Choose Resample to Fit to import it.");
+        }
         let label = match action {
             HeightmapAction::Create => "Create",
             HeightmapAction::Import => "Import",
@@ -695,7 +720,8 @@ impl Editor {
         if action == HeightmapAction::Export {
             let path = std::path::Path::new(self.terrain_mode.heightmap_output.trim());
             let pixels = self.project.landscape_heightmap_pixels(scale, flip)?;
-            heightmap::export(path, WIDTH, &pixels)?;
+            let grid = self.project.terrain_record().expect("height pixels require a record").grid();
+            heightmap::export_dimensions(path, grid.dimensions(), &pixels)?;
             self.status = (true, "Landscape heightmap exported".into());
             return Ok(());
         }
@@ -704,11 +730,16 @@ impl Editor {
         let actor = if action == HeightmapAction::Import {
             let source = self.load_heightmap()?;
             self.terrain_mode.heightmap_dimensions = Some([source.width, source.height]);
-            let pixels = source.onto_grid(WIDTH, flip, self.terrain_mode.heightmap_resample)?;
-            let mut record = before
-                .clone()
-                .unwrap_or_else(TerrainRecord::flat)
-                .with_heightmap(pixels, scale);
+            let resample = self.terrain_mode.heightmap_resample;
+            let [width, depth] = if resample {
+                before.as_ref().map_or(self.terrain_mode.create_grid_dimensions, |r| r.grid().dimensions())
+            } else {
+                [source.width as usize, source.height as usize]
+            };
+            let grid = GridSpec::new(width, depth, self.terrain_mode.sample_spacing_m)?;
+            let pixels = source.onto_dimensions(grid.dimensions(), flip, resample)?;
+            let mut record = before.clone().unwrap_or_else(TerrainRecord::flat)
+                .with_native_heightmap(grid, pixels, scale)?;
             if creating {
                 record.set_component_quads(self.terrain_mode.create_component_size)?;
             }
@@ -720,7 +751,9 @@ impl Editor {
                 self.project.create_terrain_with_record(Some(record))?
             }
         } else {
-            let mut record = before.unwrap_or_else(TerrainRecord::flat);
+            let [width, depth] = self.terrain_mode.create_grid_dimensions;
+            let grid = GridSpec::new(width, depth, self.terrain_mode.sample_spacing_m)?;
+            let mut record = TerrainRecord::flat().with_grid(grid)?;
             record.set_component_quads(self.terrain_mode.create_component_size)?;
             self.project.create_terrain_with_record(Some(record))?
         };
@@ -736,6 +769,7 @@ impl Editor {
         self.terrain_mode.copy_source = None;
         self.terrain_mode.last_stamp = None;
         self.terrain_mode.flatten_height = None;
+        self.terrain_mode.selected_component = None;
         self.select_actor(actor);
         if creating {
             self.frame_selected();
@@ -872,7 +906,8 @@ impl Editor {
                 _ => {}
             }
         } else {
-            self.landscape_weight_layers(ui, terrain.unwrap(), WIDTH, WIDTH);
+            let [width, depth] = self.project.terrain_record().expect("Landscape selected").grid().dimensions();
+            self.landscape_weight_layers(ui, terrain.unwrap(), width, depth);
             ui.strong("Surface Tint");
             ui.small("Paint a blended surface tint onto the landscape.");
             ui.horizontal(|ui| {
@@ -1266,7 +1301,8 @@ impl Editor {
         ) else {
             return;
         };
-        if x >= record.component_count() || z >= record.component_count() {
+        let [columns, rows] = record.component_counts();
+        if x >= columns || z >= rows {
             return;
         }
         let p = record.component_center(x, z);
@@ -1302,7 +1338,10 @@ impl Editor {
         {
             return;
         }
-        use crate::landscape::HALF;
+        let [width, depth] = if self.terrain_mode.heightmap_action == HeightmapAction::Import && !self.terrain_mode.heightmap_resample {
+            self.terrain_mode.heightmap_dimensions.map(|[w, d]| [w as usize, d as usize]).unwrap_or(self.terrain_mode.create_grid_dimensions)
+        } else { self.terrain_mode.create_grid_dimensions };
+        let Ok(grid) = GridSpec::new(width, depth, self.terrain_mode.sample_spacing_m) else { return; };
         let quads = self.terrain_mode.create_component_size as usize;
         let matrix = self.camera.matrix_for(
             rect.width().max(1.) / rect.height().max(1.),
@@ -1317,31 +1356,25 @@ impl Editor {
             Some(rect.center() + egui::vec2(v.x * rect.width(), -v.y * rect.height()) * 0.5)
         };
         let painter = ui.painter_at(rect);
-        let p = |i: usize| (2. * i as f32 / (WIDTH - 1) as f32 - 1.) * HALF;
-        let colors = [
-            C::from_rgba_unmultiplied(73, 186, 70, 86),
-            C::from_rgb(109, 235, 82),
-        ];
-        let lines = (0..WIDTH)
-            .step_by(4)
-            .chain((0..WIDTH).step_by(quads))
-            .chain(std::iter::once(WIDTH - 1))
-            .collect::<std::collections::BTreeSet<_>>();
-        for i in lines {
-            let major = i % quads == 0 || i == WIDTH - 1;
-            let stroke = Stroke::new(
-                if major { 1.6_f32 } else { 0.65_f32 },
-                colors[usize::from(major)],
-            );
-            for j in (0..WIDTH - 1).step_by(4) {
-                let end = (j + 4).min(WIDTH - 1);
-                for (a, b) in [
-                    (Vec3::new(p(i), 0., p(j)), Vec3::new(p(i), 0., p(end))),
-                    (Vec3::new(p(j), 0., p(i)), Vec3::new(p(end), 0., p(i))),
-                ] {
-                    if let (Some(a), Some(b)) = (project(a), project(b)) {
-                        painter.line_segment([a, b], stroke);
-                    }
+        let colors = [C::from_rgba_unmultiplied(73, 186, 70, 86), C::from_rgb(109, 235, 82)];
+        let to_world = |p: glam::Vec2| Vec3::new(p.x, 0., p.y);
+        for axis in 0..2 {
+            let side = [width, depth][axis];
+            let lines = (0..side).step_by((side / 40).max(4))
+                .chain((0..side).step_by(quads))
+                .chain(std::iter::once(side - 1))
+                .collect::<std::collections::BTreeSet<_>>();
+            for i in lines {
+                let major = i % quads == 0 || i == side - 1;
+                let stroke = Stroke::new(if major { 1.6_f32 } else { 0.65_f32 }, colors[usize::from(major)]);
+                let (a, b) = if axis == 0 { (grid.point(i, 0), grid.point(i, depth - 1)) }
+                    else { (grid.point(0, i), grid.point(width - 1, i)) };
+                // Split the line to retain a visible portion near the camera clip plane.
+                for j in 0..16 {
+                    if let (Some(a), Some(b)) = (
+                        project(to_world(a.lerp(b, j as f32 / 16.))),
+                        project(to_world(a.lerp(b, (j + 1) as f32 / 16.))),
+                    ) { painter.line_segment([a, b], stroke); }
                 }
             }
         }
@@ -1537,6 +1570,16 @@ mod tests {
     #[test]
     #[ignore = "requires a native wgpu adapter; exercises the Landscape Manage panel"]
     fn landscape_manage_import_undo_export_and_reopen() -> anyhow::Result<()> {
+        landscape_manage_workflow(WIDTH)
+    }
+
+    #[test]
+    #[ignore = "requires a native wgpu adapter; verifies full resolution and editing across a component junction"]
+    fn native_grid_import_sculpt_undo_export_and_reopen() -> anyhow::Result<()> {
+        landscape_manage_workflow(253)
+    }
+
+    fn landscape_manage_workflow(side: usize) -> anyhow::Result<()> {
         let state = super::super::tests::offscreen_gpu()?;
         let ctx = egui::Context::default();
         super::super::theme(&ctx);
@@ -1547,8 +1590,12 @@ mod tests {
         app.modes.active = modes::EditorMode::Landscape;
         let src = dir.path().join("hill.r16");
         let out = dir.path().join("combined.png");
-        let original = vec![34001; WIDTH * WIDTH];
-        heightmap::export(&src, WIDTH, &original)?;
+        let original = (0..side * side).map(|i| 33200 + (i % 562) as u16).collect::<Vec<_>>();
+        heightmap::export(&src, side, &original)?;
+        if side == 253 {
+            app.terrain_mode.create_component_size = 126;
+            app.terrain_mode.sample_spacing_m = [1.0; 2];
+        }
         app.terrain_mode.heightmap_input = src.to_string_lossy().into_owned();
         app.terrain_mode.heightmap_output = out.to_string_lossy().into_owned();
         app.terrain_mode.heightmap_action = HeightmapAction::Import;
@@ -1601,9 +1648,17 @@ mod tests {
         );
         assert_eq!(app.selected_actor, Some(actor));
 
-        let replacement = vec![36007; WIDTH * WIDTH];
+        let g = app.project.terrain_record().unwrap().grid();
+        assert_eq!(g.dimensions(), [side; 2]);
+        if side == 253 {
+            assert_eq!(g.spacing(), [1.; 2]);
+            assert_eq!(app.project.terrain_record().unwrap().component_counts(), [2; 2]);
+            assert_eq!(app.project.terrain_record().unwrap().component_bounds(0, 0)[0], glam::Vec2::splat(-126.));
+        }
+
+        let replacement = vec![36007; side * side];
         let next = dir.path().join("ridge.r16");
-        heightmap::export(&next, WIDTH, &replacement)?;
+        heightmap::export(&next, side, &replacement)?;
         app.terrain_mode.page = Page::Manage;
         app.terrain_mode.heightmap_input = next.to_string_lossy().into_owned();
         fire(&mut app, "Import");
@@ -1625,13 +1680,38 @@ mod tests {
         app.terrain_mode.page = Page::Manage;
         app.terrain_mode.heightmap_action = HeightmapAction::Export;
         fire(&mut app, "Export");
-        assert_eq!(heightmap::Heightmap::load(&out)?.samples, replacement);
+        let exported = heightmap::Heightmap::load(&out)?;
+        assert_eq!([exported.width, exported.height], [side as u32; 2]);
+        assert_eq!(exported.samples, replacement);
+        let mut last = replacement.clone();
+        if side == 253 {
+            // Aim through the junction of the four 126-quad components.
+            app.terrain_mode.page = Page::Sculpt;
+            let y = app.project.terrain_local_height(0., 0.).unwrap();
+            let point = app.project.actors[actor].transform().transform_point3(Vec3::new(0., y, 0.));
+            app.camera = OrbitCamera { target: point, distance: 28., yaw: 0., pitch: 0.8 };
+            frame(&mut app, vec![]);
+            frame(&mut app, vec![]);
+            let pos = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new("test-viewport-rect"))).unwrap().center();
+            for pressed in [true, false] {
+                frame(&mut app, vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE },
+                ]);
+            }
+            last = app.project.landscape_heightmap_pixels(100., false)?;
+            for (x, z) in [(125, 125), (127, 125), (125, 127), (127, 127)] {
+                assert!(last[z * side + x] > replacement[z * side + x], "stroke did not cross component junction at {x},{z}");
+            }
+            app.terrain_history(false);
+            assert_eq!(app.project.landscape_heightmap_pixels(100., false)?, replacement);
+            app.terrain_history(true);
+            assert_eq!(app.project.landscape_heightmap_pixels(100., false)?, last);
+        }
         app.project.save()?;
         let reopened = Project::open(&root)?;
-        assert_eq!(
-            reopened.landscape_heightmap_pixels(100., false)?,
-            replacement
-        );
+        assert_eq!(reopened.terrain_record().unwrap().grid().dimensions(), [side; 2]);
+        assert_eq!(reopened.landscape_heightmap_pixels(100., false)?, last);
         Ok(())
     }
 

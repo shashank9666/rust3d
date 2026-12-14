@@ -24,6 +24,8 @@ mod set_dressing;
 mod terrain_mode;
 mod workspace;
 mod window_menu;
+mod widget_ui;
+
 use crate::sequence::{Pose, Transport};
 use crate::{launcher::Page, settings::EditorSettings};
 use crate::{
@@ -258,6 +260,7 @@ pub struct Editor {
     shot_edit: shot_edit::ShotEditUi,
     movie: sequencer::MovieUi,
     blueprint_ui: blueprint_ui::BlueprintUi,
+    widget_ui: widget_ui::WidgetUi,
     follow_camera_cuts: bool,
     transport: Transport,
     track_search: String,
@@ -863,6 +866,7 @@ impl Editor {
             shot_edit: Default::default(),
             movie,
             blueprint_ui: Default::default(),
+            widget_ui: Default::default(),
             follow_camera_cuts: false,
             transport: Transport::with_last_frame(last_frame),
             track_search: String::new(),
@@ -1931,6 +1935,14 @@ impl Editor {
                         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-content-blueprints"), blueprints.rect));
                         if blueprints.clicked() {
                             self.open_blueprints();
+                            if drawer { self.drawer_open = false; }
+                        }
+                        let widget = ui.small_button("Widget Blueprints")
+                            .on_hover_text("Design an interactive canvas and connect widget events");
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-content-widgets"), widget.rect));
+                        if widget.clicked() {
+                            self.widget_ui.open = true;
                             if drawer { self.drawer_open = false; }
                         }
                         ui.separator();
@@ -3135,6 +3147,7 @@ impl Editor {
         let drawer_shortcuts = self.preferences.is_none()
             && !self.project_settings.open
             && !self.blueprint_ui.is_open()
+            && !self.widget_ui.open
             && !self.movie.is_open()
             && !self.show_import
             && !self.exit_prompt
@@ -3175,6 +3188,7 @@ impl Editor {
                 && !over_dedicated_editor
                 && !self.project_settings.open
                 && !self.blueprint_ui.is_open()
+                && !self.widget_ui.open
                 && !self.show_import
                 && self.preferences.is_none()
             {
@@ -3206,7 +3220,7 @@ impl Editor {
                 if !self.gizmo_active() && drawer_shortcuts {
                     self.command_shortcuts(ctx);
                 }
-            } else if self.blueprint_ui.is_open()
+            } else if (self.blueprint_ui.is_open() || self.widget_ui.open)
                 && !ctx.wants_keyboard_input()
                 && !ctx.input(|i| i.pointer.primary_down())
                 && !over_dedicated_editor
@@ -3288,6 +3302,7 @@ impl Editor {
         self.movie_export_ui(ctx);
         self.model_export_ui(ctx);
         self.blueprint_window(ctx);
+        self.widget_blueprint_window(ctx);
         self.command_windows(ctx);
         if !self.exit_prompt && self.project_prompt.is_none() {
             self.file_window(ctx);

@@ -313,6 +313,7 @@ pub(crate) fn valid_bindings(bindings: &BTreeMap<Action, Binding>) -> bool {
 const MAX_SNAPSHOT: usize = 1024 * 1024;
 const MAX_EDITS: usize = 16;
 pub(super) const BLUEPRINT_EDIT: &str = "Edit Scene Blueprint";
+const WIDGET_EDIT: &str = "Edit Widget Blueprint";
 const ANIMATION_SECTION_EDIT: &str = "Edit Animation Section";
 pub(super) const MOUTH_CUE_IMPORT: &str = "Import Mouth Cues";
 #[derive(PartialEq, Eq)]
@@ -353,11 +354,27 @@ impl Editor {
         &self,
         graph: &crate::blueprint::Blueprint,
     ) -> Option<Snapshot> {
+        self.history_snapshot_with_documents(graph, &self.project.widget_blueprint)
+    }
+
+    pub(super) fn history_snapshot_with_widgets(
+        &self,
+        widgets: &crate::widget_blueprint::WidgetBlueprint,
+    ) -> Option<Snapshot> {
+        self.history_snapshot_with_documents(&self.project.blueprint, widgets)
+    }
+
+    fn history_snapshot_with_documents(
+        &self,
+        graph: &crate::blueprint::Blueprint,
+        widgets: &crate::widget_blueprint::WidgetBlueprint,
+    ) -> Option<Snapshot> {
         let data = serde_json::to_vec(&(
             &self.project.actors,
             &self.project.sequence,
             graph,
             &self.project.outliner_folders,
+            widgets,
         ))
         .ok()?;
         (data.len() <= MAX_SNAPSHOT).then_some(Snapshot {
@@ -371,6 +388,10 @@ impl Editor {
 
     pub(super) fn record_blueprint_edit(&mut self, before: Option<Snapshot>, merge: bool) -> bool {
         self.record_scene_edit(BLUEPRINT_EDIT, before, merge)
+    }
+
+    pub(super) fn record_widget_edit(&mut self, before: Option<Snapshot>, merge: bool) -> bool {
+        self.record_scene_edit(WIDGET_EDIT, before, merge)
     }
 
     pub(super) fn record_animation_section_edit(&mut self, before: Option<Snapshot>, merge: bool) -> bool {
@@ -441,7 +462,7 @@ impl Editor {
             );
             return;
         }
-        let Ok((actors, sequence, blueprint, folders)) = serde_json::from_slice(&goal.data) else {
+        let Ok((actors, sequence, blueprint, folders, widgets)) = serde_json::from_slice(&goal.data) else {
             return;
         };
         let title = item.title;
@@ -450,12 +471,14 @@ impl Editor {
             self.blueprint_ui.reset_after_history();
         }
         self.project.blueprint = blueprint;
+        if self.project.widget_blueprint != widgets { self.widget_ui.reset_after_history(); }
+        self.project.widget_blueprint = widgets;
         self.posed_meshes.clear();
         self.physics_preview = Default::default();
         if title == ANIMATION_SECTION_EDIT || title == MOUTH_CUE_IMPORT {
             self.project.actors = actors;
             self.transport.playing = false;
-        } else if title != BLUEPRINT_EDIT {
+        } else if title != BLUEPRINT_EDIT && title != WIDGET_EDIT {
             self.project.actors = actors;
             let previous_end = self.project.sequence.last_frame();
             self.project.sequence = sequence;
@@ -638,7 +661,7 @@ impl Editor {
         let ctx = ui.ctx();
         let editing_text = ctx.memory(|m| m.focused())
             .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
-        if self.command_ui.shortcuts_open || self.blueprint_ui.is_open()
+        if self.command_ui.shortcuts_open || self.blueprint_ui.is_open() || self.widget_ui.open
             || self.movie.is_open() || self.show_import || self.exit_prompt
             || self.project_prompt.is_some() || self.model_export.is_some() || self.file_ui.modal_open()
             || self.project_settings.open || self.preferences.is_some()
@@ -672,7 +695,7 @@ impl Editor {
         if self.command_ui.shortcuts_open {
             return;
         }
-        let graph_open = self.blueprint_ui.is_open();
+        let graph_open = self.blueprint_ui.is_open() || self.widget_ui.open;
         let mut bindings: Vec<_> = Action::ALL
             .into_iter()
             .filter(|a| !a.sequencer() && (!graph_open || matches!(a, Action::Undo | Action::Redo)))

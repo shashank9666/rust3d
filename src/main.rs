@@ -1,6 +1,7 @@
 mod alpha_mips;
 mod audio;
 mod blueprint;
+mod widget_blueprint;
 mod clip_retarget;
 mod editor;
 mod import;

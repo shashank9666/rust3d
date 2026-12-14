@@ -278,7 +278,7 @@ impl Editor {
         true
     }
 
-    fn seek_sequence(&mut self, frame: u32) {
+    pub(super) fn seek_sequence(&mut self, frame: u32) {
         self.pose_draft = None;
         self.transport.seek(frame);
     }

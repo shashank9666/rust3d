@@ -8,6 +8,7 @@
 | [Animation and cameras](animation-and-cameras.md) | Timeline, rigged characters, dialogue, lenses and cuts |
 | [Rendering and export](rendering-and-export.md) | Preview settings, image sequences, movies and troubleshooting |
 | [Renderer Preview](renderer-preview.md) | Custom shaders, MCP, and experimental rendering |
+| [Widget Blueprint Studio](widget-blueprints.md) | Widget layout, visual scripting and interactive preview |
 | [Architecture and testing](development.md) | Source map, build checks and contributions |
 | [Licensing and assets](licensing.md) | License scope and third-party notices |
 

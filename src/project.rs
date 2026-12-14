@@ -773,6 +773,8 @@ struct Manifest {
     sequence: Sequence,
     #[serde(default, skip_serializing_if = "Blueprint::is_empty")]
     blueprint: Blueprint,
+    #[serde(default, skip_serializing_if = "crate::widget_blueprint::WidgetBlueprint::is_empty")]
+    widget_blueprint: crate::widget_blueprint::WidgetBlueprint,
     #[serde(default, skip_serializing_if = "is_false")]
     outdoor: bool,
     #[serde(
@@ -833,6 +835,7 @@ pub struct Project {
     pub(crate) outliner_folders: Vec<OutlinerFolder>,
     pub sequence: Sequence,
     pub blueprint: Blueprint,
+    pub(crate) widget_blueprint: crate::widget_blueprint::WidgetBlueprint,
     pub outdoor: bool,
     terrain: Option<landscape::Terrain>,
 }
@@ -1069,6 +1072,7 @@ impl Project {
             outliner_folders: vec![],
             sequence: Sequence::default(),
             blueprint: Blueprint::default(),
+            widget_blueprint: Default::default(),
             outdoor: false,
             terrain: None,
         };
@@ -1192,6 +1196,8 @@ impl Project {
         manifest.sequence.validate(&manifest.actors)?;
         manifest.blueprint.validate(manifest.actors.len())?;
         project.sequence = manifest.sequence;
+        manifest.widget_blueprint.validate()?;
+        project.widget_blueprint = manifest.widget_blueprint;
         project.blueprint = manifest.blueprint;
         project.actors = manifest.actors;
         Ok(project)
@@ -1724,6 +1730,7 @@ impl Project {
         }
         self.sequence.validate(&self.actors)?;
         self.blueprint.validate(self.actors.len())?;
+        self.widget_blueprint.validate()?;
         let manifest = Manifest {
             version: 1,
             assets: self
@@ -1746,6 +1753,7 @@ impl Project {
             outliner_folders: self.outliner_folders.clone(),
             sequence: self.sequence.clone(),
             blueprint: self.blueprint.clone(),
+            widget_blueprint: self.widget_blueprint.clone(),
             outdoor: self.outdoor,
             terrain: self.terrain_edits().unwrap_or_default(),
         };

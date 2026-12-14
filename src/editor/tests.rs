@@ -2483,3 +2483,60 @@ fn camera_dof_and_spatial_aa_survive_low_post_quality() -> Result<()> {
     assert!(app.gpu.display_grade.fxaa);
     Ok(())
 }
+
+#[test]
+#[ignore = "native widget studio editor integration"]
+fn widget_blueprint_design_wire_preview_and_reopen() -> Result<()> {
+    use crate::widget_blueprint::{Event, Op, Runtime, Wire};
+    let gpu = offscreen_gpu()?;
+    let temp = tempfile::tempdir()?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), Project::open(temp.path())?)?;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1470., 900.))),
+            events, ..Default::default()
+        }, |ctx| app.draw(ctx));
+    };
+    let click = |app: &mut Editor, key: &str| {
+        for _ in 0..2 { draw(app, vec![]); }
+        let pos = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(key))).expect(key).center();
+        for pressed in [true,false] {
+            draw(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        draw(app, vec![]);
+    };
+    app.drawer_open = true;
+    click(&mut app, "test-content-widgets");
+    assert!(app.widget_ui.open);
+    click(&mut app, "widget-add-button");
+    click(&mut app, "widget-add-label");
+    assert_eq!(app.project.widget_blueprint.widgets.len(), 2);
+    click(&mut app, "widget-tab-graph");
+    click(&mut app, "widget-example");
+    assert_eq!(app.project.widget_blueprint.wires, [Wire { from: 1, port: 0, to: 2 }]);
+    let before = app.history_snapshot();
+    assert_eq!(app.project.widget_blueprint.add_node(Op::Seek { frame: 48 }), Some(3));
+    app.record_edit("Add test seek node", before);
+    click(&mut app, "widget-pin-out-2-0");
+    click(&mut app, "widget-pin-in-3");
+    assert_eq!(app.project.widget_blueprint.wires.len(), 2);
+    app.run_command(&ctx, commands::Action::Undo);
+    assert_eq!(app.project.widget_blueprint.wires.len(), 1);
+    app.run_command(&ctx, commands::Action::Redo);
+    assert_eq!(app.project.widget_blueprint.wires.len(), 2);
+    click(&mut app, "widget-tab-preview");
+    click(&mut app, "widget-live-1");
+    assert_eq!(app.transport.frame(), 48);
+    assert_eq!(app.project.widget_blueprint.widgets[1].text, "Label");
+    click(&mut app, "widget-save");
+    let loaded = Project::open_existing(temp.path())?;
+    assert_eq!(loaded.widget_blueprint, app.project.widget_blueprint);
+    let mut runtime = Runtime::new(&loaded.widget_blueprint);
+    runtime.fire(&loaded.widget_blueprint, Event::Click(1));
+    assert_eq!(runtime.widgets[1].text, "Button clicked!");
+    Ok(())
+}

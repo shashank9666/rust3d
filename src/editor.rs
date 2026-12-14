@@ -2692,6 +2692,7 @@ impl Editor {
                     ));
                 }
                 let px = performance.scaled(px);
+                self.refresh_modeling_preview();
                 self.prepare_asset_modes(self.modes.active == modes::EditorMode::Fracture);
                 let (view_camera, config) = self.displayed_view();
                 self.refresh_rig_poses(self.selected_actor);
@@ -2794,6 +2795,7 @@ impl Editor {
                 let meshes = &self.meshes;
                 let variants = &self.asset_modes;
                 let posed = &self.posed_meshes;
+                let mode_tools = &self.modes;
                 let instances: Vec<_> = self
                     .project
                     .actors
@@ -2812,11 +2814,14 @@ impl Editor {
                             }
                     })
                     .map(|(i, a)| {
-                        let transform = self.actor_visual_transform(i, a);
+                        let mut transform = self.actor_visual_transform(i, a);
+                        let preview = mode_tools.preview_mesh_for(i);
+                        if let Some((_, delta)) = preview {
+                            transform = glam::Mat4::from_translation(delta) * transform;
+                        }
                         Instance {
-                            mesh: posed
-                                .get(&i)
-                                .map(|posed| &posed.mesh)
+                            mesh: preview.map(|(mesh, _)| mesh)
+                                .or_else(|| posed.get(&i).map(|posed| &posed.mesh))
                                 .or_else(|| {
                                     variants.mesh_for(&self.project, self.selected_actor, i)
                                 })
@@ -3075,6 +3080,11 @@ impl Editor {
                 if let Some((actor, hit)) = brush_point {
                     self.paint_terrain_cursor(ui, rect, actor, hit);
                 }
+                if !modal_blocks_view && !self.drawer_open && !cinematic && !piloting
+                    && !self.window_ui.hide_viewport_ui && !self.chrome.immersive
+                {
+                    self.modeling_preview_footer(ui, rect);
+                }
             });
     }
 
@@ -3128,6 +3138,7 @@ impl Editor {
             {
                 if !self.gizmo_active() {
                     self.mode_shortcuts(ctx);
+                    self.modeling_preview_shortcuts(ctx);
                 }
                 if self.focus_pick_camera.is_some()
                     && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))

@@ -217,11 +217,22 @@ impl Heightmap {
         assembled.context("Could not assemble heightmap tiles")
     }
 
+    #[cfg(test)]
     pub fn onto_grid(&self, side: usize, flip: bool, resample: bool) -> Result<Vec<u16>> {
-        ensure!(
-            resample || (self.width as usize == side && self.height as usize == side),
-            "Original needs {side} x {side} samples; choose Resample to fit."
-        );
+        self.onto_dimensions([side; 2], flip, resample)
+    }
+
+    pub fn onto_dimensions(&self, [width, depth]: [usize; 2], flip: bool, resample: bool) -> Result<Vec<u16>> {
+        ensure!((2..=MAX_SIDE as usize).contains(&width) && (2..=MAX_SIDE as usize).contains(&depth),
+            "Invalid target Landscape grid");
+        if self.width as usize == width && self.height as usize == depth {
+            return Ok(if flip {
+                self.samples.chunks_exact(width).rev().flatten().copied().collect()
+            } else {
+                self.samples.clone()
+            });
+        }
+        ensure!(resample, "Heightmap dimensions do not match target grid {width} x {depth}");
         let at = |x: usize, y: usize| {
             let y = if flip {
                 self.height as usize - 1 - y
@@ -230,13 +241,13 @@ impl Heightmap {
             };
             f32::from(self.samples[y * self.width as usize + x])
         };
-        let mut out = Vec::with_capacity(side * side);
-        for y in 0..side {
-            let sy = y as f32 * (self.height - 1) as f32 / (side - 1) as f32;
+        let mut out = Vec::with_capacity(width * depth);
+        for y in 0..depth {
+            let sy = y as f32 * (self.height - 1) as f32 / (depth - 1) as f32;
             let j = sy.floor() as usize;
             let j1 = (j + 1).min(self.height as usize - 1);
-            for x in 0..side {
-                let sx = x as f32 * (self.width - 1) as f32 / (side - 1) as f32;
+            for x in 0..width {
+                let sx = x as f32 * (self.width - 1) as f32 / (width - 1) as f32;
                 let i = sx.floor() as usize;
                 let i1 = (i + 1).min(self.width as usize - 1);
                 let blend = |a: f32, b: f32, t: f32| a + (b - a) * t;
@@ -269,9 +280,17 @@ fn extension(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
+#[cfg(test)]
 pub(crate) fn export(path: &Path, side: usize, pixels: &[u16]) -> Result<()> {
+    export_dimensions(path, [side; 2], pixels)
+}
+
+pub(crate) fn export_dimensions(path: &Path, [width, depth]: [usize; 2], pixels: &[u16]) -> Result<()> {
     use image::ImageEncoder;
-    ensure!(side * side == pixels.len(), "Invalid export dimensions");
+    ensure!(
+        (2..=MAX_SIDE as usize).contains(&width) && (2..=MAX_SIDE as usize).contains(&depth)
+            && width * depth == pixels.len(), "Invalid export dimensions"
+    );
     let ext = extension(path);
     ensure!(
         matches!(ext.as_str(), "r16" | "png"),
@@ -283,14 +302,15 @@ pub(crate) fn export(path: &Path, side: usize, pixels: &[u16]) -> Result<()> {
         .unwrap_or_else(|| Path::new("."));
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     if ext == "r16" {
+        ensure!(width == depth, "Use 16-bit PNG for a rectangular Landscape; R16 does not encode dimensions.");
         let bytes: Vec<_> = pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
         file.write_all(&bytes)?;
     } else {
         let bytes: Vec<_> = pixels.iter().flat_map(|p| p.to_ne_bytes()).collect();
         image::codecs::png::PngEncoder::new(&mut file).write_image(
             &bytes,
-            side as u32,
-            side as u32,
+            width as u32,
+            depth as u32,
             image::ExtendedColorType::L16,
         )?;
     }

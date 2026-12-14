@@ -898,8 +898,9 @@ impl Editor {
             return None;
         }
         let record = self.project.terrain_record()?;
-        (x < record.component_count()
-            && z < record.component_count()
+        let [columns, rows] = record.component_counts();
+        (x < columns
+            && z < rows
             && record.component_enabled(x, z))
         .then_some((actor, [x, z]))
     }
@@ -1130,8 +1131,8 @@ impl Editor {
                                 let mut select_proxy = None;
                                 let proxy_cells: Vec<_> = if self.settings.show_landscape_streaming_proxies {
                                     self.project.terrain_record().map_or_else(Vec::new, |record| {
-                                        let count = record.component_count();
-                                        (0..count).flat_map(|x| (0..count).map(move |z|[x,z]))
+                                        let [columns, rows] = record.component_counts();
+                                        (0..columns).flat_map(|x| (0..rows).map(move |z|[x,z]))
                                             .filter(|[x,z]|record.component_enabled(*x,*z)).collect()
                                     })
                                 } else { Vec::new() };
@@ -1588,8 +1589,9 @@ impl Editor {
             return cells;
         };
         let pose = self.project.actors[actor].transform();
-        for x in 0..record.component_count() {
-            for z in 0..record.component_count() {
+        let [columns, rows] = record.component_counts();
+        for x in 0..columns {
+            for z in 0..rows {
                 if record.component_enabled(x, z) {
                     let center = record.component_center(x, z);
                     let y = self

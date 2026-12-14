@@ -84,6 +84,7 @@ struct Projected {
     @location(11) uv_occlusion: vec2<f32>,
     @location(12) bary: vec3<f32>,
     @location(13) @interpolate(flat) actor_id: u32,
+    @location(14) @interpolate(flat) terrain_half_extent: vec2<f32>,
 };
 
 fn project(in: Inputs, vertex: u32, actor_id: u32) -> Projected {
@@ -104,6 +105,7 @@ fn project(in: Inputs, vertex: u32, actor_id: u32) -> Projected {
     out.bary = select(vec3<f32>(0.),vec3<f32>(1.),vec3<bool>(corner == 0u, corner == 1u, corner == 2u));
     out.actor_id = actor_id;
     out.selection = in.selection.x;
+    out.terrain_half_extent = in.selection.zw;
     out.sun_visibility = clamp(2.0 * length(in.normal) - 1.0, 0.0, 1.0);
     return out;
 }
@@ -777,12 +779,15 @@ fn land_aerial(in: Projected, color: vec3<f32>) -> vec3<f32> {
     }
     // This fades shading to the exact sky at the finite terrain perimeter.
     // No geometry, brush hit tests or collision are changed.
-    let local_edge = max(abs(in.local.x), abs(in.local.z));
+    // Normalize each axis independently. A fixed metre threshold turns every
+    // interior pixel past the old starter's boundary into sky on large grids.
+    let edge = abs(in.local.xz) / max(in.terrain_half_extent, vec2<f32>(0.01));
+    let local_edge = max(edge.x, edge.y);
     let ray = in.world - camera.eye.xyz;
     let d = max(length(ray), 0.0001);
     let direction = ray / d;
     let distance_haze = 0.24 * smoothstep(108., 245., d) * (1. - in.selection * 0.6);
-    let edge_fade = smoothstep(123., 147.2, local_edge);
+    let edge_fade = smoothstep(123. / 148.2, 147.2 / 148.2, local_edge);
     let hazed = mix(color, sky_air(direction), distance_haze);
     if edge_fade <= 0. { return hazed; }
     return mix(hazed, sky_radiance(direction), edge_fade);

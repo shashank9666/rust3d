@@ -319,6 +319,7 @@ pub struct GpuMesh {
     draw_bounds: Option<DrawBounds>,
     draw_sections: Vec<(std::ops::Range<u32>, DrawBounds)>,
     surface: f32,
+    terrain_half_extent: [f32; 2],
     vertices: wgpu::Buffer,
     count: u32,
     textured: Option<TexturedMesh>,
@@ -2513,6 +2514,7 @@ impl Viewport {
         debug_assert_eq!(original.count as usize, vertices.len());
         let mut variant = upload_vertices(&self.state.device, vertices, name);
         variant.surface = original.surface;
+        variant.terrain_half_extent = original.terrain_half_extent;
         variant.textured = original.textured.clone();
         if let Some(textured) = &mut variant.textured {
             for (center, prim) in textured.blend_centers.iter_mut().zip(&textured.primitives) {
@@ -2532,6 +2534,12 @@ impl Viewport {
     pub fn upload_landscape(&self, mesh: &Mesh, stage: bool) -> GpuMesh {
         let mut gpu = self.upload(mesh);
         gpu.surface = if stage { 2.0 } else if mesh.reference_grid { 3.0 } else { 1.0 };
+        if !stage {
+            if let Some(bounds) = gpu.draw_bounds {
+                let half = bounds.min.abs().max(bounds.max.abs());
+                gpu.terrain_half_extent = [half.x, half.z];
+            }
+        }
         gpu
     }
 
@@ -2890,6 +2898,7 @@ impl Viewport {
             .chain(instances.iter().map(|item| {
                 let mut data = InstanceData::new(item.transform, item.selected);
                 data.selection[1] = item.mesh.surface;
+                data.selection[2..4].copy_from_slice(&item.mesh.terrain_half_extent);
                 data
             }))
             .collect();
@@ -3381,6 +3390,7 @@ fn upload_vertices(device: &wgpu::Device, vertices: &[Vertex], label: &str) -> G
         draw_bounds: DrawBounds::new(vertices),
         draw_sections: Vec::new(),
         surface: 0.0,
+        terrain_half_extent: [0.; 2],
         textured: None,
         id: NEXT_MESH.fetch_add(1, Ordering::Relaxed),
         vertices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {

@@ -38,6 +38,8 @@ struct BakedShadow { world_to_atlas: mat4x4<f32>, params: vec4<f32> };
 
 @group(0) @binding(4) var<uniform> live_shadow: BakedShadow;
 @group(0) @binding(5) var live_shadow_map: texture_depth_2d;
+@group(0) @binding(6) var<uniform> spot_shadow: BakedShadow;
+@group(0) @binding(7) var spot_shadow_map: texture_depth_2d;
 
 struct Material {
     base: vec4<f32>, params: vec4<f32>, flags: vec4<f32>, emissive: vec4<f32>,
@@ -270,7 +272,32 @@ fn legacy_sun() -> bool {
     return scene.display.y > 0.5 && scene.display.z < 0.5 && scene.sun.w < 0.5;
 }
 
+// Perspective local map: bias the receiver in metres toward the light
+// before projection instead of applying the directional map's NDC bias.
+fn spot_visibility(world: vec3<f32>, normal: vec3<f32>, cosine: f32, light: PreviewLight) -> f32 {
+    let toward = normalize(light.position_kind.xyz - world);
+    let receiver = world + normal * mix(0.018, 0.004, cosine) + toward * 0.003;
+    let clip = spot_shadow.world_to_atlas * vec4<f32>(receiver, 1.0);
+    if clip.w <= 0.0 { return 1.0; }
+    let p = clip.xyz / clip.w;
+    if max(abs(p.x), abs(p.y)) >= 1.0 || p.z < 0.0 || p.z >= 1.0 { return 1.0; }
+    let size = vec2<i32>(textureDimensions(spot_shadow_map));
+    let uv = p.xy * vec2<f32>(0.5, -0.5) + 0.5;
+    let pixel = vec2<i32>(uv * vec2<f32>(size));
+    var sum = 0.0;
+    for (var y = -1; y <= 1; y += 1) {
+        for (var x = -1; x <= 1; x += 1) {
+            let q = clamp(pixel + vec2<i32>(x, y), vec2<i32>(0), size - 1);
+            sum += select(0.0, 1.0, p.z <= textureLoad(spot_shadow_map, q, 0));
+        }
+    }
+    return sum / 9.0;
+}
+
 fn light_visibility(i: u32, world: vec3<f32>, normal: vec3<f32>, cosine: f32, receiver_plane: vec3<f32>) -> f32 {
+    if u32(spot_shadow.params.x) == i + 1u {
+        return spot_visibility(world, normal, cosine, scene.lights[i]);
+    }
     if u32(live_shadow.params.x) == i + 1u {
         return live_visibility(world, normal, cosine, receiver_plane);
     }

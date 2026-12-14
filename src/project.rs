@@ -71,6 +71,7 @@ impl SceneActorKind {
             width: 5.,
             height: 3.,
             atmosphere_sun: false,
+            live_shadows: None,
             temperature_kelvin: None,
         };
         match self {
@@ -358,6 +359,9 @@ pub struct LightSettings {
     pub height: f32,
     #[serde(default, skip_serializing_if = "is_false")]
     pub atmosphere_sun: bool,
+    /// None preserves the legacy atmosphere-sun shadow selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_shadows: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature_kelvin: Option<f32>,
 }

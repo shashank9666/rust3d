@@ -627,6 +627,7 @@ impl Editor {
                             "Rotation drives the sky, cloud lighting and aerial perspective.",
                         )
                         .changed();
+                    changed |= live_shadow_control(ui, &mut light.live_shadows);
                 }
                 changed |= number(ui, "Intensity", &mut light.intensity, 0. ..=64., 0.05);
                 changed |= color(ui, "Light Color", &mut light.color);
@@ -655,6 +656,7 @@ impl Editor {
                 );
                 if kind == SceneActorKind::SpotLight {
                     changed |= number(ui, "Outer Cone Angle", &mut light.cone_deg, 1. ..=89., 0.2);
+                    changed |= live_shadow_control(ui, &mut light.live_shadows);
                 }
                 if kind == SceneActorKind::RectLight {
                     changed |= number(ui, "Source Width", &mut light.width, 0.05..=100., 0.1);
@@ -949,4 +951,34 @@ fn color(ui: &mut egui::Ui, label: &str, value: &mut [f32; 3]) -> bool {
         ui.color_edit_button_rgb(value).changed()
     })
     .inner
+}
+
+// Keep Auto distinct from explicit On/Off so existing scenes retain their look.
+fn live_shadow_control(ui: &mut egui::Ui, value: &mut Option<bool>) -> bool {
+    let previous = *value;
+    ui.horizontal(|ui| {
+        ui.label("Live Shadows").on_hover_text(
+            "One directional light and one spot light can use live maps. The atmosphere sun has priority for the directional map; otherwise the first eligible light in scene order wins. Baked shadows are separate.",
+        );
+        let control = egui::ComboBox::from_id_salt("light_live_shadows")
+            .selected_text(match *value {
+                None => "Auto",
+                Some(true) => "On",
+                Some(false) => "Off",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(value, None, "Auto");
+                let on = ui.selectable_value(value, Some(true), "On");
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-light-shadows-on"), on.rect));
+                #[cfg(not(test))]
+                let _ = on;
+                ui.selectable_value(value, Some(false), "Off");
+            });
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-light-shadows-menu"), control.response.rect));
+        #[cfg(not(test))]
+        let _ = control;
+    });
+    previous != *value
 }

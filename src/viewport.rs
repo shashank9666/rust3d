@@ -1522,7 +1522,12 @@ impl SceneEffects {
                 ],
                 shape: [
                     settings.cone_deg.clamp(1.0, 89.5).to_radians().cos(),
-                    (settings.width * scale).max(0.01),
+                    if kind == 1. || kind == 3. {
+                        // Directional and spot lights do not use rectangular extent.
+                        f32::from(settings.live_shadows.unwrap_or(use_sun))
+                    } else {
+                        (settings.width * scale).max(0.01)
+                    },
                     (settings.height * scale).max(0.01),
                     f32::from(use_sun),
                 ],
@@ -1534,6 +1539,34 @@ impl SceneEffects {
 
 // One compact, non-virtual directional depth map shared by viewport and capture.
 const LIVE_SHADOW_EDGE: u32 = 1024;
+const LIVE_SPOT_SHADOW_EDGE: u32 = 512;
+
+impl SceneEffects {
+    fn live_shadow_slot(&self, kind: f32) -> Option<usize> {
+        let lights = self.lights.iter().enumerate().filter(|(_, light)| {
+            light.position_kind[3] == kind && light.color_power[3] > 0. && light.shape[1] > 0.5
+        });
+        if kind == 1. {
+            if let Some((slot, _)) = lights.clone().find(|(_, light)| light.shape[3] > 0.5) {
+                return Some(slot);
+            }
+        }
+        lights.map(|(slot, _)| slot).next()
+    }
+
+    fn live_spot_projection(&self) -> Option<(usize, Mat4)> {
+        let slot = self.live_shadow_slot(3.)?;
+        let light = self.lights[slot];
+        let origin = Vec3::from_array(light.position_kind[..3].try_into().ok()?);
+        let direction = Vec3::from_array(light.direction_range[..3].try_into().ok()?);
+        let far = light.direction_range[3];
+        let near = (far * 0.01).clamp(0.005, 0.05).min(far * 0.5);
+        let up = if direction.y.abs() > 0.98 { Vec3::Z } else { Vec3::Y };
+        let projection = Mat4::perspective_rh(2. * light.shape[0].acos(), 1., near, far)
+            * Mat4::look_to_rh(origin, direction, up);
+        projection.is_finite().then_some((slot, projection))
+    }
+}
 
 fn live_sun_projection(basis: &ViewBasis, distance: f32, toward_sun: Vec3) -> Mat4 {
     let radius = (distance * 1.25).clamp(16., 96.);
@@ -1551,7 +1584,7 @@ fn live_sun_projection(basis: &ViewBasis, distance: f32, toward_sun: Vec3) -> Ma
         * light_view
 }
 
-struct LiveSunShadow {
+struct LiveDepthShadow {
     view: wgpu::TextureView,
     buffer: wgpu::Buffer,
     group: wgpu::BindGroup,
@@ -1561,7 +1594,7 @@ struct LiveSunShadow {
     casters: Vec<(u64, Mat4)>,
 }
 
-impl LiveSunShadow {
+impl LiveDepthShadow {
     fn new(
         device: &wgpu::Device,
         view: wgpu::TextureView,
@@ -1570,7 +1603,7 @@ impl LiveSunShadow {
         materials: &wgpu::BindGroupLayout,
     ) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("live sun depth draw"),
+            label: Some("live shadow depth draw"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::VERTEX,
@@ -1583,7 +1616,7 @@ impl LiveSunShadow {
             }],
         });
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("live sun depth draw"),
+            label: Some("live shadow depth draw"),
             layout: &layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
@@ -1613,7 +1646,7 @@ impl LiveSunShadow {
                 });
             }
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("live sun depth layout"),
+                label: Some("live shadow depth layout"),
                 bind_group_layouts: &groups,
                 push_constant_ranges: &[],
             });
@@ -1684,7 +1717,7 @@ impl LiveSunShadow {
             return;
         }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("live sun occluders"),
+            label: Some("live shadow occluders"),
             color_attachments: &[],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &self.view,
@@ -1804,7 +1837,8 @@ pub struct Viewport {
     scene_buffer: wgpu::Buffer,
     shadow_buffer: wgpu::Buffer,
     shadow_texture: wgpu::Texture,
-    live_sun: LiveSunShadow,
+    live_sun: LiveDepthShadow,
+    live_spot: LiveDepthShadow,
     baked_shadow: Option<std::sync::Arc<crate::light_bake::Shadow>>,
     scene_effects: SceneEffects,
     lake_camera_layout: wgpu::BindGroupLayout,
@@ -1920,6 +1954,29 @@ impl Viewport {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let spot_view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("live spot depth map"),
+                size: wgpu::Extent3d {
+                    width: LIVE_SPOT_SHADOW_EDGE,
+                    height: LIVE_SPOT_SHADOW_EDGE,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let spot_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("live spot transform"),
+            size: 144,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("viewport camera layout"),
             entries: &[
@@ -1985,6 +2042,26 @@ impl Viewport {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(80),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let camera_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2015,6 +2092,14 @@ impl Viewport {
                     binding: 5,
                     resource: wgpu::BindingResource::TextureView(&live_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: spot_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&spot_view),
+                },
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2024,7 +2109,9 @@ impl Viewport {
         });
         let materials = MaterialResources::new(device, &state.queue);
         let live_sun =
-            LiveSunShadow::new(device, live_view, live_buffer, &shader, &materials.layout);
+            LiveDepthShadow::new(device, live_view, live_buffer, &shader, &materials.layout);
+        let live_spot =
+            LiveDepthShadow::new(device, spot_view, spot_buffer, &shader, &materials.layout);
         let textured_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("textured viewport pipeline layout"),
             bind_group_layouts: &[&camera_layout, &materials.layout],
@@ -2306,6 +2393,7 @@ impl Viewport {
             shadow_buffer,
             shadow_texture,
             live_sun,
+            live_spot,
             baked_shadow: None,
             scene_effects: SceneEffects::zeroed(),
             lake_camera_layout: camera_layout,
@@ -2806,19 +2894,23 @@ impl Viewport {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("viewport passes"),
         });
-        let live_projection = (!self.unlit
+        let live_enabled = !self.unlit
             && !mode.diagnostic()
-            && ((self.scene_effects.display[3] as u32) >> 3) != 1)
-            .then(|| {
-                let slot = self
-                    .scene_effects
-                    .lights
-                    .iter()
-                    .position(|light| light.shape[3] > 0.5 && light.color_power[3] > 0.)?;
-                let dir = Vec3::from_array(self.scene_effects.sun[..3].try_into().ok()?);
-                Some((slot, live_sun_projection(&basis, camera.distance, dir)))
-            })
-            .flatten();
+            && ((self.scene_effects.display[3] as u32) >> 3) != 1;
+        let live_projection = live_enabled.then(|| {
+            let slot = self.scene_effects.live_shadow_slot(1.)?;
+            let direction = self.scene_effects.lights[slot].direction_range;
+            let toward = -Vec3::new(direction[0], direction[1], direction[2]);
+            Some((slot, live_sun_projection(&basis, camera.distance, toward)))
+        }).flatten();
+        let spot_projection = live_enabled.then(|| self.scene_effects.live_spot_projection()).flatten();
+        self.live_spot.render(
+            queue,
+            &mut encoder,
+            spot_projection,
+            &self.instance_buffer,
+            instances,
+        );
         self.live_sun.render(
             queue,
             &mut encoder,
@@ -3426,6 +3518,7 @@ mod tests {
         let light = LightSettings {
             intensity: 0.7, color: [1.,0.8,0.6], range: 10.,
             cone_deg: 45., width: 5., height: 3., atmosphere_sun: false,
+            live_shadows: None,
             temperature_kelvin: None,
         };
         let device = &state.device;
@@ -4055,6 +4148,7 @@ mod tests {
             cone_deg: 45.,
             width: 5.,
             height: 3.,
+            live_shadows: None,
             temperature_kelvin: None,
         });
         let sun_transform = Mat4::from_quat(glam::Quat::from_rotation_arc(
@@ -4151,6 +4245,7 @@ mod tests {
                 cone_deg: 45.,
                 width: 5.,
                 height: 3.,
+                live_shadows: None,
                 temperature_kelvin: None,
             });
             v.set_scene_effects([(&clouds, Mat4::IDENTITY), (&sun, transform(elev))]);
@@ -5152,7 +5247,7 @@ mod tests {
             .map(|s| Viewport::with_scene_shader(&state, false, &s));
         let sun = SceneActor::DirectionalLight(LightSettings {
             color: [1.; 3], intensity: 1.5, range: 10., cone_deg: 45.,
-            width: 1., height: 1., atmosphere_sun: true, temperature_kelvin: None,
+            width: 1., height: 1., atmosphere_sun: true, live_shadows: None, temperature_kelvin: None,
         });
         let tilt = 0.32;
         let points = [[-60., -60. * tilt, -60.], [-60., -60. * tilt, 60.],
@@ -5214,6 +5309,7 @@ mod tests {
             width: 1.,
             height: 1.,
             atmosphere_sun: true,
+            live_shadows: None,
             temperature_kelvin: None,
         });
         let rotation = Mat4::from_rotation_x(-0.45);
@@ -5282,6 +5378,143 @@ mod tests {
 
     #[test]
     #[ignore = "requires a wgpu adapter"]
+    fn live_spot_shadows_only_its_own_light_in_preview_and_export() {
+        use crate::project::{LightSettings, SceneActor};
+        let state = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        eprintln!("Shadow test adapter: {:?}", state.adapter.get_info());
+        let key = LightSettings {
+            color: [1., 0., 0.],
+            intensity: 1.6,
+            range: 10.,
+            cone_deg: 45.,
+            width: 1.,
+            height: 1.,
+            atmosphere_sun: false,
+            live_shadows: Some(true),
+            temperature_kelvin: None,
+        };
+        let spot = SceneActor::SpotLight(key);
+        let disabled = SceneActor::SpotLight(LightSettings { live_shadows: Some(false), ..key });
+        let fill = SceneActor::DirectionalLight(LightSettings {
+            color: [0., 0., 1.], intensity: 0.6, live_shadows: Some(false), ..key
+        });
+        let light_pose = Mat4::from_translation(Vec3::new(0., 1., 3.));
+        let camera = OrbitCamera {
+            target: Vec3::new(0., -0.483, 0.),
+            distance: 4.,
+            yaw: 0.,
+            pitch: 0.,
+        };
+        let mut viewport = Viewport::new(&state);
+        let mut export = Viewport::new_capture(&state);
+        for target in [&mut viewport, &mut export] {
+            target.show_grid = false;
+            target.set_scene_effects([(&fill, Mat4::IDENTITY), (&spot, light_pose)]);
+        }
+        let plane = |r: f32| Mesh {
+            vertices: [
+                [-r, -r, 0.],
+                [r, -r, 0.],
+                [r, r, 0.],
+                [-r, -r, 0.],
+                [r, r, 0.],
+                [-r, r, 0.],
+            ]
+            .into_iter()
+            .map(|position| Vertex {
+                position,
+                normal: [0., 0., 1.],
+                color: [0.55; 3],
+            })
+            .collect(),
+            ..Mesh::default()
+        };
+        let ground = viewport.upload(&plane(2.));
+        let caster = viewport.upload(&plane(0.28));
+        let sample = |v: &mut Viewport, x| {
+            v.render(
+                [64, 64],
+                &camera,
+                &[
+                    Instance {
+                        mesh: &ground,
+                        transform: Mat4::IDENTITY,
+                        selected: false,
+                    },
+                    Instance {
+                        mesh: &caster,
+                        transform: Mat4::from_translation(Vec3::new(x, 0., 1.)),
+                        selected: false,
+                    },
+                ],
+            );
+            let pixels = read64(&state, v);
+            let i = (32 * 64 + 32) * 4;
+            [pixels[i], pixels[i + 2]]
+        };
+        let shadow = sample(&mut viewport, 0.);
+        let lit = sample(&mut viewport, 1.25);
+        assert!(lit[0] > shadow[0] + 35, "expected spot shadow: {shadow:?} -> {lit:?}");
+        assert!(shadow[1] > 0);
+        assert_eq!(lit[1], shadow[1], "spot occlusion must not dim blue fill");
+        assert_eq!(sample(&mut export, 0.), shadow);
+        assert_eq!(sample(&mut export, 1.25), lit);
+
+        // Moving the light invalidates the map even when occluders stay put.
+        let moved = Mat4::from_translation(Vec3::new(1.4, 1., 3.));
+        viewport.set_scene_effects([(&fill, Mat4::IDENTITY), (&spot, moved)]);
+        assert!(sample(&mut viewport, 0.)[0] > shadow[0] + 35);
+        viewport.set_scene_effects([(&fill, Mat4::IDENTITY), (&disabled, light_pose)]);
+        assert_eq!(sample(&mut viewport, 0.), lit);
+        viewport.set_scene_effects([(&fill, Mat4::IDENTITY), (&spot, light_pose)]);
+        assert_eq!(sample(&mut viewport, 0.), shadow);
+
+        let directional = SceneActor::DirectionalLight(LightSettings {
+            color: [0., 0., 1.], intensity: 0.6, live_shadows: Some(true), ..key
+        });
+        let aim = Mat4::from_rotation_x(-0.45);
+        viewport.set_scene_effects([(&fill, aim), (&spot, light_pose)]);
+        let only_spot = sample(&mut viewport, 0.);
+        viewport.set_scene_effects([(&directional, aim), (&spot, light_pose)]);
+        let both_shadowed = sample(&mut viewport, 0.);
+        assert_eq!(both_shadowed[0], only_spot[0]);
+        assert!(both_shadowed[1] + 20 < only_spot[1],
+            "directional shadow should also darken its own light: {only_spot:?} -> {both_shadowed:?}");
+        assert!(viewport.live_sun.previous.is_some() && viewport.live_spot.previous.is_some());
+    }
+
+    #[test]
+    fn live_shadow_choices_preserve_legacy_and_ignore_atmosphere_when_explicit() {
+        use crate::project::{LightSettings, SceneActor};
+        let mut light = LightSettings {
+            intensity: 1., color: [1.; 3], range: 10., cone_deg: 45.,
+            width: 1., height: 1., atmosphere_sun: true, live_shadows: None,
+            temperature_kelvin: None,
+        };
+        let legacy = serde_json::to_value(light).unwrap();
+        assert!(legacy.get("live_shadows").is_none());
+        let legacy = serde_json::from_value(legacy).unwrap();
+        let ordinary = SceneActor::DirectionalLight(crate::project::LightSettings {
+            live_shadows: Some(true),
+            atmosphere_sun: false,
+            ..light
+        });
+        light.live_shadows = Some(false);
+        let saved = serde_json::to_value(light).unwrap();
+        assert_eq!(saved["live_shadows"], false);
+        let off = SceneActor::DirectionalLight(serde_json::from_value(saved).unwrap());
+        let legacy = SceneActor::DirectionalLight(legacy);
+        let actors = [(&ordinary, Mat4::IDENTITY), (&legacy, Mat4::IDENTITY)];
+        assert_eq!(SceneEffects::from_actors(actors).live_shadow_slot(1.), Some(1));
+        let effects = SceneEffects::from_actors([(&ordinary, Mat4::IDENTITY), (&off, Mat4::IDENTITY)]);
+        assert_eq!(effects.live_shadow_slot(1.), Some(0));
+        assert_eq!(effects.sun[3], 1.);
+        assert_eq!(effects.lights[0].shape[3], 0.);
+        assert_eq!(SceneEffects::from_actors([(&off, Mat4::IDENTITY)]).live_shadow_slot(1.), None);
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
     fn baked_depth_darkens_only_the_matching_directional_light() -> anyhow::Result<()> {
         use crate::project::{LightSettings, SceneActor};
         let state = gpu_fixture();
@@ -5322,6 +5555,7 @@ mod tests {
                 width: 1.,
                 height: 1.,
                 atmosphere_sun: false,
+                live_shadows: None,
                 temperature_kelvin: None,
             })
         };
@@ -5427,6 +5661,7 @@ mod tests {
             width: 5.,
             height: 3.,
             atmosphere_sun: false,
+            live_shadows: None,
             temperature_kelvin: None,
         };
         let front = Mat4::from_translation(Vec3::Z * 3.);

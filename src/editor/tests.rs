@@ -2264,3 +2264,60 @@ fn viewport_show_bloom_is_independent_from_the_movie_grade_and_resets() -> Resul
     assert_eq!(app.display_grade(), grade);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a native wgpu adapter and clicks the actual Details controls"]
+fn spotlight_details_live_shadow_setting_saves_and_reopens() -> Result<()> {
+    use crate::project::{SceneActor, SceneActorKind};
+    let state = offscreen_gpu()?;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let dir = tempfile::tempdir()?;
+    let mut app = Editor::from_project(Viewport::new(&state), Project::open(dir.path())?)?;
+    let i = app.project.place_scene_actor(SceneActorKind::SpotLight, Vec3::ZERO)?;
+    app.selected_actor = Some(i);
+    app.dirty = false;
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 900.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.actor_details(ui));
+            },
+        );
+    };
+    let click = |app: &mut Editor, name| -> Result<()> {
+        let pos = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(name)))
+            .context(name)?.center();
+        for pressed in [true, false] {
+            draw(app, vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        Ok(())
+    };
+    draw(&mut app, vec![]);
+    draw(&mut app, vec![]);
+    click(&mut app, "test-light-shadows-menu")?;
+    draw(&mut app, vec![]);
+    draw(&mut app, vec![]);
+    click(&mut app, "test-light-shadows-on")?;
+    let get = |p: &Project| match p.actors[i].scene {
+        Some(SceneActor::SpotLight(light)) => light.live_shadows,
+        _ => panic!("expected a spotlight"),
+    };
+    assert_eq!(get(&app.project), Some(true));
+    assert!(app.dirty);
+    assert!(app.save());
+    assert_eq!(get(&Project::open(dir.path())?), Some(true));
+    Ok(())
+}

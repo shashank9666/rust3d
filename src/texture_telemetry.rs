@@ -86,4 +86,3 @@ fn texture_meter_counts_retained_and_replaced_texture_payloads_once() {
     assert_eq!(meter.snapshot().live.bytes(), 0);
     assert_eq!(meter.snapshot().uploaded_bytes, 144);
 }
-

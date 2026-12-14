@@ -1,5 +1,9 @@
 # Renderer Preview
 
+## Experimental ambient occlusion
+
+Enable **Viewport Show > Post Processing > Ambient Occlusion (Experimental)**. This viewport-only test uses a bounded camera depth map and two radial samples in eight directions to darken visible nearby diffuse ambient light. It is disabled by default. It is not GI, a full separate GTAO pass, or an export setting; off-camera geometry cannot contribute.
+
 The original repository builds the root desktop editor. The experimental renderer, custom WGSL, and local MCP tools are available in the [separate Rust3D public copy](https://github.com/shashank9666/rust3d-public/tree/main/renderer-preview).
 
 See the [preview documentation and setup guides](https://github.com/shashank9666/rust3d-public/blob/main/documentation/renderer-preview.md). Use a copy of an important project before opening it in the preview. The preview is not required to build the root editor and may save fields the root editor does not accept.

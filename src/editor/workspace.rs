@@ -2397,6 +2397,7 @@ pub(super) struct PostShowFlags {
     bloom: bool,
     color_grading: bool,
     pub(super) depth_of_field: bool,
+    pub(super) ambient_occlusion: bool,
     film_grain: bool,
     tonemapper: bool,
     vignette: bool,
@@ -2408,6 +2409,7 @@ impl Default for PostShowFlags {
             bloom: true,
             color_grading: true,
             depth_of_field: true,
+            ambient_occlusion: false,
             film_grain: true,
             tonemapper: true,
             vignette: true,
@@ -2690,6 +2692,7 @@ impl Editor {
                 ui.weak("ALL SHOW FLAGS");
                 let post = &mut self.chrome.show.post;
                 let rows = [
+                    ("Ambient Occlusion (Experimental)", "test-viewport-show-ssao", &mut post.ambient_occlusion),
                     ("Bloom", "test-viewport-show-bloom", &mut post.bloom),
                     ("Color Grading", "test-viewport-show-color-grading", &mut post.color_grading),
                     ("Depth of Field", "test-viewport-show-dof", &mut post.depth_of_field),

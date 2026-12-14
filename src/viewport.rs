@@ -1878,6 +1878,7 @@ pub struct Viewport {
     pub unlit: bool,
     pub view_mode: ViewMode,
     pub realtime: bool,
+    pub(crate) screen_ambient_occlusion: bool,
     pub material_quality: u8,
     pub outdoor: bool,
     pub fov_deg: f32,
@@ -2479,6 +2480,7 @@ impl Viewport {
             unlit: false,
             view_mode: ViewMode::default(),
             realtime: false,
+            screen_ambient_occlusion: false,
             material_quality: 0,
             outdoor: false,
             fov_deg: 45.0,
@@ -2810,6 +2812,8 @@ impl Viewport {
             self.display_grade
         };
         self.scene_effects.display[0] = mode as u8 as f32;
+        let ao = self.screen_ambient_occlusion && !self.unlit && mode == ViewMode::Lit;
+        self.scene_effects.display[3] = (((self.scene_effects.display[3] as u32) & 127) | (u32::from(ao) << 7)) as f32;
         self.scene_effects.display[1] = f32::from(self.outdoor);
         let camera_basis = camera.basis(config);
         let lake_count = if self.supports_lakes() {
@@ -3033,7 +3037,7 @@ impl Viewport {
         });
         let live_enabled = !self.unlit
             && !mode.diagnostic()
-            && ((self.scene_effects.display[3] as u32) >> 3) != 1;
+            && (((self.scene_effects.display[3] as u32) >> 3) & 7) != 1;
         let live_projection = live_enabled.then(|| {
             let slot = self.scene_effects.live_shadow_slot(1.)?;
             let direction = self.scene_effects.lights[slot].direction_range;
@@ -3048,7 +3052,7 @@ impl Viewport {
         self.contact_depth.render(
             queue,
             &mut encoder,
-            contact_enabled.then_some((0, view_projection)),
+            (contact_enabled || ao).then_some((0, view_projection)),
             &self.instance_buffer,
             instances,
         );
@@ -6010,6 +6014,45 @@ mod tests {
         assert!(both_shadowed[1] + 20 < only_spot[1],
             "directional shadow should also darken its own light: {only_spot:?} -> {both_shadowed:?}");
         assert!(viewport.live_sun.previous.is_some() && viewport.live_spot.previous.is_some());
+    }
+
+    #[test]
+    #[ignore = "requires native wgpu adapter and pixel readback"]
+    fn experimental_ambient_occlusion_grounds_visible_contacts_without_self_shadowing() -> anyhow::Result<()> {
+        use crate::project::{SceneActor, SceneActorKind};
+        let state = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        eprintln!("AO adapter: {:?}", state.adapter.get_info());
+        let mut view = Viewport::new_capture(&state);
+        view.show_grid = false;
+        let plane = |radius: f32| Mesh {
+            vertices: [[-radius,-radius,0.],[radius,-radius,0.],[radius,radius,0.],[-radius,-radius,0.],[radius,radius,0.],[-radius,radius,0.]]
+                .into_iter().map(|position| Vertex {position,normal:[0.,0.,1.],color:[0.7;3]}).collect(),
+            ..Mesh::default()
+        };
+        let floor = view.upload(&plane(1.5));
+        let detail = view.upload(&plane(0.12));
+        let camera = OrbitCamera { target: Vec3::ZERO, distance: 3., yaw: 0., pitch: 0. };
+        let sky = SceneActorKind::SkyLight.settings();
+        assert!(matches!(sky, SceneActor::SkyLight(_)));
+        view.set_scene_effects([(&sky, Mat4::IDENTITY)]);
+        let mut capture = |enabled, include_detail| -> anyhow::Result<Vec<u8>> {
+            view.screen_ambient_occlusion = enabled;
+            let mut instances = vec![Instance { mesh: &floor, transform: Mat4::IDENTITY, selected: false }];
+            if include_detail {
+                instances.push(Instance {mesh: &detail, transform: Mat4::from_translation(Vec3::new(0.04,0.,0.12)), selected:false});
+            }
+            view.render([128,128], &camera, &instances);
+            let mut pixels = Vec::new();
+            view.read_rgba([128,128], &mut None, &mut pixels)?;
+            Ok(pixels)
+        };
+        assert_eq!(capture(false,false)?,capture(true,false)?);
+        let baseline = capture(false,true)?;
+        let ao = capture(true,true)?;
+        let grounded = baseline.chunks_exact(4).zip(ao.chunks_exact(4)).filter(|(a,b)| a[0] > b[0].saturating_add(2)).count();
+        assert!(grounded > 10, "AO must darken the immediate surroundings of the nearer surface, got {grounded}");
+        assert_eq!(baseline[0..4], ao[0..4], "distant region not affected");
+        Ok(())
     }
 
     #[test]

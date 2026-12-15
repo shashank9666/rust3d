@@ -76,10 +76,56 @@ fn normalized_name(name: &str) -> String {
     key.strip_prefix("mixamorig").unwrap_or(&key).to_owned()
 }
 
+// Resolve common mannequin-style suffixes on actual skin joints only. Do
+// not guess from a substring: twist, IK and auxiliary joints are independent.
+fn mannequin_bone(key: &str) -> Option<&'static str> {
+    let (side, stem) = if let Some(s) = key.strip_suffix('l') {
+        ("left", s)
+    } else {
+        ("right", key.strip_suffix('r')?)
+    };
+    let part = match stem {
+        "clavicle" => "Shoulder",
+        "upperarm" => "UpperArm",
+        "lowerarm" => "LowerArm",
+        "hand" => "Hand",
+        "thigh" => "UpperLeg",
+        "calf" => "LowerLeg",
+        "foot" => "Foot",
+        "ball" => "Toes",
+        _ => {
+            let (digit, segment) = stem.split_at_checked(stem.len().checked_sub(2)?)?;
+            let finger = match digit {
+                "index" => "Index",
+                "middle" => "Middle",
+                "ring" => "Ring",
+                "pinky" => "Little",
+                "thumb" => "Thumb",
+                _ => return None,
+            };
+            let section = match (digit, segment) {
+                ("thumb", "01") => "Metacarpal",
+                ("thumb", "02") | (_, "01") => "Proximal",
+                (_, "02") => "Intermediate",
+                (_, "03") => "Distal",
+                _ => return None,
+            };
+            return BONES.iter().copied().find(|b| {
+                b.strip_prefix(side).and_then(|s| s.strip_prefix(finger)) == Some(section)
+            });
+        }
+    };
+    BONES.iter().copied().find(|b| b.strip_prefix(side) == Some(part))
+}
+
 fn glb_name(name: &str) -> Option<&'static str> {
     let key = normalized_name(name);
     let mixamo_alias = match key.as_str() {
         "pelvis" => "hips",
+        "spine01" => "spine",
+        "spine02" => "chest",
+        "spine03" => "upperChest",
+        "neck01" => "neck",
         "spine1" => "chest",
         "spine2" => "upperChest",
         "leftarm" => "leftUpperArm",
@@ -92,7 +138,8 @@ fn glb_name(name: &str) -> Option<&'static str> {
         "rightleg" => "rightLowerLeg",
         "lefttoebase" => "leftToes",
         "righttoebase" => "rightToes",
-        _ => return BONES.iter().copied().find(|b| b.eq_ignore_ascii_case(&key)),
+        _ => return BONES.iter().copied().find(|b| b.eq_ignore_ascii_case(&key))
+            .or_else(|| mannequin_bone(&key)),
     };
     Some(mixamo_alias)
 }
@@ -336,6 +383,31 @@ mod tests {
         );
         let invalid = json!({"extensions":{"VRMC_vrm":{"humanoid":{"humanBones":{"hips":{"node":5},"leftUpperArm":{"node":5}}}}}});
         assert!(bindings(&invalid, joints).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn mannequin_suffixes_resolve_without_guessing_twists_or_overriding_vrm() -> Result<()> {
+        let labels = [
+            "rig|pelvis", "spine_01", "spine_02", "spine_03", "neck_01", "thigh_l",
+            "calf_L", "foot_l", "ball_l", "clavicle_r", "upperarm_r", "lowerarm_r",
+            "hand_r", "pinky_02_l", "thumb_01_r", "thumb_02_r", "index_03_l",
+            "upperarm_twist_01_r", "ik_foot_l", "lowerarm_prox_l", "index_metacarpal_l",
+        ];
+        let joints = labels.iter().copied().map(Some).enumerate();
+        let mapped = bindings(&Value::Null, joints.clone())?;
+        let wanted = [
+            "hips", "spine", "chest", "upperChest", "neck", "leftUpperLeg", "leftLowerLeg",
+            "leftFoot", "leftToes", "rightShoulder", "rightUpperArm", "rightLowerArm",
+            "rightHand", "leftLittleIntermediate", "rightThumbMetacarpal",
+            "rightThumbProximal", "leftIndexDistal",
+        ];
+        assert_eq!(mapped.len(), wanted.len());
+        for (i, bone) in wanted.iter().enumerate() { assert_eq!(mapped[*bone], i); }
+        let mixed = bindings(&Value::Null, joints.clone().chain([(100, Some("LeftFoot"))]))?;
+        assert!(!mixed.contains_key("leftFoot"));
+        let vrm = json!({"extensions":{"VRMC_vrm":{"humanoid":{"humanBones":{"hips":{"node":1}}}}}});
+        assert_eq!(bindings(&vrm, joints)?, Bindings::from([("hips", 1)]));
         Ok(())
     }
 

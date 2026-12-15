@@ -790,8 +790,12 @@ pub struct Span {
     pub morphs: [Vec<[Vec3; 2]>; crate::mouth::MORPH_COUNT],
 }
 
+#[path = "vrm_constraints.rs"]
+mod vrm_constraints;
+
 #[derive(Clone, Debug)]
 pub struct Rig {
+    constraints: vrm_constraints::Plan,
     local: Vec<Pose>,
     order: Vec<usize>,
     parents: Vec<Option<usize>>,
@@ -1007,6 +1011,7 @@ impl Rig {
             skins,
             embedded_count: clips.len(),
             clips,
+            constraints: Default::default(),
             humanoid: Bindings::new(),
             vrm_humanoid: false,
             spans: Vec::new(),
@@ -1019,6 +1024,7 @@ impl Rig {
 
     pub(crate) fn read_humanoid(&mut self, document: &gltf::Document, json: &[u8]) {
         let Ok(value) = serde_json::from_slice::<serde_json::Value>(json) else { return; };
+        self.constraints = vrm_constraints::Plan::read(&value, &self.parents, &self.local);
         let joints = self.skins.iter().flat_map(|skin| skin.joints.iter().copied())
             .collect::<std::collections::BTreeSet<_>>();
         let candidates = document.nodes()
@@ -1073,11 +1079,54 @@ impl Rig {
         }).collect()
     }
 
+    /// Reconcile a source A-pose with a target T-pose before transferring
+    /// motion. Both arm segments must be mapped and keyed, or retain the
+    /// original rest-relative behavior. Never change either skeleton's bind pose.
+    fn align_arm_rest(&self, source: &Rig, clip: &Clip, rest: &mut [Option<RestJoint>]) {
+        let from = source.global_poses(&source.local);
+        let to = self.global_poses(&self.local);
+        for names in [
+            ["leftUpperArm", "leftLowerArm", "leftHand"],
+            ["rightUpperArm", "rightLowerArm", "rightHand"],
+        ] {
+            let chain = |rig: &Rig| -> Option<[usize; 3]> {
+                let [a, b, c] = names.map(|name| rig.humanoid.get(name).copied());
+                let (a, b, c) = (a?, b?, c?);
+                (rig.parents[b] == Some(a) && rig.parents[c] == Some(b)).then_some([a, b, c])
+            };
+            let (Some(src), Some(dst)) = (chain(source), chain(self)) else { continue; };
+            if !src[..2].iter().all(|&i| clip.channels.iter().any(|c|
+                c.node == i && c.kind == Property::Rotation)) { continue; }
+            let positions = |matrices: &[Mat4], ids: [usize; 3]| {
+                ids.map(|i| matrices[i].w_axis.truncate())
+            };
+            let Some([upper, lower]) = arm_rest_alignment(positions(&from, src), positions(&to, dst))
+                else { continue; };
+            if dst[..2].iter().any(|&i| rest[i].is_none()) { continue; }
+            // Carry the forearm's corrected frame into hands and fingers so
+            // their animated deltas do not reintroduce the original offset.
+            let mut corrections = vec![Quat::IDENTITY; self.parents.len()];
+            for &i in &self.order {
+                let parent = self.parents[i].map_or(Quat::IDENTITY, |p| corrections[p]);
+                let correction = if i == dst[0] { upper } else if i == dst[1] { lower } else { parent };
+                corrections[i] = correction;
+                if correction == Quat::IDENTITY && parent == Quat::IDENTITY { continue; }
+                if let Some(joint) = &mut rest[i] {
+                    joint.common_rotation = (correction * joint.common_rotation).normalize();
+                    joint.common_parent_rotation = (parent * joint.common_parent_rotation).normalize();
+                    joint.local_rotation = (joint.common_parent_rotation.conjugate() * joint.common_rotation).normalize();
+                }
+            }
+        }
+    }
+
     pub(crate) fn retarget_clip(&self, source: &Rig, index: usize, hip_motion: bool) -> Result<Clip> {
         ensure!(self.retarget_destination(), "Choose a VRM with humanoid joint bindings");
         let clip = source.retarget_sources().get(index).context("No compatible embedded source clip")?;
+        let mut rest = self.retarget_rest_pose();
+        self.align_arm_rest(source, clip, &mut rest);
         let map = clip_retarget::map_joints(&source.humanoid, &self.humanoid,
-            &source.retarget_rest_pose(), &self.retarget_rest_pose(), None)?;
+            &source.retarget_rest_pose(), &rest, None)?;
         let hip_scale = if hip_motion {
             let &s = source.humanoid.get("hips").context("The source rig has no mapped hips")?;
             let &t = self.humanoid.get("hips").context("The target rig has no mapped hips")?;
@@ -1567,6 +1616,7 @@ impl Rig {
                 }
             }
         }
+        self.constraints.apply(&self.parents, &self.local, &mut local, &mut global);
         (local, global)
     }
 
@@ -1638,5 +1688,34 @@ impl Rig {
             }
         }
         Some(out)
+    }
+}
+
+/// Restrict automatic correction to unambiguous, same-facing A-to-T transfers.
+fn arm_rest_alignment(source: [Vec3; 3], target: [Vec3; 3]) -> Option<[Quat; 2]> {
+    let directions = |p: [Vec3; 3]| -> Option<[Vec3; 2]> {
+        Some([(p[1] - p[0]).try_normalize()?, (p[2] - p[1]).try_normalize()?])
+    };
+    let [s0, s1] = directions(source)?;
+    let [t0, t1] = directions(target)?;
+    if t0.y.abs() > 0.15 || t1.y.abs() > 0.2 || t0.dot(t1) < 0.95
+        || s0.y > -0.35 || s0.dot(t0) < 0.25 || s1.dot(t1) < 0.15 {
+        return None;
+    }
+    Some([Quat::from_rotation_arc(t0, s0), Quat::from_rotation_arc(t1, s1)])
+}
+
+#[test]
+fn arm_alignment_matches_both_segments_without_mirroring_or_degenerate_inputs() {
+    for side in [Vec3::X, -Vec3::X] {
+        let target = [Vec3::ZERO, side, side * 2.];
+        let elbow = side - Vec3::Y;
+        let source = [Vec3::ZERO, elbow, elbow * 2. + Vec3::Z];
+        let [a, b] = arm_rest_alignment(source, target).unwrap();
+        assert!((a * side).abs_diff_eq(elbow.normalize(), 1e-5));
+        assert!((b * side).abs_diff_eq((elbow + Vec3::Z).normalize(), 1e-5));
+        assert!(arm_rest_alignment(target, target).is_none());
+        assert!(arm_rest_alignment(source, target.map(|v| -v)).is_none());
+        assert!(arm_rest_alignment([Vec3::ZERO; 3], target).is_none());
     }
 }

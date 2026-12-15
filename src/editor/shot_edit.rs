@@ -13,6 +13,22 @@ pub(super) struct ShotEditUi {
     physics: PhysicsPreview,
 }
 
+impl ShotEditUi {
+    fn advance(&mut self, elapsed: f32, fps: u32, end: u32) {
+        if self.playing {
+            // The final frame occupies [end, end + 1). Clamping to its start
+            // every repaint would prevent playback from ever reaching the end.
+            self.cursor += f64::from(elapsed.clamp(0., 0.1)) * f64::from(fps);
+            if self.cursor >= f64::from(end + 1) {
+                self.playing = false;
+            }
+        }
+        if !self.playing {
+            self.cursor = self.cursor.clamp(0., f64::from(end));
+        }
+    }
+}
+
 enum Edit {
     Add(Shot),
     Change(usize, Shot),
@@ -38,16 +54,9 @@ impl Editor {
         }
         let mut open = true;
         let end = self.project.sequence.shot_edit_end().unwrap_or(0);
-        self.shot_edit.cursor = self.shot_edit.cursor.clamp(0., end as f64);
+        self.shot_edit.advance(ctx.input(|i| i.stable_dt), self.project.sequence.fps, end);
         if self.shot_edit.playing {
-            self.shot_edit.cursor += f64::from(ctx.input(|i| i.stable_dt.min(0.1)))
-                * f64::from(self.project.sequence.fps);
-            if self.shot_edit.cursor >= f64::from(end + 1) {
-                self.shot_edit.cursor = f64::from(end);
-                self.shot_edit.playing = false;
-            } else {
-                ctx.request_repaint();
-            }
+            ctx.request_repaint();
         }
         let mut edit = None;
         let mut seek_source = None;
@@ -151,6 +160,9 @@ impl Editor {
                         self.shot_edit.cursor = 0.;
                     }
                     self.shot_edit.playing = !self.shot_edit.playing;
+                    if self.shot_edit.playing {
+                        ctx.request_repaint();
+                    }
                 }
                 let mut cursor = self.shot_edit.cursor.floor().min(end as f64) as u32;
                 if ui.add(egui::Slider::new(&mut cursor, 0..=end).text("Edit frame")).changed() {
@@ -220,6 +232,55 @@ impl Editor {
                 self.status = (true, "Shot edit updated; source tracks unchanged".into());
             }
             Err(error) => self.status = (false, error.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Shot, ShotEditUi};
+    use crate::sequence::Sequence;
+
+    #[test]
+    fn shot_edit_plays_one_frame_at_high_refresh_then_stops() {
+        for hz in [60, 120] {
+            let mut edit = ShotEditUi { playing: true, ..Default::default() };
+            let ticks = (hz + 23) / 24;
+            for tick in 1..=ticks {
+                edit.advance(1. / hz as f32, 24, 0);
+                assert_eq!(edit.playing, tick < ticks);
+                assert_eq!(edit.cursor.floor(), 0.);
+            }
+            assert_eq!(edit.cursor, 0.);
+        }
+    }
+
+    #[test]
+    fn shot_edit_stops_on_the_last_source_frame_after_reordering() {
+        let mut sequence = Sequence::default();
+        sequence.set_shots(vec![
+            Shot { name: "Later".into(), first: 40, last: 41 },
+            Shot { name: "Earlier".into(), first: 8, last: 9 },
+        ]).unwrap();
+        let end = sequence.shot_edit_end().unwrap();
+        for hz in [60, 120] {
+            let mut edit = ShotEditUi { playing: true, ..Default::default() };
+            let mut seen = vec![];
+            for _ in 0..hz {
+                let source = sequence.shot_at(edit.cursor as u32).unwrap().source;
+                if seen.last() != Some(&source) {
+                    seen.push(source);
+                }
+                if !edit.playing {
+                    break;
+                }
+                edit.advance(1. / hz as f32, 24, end);
+            }
+            assert!(!edit.playing);
+            assert_eq!(seen, [40, 41, 8, 9]);
+            assert_eq!(edit.cursor, f64::from(end));
+            edit.advance(0.1, 24, end);
+            assert_eq!(sequence.shot_at(edit.cursor as u32).unwrap().source, 9);
         }
     }
 }

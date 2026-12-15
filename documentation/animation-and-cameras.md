@@ -28,15 +28,23 @@ Cine Camera settings cover focal length, filmback, squeeze, aperture, and manual
 ## Rigs, dialogue, and procedural motion
 
 1. Import and place a compatible rigged GLB or VRM. Use **Skeletal Animation** to pick an embedded clip, or add a clip section in Sequencer.
-2. Move, trim and overlap clip sections for timing and blending. Keep world travel on the Transform track. Retargeting is limited to compatible humanoid clips; foot locking is not part of this workflow.
+2. Move, trim and overlap clip sections for timing and blending. Keep world travel on the Transform track. For an in-place clip, leave hip travel off. Use authored foot plants at stance changes; retargeting does not add them automatically.
 3. On a compatible VRM character, use **Pose** to key a left-hand target. The target works in model space and is limited by arm reach. Use **Mouth** to key vowel expressions or import timed mouth cues as editable keys. This is not automatic lip sync.
 4. Use **Audio → Add or replace WAV** to place dialogue. MP4 mixes the audio when the export overlaps the section. The editor preview for this dialogue track is silent.
 5. **Freeze Pose as Static Mesh** saves a separate GLB of the current pose. It does not export timeline animation.
 6. The animation node editor connects time and math to actor transform offsets for procedural motion.
 
+## Retargeting a humanoid clip
+
+Select a VRM actor and use **Animation > Retarget from imported GLB**. Map motion from a skinned source, not an unrigged model. Common mannequin-style names such as `thigh_l`, `calf_l`, `foot_l`, and `upperarm_r` work alongside canonical and Mixamo names. Explicit VRM binding metadata takes priority. Ambiguous names, IK targets and twist helpers are not matched as humanoid bones by guesswork. Extra spine segments and nonstandard helper chains do not get a full chain solve.
+
+When the source has a clear A-pose and the VRM has a T-pose, the converter can align both arm segments before transferring animated rotations. This requires consecutive upper arm, forearm and hand joints and rotation keys on both segments. It never edits the original mesh or bind pose. Retarget recipes are evaluated on reopen, so review arm poses and existing foot anchors in older projects.
+
+The shared pose evaluator applies VRM 1.0 aim, roll and rotation constraints after limb IK. This helps sleeves and twist bones follow the body. Cyclic dependencies and invalid bindings fall back to the base animation. This is not spring-bone physics or full cloth simulation.
+
 ## Foot plants
 
-On a compatible VRM or humanoid GLB, use **Sequencer → Pose → Plant Current Foot** under Left or Right Foot Plant. Move the character with the Transform track, then add **Release** at toe-off. Filled markers plant; hollow markers release. A plant holds the ankle position in world space until release or a new plant, subject to the leg's reach. It does not lock foot rotation, detect ground contact, smooth the release, or move the hips automatically. Rigs need a mapped, consecutive thigh → shin → ankle chain without nonuniform joint scaling.
+On a compatible VRM or humanoid GLB, use **Sequencer → Pose → Plant Current Foot** under Left or Right Foot Plant. Move the character with the Transform track, then add **Release** at toe-off. Filled markers plant; hollow markers release. A plant holds the ankle position in world space until release or a new plant, subject to the leg's reach. New plants on compatible rigs also hold ankle orientation and blend out over four frames. Legacy position-only keys retain their old behavior. There is no automatic ground detection, heel/toe roll or hip compensation. Rigs need a mapped, consecutive thigh → shin → ankle chain without nonuniform joint scaling.
 
 ## Facial expression keys
 

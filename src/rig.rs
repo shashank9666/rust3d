@@ -710,6 +710,7 @@ pub(crate) struct Sample {
     blend: Option<(Moment, f32)>,
     pub(crate) mouth: [f32; 5],
     pub(crate) face: [f32; crate::mouth::Face::ALL.len()],
+    pub(crate) face_angles: [f32; face_bones::Channel::ALL.len()],
     pub(crate) left_hand: Option<Vec3>,
     pub(crate) foot_targets: [Option<crate::pose_ik::FootContact>; 2],
 }
@@ -795,6 +796,9 @@ pub struct Span {
     pub morphs: [Vec<[Vec3; 2]>; crate::mouth::MORPH_COUNT],
 }
 
+#[path = "face_bones.rs"]
+pub(crate) mod face_bones;
+
 #[path = "walk_fit.rs"]
 mod walk_fit;
 
@@ -813,6 +817,7 @@ pub struct Rig {
     pub source: Vec<Vertex>,
     pub binary_morphs: [bool; crate::mouth::MORPH_COUNT],
     pub(crate) blink_rules: crate::mouth::BlinkRules,
+    pub(crate) face_bones: face_bones::Controls,
     left_arm: Option<[usize; 3]>,
     legs: [Option<[usize; 3]>; 2],
     humanoid: Bindings,
@@ -1027,6 +1032,7 @@ impl Rig {
             source: Vec::new(),
             binary_morphs: [false; crate::mouth::MORPH_COUNT],
             blink_rules: Default::default(),
+            face_bones: Default::default(),
             left_arm: None,
             legs: [None; 2],
         }))
@@ -1050,6 +1056,7 @@ impl Rig {
                 ["rightUpperLeg", "rightLowerLeg", "rightFoot"],
             ];
             let global = self.global_poses(&self.local);
+            self.face_bones = face_bones::Controls::read(self, &global, &value);
             self.legs = bounds.map(|names| {
                 let [Some(upper), Some(lower), Some(foot)] = names.map(|name| self.humanoid.get(name).copied()) else {
                     return None;
@@ -1592,6 +1599,7 @@ impl Rig {
 
     fn solved_pose(&self, sample: Sample) -> (Vec<Pose>, Vec<Mat4>) {
         let mut local = self.blended_pose(sample);
+        self.face_bones.apply(&mut local, sample.face_angles);
         let mut global = self.global_poses(&local);
         if let Some(target) = sample
             .left_hand

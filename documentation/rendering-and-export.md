@@ -31,6 +31,8 @@ This filter is preview-only and skips views using depth of field. It does not ro
 4. For motion blur, start with the root default of four samples at a 180° shutter. More temporal samples increase cost. Samples are clipped at camera cuts.
 5. Export H.264 MP4 with FFmpeg or choose lossless PNG frames without FFmpeg. PNG sequences carry no audio; video includes dialogue if it overlaps the range. Editor guides and overlays do not render.
 
+**Quality > Cinematic Sun Shadows** is an optional MP4 and PNG export setting saved in named presets. With an active live directional shadow caster, it requests the same 2048 x 2048 shadow map and filter as the Cinematic viewport tier on supported GPUs. Existing presets and new exports default to 1024 x 1024. Camera insets and the Animation Editor follow viewport Shadows, not the export override. Render scale, baked shadows, spot lights and ambient occlusion are separate.
+
 **Cancel Export** stops FFmpeg even if it has stopped reading frames. Wait for cancellation to finish, then choose **Start Export** to retry the same unused path. Rust3D discards the partial MP4 and never overwrites an existing movie. If the GPU is still compiling shaders or reading back a frame, the editor must wait for that operation to return.
 
 ## Troubleshooting

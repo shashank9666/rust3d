@@ -401,6 +401,10 @@ impl Editor {
         self.record_scene_edit(WIDGET_EDIT, before, merge)
     }
 
+    pub(super) fn record_face_bone_edit(&mut self, before: Option<Snapshot>, merge: bool) -> bool {
+        self.record_scene_edit("Edit Eye or Jaw Key", before, merge)
+    }
+
     pub(super) fn record_animation_section_edit(&mut self, before: Option<Snapshot>, merge: bool) -> bool {
         self.record_scene_edit(ANIMATION_SECTION_EDIT, before, merge)
     }

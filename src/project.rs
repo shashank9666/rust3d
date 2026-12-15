@@ -727,6 +727,8 @@ pub struct Actor {
     pub mouth_keys: crate::mouth::Keys,
     #[serde(default, skip_serializing_if = "crate::mouth::FaceKeys::is_empty")]
     pub(crate) face_keys: crate::mouth::FaceKeys,
+    #[serde(default, skip_serializing_if = "crate::rig::face_bones::Keys::is_empty")]
+    pub(crate) face_bone_keys: crate::rig::face_bones::Keys,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) smooth_face: bool,
     #[serde(default, skip_serializing_if = "crate::pose_ik::HandKeys::is_empty")]
@@ -805,6 +807,9 @@ impl Actor {
         if self.smooth_face {
             rig.blink_rules.apply(&mut sample.face, &rig.binary_morphs);
         }
+        for (&channel, keys) in &self.face_bone_keys {
+            sample.face_angles[channel as usize] = crate::mouth::face_value(keys, frame, true);
+        }
         sample.left_hand = crate::pose_ik::sample_hand(&self.left_hand_keys, frame);
         sample
     }
@@ -868,6 +873,7 @@ impl Actor {
             || !self.animation_sections.is_empty()
             || !self.mouth_keys.is_empty()
             || !self.face_keys.is_empty()
+            || !self.face_bone_keys.is_empty()
             || !self.left_hand_keys.is_empty()
             || !self.foot_keys.is_empty()
     }
@@ -1573,6 +1579,13 @@ impl Project {
                             frame <= crate::sequence::MAX_LAST_FRAME
                                 && crate::pose_ik::valid_target(target)
                         })))
+                && actor.face_bone_keys.iter().all(|(&channel, keys)| {
+                    !keys.is_empty() && asset.mesh.rig.as_ref()
+                        .and_then(|rig| rig.face_bones.range(channel))
+                        .is_some_and(|range| keys.iter().all(|(&frame, value)| {
+                            frame <= crate::sequence::MAX_LAST_FRAME && range.contains(value)
+                        }))
+                })
                 && actor.face_keys.iter().all(|(&face, keys)| {
                     !keys.is_empty()
                         && asset.mesh.rig.as_ref().is_some_and(|r| r.supports_face(face))
@@ -1686,6 +1699,7 @@ impl Project {
             animation_sections: Vec::new(),
             mouth_keys: Default::default(),
             face_keys: Default::default(),
+            face_bone_keys: Default::default(),
             smooth_face: false,
             left_hand_keys: Default::default(),
             foot_keys: Default::default(),

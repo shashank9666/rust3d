@@ -177,7 +177,8 @@ impl Editor {
         preview.particle_time = self.transport.frame() as f32 / project.sequence.fps.max(1) as f32;
         preview.cloud_time = preview.particle_time;
         preview.set_timeline_scene_effects(effects, &project.sequence, &project.blueprint, self.show_sequencer);
-        preview.set_baked_shadow(shadow);
+        preview.apply_shadow_tier(performance.shadow_tier);
+        preview.set_baked_shadow(shadow.filter(|_| performance.shadow_tier != 1));
         let dpr = ui.ctx().pixels_per_point();
         let size = [
             (rect.width() * dpr).max(1.) as u32,

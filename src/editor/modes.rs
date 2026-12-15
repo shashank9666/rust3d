@@ -743,6 +743,7 @@ impl Editor {
             actor.animation_sections.clear();
             actor.mouth_keys.clear();
             actor.face_keys.clear();
+            actor.face_bone_keys.clear();
             actor.smooth_face = false;
             actor.left_hand_keys.clear();
             actor.foot_keys.clear();
@@ -925,6 +926,7 @@ impl Editor {
             self.project.actors[index].animation_sections.clear();
             self.project.actors[index].mouth_keys.clear();
             self.project.actors[index].face_keys.clear();
+            self.project.actors[index].face_bone_keys.clear();
             self.project.actors[index].smooth_face = false;
             self.project.actors[index].left_hand_keys.clear();
             self.project.actors[index].foot_keys.clear();

@@ -1676,9 +1676,10 @@ impl SceneEffects {
 // One compact, non-virtual directional depth map shared by viewport and capture.
 const LIVE_SHADOW_EDGE: u32 = 1024;
 const CINEMATIC_SHADOW_EDGE: u32 = 2048;
+pub(crate) const CINEMATIC_SHADOW_TIER: u8 = 5;
 
 fn live_shadow_edge(tier: u32, limit: u32) -> u32 {
-    (if tier >= 5 { CINEMATIC_SHADOW_EDGE } else { LIVE_SHADOW_EDGE }).min(limit)
+    (if tier >= u32::from(CINEMATIC_SHADOW_TIER) { CINEMATIC_SHADOW_EDGE } else { LIVE_SHADOW_EDGE }).min(limit)
 }
 
 fn live_sun_depth_view(device: &wgpu::Device, edge: u32) -> wgpu::TextureView {
@@ -2825,7 +2826,19 @@ impl Viewport {
         if !fog {
             self.scene_effects.fog[3] = 0.;
         }
-        self.scene_effects.display[3] = f32::from(fx_tier | (shadow_tier << 3));
+        self.scene_effects.display[3] = f32::from(fx_tier);
+        self.apply_shadow_tier(shadow_tier);
+    }
+
+    /// Apply after evaluating the scene. Keep preview-only effects and AO independent.
+    pub(crate) fn apply_shadow_tier(&mut self, tier: u8) {
+        let flags = self.scene_effects.display[3] as u8;
+        self.scene_effects.display[3] = f32::from((flags & !(7 << 3)) | ((tier & 7) << 3));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_sun_map_edge(&self) -> u32 {
+        self.live_sun_edge
     }
 
     #[cfg(test)]

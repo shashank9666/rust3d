@@ -241,6 +241,7 @@ mod tests {
             source: vec![],
             binary_morphs: [false; crate::mouth::MORPH_COUNT],
             blink_rules: Default::default(),
+            face_bones: Default::default(),
             left_arm: None,
             vrm_humanoid: true,
             embedded_count: 1,

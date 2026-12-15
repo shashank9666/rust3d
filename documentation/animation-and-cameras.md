@@ -59,4 +59,13 @@ Select a rigged VRM with expression presets or a rigged GLB with recognized name
 - **Smooth expressions** is saved per actor. It eases in and out and preserves the range between each pair of keys, including between frames during movie export. It also respects the [VRM 1.0 blink override](https://github.com/vrm-c/vrm-specification/blob/master/specification/VRMC_vrm-1.0/expressions.md#procedural-override) on supported emotion presets. For example, a 60% smile with a blend override leaves 40% of the keyed blink. Face displays the authored weight, not the reduced result. Leave this option off for the original linear, independent channels.
 - **Insert Blink** adds three editable keys to a supported Blink channel, closing faster than it opens. At 24 fps a blink inserted at frame 12 peaks at 14 and finishes at 18. It needs an open, unkeyed interval on all eyelid channels and room before the end of the sequence. One Undo removes all three keys.
 
-These controls do not change the Mouth track or imported clip curves. Facial capture, arbitrary glTF morph names, material-only presets, gaze and mouth override rules are not supported here.
+These controls do not change the Mouth track or imported clip curves. Facial capture, arbitrary glTF morph names, material-only presets and automatic VRM gaze or mouth overrides are not supported here.
+
+## Eye aim and jaw keys
+
+Select a rigged character, open **Sequencer > Face**, and use **Eye yaw**, **Eye pitch** or **Jaw open**. These are independent offsets in degrees, added to the moving head and face after the body clips blend. They do not replace the clip, expression or Mouth tracks. Positive yaw looks to the character's right, positive pitch looks up, and jaw opening rotates downward.
+
+- At the start of a glance, use **Add Key** at zero. Move forward several frames, then drag or type an angle to key it. At the return frame, **Zero** keys the neutral offset. **Delete** removes only the current channel's key. A single drag is one Undo.
+- Each channel has a searchable timeline row. The offset starts at zero before its first key, eases between keys without overshooting and holds the final value. This easing is independent of the morph-only **Smooth expressions** switch.
+- Controls appear only for eligible weighted joints under a mapped head. Eye aim requires both eyes; jaw opening requires a jaw. Use VRM humanoid bindings or unique, canonical GLB joint names (head, leftEye, rightEye, jaw). The rest pose must be upright, with a clear left/right axis from the eyes, upper arms or thighs. Matrix-only face joints, nonuniform bind scales and constrained target joints are unsupported.
+- VRM 1.0 bone gaze respects the smaller inner/outer output limit and separate vertical limits. Expression-only gaze does not expose these eye controls. They are manual offsets, not per-eye convergence, automatic look-at, facial capture or lip sync.

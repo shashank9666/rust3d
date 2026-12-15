@@ -13,6 +13,8 @@ fn track_matches(query: &str, labels: &[&str]) -> bool {
         labels.iter().any(|label| label.to_lowercase().contains(term))
     })
 }
+#[path = "face_controls.rs"]
+mod face_controls;
 #[path = "skeletal_sections.rs"]
 mod skeletal_sections;
 #[path = "transform_curves.rs"]
@@ -511,9 +513,10 @@ impl Editor {
 
     fn face_keys_menu(&mut self, ui: &mut egui::Ui, actor: usize, frame: u32) {
         use crate::mouth::{Face, face_value};
+        self.face_bone_menu(ui, actor, frame);
         let item = &self.project.actors[actor];
         let Some(rig) = self.project.assets[item.asset].mesh.rig.as_ref() else {
-            ui.weak("Select a rigged actor with supported expression morphs.");
+            ui.weak("Select a rigged actor with face joints or expression morphs.");
             return;
         };
         ui.strong(format!("Facial Expressions at {frame:04}"));
@@ -1014,6 +1017,7 @@ impl Editor {
                 for actor in &self.project.actors {
                     for &at in actor.mouth_keys.keys()
                         .chain(actor.face_keys.values().flat_map(|keys| keys.keys()))
+                        .chain(actor.face_bone_keys.values().flat_map(|keys| keys.keys()))
                         .chain(actor.left_hand_keys.keys())
                         .chain(actor.foot_keys.values().flat_map(|keys| keys.keys()))
                         .chain(actor.lens_keys.focal.keys())
@@ -1267,7 +1271,7 @@ impl Editor {
                 if let Some(actor) = selected {
                     self.face_keys_menu(ui, actor, frame);
                 } else {
-                    ui.weak("Select a rigged VRM character.");
+                    ui.weak("Select a rigged GLB or VRM character.");
                 }
             });
             ui.menu_button("Mouth", |ui| {
@@ -1530,25 +1534,31 @@ impl Editor {
                     }
                 }
                 for (actor, item) in self.project.actors.iter().enumerate() {
-                    if !item.face_keys.is_empty() && track_matches(&search, &[&item.name, "Facial Expressions"]) {
+                    // Keep independent skeletal channels visible even on a rig without morphs.
+                    for channel in std::iter::once(None).chain(item.face_bone_keys.keys().copied().map(Some)) {
+                        if channel.is_none() && item.face_keys.is_empty() { continue; }
+                        let label = channel.map_or("Facial Expressions", |c| c.label());
+                        if !track_matches(&search, &[&item.name, label]) { continue; }
                         shown = true;
                         let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.), Sense::hover());
                         ui.painter().rect_filled(row, 0., BG);
                         ui.painter().text(
                             row.left_center() + egui::vec2(6., 0.), egui::Align2::LEFT_CENTER,
-                            compact_track_label(&item.name, "Facial Expressions"),
+                            compact_track_label(&item.name, label),
                             egui::FontId::proportional(12.), TEXT,
                         );
                         let strip = Rect::from_min_max(Pos2::new(time.left(), row.top()), row.max);
                         let painter = ui.painter().with_clip_rect(strip);
                         let p = x(frame);
                         painter.line_segment([Pos2::new(p, row.top()), Pos2::new(p, row.bottom())], Stroke::new(1_f32, color));
-                        let frames = item.face_keys.values().flat_map(|keys| keys.keys().copied())
+                        let frames = item.face_keys.values().filter(|_| channel.is_none())
+                            .chain(channel.and_then(|c| item.face_bone_keys.get(&c)))
+                            .flat_map(|keys| keys.keys().copied())
                             .filter(|&at| (strip.left() - 6. ..= strip.right() + 6.).contains(&x(at)));
                         for at in frames.clone() {
                             painter.circle_filled(Pos2::new(x(at), row.center().y), 3., if at == frame { C::WHITE } else { C::from_rgb(223, 153, 221) });
                         }
-                        let hit = ui.interact(strip, ui.id().with(("face-row", actor)), Sense::click());
+                        let hit = ui.interact(strip, ui.id().with(("face-row", actor, channel)), Sense::click());
                         if let Some(pos) = hit.interact_pointer_pos().filter(|_| hit.clicked()) {
                             scrub = Some(frames.filter(|&at| (x(at) - pos.x).abs() <= 6.)
                                 .min_by(|a, b| (x(*a) - pos.x).abs().total_cmp(&(x(*b) - pos.x).abs()))

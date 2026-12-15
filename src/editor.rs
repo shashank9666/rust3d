@@ -2800,12 +2800,8 @@ impl Editor {
                     performance.fx_tier,
                     performance.shadow_tier,
                 );
-                let shadow = self.active_baked_shadow();
-                self.gpu.set_baked_shadow(if performance.shadow_tier == 1 {
-                    None
-                } else {
-                    shadow.clone()
-                });
+                let shadow = self.active_baked_shadow().filter(|_| performance.shadow_tier != 1);
+                self.gpu.set_baked_shadow(shadow.clone());
                 self.gpu.sensor_aspect = self
                     .active_camera_index()
                     .and_then(|i| self.project.actors[i].scene.as_ref()?.cine_lens())
@@ -3050,6 +3046,7 @@ impl Editor {
                     preview.set_timeline_scene_effects(
                         effects.iter().copied(), &self.project.sequence, &self.project.blueprint, self.show_sequencer,
                     );
+                    preview.apply_shadow_tier(performance.shadow_tier);
                     preview.set_baked_shadow(shadow);
                     let clean: Vec<_> = instances
                         .iter()

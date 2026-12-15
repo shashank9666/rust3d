@@ -155,6 +155,8 @@ struct RenderPreset {
     #[serde(default)]
     supersample: bool,
     #[serde(default)]
+    cinematic_shadows: bool,
+    #[serde(default)]
     widget_overlay: bool,
 }
 
@@ -235,6 +237,7 @@ pub(in crate::editor) struct MovieUi {
     presets: RenderPresets,
     preset_name: String,
     supersample: bool,
+    cinematic_shadows: bool,
     widget_overlay: bool,
     preset_notice: Option<(bool, String)>,
     shot_edit: bool,
@@ -251,6 +254,7 @@ impl MovieUi {
             self.size = size;
             self.shutter = preset.shutter;
             self.supersample = preset.supersample;
+            self.cinematic_shadows = preset.cinematic_shadows;
             self.widget_overlay = preset.widget_overlay;
         }
     }
@@ -261,6 +265,7 @@ impl MovieUi {
             size: SIZES[self.size].0,
             shutter: self.shutter,
             supersample: self.supersample,
+            cinematic_shadows: self.cinematic_shadows,
             widget_overlay: self.widget_overlay,
         };
         self.preset_notice = Some(match RenderPresets::store(root, name, preset, replace) {
@@ -305,6 +310,7 @@ impl Default for MovieUi {
             presets: RenderPresets::default(),
             preset_name: String::new(),
             supersample: false,
+            cinematic_shadows: false,
             widget_overlay: false,
             preset_notice: None,
             shot_edit: false,
@@ -389,6 +395,7 @@ struct Options {
     last: u32,
     shutter: Shutter,
     supersample: bool,
+    cinematic_shadows: bool,
     widget_overlay: bool,
     shot_edit: bool,
 }
@@ -434,6 +441,7 @@ impl Options {
             last,
             shutter: Shutter::default(),
             supersample: false,
+            cinematic_shadows: false,
             widget_overlay: false,
             shot_edit: false,
         })
@@ -473,6 +481,7 @@ struct MovieScene {
     display_grade: crate::viewport::DisplayGrade,
     outdoor: bool,
     unlit: bool,
+    cinematic_shadows: bool,
     baked_shadow: Option<Arc<crate::light_bake::Shadow>>,
     // Each immutable export snapshot has its own single-worker simulation.
     physics: std::cell::RefCell<crate::physics::Playback>,
@@ -584,6 +593,11 @@ impl MovieScene {
                 .map(|(index, (actor, &transform))| (index, actor, transform)),
             &self.sequence, &self.blueprint, true,
         );
+        // The scene uniforms are rebuilt at every shutter sample. Apply only the
+        // requested output tier, never the editor's temporary show flags.
+        if self.cinematic_shadows {
+            viewport.apply_shadow_tier(crate::viewport::CINEMATIC_SHADOW_TIER);
+        }
         let mut posed = std::collections::HashMap::new();
         for (i, rig) in self.rigs.iter().enumerate() {
             let Some(rig) = rig else { continue };
@@ -836,6 +850,12 @@ impl Editor {
                     let [w, h] = capture_size(SIZES[self.movie.size].0, true);
                     ui.weak(format!("Capture {w} × {h}; output resolution stays unchanged."));
                 }
+                let shadows = ui.checkbox(&mut self.movie.cinematic_shadows, "Cinematic Sun Shadows")
+                    .on_hover_text("Use the Cinematic 2048 x 2048 live directional shadow map on supported GPUs. Default: 1024 x 1024. Does not enable disabled lights or change baked or spot shadows.");
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-export-cinematic-shadows"), shadows.rect));
+                #[cfg(not(test))]
+                let _ = shadows;
                 let widget_overlay = ui.checkbox(&mut self.movie.widget_overlay, "Render Widget Overlay")
                     .on_hover_text("Composite the authored Widget Blueprint after camera effects. Runs Preview Start once; interactive events are not played.");
                 #[cfg(test)]
@@ -976,6 +996,7 @@ impl Editor {
             .and_then(|mut opts| {
                 opts.shutter = self.movie.shutter;
                 opts.supersample = self.movie.supersample;
+                opts.cinematic_shadows = self.movie.cinematic_shadows;
                 opts.widget_overlay = self.movie.widget_overlay;
                 opts.shot_edit = self.movie.shot_edit;
                 self.start_movie(opts, ctx)
@@ -1033,6 +1054,7 @@ impl Editor {
             display_grade: self.display_grade(),
             outdoor: self.project.outdoor,
             unlit: self.gpu.unlit,
+            cinematic_shadows: opts.cinematic_shadows,
             baked_shadow: self.active_baked_shadow(),
             physics: crate::physics::Playback::new(physics).into(),
             physics_ground,
@@ -1325,6 +1347,10 @@ fn export_movie(
 }
 
 #[cfg(test)]
+#[path = "face_export_test.rs"]
+mod face_export_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -1594,6 +1620,63 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "native wgpu adapter; exercises the camera monitors and PNG worker"]
+    fn cinematic_sun_shadows_match_monitors_and_reach_export() -> Result<()> {
+        let gpu = super::super::tests::offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;
+        eprintln!("Cinematic shadow adapter: {:?}", gpu.adapter.get_info());
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::create_with_starter(dir.path(), "Shadow quality", Starter::Basic)?;
+        let camera = project.sequence.cut_at(0).context("missing starter camera")?;
+        for actor in &mut project.actors {
+            if let Some(SceneActor::DirectionalLight(light)) = &mut actor.scene {
+                light.live_shadows = Some(true);
+                actor.rotation = Vec3::new(-45., -36., 0.);
+            }
+        }
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        assert!(app.place_add_item(super::super::add_menu::AddItem::Cube, Some(Vec3::new(0., 0., 2.))));
+        app.select_actor(camera);
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let draw = |app: &mut Editor| {
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1360., 850.))),
+                ..Default::default()
+            }, |ctx| app.draw(ctx));
+        };
+        app.chrome.performance.shadow_tier = crate::viewport::CINEMATIC_SHADOW_TIER;
+        for _ in 0..3 { draw(&mut app); }
+        assert_eq!(app.gpu.live_sun_map_edge(), 2048);
+        assert_eq!(app.camera_inset.as_ref().context("missing camera inset")?.live_sun_map_edge(), 2048);
+        app.open_animation_editor();
+        for _ in 0..3 { draw(&mut app); }
+        assert_eq!(app.animation_workspace.preview.as_ref().context("missing monitor")?.live_sun_map_edge(), 2048);
+        app.chrome.performance.shadow_tier = 1;
+        draw(&mut app);
+        assert_eq!(app.animation_workspace.preview.as_ref().unwrap().live_sun_map_edge(), 1024);
+
+        // Export deliberately uses the opposite of the preview in both runs.
+        let render = |app: &mut Editor, name, cinematic| -> Result<image::RgbaImage> {
+            let mut opts = Options::for_format(dir.path(), name, [480, 270], 0, 1, ExportFormat::PngSequence)?;
+            assert!(!opts.cinematic_shadows);
+            opts.cinematic_shadows = cinematic;
+            opts.shutter.samples = 2;
+            app.start_movie(opts, &ctx)?;
+            let job = app.movie.job.take().context("missing export worker")?;
+            let output = job.finished.recv_timeout(Duration::from_secs(300))??;
+            Ok(image::open(output.join("frame_0001.png"))?.into_rgba8())
+        };
+        let high = render(&mut app, "cinematic", true)?;
+        app.chrome.performance.shadow_tier = crate::viewport::CINEMATIC_SHADOW_TIER;
+        draw(&mut app);
+        let normal = render(&mut app, "normal", false)?;
+        let changed = high.pixels().zip(normal.pixels()).filter(|(a, b)| a != b).count();
+        eprintln!("Cinematic vs standard exported shadow: {changed} different pixels");
+        assert!(changed > 10 && changed < 480 * 270 / 2, "shadow edge should change, not the whole frame");
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "native wgpu adapter and FFmpeg required"]
     fn widget_overlay_survives_png_and_mp4_output_resolve() -> Result<()> {
         use crate::widget_blueprint::{Op, WidgetKind, Wire};
@@ -1655,6 +1738,8 @@ mod tests {
         movie.preset_name = "Review".into();
         movie.size = 0;
         movie.supersample = true;
+        assert!(!movie.cinematic_shadows);
+        movie.cinematic_shadows = true;
         movie.widget_overlay = true;
         movie.shutter = Shutter { angle: 90., samples: 2, timing: ShutterTiming::Open };
         movie.save_preset(root, false);
@@ -1676,10 +1761,13 @@ mod tests {
         reopened.apply_preset(restored);
         assert_eq!(reopened.size, 0);
         assert!(reopened.supersample);
+        assert!(reopened.cinematic_shadows);
         assert!(reopened.widget_overlay);
         let old: RenderPreset = serde_json::from_str(r#"{"size":[1920,1080],"shutter":{"angle":180,"samples":4}}"#)?;
         assert!(!old.supersample);
         assert!(!old.widget_overlay);
+        reopened.apply_preset(old);
+        assert!(!reopened.cinematic_shadows, "legacy presets must clear the override");
         assert_eq!(old.shutter.timing, ShutterTiming::Center);
         assert_eq!(capture_size([1280, 720], true), [1600, 900]);
         assert_eq!(capture_size([1920, 1080], true), [2400, 1350]);
@@ -1775,6 +1863,7 @@ mod tests {
             widget_blueprint: Default::default(), camera: app.camera,
             view: app.free_view_config(), exposure_ev: app.viewport_exposure_ev(),
             display_grade: app.display_grade(), outdoor: app.project.outdoor, unlit: false,
+            cinematic_shadows: false,
             baked_shadow: app.active_baked_shadow(),
             physics: crate::physics::Playback::new(physics).into(), physics_ground: None, dialogue: None,
         };
@@ -1880,7 +1969,7 @@ mod tests {
             sequence: app.project.sequence.clone(), blueprint: Default::default(),
             widget_blueprint: Default::default(), camera: OrbitCamera::default(),
             view: ViewConfig::default(), exposure_ev: 0., display_grade: Default::default(),
-            outdoor: false, unlit: true, baked_shadow: None, physics: Default::default(), physics_ground: None, dialogue: None,
+            outdoor: false, unlit: true, cinematic_shadows: false, baked_shadow: None, physics: Default::default(), physics_ground: None, dialogue: None,
         };
         let camera_at = |time| {
             let matrices: Vec<_> = (0..scene.actors.len()).map(|i| scene.transform(i, time, None)).collect();
@@ -1945,7 +2034,7 @@ mod tests {
             camera: OrbitCamera::default(),
             view: ViewConfig::default(),
             exposure_ev: 0., display_grade: Default::default(), outdoor: false,
-            unlit: false, baked_shadow: None, physics: Default::default(), physics_ground: None, dialogue: None,
+            unlit: false, cinematic_shadows: false, baked_shadow: None, physics: Default::default(), physics_ground: None, dialogue: None,
         };
         let mut viewport = Viewport::new_capture(&gpu);
         scene.render(&mut viewport, [64, 64], 2, 2., None)?;
@@ -1993,6 +2082,7 @@ mod tests {
             display_grade: Default::default(),
             outdoor: false,
             unlit: false,
+            cinematic_shadows: false,
             baked_shadow: None,
             physics: Default::default(),
             physics_ground: None,
@@ -2682,6 +2772,7 @@ mod tests {
             display_grade: Default::default(),
             outdoor: false,
             unlit: false,
+            cinematic_shadows: false,
             baked_shadow: None,
             physics: Default::default(),
             physics_ground: None,
@@ -3011,6 +3102,8 @@ mod tests {
             app.movie.open,
             "Sequencer export button must open the dialog"
         );
+        click(&mut app, "test-export-cinematic-shadows");
+        assert!(app.movie.cinematic_shadows);
         click(&mut app, "test-export-supersample");
         assert!(app.movie.supersample);
         app.movie.preset_name = "Review".into();
@@ -3021,12 +3114,14 @@ mod tests {
         app.movie.presets = RenderPresets::default();
         app.movie.size = 1;
         app.movie.supersample = false;
+        app.movie.cinematic_shadows = false;
         app.movie.shutter = Shutter::default();
         click(&mut app, "test-export-mp4");
         click(&mut app, "test-movie-load-preset");
         click(&mut app, "test-movie-load-preset-option");
         assert_eq!(app.movie.size, 0);
         assert!(app.movie.supersample);
+        assert!(app.movie.cinematic_shadows);
         assert_eq!(app.movie.shutter.samples, 4);
         assert_eq!((app.movie.first, app.movie.last), (0, 5));
         assert_eq!(Path::new(&app.movie.destination), output);

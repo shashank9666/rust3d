@@ -199,11 +199,7 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
             None
         }
     };
-    let mouth = if rig.is_some()
-        && asset
-            .extensions_used()
-            .any(|e| matches!(e, "VRM" | "VRMC_vrm"))
-    {
+    let mouth = if rig.is_some() {
         let data: serde_json::Value = serde_json::from_slice(&container.json)?;
         crate::mouth::Bindings::read(&data)
     } else {

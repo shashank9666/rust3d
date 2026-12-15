@@ -84,6 +84,7 @@ pub enum Interpolation {
     Hold,
     EaseInOut,
     Spline,
+    SplineConstantSpeed,
 }
 
 impl Interpolation {
@@ -91,9 +92,13 @@ impl Interpolation {
         *self == Self::Linear
     }
 
+    pub(crate) fn is_spline(self) -> bool {
+        matches!(self, Self::Spline | Self::SplineConstantSpeed)
+    }
+
     fn weight(self, t: f32) -> f32 {
         match self {
-            Self::Linear | Self::Spline => t,
+            Self::Linear | Self::Spline | Self::SplineConstantSpeed => t,
             Self::Hold => 0.,
             Self::EaseInOut => t * t * (3. - 2. * t),
         }
@@ -175,25 +180,58 @@ fn rail_position(previous: Option<(u32, Pose)>, (lo, a): (u32, Pose),
     };
     let left = previous.map_or(slope, |(f, p)| match p.interpolation {
         Interpolation::Hold | Interpolation::EaseInOut => Vec3::ZERO,
-        Interpolation::Spline | Interpolation::Linear => {
+        Interpolation::Spline | Interpolation::SplineConstantSpeed | Interpolation::Linear => {
             let dt = (lo - f) as f32;
             slope_at((a.position - p.position) / dt, dt, slope, h)
         }
     });
     let right = next.map_or(slope, |(f, p)| match b.interpolation {
         Interpolation::Hold | Interpolation::EaseInOut => Vec3::ZERO,
-        Interpolation::Spline | Interpolation::Linear => {
+        Interpolation::Spline | Interpolation::SplineConstantSpeed | Interpolation::Linear => {
             let dt = (f - hi) as f32;
             slope_at(slope, h, (p.position - b.position) / dt, dt)
         }
     });
-    let t2 = t * t;
-    let t3 = t2 * t;
-    let p = a.position * (1. + 2. * t3 - 3. * t2)
-        + left * (h * (t3 - 2. * t2 + t))
-        + b.position * (3. * t2 - 2. * t3)
-        + right * (h * (t3 - t2));
-    p.clamp(a.position.min(b.position), a.position.max(b.position))
+    let point = |t: f32| {
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let p = a.position * (1. + 2. * t3 - 3. * t2)
+            + left * (h * (t3 - 2. * t2 + t))
+            + b.position * (3. * t2 - 2. * t3)
+            + right * (h * (t3 - t2));
+        p.clamp(a.position.min(b.position), a.position.max(b.position))
+    };
+    if a.interpolation == Interpolation::SplineConstantSpeed {
+        point(rail_distance_parameter(t, a.position, point))
+    } else {
+        point(t)
+    }
+}
+
+/// Invert a bounded arc-length table for this segment. Every knot is still
+/// reached on its keyed frame; rotation, scale and lenses keep their own time.
+fn rail_distance_parameter(t: f32, start: Vec3, point: impl Fn(f32) -> Vec3) -> f32 {
+    if t <= 0. || t >= 1. {
+        return t;
+    }
+    const STEPS: usize = 32;
+    let mut cumulative = [0.; STEPS + 1];
+    let mut previous = start;
+    for i in 1..=STEPS {
+        let p = point(i as f32 / STEPS as f32);
+        cumulative[i] = cumulative[i - 1] + p.distance(previous);
+        previous = p;
+    }
+    let length = cumulative[STEPS];
+    if !length.is_finite() || length <= f32::EPSILON {
+        return t;
+    }
+    let distance = t * length;
+    let upper = cumulative.partition_point(|s| *s <= distance).min(STEPS);
+    let lower = upper.saturating_sub(1);
+    let along = cumulative[upper] - cumulative[lower];
+    let offset = if along > 0. { (distance - cumulative[lower]) / along } else { 0. };
+    (lower as f32 + offset) / STEPS as f32
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -372,7 +410,7 @@ impl Sequence {
             .get(&frame)
             .map_or_else(
                 || match keys.range(..frame).next_back().or_else(|| keys.first_key_value()) {
-                    Some((_, key)) if key.interpolation == Interpolation::Spline => Interpolation::Spline,
+                    Some((_, key)) if key.interpolation.is_spline() => key.interpolation,
                     _ => Interpolation::Linear,
                 },
                 |old| old.interpolation,
@@ -413,7 +451,7 @@ impl Sequence {
             (Some((&lo, &a)), Some((&hi, &b))) if hi > lo => {
                 let t = (frame - lo as f32) / (hi - lo) as f32;
                 let mut pose = a.lerp(b, a.interpolation.weight(t));
-                if a.interpolation == Interpolation::Spline {
+                if a.interpolation.is_spline() {
                     let previous = keys.range(..lo).next_back().map(|(&f, &p)| (f, p));
                     let next = keys.range((std::ops::Bound::Excluded(hi), std::ops::Bound::Unbounded))
                         .next().map(|(&f, &p)| (f, p));
@@ -642,6 +680,39 @@ mod tests {
         assert_eq!(sample(&reopened, 12.5), sample(&seq, 12.5));
         assert!(seq.set_interpolation(0, 10, Interpolation::Hold));
         assert_eq!(sample(&seq, 18.), point(0., 2.).position);
+        Ok(())
+    }
+
+    #[test]
+    fn constant_speed_rail_keeps_knots_and_evenly_spaces_subframes() -> Result<()> {
+        let pose = |x, z, yaw| Pose {
+            position: Vec3::new(x, 1., z),
+            rotation: Vec3::new(0., yaw, 0.),
+            scale: 1.,
+            scale_axes: Vec3::ONE,
+            interpolation: Interpolation::Spline,
+        };
+        let mut seq = Sequence::default();
+        seq.tracks.insert(0, [(0, pose(-2., 5., 0.)), (10, pose(0., 7., 60.)), (20, pose(2., 5., 90.))].into());
+        let sample = |s: &Sequence, f| s.sample_subframe(0, f).unwrap();
+        let spread = |s: &Sequence| {
+            let distances = (0..20).map(|i| sample(s, i as f32 * 0.5).position
+                .distance(sample(s, (i + 1) as f32 * 0.5).position));
+            let (lo, hi) = distances.fold((f32::MAX, 0_f32), |(lo, hi), d| (lo.min(d), hi.max(d)));
+            hi / lo - 1.
+        };
+        let legacy = spread(&seq);
+        assert!(seq.set_interpolation(0, 0, Interpolation::SplineConstantSpeed));
+        let steady = spread(&seq);
+        assert!(steady < 0.03 && steady * 5. < legacy, "legacy={legacy}, steady={steady}");
+        assert_eq!(sample(&seq, 0.).position, pose(-2., 5., 0.).position);
+        assert_eq!(sample(&seq, 10.).position, pose(0., 7., 60.).position);
+        assert_eq!(sample(&seq, 2.5).rotation.y, 15.);
+        let reopened: Sequence = serde_json::from_slice(&serde_json::to_vec(&seq)?)?;
+        assert_eq!(sample(&reopened, 7.75), sample(&seq, 7.75));
+        seq.key(0, 5, sample(&seq, 5.))?;
+        assert_eq!(seq.tracks[&0][&5].interpolation, Interpolation::SplineConstantSpeed);
+        assert_eq!(rail_distance_parameter(0.3, Vec3::ZERO, |_| Vec3::ZERO), 0.3);
         Ok(())
     }
 

@@ -6448,6 +6448,62 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a native wgpu adapter"]
+    fn height_and_aerial_fog_compose_independently_at_near_and_far_depths() {
+        use crate::project::{AtmosphereSettings, FogSettings, SceneActor};
+        let state = gpu_fixture();
+        let mut view = Viewport::new_capture(&state);
+        view.show_grid = false;
+        view.outdoor = true;
+        let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0. };
+        let mesh = view.upload(&Mesh {
+            vertices: [[-3., -3., 0.], [3., -3., 0.], [3., 3., 0.],
+                       [-3., -3., 0.], [3., 3., 0.], [-3., 3., 0.]]
+                .into_iter()
+                .map(|position| Vertex { position, normal: [0., 0., 1.], color: [0.14; 3] })
+                .collect(),
+            ..Default::default()
+        });
+        let render = |v: &mut Viewport, distance, height, density, haze, falloff| {
+            let camera = OrbitCamera { distance, target: Vec3::Y * height, ..camera };
+            let fog = SceneActor::HeightFog(FogSettings { density, color: [0., 0.8, 0.], falloff });
+            let sky = SceneActor::SkyAtmosphere(AtmosphereSettings {
+                color: [0.15, 0.28, 0.85], strength: 1., aerial_haze: haze, aerial_start_m: 12.,
+            });
+            v.set_scene_effects([(&sky, Mat4::IDENTITY), (&fog, Mat4::IDENTITY)]);
+            v.render([64, 64], &camera, &[Instance {
+                mesh: &mesh, transform: Mat4::from_translation(Vec3::Y * height), selected: false,
+            }]);
+            let pixels = read64(&state, v);
+            let i = (32 * 64 + 32) * 4;
+            ([pixels[i], pixels[i + 1], pixels[i + 2]], [pixels[0], pixels[1], pixels[2]])
+        };
+        let near_none = render(&mut view, 8., 0., 0., 0., 0.2).0;
+        let near_height = render(&mut view, 8., 0., 0.012, 0., 0.2).0;
+        let near_aerial = render(&mut view, 8., 0., 0., 4., 0.2).0;
+        let near_both = render(&mut view, 8., 0., 0.012, 4., 0.2).0;
+        assert_eq!(near_aerial, near_none, "foreground is before the authored aerial start");
+        assert_eq!(near_both, near_height, "aerial haze is not double applied to the foreground");
+        assert!(near_height[1] > near_none[1] + 6, "{near_height:?} {near_none:?}");
+
+        let (far_none, sky_none) = render(&mut view, 90., 0., 0., 0., 0.2);
+        let (far_height, sky_height) = render(&mut view, 90., 0., 0.012, 0., 0.2);
+        let (far_aerial, sky_aerial) = render(&mut view, 90., 0., 0., 4., 0.2);
+        let (far_both, sky_both) = render(&mut view, 90., 0., 0.012, 4., 0.2);
+        assert!(far_height[1] > far_none[1] + 30, "{far_height:?} {far_none:?}");
+        assert!(far_aerial[2] > far_none[2] + 30, "{far_aerial:?} {far_none:?}");
+        assert!(far_both[2] > far_height[2] + 12, "{far_both:?} {far_height:?}");
+        assert!(far_both[1] > far_aerial[1] + 12, "{far_both:?} {far_aerial:?}");
+        assert_eq!([sky_none; 3], [sky_height, sky_aerial, sky_both]);
+
+        let high_none = render(&mut view, 90., 20., 0., 0., 0.2).0;
+        let high_height = render(&mut view, 90., 20., 0.012, 0., 0.2).0;
+        let high_uniform = render(&mut view, 90., 20., 0.012, 0., 0.).0;
+        assert!(high_height[1].abs_diff(high_none[1]) < 10 && high_uniform[1] > high_height[1] + 30,
+            "height falloff must clear high objects without clearing the lower deck: {high_none:?}, {high_height:?}, {high_uniform:?}");
+    }
+
+    #[test]
     fn viewport_fov_changes_projection_without_moving_camera() {
         let camera = OrbitCamera::default();
         let tight = camera.matrix_with_fov(1.5, 22.5);

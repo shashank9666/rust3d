@@ -1908,6 +1908,10 @@ mod tests {
         assert_eq!(app.project.sequence.tracks[&camera][&0].interpolation, Interpolation::Linear);
         app.run_command(&ctx, Action::Redo);
         assert_eq!(app.project.sequence.tracks[&camera][&0].interpolation, Interpolation::Spline);
+        let legacy_midpoint = app.project.sequence.sample(camera, 5).unwrap().position;
+        assert!(app.set_camera_rail_mode(camera, Interpolation::SplineConstantSpeed));
+        let steady_midpoint = app.project.sequence.sample(camera, 5).unwrap().position;
+        assert!(steady_midpoint.distance(legacy_midpoint) > 0.04);
         for (step, shape) in [Shape::Stairs, Shape::CameraBody, Shape::CameraDolly, Shape::CameraCrane].into_iter().enumerate() {
             let count = app.project.actors.len();
             app.author_mesh_at(shape, Vec3::splat(0.7), 8, false, None,
@@ -1934,7 +1938,8 @@ mod tests {
             scene.view_at(time as u32, time, &matrices).0
         };
         let eye = |camera: OrbitCamera| camera.ray_for(1., glam::Vec2::ZERO, Default::default()).0;
-        assert!(eye(preview).abs_diff_eq(Vec3::new(-1., 1., 6.25), 1e-5));
+        assert_eq!(app.project.sequence.tracks[&camera][&0].interpolation, Interpolation::SplineConstantSpeed);
+        assert!(eye(preview).abs_diff_eq(steady_midpoint, 1e-5));
         assert!(eye(preview).abs_diff_eq(eye(camera_at(5.)), 1e-5));
         assert!(eye(camera_at(5.5)).x > eye(preview).x);
         let mut viewport = Viewport::new_capture(&gpu);
@@ -2607,12 +2612,16 @@ mod tests {
         let asset = project.import(&file)?;
         let actor = project.place(asset)?;
         let start = crate::sequence::Pose::capture(&project.actors[actor]);
-        let end = crate::sequence::Pose { position: Vec3::X * 0.45, ..start };
+        let end = crate::sequence::Pose {
+            position: Vec3::X * 0.45, rotation: Vec3::Y * 38., ..start
+        };
         project.sequence.tracks.insert(actor, [(0, start), (5, end)].into());
         let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
         let anchor = Vec3::new(0.2, 1.14, 0.1);
         assert!(!app.edit_foot_plant(actor, Foot::Right, 0, Some(FootKey::Plant(anchor))));
-        assert!(app.edit_foot_plant(actor, Foot::Left, 0, Some(FootKey::Plant(anchor))));
+        let tilt = glam::Quat::from_rotation_x(0.27) * glam::Quat::from_rotation_z(0.16);
+        assert!(app.edit_foot_plant(actor, Foot::Left, 0,
+            Some(FootKey::Oriented { position: anchor, rotation: tilt })));
         assert!(app.edit_foot_plant(actor, Foot::Left, 5, Some(FootKey::Release)));
         let ctx = egui::Context::default();
         theme(&ctx);
@@ -2668,8 +2677,10 @@ mod tests {
             if frame == 5 {
                 assert_eq!(sample.foot_targets, [None; 2]);
             } else {
-                let p = rig.foot_position(sample, Foot::Left).unwrap();
-                assert!(world.transform_point3(p).distance(anchor) < 1e-4);
+                let ankle = world * rig.foot_transform(sample, Foot::Left).unwrap();
+                assert!(ankle.w_axis.truncate().distance(anchor) < 1e-4);
+                let turn = crate::rig::similarity_rotation(ankle).unwrap();
+                assert!(turn.dot(tilt).abs() > 0.9999, "frame {frame} changed the planted world angle");
             }
         }
         let opts = Options::new(dir.path(), "plant.mp4", [320, 180], 0, 5)?;

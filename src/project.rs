@@ -828,13 +828,18 @@ impl Actor {
         frame: f32,
         world: impl FnOnce() -> Mat4,
     ) {
-        use crate::pose_ik::{Foot, planted_anchor, valid_target};
-        let anchors = Foot::ALL.map(|foot| planted_anchor(&self.foot_keys, foot, frame));
-        if anchors.iter().all(Option::is_none) { return; }
-        let inverse = world().inverse();
+        use crate::pose_ik::{Foot, foot_contact, valid_target};
+        let contacts = Foot::ALL.map(|foot| foot_contact(&self.foot_keys, foot, frame));
+        if contacts.iter().all(Option::is_none) { return; }
+        let world = world();
+        let inverse = world.inverse();
         if inverse.is_finite() {
-            sample.foot_targets = anchors.map(|anchor| {
-                anchor.map(|point| inverse.transform_point3(point)).filter(|&p| valid_target(p))
+            let model_rotation = crate::rig::similarity_rotation(world).map(|q| q.conjugate());
+            sample.foot_targets = contacts.map(|contact| {
+                let mut contact = contact?;
+                contact.position = inverse.transform_point3(contact.position);
+                contact.rotation = contact.rotation.zip(model_rotation).map(|(q, inv)| (inv * q).normalize());
+                valid_target(contact.position).then_some(contact)
             });
         }
     }
@@ -1536,10 +1541,7 @@ impl Project {
                 && actor.foot_keys.iter().all(|(&foot, keys)| {
                     !keys.is_empty() && asset.mesh.rig.as_ref().is_some_and(|r| r.supports_foot(foot))
                         && keys.iter().all(|(&frame, &key)| {
-                            frame <= crate::sequence::MAX_LAST_FRAME && match key {
-                                crate::pose_ik::FootKey::Plant(p) => crate::pose_ik::valid_target(p),
-                                crate::pose_ik::FootKey::Release => true,
-                            }
+                            frame <= crate::sequence::MAX_LAST_FRAME && key.valid()
                         })
                 })
                 && (actor.left_hand_keys.is_empty()

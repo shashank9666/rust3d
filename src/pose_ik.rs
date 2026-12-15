@@ -18,30 +18,93 @@ impl Foot {
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum FootKey {
+    // Keep the old externally tagged form readable by existing projects.
     Plant(Vec3),
+    Oriented { position: Vec3, rotation: Quat },
     Release,
+    BlendOut,
+}
+
+impl FootKey {
+    pub(crate) fn valid(self) -> bool {
+        match self {
+            Self::Plant(position) => valid_target(position),
+            Self::Oriented { position, rotation } => valid_target(position) && rotation.is_normalized(),
+            Self::Release | Self::BlendOut => true,
+        }
+    }
+
+    pub(crate) fn is_plant(self) -> bool {
+        matches!(self, Self::Plant(_) | Self::Oriented { .. })
+    }
+
+    fn contact(self) -> Option<FootContact> {
+        match self {
+            Self::Plant(position) => Some(FootContact { position, rotation: None, weight: 1. }),
+            Self::Oriented { position, rotation } => Some(FootContact { position, rotation: Some(rotation), weight: 1. }),
+            Self::Release | Self::BlendOut => None,
+        }
+    }
+}
+
+/// Contact target in world space when sampled, in rig space before solving.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FootContact {
+    pub(crate) position: Vec3,
+    pub(crate) rotation: Option<Quat>,
+    pub(crate) weight: f32,
 }
 
 pub(crate) type FootKeys = std::collections::BTreeMap<Foot, std::collections::BTreeMap<u32, FootKey>>;
 
-pub(crate) fn planted_anchor(keys: &FootKeys, foot: Foot, frame: f32) -> Option<Vec3> {
+pub(crate) fn foot_contact(keys: &FootKeys, foot: Foot, frame: f32) -> Option<FootContact> {
     if !frame.is_finite() || frame < 0. { return None; }
-    match keys.get(&foot)?.range(..=frame.floor() as u32).next_back()?.1 {
-        FootKey::Plant(anchor) => Some(*anchor),
-        FootKey::Release => None,
+    let track = keys.get(&foot)?;
+    let mut prior = track.range(..=frame.floor() as u32).rev();
+    let (&at, &key) = prior.next()?;
+    match key {
+        FootKey::BlendOut => {
+            // Four timeline frames, sampled continuously at movie shutter subframes.
+            let weight = smooth_fade((frame - at as f32) / 4.);
+            let mut contact = prior.next()?.1.contact()?;
+            contact.weight = weight;
+            (weight > 0.).then_some(contact)
+        }
+        _ => key.contact(),
     }
 }
 
-#[test]
-fn foot_plant_holds_until_the_exact_release_frame() {
-    let keys = FootKeys::from([(Foot::Left, [(4, FootKey::Plant(Vec3::X)), (8, FootKey::Release)].into())]);
-    assert_eq!(planted_anchor(&keys, Foot::Left, 3.99), None);
-    assert_eq!(planted_anchor(&keys, Foot::Left, 4.0), Some(Vec3::X));
-    assert_eq!(planted_anchor(&keys, Foot::Left, 7.99), Some(Vec3::X));
-    assert_eq!(planted_anchor(&keys, Foot::Left, 8.0), None);
-    assert_eq!(planted_anchor(&keys, Foot::Right, 5.0), None);
+pub(crate) fn smooth_fade(t: f32) -> f32 {
+    let x = t.clamp(0., 1.);
+    1. - x * x * (3. - 2. * x)
 }
 
+#[test]
+fn legacy_foot_plant_holds_until_the_exact_release_frame() {
+    let keys = FootKeys::from([(Foot::Left, [(4, FootKey::Plant(Vec3::X)), (8, FootKey::Release)].into())]);
+    let anchor = |foot, frame| foot_contact(&keys, foot, frame).map(|c| c.position);
+    assert_eq!(anchor(Foot::Left, 3.99), None);
+    assert_eq!(anchor(Foot::Left, 4.0), Some(Vec3::X));
+    assert_eq!(anchor(Foot::Left, 7.99), Some(Vec3::X));
+    assert_eq!(anchor(Foot::Left, 8.0), None);
+    assert_eq!(anchor(Foot::Right, 5.0), None);
+}
+
+#[test]
+fn oriented_contact_round_trips_and_blend_out_is_continuous() {
+    let rotation = Quat::from_rotation_x(0.31);
+    let key = FootKey::Oriented { position: Vec3::X, rotation };
+    let keys = FootKeys::from([(Foot::Left, [(2, key), (6, FootKey::BlendOut)].into())]);
+    let keys: FootKeys = serde_json::from_slice(&serde_json::to_vec(&keys).unwrap()).unwrap();
+    let sample = |frame| foot_contact(&keys, Foot::Left, frame);
+    assert_eq!(sample(5.99), sample(6.));
+    let half = sample(8.).unwrap();
+    assert_eq!(half.weight, 0.5);
+    assert_eq!(half.rotation, Some(rotation));
+    assert_eq!(half.position, Vec3::X);
+    assert!(sample(9.99).unwrap().weight < 0.001);
+    assert_eq!(sample(10.), None);
+}
 
 pub(crate) type HandKeys = std::collections::BTreeMap<u32, Vec3>;
 

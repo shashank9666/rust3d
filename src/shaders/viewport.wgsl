@@ -614,6 +614,26 @@ fn atmosphere_color(direction: vec3<f32>) -> vec3<f32> {
     return mix(dusk, daylight, day);
 }
 
+// Average density along a ray for a layer that is constant below its base
+// and fades exponentially above it. Integrate the part on either side of the
+// base separately so a long diagonal ray cannot miss a thin surface layer.
+fn height_fog_mean_density(y0: f32, y1: f32, falloff: f32) -> f32 {
+    let lo = min(y0, y1);
+    let hi = max(y0, y1);
+    if hi <= 0.0 || falloff <= 0.0 { return 1.0; }
+    let above_fraction = select(1.0, hi / max(hi - lo, 1e-10), lo < 0.0);
+    let above_lo = max(lo, 0.0);
+    let exponent_span = (hi - above_lo) * falloff;
+    // Evaluate (1-exp(-x))/x without cancellation near a horizontal ray.
+    var average: f32;
+    if exponent_span < 0.01 {
+        average = 1.0 - exponent_span * (0.5 - exponent_span / 6.0);
+    } else {
+        average = (1.0 - exp(-exponent_span)) / exponent_span;
+    }
+    return (1.0 - above_fraction) + above_fraction * exp(-above_lo * falloff) * average;
+}
+
 fn authored_fog(color: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
     let aerial_strength = scene.atmosphere.w * scene.aerial.x;
     if scene.fog.w <= 0.0 && aerial_strength <= 0.0 { return color; }
@@ -621,10 +641,8 @@ fn authored_fog(color: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
     let d = max(length(ray), 0.0001);
     let fog_y = scene.control.z;
     let falloff = scene.control.w;
-    let a = exp(-max(camera.eye.y - fog_y, 0.0) * falloff);
-    let b = exp(-max(world.y - fog_y, 0.0) * falloff);
-    let mid = exp(-max(0.5 * (camera.eye.y + world.y) - fog_y, 0.0) * falloff);
-    let height_depth = d * scene.fog.w * (a + b + 4.0 * mid) / 6.0;
+    let height_depth = d * scene.fog.w
+        * height_fog_mean_density(camera.eye.y - fog_y, world.y - fog_y, falloff);
     // Grazing rays stay in the dense lower air longer than steep rays.
     let view_dir = ray / d;
     let horizon_band = exp(-abs(view_dir.y) * 6.0);
@@ -889,7 +907,7 @@ fn land_base(in:Projected) -> vec3<f32> {
     let mineral = mix(vec3<f32>(0.42, 0.41, 0.40), vec3<f32>(0.81, 0.68, 0.56), breakup);
     return in.color * mix(vegetation, mineral, rock) * (0.85 + grain * 0.30);
 }
-fn land_aerial(in: Projected, color: vec3<f32>) -> vec3<f32> {
+fn terrain_border(in: Projected, color: vec3<f32>) -> vec3<f32> {
     if !is_terrain(in.surface) || camera.view_settings.x > 0.5 {
         return color;
     }
@@ -902,11 +920,9 @@ fn land_aerial(in: Projected, color: vec3<f32>) -> vec3<f32> {
     let ray = in.world - camera.eye.xyz;
     let d = max(length(ray), 0.0001);
     let direction = ray / d;
-    let distance_haze = 0.24 * smoothstep(108., 245., d) * (1. - in.selection * 0.6);
     let edge_fade = smoothstep(123. / 148.2, 147.2 / 148.2, local_edge);
-    let hazed = mix(color, sky_air(direction), distance_haze);
-    if edge_fade <= 0. { return hazed; }
-    return mix(hazed, sky_radiance(direction), edge_fade);
+    if edge_fade <= 0. { return color; }
+    return mix(color, sky_radiance(direction), edge_fade);
 }
 @fragment
 fn mesh(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4<f32> {
@@ -927,7 +943,7 @@ fn mesh(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4
             let view = delta * inverseSqrt(max(dot(delta, delta), 1e-8));
             let direct = authored_direct_pbr(base, vec3<f32>(0.04), 0., swatch.y, n, n, view, in.world, receiver);
             let shaded = direct + base * 0.96 * authored_ambient(n) * screen_ambient_visibility(in.world, n);
-            return exposed(land_aerial(in, authored_fog(select_color(shaded, in.selection), in.world)));
+            return exposed(terrain_border(in, authored_fog(select_color(shaded, in.selection), in.world)));
         }
     }
     if mode >= 6u { return diagnostic(in,mode,in.color,n,0.,0.8,1.,1.,false); }
@@ -935,7 +951,7 @@ fn mesh(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4
         let base = select_color(select(in.color, land_base(in), in.surface > 0.5), in.selection);
 
         let shaded = base * authored_light_on_plane(n, in.world, 1.0, receiver);
-        return exposed(land_aerial(in, authored_fog(shaded, in.world)));
+        return exposed(terrain_border(in, authored_fog(shaded, in.world)));
     }
     if in.surface > 0.5 {
         let sun = normalize(vec3<f32>(0.90,0.305,-0.435));
@@ -945,10 +961,8 @@ fn mesh(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4
         let hemi = select(fallback,scene.sky_ambient.rgb*(0.55 + 0.45*max(n.y,0.)),scene.sky_ambient.w > 0.5);
         let base = land_base(in);
         let lit = base*(hemi * screen_ambient_visibility(in.world,contact_plane_normal(n,receiver)) +vec3<f32>(1.96,1.77,1.57)*diffuse+direct_lighting(n,in.world,receiver));
-        let haze = 0.075 * (1.0 - exp(-max(distance(in.world,camera.eye.xyz) - 24.0, 0.0) * 0.006));
-        let color = mix(lit,vec3<f32>(0.59,0.65,0.69),haze);
-        let shaded = authored_fog(mix(color,vec3<f32>(0.18,0.55,1.0),in.selection*0.28), in.world);
-        return exposed(land_aerial(in, shaded));
+        let shaded = authored_fog(mix(lit,vec3<f32>(0.18,0.55,1.0),in.selection*0.28), in.world);
+        return exposed(terrain_border(in, shaded));
     }
     let key = max(dot(n, normalize(vec3<f32>(0.50, 0.90, 0.65))), 0.0);
     let fill = max(dot(n, normalize(vec3<f32>(-0.7, 0.45, -0.5))), 0.0);

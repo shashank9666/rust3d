@@ -167,12 +167,13 @@ impl Editor {
                     Hold => "Hold",
                     EaseInOut => "Ease In/Out",
                     Spline => "Spline Position",
+                    SplineConstantSpeed => "Spline Position (Constant Speed)",
                 };
                 egui::ComboBox::from_id_salt("key-interpolation")
                     .selected_text(label(mode))
                     .show_ui(ui, |ui| {
-                        for option in [Linear, Hold, EaseInOut, Spline] {
-                            if option == Spline && !self.project.actors[actor].is_camera() { continue; }
+                        for option in [Linear, Hold, EaseInOut, Spline, SplineConstantSpeed] {
+                            if matches!(option, Spline | SplineConstantSpeed) && !self.project.actors[actor].is_camera() { continue; }
                             ui.selectable_value(&mut mode, option, label(option));
                         }
                     })

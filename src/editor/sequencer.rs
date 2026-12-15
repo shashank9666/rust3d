@@ -20,6 +20,11 @@ mod transform_curves;
 
 impl Editor {
     pub(super) fn convert_camera_track_to_rail(&mut self, index: usize) -> bool {
+        self.set_camera_rail_mode(index, Interpolation::Spline)
+    }
+
+    pub(super) fn set_camera_rail_mode(&mut self, index: usize, mode: Interpolation) -> bool {
+        debug_assert!(mode.is_spline());
         if !self.project.actors.get(index).is_some_and(|actor| actor.is_camera()) {
             return false;
         }
@@ -29,8 +34,8 @@ impl Editor {
         };
         let mut changed = false;
         for key in keys.values_mut() {
-            if key.interpolation != Interpolation::Hold && key.interpolation != Interpolation::Spline {
-                key.interpolation = Interpolation::Spline;
+            if key.interpolation != Interpolation::Hold && key.interpolation != mode {
+                key.interpolation = mode;
                 changed = true;
             }
         }
@@ -428,11 +433,30 @@ impl Editor {
         changed
     }
 
+    fn copy_expression_tracks(&mut self, actor: usize, source: usize) {
+        let target = &self.project.actors[actor];
+        let Some(rig) = self.project.assets[target.asset].mesh.rig.as_ref() else { return; };
+        let (tracks, unsupported, occupied) = crate::mouth::transfer_face_keys(
+            &self.project.actors[source].face_keys, &target.face_keys, |face| rig.supports_face(face),
+        );
+        let count = tracks.len();
+        if count != 0 {
+            let before = self.history_snapshot();
+            self.project.actors[actor].face_keys.extend(tracks);
+            self.transport.pause();
+            self.dirty = true;
+            self.record_edit("Copy Expression Tracks", before);
+        }
+        self.status = (count != 0, format!(
+            "Copied {count} expression tracks; {unsupported} unsupported and {occupied} already present"
+        ));
+    }
+
     fn face_keys_menu(&mut self, ui: &mut egui::Ui, actor: usize, frame: u32) {
         use crate::mouth::{Face, face_value};
         let item = &self.project.actors[actor];
         let Some(rig) = self.project.assets[item.asset].mesh.rig.as_ref() else {
-            ui.weak("Select a rigged VRM with expression presets.");
+            ui.weak("Select a rigged actor with supported expression morphs.");
             return;
         };
         ui.strong(format!("Facial Expressions at {frame:04}"));
@@ -456,8 +480,29 @@ impl Editor {
                 });
             });
         }
-        if !supported { ui.weak("This VRM has no supported expression presets."); }
+        if !supported { ui.weak("This actor has no supported expression morphs."); }
+        let mut source = None;
+        if supported {
+            ui.separator();
+            ui.menu_button("Copy Expression Tracks From…", |ui| {
+                ui.weak("Keeps frame timing and existing target channels.");
+                let mut available = false;
+                for (index, other) in self.project.actors.iter().enumerate() {
+                    if index != actor && !other.face_keys.is_empty() {
+                        available = true;
+                        ui.push_id(index, |ui| {
+                            if ui.button(&other.name).clicked() {
+                                source = Some(index);
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                }
+                if !available { ui.weak("No other actor has expression keys."); }
+            });
+        }
         if let Some((face, weight)) = edit { self.edit_face_key(actor, face, frame, weight); }
+        if let Some(source) = source { self.copy_expression_tracks(actor, source); }
     }
 
     fn mouth_keys_menu(&mut self, ui: &mut egui::Ui, actor: usize, frame: u32) {
@@ -717,9 +762,8 @@ impl Editor {
     }
 
     pub(super) fn edit_foot_plant(&mut self, index: usize, foot: crate::pose_ik::Foot, frame: u32, key: Option<crate::pose_ik::FootKey>) -> bool {
-        use crate::pose_ik::{FootKey, valid_target};
         if frame > self.project.sequence.last_frame()
-            || matches!(key, Some(FootKey::Plant(p)) if !valid_target(p))
+            || key.is_some_and(|key| !key.valid())
             || !self.project.actors.get(index).and_then(|a| self.project.assets.get(a.asset))
                 .and_then(|a| a.mesh.rig.as_ref()).is_some_and(|r| r.supports_foot(foot))
         { return false; }
@@ -741,7 +785,7 @@ impl Editor {
     }
 
     fn foot_plants_menu(&mut self, ui: &mut egui::Ui, index: usize, frame: u32) {
-        use crate::pose_ik::{Foot, FootKey, planted_anchor};
+        use crate::pose_ik::{Foot, FootKey, foot_contact};
         let actor = &self.project.actors[index];
         let Some(rig) = self.project.assets[actor.asset].mesh.rig.as_ref() else { return; };
         let world = self.widget_ui.actor_transform(index, self.actor_visual_transform(index, actor));
@@ -749,17 +793,28 @@ impl Editor {
         for foot in Foot::ALL.into_iter().filter(|&f| rig.supports_foot(f)) {
             ui.push_id(foot.slot(), |ui| {
                 ui.strong(foot.label());
-                let planted = planted_anchor(&actor.foot_keys, foot, frame as f32).is_some();
-                ui.weak(if planted { "Planted in world space" } else { "Following body animation" });
+                let contact = foot_contact(&actor.foot_keys, foot, frame as f32);
+                ui.weak(match contact {
+                    Some(c) if c.weight < 1. => "Blending back to animation",
+                    Some(c) if c.rotation.is_some() => "Holding position and angle in world space",
+                    Some(_) => "Holding position in world space",
+                    None => "Following body animation",
+                });
                 ui.horizontal(|ui| {
-                    if ui.button("Plant Current Foot").clicked() {
+                    if ui.button("Plant Current Foot").on_hover_text("Hold the current foot position and angle through body motion.").clicked() {
                         let sample = actor.evaluated_rig_sample(rig, frame as f32, self.project.sequence.fps, || world);
-                        if let Some(p) = rig.foot_position(sample, foot) {
-                            edit = Some((foot, Some(FootKey::Plant(world.transform_point3(p)))));
+                        if let Some(pose) = rig.foot_transform(sample, foot) {
+                            let pose = world * pose;
+                            let position = pose.w_axis.truncate();
+                            let key = crate::rig::similarity_rotation(pose).map_or(FootKey::Plant(position),
+                                |rotation| FootKey::Oriented { position, rotation });
+                            edit = Some((foot, Some(key)));
                         }
                     }
-                    if ui.add_enabled(planted, egui::Button::new("Release")).clicked() {
-                        edit = Some((foot, Some(FootKey::Release)));
+                    if ui.add_enabled(contact.is_some_and(|c| c.weight >= 1.), egui::Button::new("Release"))
+                        .on_hover_text("Blend back to the underlying animation over four frames.").clicked()
+                    {
+                        edit = Some((foot, Some(FootKey::BlendOut)));
                     }
                     let keyed = actor.foot_keys.get(&foot).is_some_and(|k| k.contains_key(&frame));
                     if ui.add_enabled(keyed, egui::Button::new("Delete Key")).clicked() {
@@ -1153,6 +1208,14 @@ impl Editor {
                             self.convert_camera_track_to_rail(actor);
                             ui.close_menu();
                         }
+                        let steady = ui.add_enabled(has_keys, egui::Button::new("Use Constant-Speed Camera Rail"))
+                            .on_hover_text("Travel by distance within each segment without moving keyframes. Different segment lengths and durations can still give different speeds.");
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-constant-speed-camera-rail"), steady.rect));
+                        if steady.clicked() {
+                            self.set_camera_rail_mode(actor, Interpolation::SplineConstantSpeed);
+                            ui.close_menu();
+                        }
                     }
                     if let Some(keys) = self.project.sequence.tracks.get_mut(&actor) {
                         if ui
@@ -1421,7 +1484,7 @@ impl Editor {
                         painter.line_segment([Pos2::new(p, row.top()), Pos2::new(p, row.bottom())], Stroke::new(1_f32, color));
                         for (&at, key) in keys {
                             let center = Pos2::new(x(at), row.center().y);
-                            if matches!(key, crate::pose_ik::FootKey::Plant(_)) {
+                            if key.is_plant() {
                                 painter.circle_filled(center, 3., C::from_rgb(124, 205, 241));
                             } else {
                                 painter.circle_stroke(center, 3., Stroke::new(1_f32, C::from_rgb(124, 205, 241)));
@@ -1687,7 +1750,7 @@ impl Editor {
                                         Interpolation::Linear => DIM,
                                         Interpolation::Hold => C::from_rgb(223, 173, 79),
                                         Interpolation::EaseInOut => C::from_rgb(92, 186, 235),
-                                        Interpolation::Spline => C::from_rgb(194, 150, 248),
+                                        Interpolation::Spline | Interpolation::SplineConstantSpeed => C::from_rgb(194, 150, 248),
                                     }
                                 },
                                 Stroke::NONE,
@@ -1746,8 +1809,9 @@ impl Editor {
                                     (Interpolation::Hold, "Hold"),
                                     (Interpolation::EaseInOut, "Ease In/Out"),
                                     (Interpolation::Spline, "Spline Position"),
+                                    (Interpolation::SplineConstantSpeed, "Spline Position (Constant Speed)"),
                                 ] {
-                                    if mode == Interpolation::Spline && !self.project.actors[actor].is_camera() { continue; }
+                                    if mode.is_spline() && !self.project.actors[actor].is_camera() { continue; }
                                     let item =
                                         ui.selectable_label(key.interpolation == mode, label);
                                     #[cfg(test)]

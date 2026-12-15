@@ -372,12 +372,11 @@ impl Editor {
     }
 
     fn paint_camera_rail(&self, painter: &egui::Painter, rect: Rect, view: Mat4, actor: usize) {
-        use crate::sequence::Interpolation;
         let sequence = &self.project.sequence;
         let Some(keys) = sequence.tracks.get(&actor) else { return; };
         let color = C::from_rgb(194, 150, 248);
         for ((&start, from), (&end, to)) in keys.iter().zip(keys.iter().skip(1))
-            .filter(|((_, pose), _)| pose.interpolation == Interpolation::Spline).take(128)
+            .filter(|((_, pose), _)| pose.interpolation.is_spline()).take(128)
         {
             let mut a = from.position;
             for i in 1..=12 {

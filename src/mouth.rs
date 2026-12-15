@@ -147,6 +147,38 @@ impl Face {
 pub const MORPH_COUNT: usize = 5 + Face::ALL.len();
 pub type FaceKeys = BTreeMap<Face, BTreeMap<u32, f32>>;
 
+/// Copy semantic channels to the target rig without changing existing
+/// interpolation. Even disjoint keys can change a curve, so skip it whole.
+pub(crate) fn transfer_face_keys(
+    source: &FaceKeys, target: &FaceKeys, supports: impl Fn(Face) -> bool,
+) -> (FaceKeys, usize, usize) {
+    let mut copied = FaceKeys::new();
+    let (mut unsupported, mut occupied) = (0, 0);
+    for (&face, curve) in source {
+        if curve.is_empty() { continue; }
+        if !supports(face) { unsupported += 1; }
+        else if target.contains_key(&face) { occupied += 1; }
+        else { copied.insert(face, curve.clone()); }
+    }
+    (copied, unsupported, occupied)
+}
+
+#[test]
+fn expression_transfer_preserves_curve_timing_and_existing_channels() {
+    use Face::*;
+    let source = FaceKeys::from([
+        (Happy, BTreeMap::from([(0, 0.), (8, 1.)])),
+        (Blink, BTreeMap::from([(4, 1.)])),
+        (Sad, BTreeMap::from([(8, 0.6)])),
+    ]);
+    let existing = FaceKeys::from([(Sad, BTreeMap::from([(2, 0.3)]))]);
+    let (copied, unsupported, occupied) = transfer_face_keys(&source, &existing, |face| face != Blink);
+    assert_eq!((copied.len(), unsupported, occupied), (1, 1, 1));
+    assert_eq!(face_value(&copied[&Happy], 4.), 0.5);
+    assert_eq!(existing[&Sad][&2], 0.3);
+}
+
+
 pub fn face_value(keys: &BTreeMap<u32, f32>, frame: f32) -> f32 {
     if !frame.is_finite() || frame < 0. { return 0.; }
     let Some((&left, &a)) = keys.range(..=frame.floor() as u32).next_back() else { return 0.; };
@@ -167,6 +199,44 @@ pub struct Bindings {
     by_shape: [Vec<Binding>; MORPH_COUNT],
     pub binary: [bool; MORPH_COUNT],
     by_node: bool,
+}
+
+fn named_slot(name: &str) -> Option<usize> {
+    if name.len() > 64 { return None; }
+    let normal: String = name.chars().filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase()).collect();
+    let face = match normal.as_str() {
+        "visemeaa" | "visemea" => return Some(0),
+        "visemeih" | "visemei" => return Some(1),
+        "visemeou" | "visemeu" => return Some(2),
+        "visemeee" | "visemee" => return Some(3),
+        "visemeoh" | "visemeo" => return Some(4),
+        "happy" | "joy" | "smile" => Face::Happy,
+        "angry" => Face::Angry,
+        "sad" | "sorrow" => Face::Sad,
+        "relaxed" => Face::Relaxed,
+        "surprised" => Face::Surprised,
+        "blink" | "eyeblink" => Face::Blink,
+        "blinkleft" | "blinkl" | "eyeblinkleft" => Face::BlinkLeft,
+        "blinkright" | "blinkr" | "eyeblinkright" => Face::BlinkRight,
+        _ => return None,
+    };
+    Some(5 + face.slot())
+}
+
+#[test]
+fn named_gltf_bindings_skip_ambiguous_names_and_do_not_guess_generic_vowels() {
+    let doc = serde_json::json!({"meshes":[
+        {"extras":{"targetNames":["Smile","eyeBlinkLeft","viseme_aa","I"]}},
+        {"extras":{"targetNames":["Smile","Happy","eyeBlinkRight"]}}
+    ]});
+    let bindings = Bindings::read(&doc);
+    let happy = &bindings.by_shape[5 + Face::Happy.slot()];
+    assert_eq!(happy.len(), 1);
+    assert_eq!((happy[0].target, happy[0].index), (0, 0));
+    assert_eq!(bindings.by_shape[0][0].index, 2);
+    assert!(bindings.by_shape[1].is_empty());
+    assert_eq!(bindings.by_shape[5 + Face::BlinkRight.slot()][0].target, 1);
 }
 
 impl Bindings {
@@ -197,6 +267,23 @@ impl Bindings {
                     .find(|v| v["presetName"].as_str() == Some(*name))
                 {
                     out.read_shape(slot, v, "binds", "mesh", 100.);
+                }
+            }
+        } else if let Some(meshes) = root["meshes"].as_array() {
+            // Explicit morph names for rigged glTF files. VRM presets take precedence.
+            for (mesh, value) in meshes.iter().enumerate() {
+                let Some(names) = value["extras"]["targetNames"].as_array() else { continue; };
+                let mut indices = [None; MORPH_COUNT];
+                let mut ambiguous = [false; MORPH_COUNT];
+                for (index, name) in names.iter().enumerate() {
+                    if let Some(slot) = name.as_str().and_then(named_slot) {
+                        ambiguous[slot] |= indices[slot].replace(index).is_some();
+                    }
+                }
+                for (slot, index) in indices.into_iter().enumerate() {
+                    if let Some(index) = index.filter(|_| !ambiguous[slot]) {
+                        out.by_shape[slot].push(Binding { target: mesh, index, weight: 1. });
+                    }
                 }
             }
         }
@@ -333,4 +420,56 @@ fn mouth_keys_blend_and_rest_is_silent() {
         let a = b.by_shape[0][0];
         assert_eq!((a.target, a.index, a.weight), (2, 5, 0.5));
     }
+}
+
+#[test]
+fn expression_tracks_open_on_a_second_rig_with_a_different_morph_index() -> anyhow::Result<()> {
+    use serde_json::json;
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("source.vrm");
+    test_avatar(&source)?;
+    let file = std::fs::read(&source)?;
+    let mut glb = gltf::binary::Glb::from_slice(&file)?;
+    let mut root: Value = serde_json::from_slice(&glb.json)?;
+    let object = root.as_object_mut().unwrap();
+    object.remove("extensions");
+    object.remove("extensionsUsed");
+    let mesh = &mut root["meshes"][0];
+    let morph = mesh["primitives"][0]["targets"][0].clone();
+    mesh["primitives"][0]["targets"] = json!([morph.clone(), morph.clone(), morph.clone(), morph]);
+    mesh["extras"] = json!({"targetNames":["Unused", "Smile", "Blink", "viseme_aa"]});
+    glb.json = serde_json::to_vec(&root)?.into();
+    let target = dir.path().join("target.glb");
+    std::fs::write(&target, glb.to_vec()?)?;
+
+    let mut project = crate::project::Project::open(dir.path())?;
+    let first = project.import(&source)?;
+    let second = project.import(&target)?;
+    let source = project.place(first)?;
+    let target = project.place(second)?;
+    project.actors[source].face_keys.insert(Face::Happy, BTreeMap::from([(0, 0.), (8, 1.)]));
+    project.actors[target].face_keys.insert(Face::Blink, BTreeMap::from([(4, 0.25)]));
+    project.actors[target].mouth_keys.insert(4, Shape::A);
+    let rig = project.assets[second].mesh.rig.as_ref().unwrap();
+    assert!(rig.supports_face(Face::Happy));
+    assert!(!rig.supports_face(Face::Sad));
+    let (tracks, unsupported, occupied) = transfer_face_keys(
+        &project.actors[source].face_keys, &project.actors[target].face_keys,
+        |channel| rig.supports_face(channel),
+    );
+    assert_eq!((tracks.len(), unsupported, occupied), (1, 0, 0));
+    project.actors[target].face_keys.extend(tracks);
+    project.save()?;
+    let restored = crate::project::Project::open(dir.path())?;
+    let rig = restored.assets[restored.actors[target].asset].mesh.rig.as_ref().unwrap();
+    let actor = &restored.actors[target];
+    let zero = actor.rig_sample(rig, 0., 24);
+    let mid = actor.rig_sample(rig, 4., 24);
+    assert_eq!(mid.face[Face::Happy.slot()], 0.5);
+    assert_eq!(mid.face[Face::Blink.slot()], 0.25);
+    assert_eq!(mid.mouth[0], 1.);
+    let base = rig.skin_sample(zero).unwrap();
+    let shaped = rig.skin_sample(mid).unwrap();
+    assert!(base.iter().zip(shaped).any(|(a,b)| b.position[0] - a.position[0] > 0.3));
+    Ok(())
 }

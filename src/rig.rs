@@ -86,6 +86,55 @@ fn translated_and_rotated_character_preserves_world_ankle_through_subframes() ->
 }
 
 #[test]
+fn oriented_foot_preserves_world_tilt_during_turn_and_fades_to_clip() -> Result<()> {
+    use crate::{pose_ik::{Foot, FootKey}, project::Project};
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("oriented-foot.vrm");
+    test_foot_avatar(&source)?;
+    let mut project = Project::open(dir.path())?;
+    let asset = project.import(&source)?;
+    let index = project.place(asset)?;
+    let position = Vec3::new(0.22, 1.19, 0.14);
+    let rotation = Quat::from_rotation_x(0.29) * Quat::from_rotation_y(0.34);
+    project.actors[index].foot_keys.insert(Foot::Left, [
+        (0, FootKey::Oriented { position, rotation }),
+        (3, FootKey::BlendOut),
+    ].into());
+    project.save()?;
+    let scene = Project::open(&project.root)?;
+    let rig = scene.assets[asset].mesh.rig.as_ref().context("missing rig")?;
+    let mut actor = scene.actors[index].clone();
+    for frame in [0., 0.5, 1.75, 2.99, 3.] {
+        actor.position.x = frame * 0.12;
+        actor.rotation.y = frame * 12.;
+        actor.scale = 1.1;
+        let world = actor.transform();
+        let sample = actor.evaluated_rig_sample(rig, frame, 24, || world);
+        let solved = world * rig.foot_transform(sample, Foot::Left).unwrap();
+        assert!(solved.w_axis.truncate().distance(position) < 2e-4, "frame {frame}");
+        assert!(similarity_rotation(solved).unwrap().dot(rotation).abs() > 0.9999);
+    }
+    let world = actor.transform();
+    let pose = |frame, planted| {
+        let sample = if planted { actor.evaluated_rig_sample(rig, frame, 24, || world) }
+                     else { actor.rig_sample(rig, frame, 24) };
+        world * rig.foot_transform(sample, Foot::Left).unwrap()
+    };
+    let orientation = |frame, planted| similarity_rotation(pose(frame, planted)).unwrap();
+    let half = pose(5., true).w_axis.truncate();
+    let rest = pose(5., false).w_axis.truncate();
+    assert!(half.distance(position.lerp(rest, 0.5)) < 2e-4);
+    assert!(orientation(6.999, true).dot(orientation(6.999, false)).abs() > 0.9999);
+    assert_eq!(pose(7., true), pose(7., false));
+    actor.position.x = 25.;
+    let world = actor.transform();
+    let reached = actor.evaluated_rig_sample(rig, 1., 24, || world);
+    let plain = actor.rig_sample(rig, 1., 24);
+    assert_eq!(rig.foot_transform(reached, Foot::Left), rig.foot_transform(plain, Foot::Left));
+    Ok(())
+}
+
+#[test]
 fn left_hand_rotation_reaches_target_without_stretching_the_rig() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let source = dir.path().join("hand.vrm");
@@ -657,7 +706,7 @@ pub(crate) struct Sample {
     pub(crate) mouth: [f32; 5],
     pub(crate) face: [f32; crate::mouth::Face::ALL.len()],
     pub(crate) left_hand: Option<Vec3>,
-    pub(crate) foot_targets: [Option<Vec3>; 2],
+    pub(crate) foot_targets: [Option<crate::pose_ik::FootContact>; 2],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -758,7 +807,7 @@ pub struct Rig {
     embedded_count: usize,
 }
 
-fn similarity_rotation(m: Mat4) -> Option<Quat> {
+pub(crate) fn similarity_rotation(m: Mat4) -> Option<Quat> {
     let x = m.x_axis.truncate();
     let y = m.y_axis.truncate();
     let z = m.z_axis.truncate();
@@ -1425,11 +1474,16 @@ impl Rig {
         self.legs[foot.slot()].is_some()
     }
 
-    pub(crate) fn foot_position(&self, sample: Sample, foot: crate::pose_ik::Foot) -> Option<Vec3> {
+    pub(crate) fn foot_transform(&self, sample: Sample, foot: crate::pose_ik::Foot) -> Option<Mat4> {
         let [_, _, ankle] = self.legs[foot.slot()]?;
         let (_, global) = self.solved_pose(sample);
-        let p = global[ankle].w_axis.truncate();
-        crate::pose_ik::valid_target(p).then_some(p)
+        let transform = global[ankle];
+        crate::pose_ik::valid_target(transform.w_axis.truncate()).then_some(transform)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn foot_position(&self, sample: Sample, foot: crate::pose_ik::Foot) -> Option<Vec3> {
+        self.foot_transform(sample, foot).map(|m| m.w_axis.truncate())
     }
 
     fn apply_left_hand(&self, local: &mut [Pose], global: &[Mat4], target: Vec3) -> Option<()> {
@@ -1478,9 +1532,37 @@ impl Rig {
                 global = self.global_poses(&local);
             }
         }
-        for (chain, target) in self.legs.into_iter().zip(sample.foot_targets) {
-            if let (Some(chain), Some(target)) = (chain, target.filter(|&p| crate::pose_ik::valid_target(p))) {
-                if self.apply_limb(chain, &mut local, &global, target).is_some() {
+        for (chain, contact) in self.legs.into_iter().zip(sample.foot_targets) {
+            let (Some(chain), Some(contact)) = (chain, contact) else { continue; };
+            if !crate::pose_ik::valid_target(contact.position) || !contact.weight.is_finite() {
+                continue;
+            }
+            let [upper, lower, ankle] = chain;
+            let point = |i: usize| global[i].w_axis.truncate();
+            let original = point(ankle);
+            let mut weight = contact.weight.clamp(0., 1.);
+            if contact.rotation.is_some() {
+                // Outside the reachable shell, fade the contact instead of
+                // holding a leg at full extension until a discontinuous release.
+                let a = point(upper).distance(point(lower));
+                let b = point(lower).distance(original);
+                let reach = a + b;
+                let distance = point(upper).distance(contact.position);
+                let excess = (distance - reach).max((a - b).abs() - distance).max(0.);
+                weight *= crate::pose_ik::smooth_fade(excess / (0.18 * reach).max(1e-6));
+            }
+            if weight <= 0. { continue; }
+            let target = original.lerp(contact.position, weight);
+            if self.apply_limb(chain, &mut local, &global, target).is_some() {
+                global = self.global_poses(&local);
+            }
+            // Match the ankle's world orientation independently of knee/hip
+            // rotations. One ankle rotation preserves the captured sole angle
+            // without stretching or moving the solved ankle translation.
+            if let (Some(rotation), Some(parent)) = (contact.rotation, similarity_rotation(global[lower])) {
+                if local[ankle].matrix.is_none() && similarity_rotation(global[ankle]).is_some() {
+                    let desired = (parent.conjugate() * rotation).normalize();
+                    local[ankle].rotation = local[ankle].rotation.slerp(desired, weight).normalize();
                     global = self.global_poses(&local);
                 }
             }

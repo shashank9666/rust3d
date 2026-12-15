@@ -38,6 +38,27 @@ fn edited_sections(
     rig.valid_sections(&updated).then_some((updated, selected))
 }
 
+/// Length of the smoothstep overlap. Only the outgoing end changes, so both
+/// clip starts, source trims, playback rates and already-keyed actor poses stay put.
+fn transition_range(sections: &[Section], incoming: usize) -> Option<std::ops::RangeInclusive<u32>> {
+    let current = *sections.get(incoming)?;
+    let prior = incoming.checked_sub(1)?;
+    let lower = prior.checked_sub(1).map_or(current.start(), |i| sections[i].end.saturating_add(1).max(current.start()));
+    let upper = sections.get(incoming + 1).map_or(current.end - 1, |next| (current.end - 1).min(next.start()));
+    (lower <= upper).then(|| (lower - current.start())..=(upper - current.start()))
+}
+
+fn set_transition(
+    rig: &crate::rig::Rig, sections: &[Section], incoming: usize, frames: u32,
+) -> Option<Vec<Section>> {
+    if !transition_range(sections, incoming)?.contains(&frames) {
+        return None;
+    }
+    let mut result = sections.to_vec();
+    result[incoming - 1].end = result[incoming].start() + frames;
+    rig.valid_sections(&result).then_some(result)
+}
+
 impl Editor {
     pub(super) fn edit_selected_animation_section(&mut self, action: crate::editor::commands::Action) {
         let result = (|| {
@@ -230,6 +251,7 @@ impl Editor {
         let mut edit_drag = None;
         let mut seek = None;
         let mut split = None;
+        let mut transition = None;
         let mut select = None;
         for (i, section) in sections.iter().copied().enumerate() {
             let clip = &rig.clips[section.playback.clip];
@@ -319,6 +341,32 @@ impl Editor {
                 );
                 let mut drag = [start, end, speed].iter().find_map(section_drag);
                 ui.checkbox(&mut change.playback.repeat, "Loop inside section");
+                if let Some(range) = transition_range(&sections, i) {
+                    ui.separator();
+                    ui.strong("Transition from Previous");
+                    let mut frames = sections[i - 1].end.saturating_sub(section.start());
+                    let duration = ui.add(egui::DragValue::new(&mut frames).range(range.clone()).clamp_existing_to_range(false).suffix(" frames"));
+                    let gesture = section_drag(&duration);
+                    if duration.changed() {
+                        if let Some(updated) = set_transition(&rig, &sections, i, frames) {
+                            transition = Some((updated, gesture));
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        for (label, value) in [("Cut", 0), ("6 frames", 6), ("12 frames", 12)] {
+                            let choice = ui.add_enabled(range.contains(&value), egui::Button::new(label));
+                            #[cfg(test)]
+                            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("test-clip-transition", value)), choice.rect));
+                            if choice.clicked() {
+                                if let Some(updated) = set_transition(&rig, &sections, i, value) {
+                                    transition = Some((updated, None));
+                                    ui.close_menu();
+                                }
+                            }
+                        }
+                    });
+                    ui.weak("Moves only the previous clip’s end. Source timing stays unchanged.");
+                }
                 let duration = clip.duration;
                 if duration >= 2. * crate::rig::MIN_SOURCE_WINDOW {
                     let current_out = change.playback.source_out.unwrap_or(duration);
@@ -441,6 +489,12 @@ impl Editor {
         if let Some((updated, selected)) = split {
             self.apply_skeletal_sections(actor, updated, "Split animation at playhead", false);
             self.selected_animation_section = Some((actor, selected));
+        } else if let Some((updated, gesture)) = transition {
+            if self.apply_skeletal_sections(actor, updated, "Updated clip transition", gesture.is_some_and(|(_, merge)| merge)) {
+                if let Some((id, _)) = gesture {
+                    ui.ctx().data_mut(|d| d.insert_temp(id, true));
+                }
+            }
         } else if let Some((i, section)) = edit {
             if self.set_skeletal_section(actor, Some(i), section, edit_drag.is_some_and(|(_, merge)| merge)) {
                 if let Some((id, _)) = edit_drag {
@@ -453,6 +507,19 @@ impl Editor {
             self.seek_sequence(at);
         }
     }
+}
+
+#[test]
+fn transition_range_keeps_order_and_prevents_triple_blends() {
+    let section = |start, end| Section {
+        playback: Playback { start_frame: start, ..Playback::new(0) }, end,
+    };
+    let tracks = [section(0, 14), section(10, 23), section(19, 30), section(25, 41)];
+    assert_eq!(transition_range(&tracks, 0), None);
+    assert_eq!(transition_range(&tracks, 1), Some(0..=9));
+    assert_eq!(transition_range(&tracks, 2), Some(0..=6));
+    let lanes = [section(0, 10), section(5, 17), section(10, 23)];
+    assert_eq!(transition_range(&lanes, 2), Some(1..=12));
 }
 
 #[test]
@@ -610,6 +677,26 @@ fn sequencer_adds_and_drags_skeletal_sections() -> anyhow::Result<()> {
     assert_eq!(app.project.actors[index].animation_sections[3].end, right.end);
     shortcut(&mut app, egui::Key::Y);
     assert_eq!(app.project.actors[index].animation_sections[3], split_right);
+    let previous = app.project.actors[index].animation_sections.clone();
+    app.seek_sequence(previous[1].start());
+    draw(&mut app, vec![]);
+    let section = widget(egui::Id::new(("test-clip-body", 1_usize))).center();
+    for pressed in [true, false] {
+        draw(&mut app, vec![egui::Event::PointerMoved(section), egui::Event::PointerButton {
+            pos: section, pressed, button: egui::PointerButton::Secondary,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+    }
+    draw(&mut app, vec![]);
+    let transition = widget(egui::Id::new(("test-clip-transition", 6_u32))).center();
+    click(&mut app, transition);
+    let updated = app.project.actors[index].animation_sections.clone();
+    assert_eq!(updated[0].end, previous[1].start() + 6);
+    assert_eq!(&updated[1..], &previous[1..]);
+    shortcut(&mut app, egui::Key::Z);
+    assert_eq!(app.project.actors[index].animation_sections, previous);
+    shortcut(&mut app, egui::Key::Y);
+    assert_eq!(app.project.actors[index].animation_sections, updated);
     assert!(app.save());
     assert_eq!(
         Project::open(dir.path())?.actors[index].animation_sections,

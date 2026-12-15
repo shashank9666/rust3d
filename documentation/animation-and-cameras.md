@@ -2,6 +2,13 @@
 
 With Sequencer open, select an actor and press I in the viewport or click **Key Transform**. The first key creates the track. Enable **Auto Key** to record gizmo and Details transform edits at the playhead; with Auto Key off, edits to an already animated actor remain a preview until you key them.
 
+Right-click an incoming skeletal animation clip and use **Transition from Previous** to set a cut or an overlap in frames. Changing the transition moves only the outgoing clip’s end. The clips retain their source trims, starting frames, and playback speeds. The overlap eases between the two poses; hard cuts between unrelated source poses can still snap.
+
+**Sequencer → Face → Copy Expression Tracks From** copies supported expression channels to the selected character without replacing its existing channels. Target bindings come from VRM presets or recognized named morph targets in a rigged GLB.
+
+**Sequencer → Pose → Plant Current Foot** holds the ankle position and orientation. **Release** blends a newly planted foot back into its body animation over four frames. This is an authored contact, not automatic terrain detection or heel/toe roll.
+
+
 ## Sequencer
 
 The timeline defaults to frames **0–239** at **24, 25, 30 or 60 fps**. Set a Transform key, change the actor at another frame, and set a second key. Use Linear, Hold, or Ease In/Out on a segment. **Curves** displays transform channels, which share their key times. Open **Window → Cinematics → Animation Editor** for the separate shot preview and timeline.
@@ -10,7 +17,7 @@ Use **Camera** at the playhead to create and bind a camera from the current view
 
 ## Camera spline rail
 
-Add at least two camera Transform keys in Sequencer (three or more for a curved move). With the camera selected, choose **Track > Convert Camera Track to Spline Rail**, or right-click an individual Transform key and choose **Spline Position** for its outgoing segment. The purple guide and knots appear on the selected camera in the free viewport when actor guides are enabled. Move a keyed camera position to adjust the path; frame spacing controls timing. Holds, rotation and lens controls stay separate. Preview and movie export use the same curve. This rail does not have a separate progress track, constant-speed travel, or a crane rig.
+Add at least two camera Transform keys in Sequencer (three or more for a curved move). With the camera selected, choose **Track > Convert Camera Track to Spline Rail**, or right-click an individual Transform key and choose **Spline Position** for its outgoing segment. The purple guide and knots appear on the selected camera in the free viewport when actor guides are enabled. Move a keyed camera position to adjust the path; frame spacing controls timing. Holds, rotation and lens controls stay separate. Preview and movie export use the same curve. For steady travel between knots, choose **Track > Use Constant-Speed Camera Rail**, or **Spline Position (Constant Speed)** for one outgoing segment. This mode advances by distance rather than the cubic parameter, leaves every knot on its authored frame, and does not change rotation, scale, lens timing, or Hold segments. Segments with different lengths per frame can still have different speeds. This rail does not have a separate progress track or a crane rig.
 
 **Modeling > Create** can place original Film Camera, Camera Dolly, Camera Crane and Straight Stairs meshes. The equipment meshes are staging props, not controls for camera movement. Use the spline rail to animate the camera itself.
 

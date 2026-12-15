@@ -18,6 +18,63 @@ mod skeletal_sections;
 #[path = "transform_curves.rs"]
 mod transform_curves;
 
+#[test]
+#[ignore = "native Face menu and viewport preview"]
+fn smooth_face_menu_inserts_undoes_and_reopens_a_timed_blink() -> anyhow::Result<()> {
+    use crate::mouth::Face;
+    let gpu = super::tests::offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("blink.vrm");
+    crate::mouth::test_blink_avatar(&path)?;
+    let mut project = Project::open(dir.path())?;
+    project.sequence.fps = 24;
+    let asset = project.import(&path)?;
+    let actor = project.place(asset)?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    app.select_actor(actor);
+    assert!(app.edit_face_key(actor, Face::Happy, 0, Some(0.)));
+    assert!(app.edit_face_key(actor, Face::Happy, 8, Some(1.)));
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(720., 512.))),
+            events, ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.face_keys_menu(ui, actor, 2));
+        });
+    };
+    let click = |app: &mut Editor, name: &str| {
+        for _ in 0..2 { draw(app, vec![]); }
+        let pos = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(name))).expect(name).center();
+        for pressed in [true, false] {
+            draw(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+    };
+    click(&mut app, "face_smooth");
+    assert!(app.project.actors[actor].smooth_face);
+    click(&mut app, "face_insert_blink");
+    assert_eq!(app.project.actors[actor].face_keys[&Face::Blink].len(), 3);
+    app.run_command(&ctx, commands::Action::Undo);
+    assert!(!app.project.actors[actor].face_keys.contains_key(&Face::Blink));
+    app.run_command(&ctx, commands::Action::Undo);
+    assert!(!app.project.actors[actor].smooth_face);
+    app.run_command(&ctx, commands::Action::Redo);
+    app.run_command(&ctx, commands::Action::Redo);
+    app.transport.seek(4);
+    app.refresh_rig_poses(Some(actor));
+    let sample = app.posed_meshes[&actor].sample;
+    assert_eq!(sample.face[Face::Blink.slot()], 0.5);
+    assert!(app.save());
+    let saved = Project::open_existing(dir.path())?;
+    let item = &saved.actors[actor];
+    let rig = saved.assets[asset].mesh.rig.as_ref().unwrap();
+    assert_eq!(item.rig_sample(rig, 4., 24), sample);
+    Ok(())
+}
+
 impl Editor {
     pub(super) fn convert_camera_track_to_rail(&mut self, index: usize) -> bool {
         self.set_camera_rail_mode(index, Interpolation::Spline)
@@ -460,13 +517,32 @@ impl Editor {
             return;
         };
         ui.strong(format!("Facial Expressions at {frame:04}"));
+        if !Face::ALL.into_iter().any(|face| rig.supports_face(face)) {
+            ui.weak("This actor has no supported expression morphs.");
+            return;
+        }
+        let mut smooth = item.smooth_face;
+        let toggle = ui.checkbox(&mut smooth, "Smooth expressions")
+            .on_hover_text("Ease face keys without overshoot and respect VRM 1.0 blink overrides. Key values stay editable.");
+        #[cfg(test)]
+        ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("face_smooth"), toggle.rect));
+        let mut blink = None;
+        if rig.supports_face(Face::Blink) {
+            let seq = &self.project.sequence;
+            let keys = crate::mouth::blink_keys(&item.face_keys, frame, seq.fps, seq.last_frame());
+            let button = ui.add_enabled(keys.is_some(), egui::Button::new("Insert Blink"))
+                .on_hover_text("Close quickly, then reopen more slowly. Adds three editable keys at the playhead.")
+                .on_disabled_hover_text("Needs room for an open, unkeyed blink interval before the end of the sequence.");
+            #[cfg(test)]
+            ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("face_insert_blink"), button.rect));
+            if button.clicked() { blink = keys; }
+        }
+        ui.separator();
         let mut edit = None;
-        let mut supported = false;
         for face in Face::ALL.into_iter().filter(|&face| rig.supports_face(face)) {
-            supported = true;
             let keys = item.face_keys.get(&face);
             let keyed = keys.is_some_and(|k| k.contains_key(&frame));
-            let mut weight = keys.map_or(0., |keys| face_value(keys, frame as f32));
+            let mut weight = keys.map_or(0., |keys| face_value(keys, frame as f32, smooth));
             ui.push_id(face.slot(), |ui| {
                 ui.horizontal(|ui| {
                     ui.label(face.label());
@@ -480,26 +556,37 @@ impl Editor {
                 });
             });
         }
-        if !supported { ui.weak("This actor has no supported expression morphs."); }
         let mut source = None;
-        if supported {
-            ui.separator();
-            ui.menu_button("Copy Expression Tracks From…", |ui| {
-                ui.weak("Keeps frame timing and existing target channels.");
-                let mut available = false;
-                for (index, other) in self.project.actors.iter().enumerate() {
-                    if index != actor && !other.face_keys.is_empty() {
-                        available = true;
-                        ui.push_id(index, |ui| {
-                            if ui.button(&other.name).clicked() {
-                                source = Some(index);
-                                ui.close_menu();
-                            }
-                        });
-                    }
+        ui.separator();
+        ui.menu_button("Copy Expression Tracks From…", |ui| {
+            ui.weak("Keeps frame timing and existing target channels.");
+            let mut available = false;
+            for (index, other) in self.project.actors.iter().enumerate() {
+                if index != actor && !other.face_keys.is_empty() {
+                    available = true;
+                    ui.push_id(index, |ui| {
+                        if ui.button(&other.name).clicked() {
+                            source = Some(index);
+                            ui.close_menu();
+                        }
+                    });
                 }
-                if !available { ui.weak("No other actor has expression keys."); }
-            });
+            }
+            if !available { ui.weak("No other actor has expression keys."); }
+        });
+        if toggle.changed() {
+            let before = self.history_snapshot();
+            self.project.actors[actor].smooth_face = smooth;
+            self.transport.pause();
+            self.dirty = true;
+            self.record_edit("Smooth Expressions", before);
+        }
+        if let Some(keys) = blink {
+            let before = self.history_snapshot();
+            self.project.actors[actor].face_keys.entry(Face::Blink).or_default().extend(keys);
+            self.transport.pause();
+            self.dirty = true;
+            self.record_edit("Insert Blink", before);
         }
         if let Some((face, weight)) = edit { self.edit_face_key(actor, face, frame, weight); }
         if let Some(source) = source { self.copy_expression_tracks(actor, source); }

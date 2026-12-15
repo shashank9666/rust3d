@@ -727,6 +727,8 @@ pub struct Actor {
     pub mouth_keys: crate::mouth::Keys,
     #[serde(default, skip_serializing_if = "crate::mouth::FaceKeys::is_empty")]
     pub(crate) face_keys: crate::mouth::FaceKeys,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) smooth_face: bool,
     #[serde(default, skip_serializing_if = "crate::pose_ik::HandKeys::is_empty")]
     pub left_hand_keys: crate::pose_ik::HandKeys,
     #[serde(default, skip_serializing_if = "crate::pose_ik::FootKeys::is_empty")]
@@ -798,7 +800,10 @@ impl Actor {
         let mut sample = rig.sample(self.playback, &self.animation_sections, frame, fps);
         sample.mouth = crate::mouth::sample(&self.mouth_keys, frame);
         for (&face, keys) in &self.face_keys {
-            sample.face[face.slot()] = crate::mouth::face_value(keys, frame);
+            sample.face[face.slot()] = crate::mouth::face_value(keys, frame, self.smooth_face);
+        }
+        if self.smooth_face {
+            rig.blink_rules.apply(&mut sample.face, &rig.binary_morphs);
         }
         sample.left_hand = crate::pose_ik::sample_hand(&self.left_hand_keys, frame);
         sample
@@ -1681,6 +1686,7 @@ impl Project {
             animation_sections: Vec::new(),
             mouth_keys: Default::default(),
             face_keys: Default::default(),
+            smooth_face: false,
             left_hand_keys: Default::default(),
             foot_keys: Default::default(),
             lens_keys: Default::default(),

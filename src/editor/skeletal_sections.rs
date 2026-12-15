@@ -341,6 +341,28 @@ impl Editor {
                 );
                 let mut drag = [start, end, speed].iter().find_map(section_drag);
                 ui.checkbox(&mut change.playback.repeat, "Loop inside section");
+                if crate::pose_ik::Foot::ALL.into_iter().all(|foot| rig.supports_foot(foot)) {
+                    if ui.button("Fit Walk to Path")
+                        .on_hover_text("Match an in-place walk to a straight, level transform track. Refit after editing the path or timing.")
+                        .clicked()
+                    {
+                        let world = |t| self.project.actors[actor].authored_transform(self.project.sequence.sample_subframe(actor, t), None);
+                        match rig.fit_walk(change, rate, world) {
+                            Ok(fit) => {
+                                change.playback.walk = Some(fit);
+                                ui.close_menu();
+                            }
+                            Err(error) => self.status = (false, format!("Walk not fitted: {error}")),
+                        }
+                    }
+                    if let Some(fit) = change.playback.walk {
+                        ui.weak(format!("Stride {:.2}× · Cadence {:.2}×", fit.stride, fit.cadence));
+                        if ui.button("Clear Walk Fit").clicked() {
+                            change.playback.walk = None;
+                            ui.close_menu();
+                        }
+                    }
+                }
                 if let Some(range) = transition_range(&sections, i) {
                     ui.separator();
                     ui.strong("Transition from Previous");

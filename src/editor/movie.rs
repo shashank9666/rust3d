@@ -4,14 +4,14 @@ use crate::{
     sequence::{Sequence, DEFAULT_LAST_FRAME, MAX_LAST_FRAME, RATES},
     viewport::{GpuMesh, Instance, OrbitCamera, ViewConfig, Viewport},
 };
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use eframe::egui;
 use glam::Mat4;
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
         mpsc, Arc,
@@ -19,6 +19,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "movie_encoder.rs"]
+mod encoder;
 #[path = "movie_spatial_aa.rs"]
 mod spatial_aa;
 #[path = "movie_widget_overlay.rs"]
@@ -472,7 +474,8 @@ struct MovieScene {
     outdoor: bool,
     unlit: bool,
     baked_shadow: Option<Arc<crate::light_bake::Shadow>>,
-    physics: Vec<(usize, crate::physics::Body)>,
+    // Each immutable export snapshot has its own single-worker simulation.
+    physics: std::cell::RefCell<crate::physics::Playback>,
     physics_ground: Option<(crate::physics::GroundTransform, crate::landscape::Terrain)>,
     dialogue: Option<Vec<u8>>,
 }
@@ -531,7 +534,7 @@ impl MovieScene {
             .blueprint
             .evaluate_subframe(subframe, self.sequence.fps);
         let time = subframe / self.sequence.fps.max(1) as f32;
-        let physics = super::physics_transforms(&self.physics, time, |x, z| {
+        let physics = self.physics.borrow_mut().transforms(time, |x, z| {
             let (map, terrain) = self.physics_ground.as_ref()?;
             map.height(terrain, x, z)
         });
@@ -1031,7 +1034,7 @@ impl Editor {
             outdoor: self.project.outdoor,
             unlit: self.gpu.unlit,
             baked_shadow: self.active_baked_shadow(),
-            physics,
+            physics: crate::physics::Playback::new(physics).into(),
             physics_ground,
             dialogue,
         };
@@ -1209,11 +1212,6 @@ fn export_movie(
         RATES.contains(&scene.sequence.fps),
         "Unsupported sequence frame rate"
     );
-    let parent = opts
-        .path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
     let render_size = capture_size(opts.size, opts.supersample);
     let capture_viewport = || -> Result<Viewport> {
         progress.set_phase(ExportPhase::Pipelines);
@@ -1230,12 +1228,6 @@ fn export_movie(
         return render_png_sequence(scene, &mut capture_viewport()?, opts, progress, render_size);
     }
     progress.set_phase(ExportPhase::Encoder);
-    let temporary = tempfile::Builder::new()
-        .prefix(".re5-export-")
-        .suffix(".mp4")
-        .tempfile_in(parent)?
-        .into_temp_path();
-    let mut log = tempfile::tempfile()?;
     let ffmpeg = std::env::var_os("RE5_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
     let [width, height] = opts.size;
     let scale_filter = "scale=out_color_matrix=bt709,format=yuv420p";
@@ -1285,42 +1277,34 @@ fn export_movie(
     } else {
         command.arg("-an");
     }
-    let mut child = command.args([
-            "-filter_threads",
-            "1",
-            "-vf",
-            scale_filter,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "fast",
-            "-crf",
-            "18",
-            "-threads",
-            "4",
-            "-colorspace",
-            "bt709",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "iec61966-2-1",
-            "-movflags",
-            "+faststart",
-            "-f",
-            "mp4",
-        ])
-        .arg(&temporary)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(log.try_clone()?))
-        .spawn()
-        .context("Could not start FFmpeg. Install a build with libx264 and add it to PATH, or set RE5_FFMPEG to the executable")?;
-
-    let rendering = (|| -> Result<()> {
+    command.args([
+        "-filter_threads",
+        "1",
+        "-vf",
+        scale_filter,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "fast",
+        "-crf",
+        "18",
+        "-threads",
+        "4",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "iec61966-2-1",
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+    ]);
+    encoder::encode_mp4(&mut command, &opts.path, progress, |mut input| {
         // Start FFmpeg before expensive shader compilation so a missing executable
         // is reported immediately rather than looking like a frozen first frame.
         let mut viewport = capture_viewport()?;
-        let mut input = child.stdin.take().context("FFmpeg input unavailable")?;
         render_frames(scene, &mut viewport, opts, progress, render_size, |viewport, staging, _| {
             if spatial.is_none() && overlay.is_none() {
                 return viewport.read_rgba(render_size, staging, &mut input).context("send frame to FFmpeg");
@@ -1337,39 +1321,7 @@ fn export_movie(
             } else { image };
             input.write_all(image).context("send resolved frame to FFmpeg")
         })
-    })();
-    progress.set_phase(ExportPhase::Finalizing);
-    if rendering.is_err() {
-        let _ = child.kill();
-    }
-    let status = loop {
-        if let Some(status) = child.try_wait().context("poll FFmpeg")? {
-            break status;
-        }
-        if progress.cancel.load(Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            check_cancel(progress)?;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    };
-    check_cancel(progress)?;
-    if !status.success() || rendering.is_err() {
-        use std::io::{Seek, SeekFrom};
-        let _ = log.seek(SeekFrom::Start(0));
-        let mut details = Vec::new();
-        let _ = log.take(8192).read_to_end(&mut details);
-        let details = String::from_utf8_lossy(&details);
-        if !details.trim().is_empty() {
-            bail!("FFmpeg could not encode the MP4: {}", details.trim());
-        }
-        rendering?;
-        bail!("FFmpeg encoding failed ({status})");
-    }
-    temporary
-        .persist_noclobber(&opts.path)
-        .with_context(|| format!("Save {}", opts.path.display()))?;
-    Ok(opts.path.clone())
+    })
 }
 
 #[cfg(test)]
@@ -1823,7 +1775,8 @@ mod tests {
             widget_blueprint: Default::default(), camera: app.camera,
             view: app.free_view_config(), exposure_ev: app.viewport_exposure_ev(),
             display_grade: app.display_grade(), outdoor: app.project.outdoor, unlit: false,
-            baked_shadow: app.active_baked_shadow(), physics, physics_ground: None, dialogue: None,
+            baked_shadow: app.active_baked_shadow(),
+            physics: crate::physics::Playback::new(physics).into(), physics_ground: None, dialogue: None,
         };
         if let Ok(raw) = std::env::var("R3D_CONTACT_FOOT_ACTOR") {
             let index: usize = raw.parse()?;
@@ -1927,7 +1880,7 @@ mod tests {
             sequence: app.project.sequence.clone(), blueprint: Default::default(),
             widget_blueprint: Default::default(), camera: OrbitCamera::default(),
             view: ViewConfig::default(), exposure_ev: 0., display_grade: Default::default(),
-            outdoor: false, unlit: true, baked_shadow: None, physics: vec![], physics_ground: None, dialogue: None,
+            outdoor: false, unlit: true, baked_shadow: None, physics: Default::default(), physics_ground: None, dialogue: None,
         };
         let camera_at = |time| {
             let matrices: Vec<_> = (0..scene.actors.len()).map(|i| scene.transform(i, time, None)).collect();
@@ -1992,7 +1945,7 @@ mod tests {
             camera: OrbitCamera::default(),
             view: ViewConfig::default(),
             exposure_ev: 0., display_grade: Default::default(), outdoor: false,
-            unlit: false, baked_shadow: None, physics: vec![], physics_ground: None, dialogue: None,
+            unlit: false, baked_shadow: None, physics: Default::default(), physics_ground: None, dialogue: None,
         };
         let mut viewport = Viewport::new_capture(&gpu);
         scene.render(&mut viewport, [64, 64], 2, 2., None)?;
@@ -2041,7 +1994,7 @@ mod tests {
             outdoor: false,
             unlit: false,
             baked_shadow: None,
-            physics: vec![],
+            physics: Default::default(),
             physics_ground: None,
             dialogue: None,
         };
@@ -2730,7 +2683,7 @@ mod tests {
             outdoor: false,
             unlit: false,
             baked_shadow: None,
-            physics: vec![],
+            physics: Default::default(),
             physics_ground: None,
             dialogue: None,
         };

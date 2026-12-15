@@ -1738,8 +1738,19 @@ impl SceneEffects {
     }
 }
 
+// Quantize the scale as well as the center: a snapped center alone cannot
+// prevent the whole world-space texel grid from sliding as a camera zooms.
+// Round up so the requested area always fits; use narrow bands for density.
+fn live_sun_radius(distance: f32) -> f32 {
+    const RADII: [f32; 14] = [
+        16., 18., 20., 23., 26., 30., 34., 39., 45., 52., 60., 70., 82., 96.,
+    ];
+    let requested = (distance * 1.25).clamp(RADII[0], RADII[RADII.len() - 1]);
+    RADII.into_iter().find(|&r| r >= requested).unwrap_or(RADII[RADII.len() - 1])
+}
+
 fn live_sun_projection(basis: &ViewBasis, distance: f32, toward_sun: Vec3, edge: u32) -> Mat4 {
-    let radius = (distance * 1.25).clamp(16., 96.);
+    let radius = live_sun_radius(distance);
     let up = if toward_sun.y.abs() > 0.98 {
         Vec3::Z
     } else {
@@ -3690,6 +3701,98 @@ fn upload_vertices(device: &wgpu::Device, vertices: &[Vertex], label: &str) -> G
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sun_texel_phase_is_stable_as_editor_camera_zooms_and_pans() {
+        let toward_sun = Vec3::new(0.50, 0.76, 0.42).normalize();
+        let edge = 2048;
+        let config = ViewConfig::default();
+        let camera = |frac: f32| OrbitCamera {
+            target: Vec3::new(3. + frac * 0.12, 0.5, -3.2),
+            distance: 16.20 + frac * 1.80, // requested radii 20.25 through 22.5
+            yaw: 0.8 + frac * 0.05,
+            pitch: 0.45,
+        };
+        let texel = |m: Mat4, p: Vec3| m.transform_point3(p).truncate() * (edge as f32 * 0.5);
+        let p = Vec3::new(-4.3, 0.6, -1.8);
+        let initial = camera(0.);
+        let first = live_sun_projection(&initial.basis(config), initial.distance, toward_sun, edge);
+        for step in 1..=24 {
+            let cam = camera(step as f32 / 24.);
+            let m = live_sun_projection(&cam.basis(config), cam.distance, toward_sun, edge);
+            assert_eq!(live_sun_radius(cam.distance), 23.);
+            for world in [p, p + Vec3::X, p + 2. * Vec3::Z] {
+                let delta = texel(m, world) - texel(first, world);
+                assert!((delta - delta.round()).length() < 0.001,
+                    "stationary surfaces must see whole-texel shifts, got {delta:?} at {step}");
+            }
+        }
+        for tenth in 1..=1000 {
+            let distance = tenth as f32 / 10.;
+            let requested = (distance * 1.25).clamp(16., 96.);
+            let actual = live_sun_radius(distance);
+            assert!(actual >= requested && actual / requested <= 1.18);
+        }
+    }
+
+
+    #[test]
+    #[ignore = "requires a native GPU; decodes the directional cast shadow across a pivot change"]
+    fn fixed_view_does_not_crawl_when_the_shadow_fit_distance_changes() -> anyhow::Result<()> {
+        use crate::project::{LightSettings, SceneActor};
+        let gpu = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        eprintln!("Shadow stability adapter: {:?}", gpu.adapter.get_info());
+        let mut v = Viewport::new_capture(&gpu);
+        let panel = |r: f32, shade: f32| Mesh {
+            vertices: [[-r,-r,0.],[r,-r,0.],[r,r,0.],[-r,-r,0.],[r,r,0.],[-r,r,0.]]
+                .into_iter().map(|position| Vertex { position, normal: [0.,0.,1.], color: [shade;3] })
+                .collect(),
+            ..Mesh::default()
+        };
+        let receiver = v.upload(&panel(3., 0.65));
+        let caster = v.upload(&panel(0.45, 0.11));
+        let light = Vec3::new(0.64, 0.35, 0.68).normalize();
+        let key = SceneActor::DirectionalLight(LightSettings {
+            color: [1.;3], intensity: 1.1, range: 25., cone_deg: 45., width: 1., height: 1.,
+            atmosphere_sun: false, live_shadows: Some(true), shadow_source_size: None,
+            contact_shadow_length: None, temperature_kelvin: None,
+        });
+        let light_pose = Mat4::from_quat(glam::Quat::from_rotation_arc(Vec3::Z, light));
+        let instances = [
+            Instance { mesh: &receiver, transform: Mat4::IDENTITY, selected: false },
+            Instance { mesh: &caster, transform: Mat4::from_translation(light * 1.9)
+                * Mat4::from_rotation_z(0.32), selected: false },
+        ];
+        let size = [320, 200];
+        v.show_grid = false;
+        v.near_clip = Some(0.1);
+        v.far_clip = Some(100.);
+        v.set_scene_effects([(&key, light_pose)]);
+        v.scene_effects.display[3] = (5u32 << 3) as f32;
+        let mut read = |distance: f32| -> anyhow::Result<Vec<u8>> {
+            // Hold the optical camera fixed. Moving only its invisible editor
+            // pivot isolates shadow projection shimmer from actual parallax.
+            let camera = OrbitCamera {
+                target: Vec3::Z * (4. - distance), distance, yaw: 0., pitch: 0.,
+            };
+            v.render(size, &camera, &instances);
+            let mut rgba = Vec::new();
+            v.read_rgba(size, &mut None, &mut rgba)?;
+            Ok(rgba)
+        };
+        let before = read(16.25)?;
+        let color = |rgba: &[u8], x: usize, y: usize| rgba[(y * size[0] as usize + x) * 4 + 1];
+        assert!(color(&before, 52, 100) > color(&before, 160, 100) + 45,
+            "test must contain a real visible cast shadow");
+        for distance in [16.75, 17.25, 18.] {
+            let next = read(distance)?;
+            let max_code_change = before.iter().zip(&next).map(|(&a, &b)| a.abs_diff(b)).max().unwrap();
+            eprintln!("same view, shadow fit distance {distance}: max change {max_code_change} codes");
+            assert!(max_code_change <= 1, "the same camera saw a shadow-map phase change");
+        }
+        Ok(())
+    }
+
 
     #[test]
     fn cinematic_live_shadow_resolution_respects_device_limit() {

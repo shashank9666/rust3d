@@ -174,17 +174,96 @@ fn expression_transfer_preserves_curve_timing_and_existing_channels() {
     let existing = FaceKeys::from([(Sad, BTreeMap::from([(2, 0.3)]))]);
     let (copied, unsupported, occupied) = transfer_face_keys(&source, &existing, |face| face != Blink);
     assert_eq!((copied.len(), unsupported, occupied), (1, 1, 1));
-    assert_eq!(face_value(&copied[&Happy], 4.), 0.5);
+    assert_eq!(face_value(&copied[&Happy], 4., false), 0.5);
     assert_eq!(existing[&Sad][&2], 0.3);
 }
 
 
-pub fn face_value(keys: &BTreeMap<u32, f32>, frame: f32) -> f32 {
+/// Author an asymmetric blink only on an open, unkeyed interval. Guard
+/// adjacent values too: adding zeros under a held wink would change it.
+pub(crate) fn blink_keys(
+    tracks: &FaceKeys, start: u32, fps: u32, last: u32,
+) -> Option<[(u32, f32); 3]> {
+    let peak = start.checked_add((fps as f32 * 0.08).round().max(1.) as u32)?;
+    let end = peak.checked_add((fps as f32 * 0.16).round().max(1.) as u32)?;
+    if end > last { return None; }
+    for channel in [Face::Blink, Face::BlinkLeft, Face::BlinkRight] {
+        let Some(keys) = tracks.get(&channel) else { continue; };
+        if keys.range(start..=end).next().is_some()
+            || keys.range(..start).next_back().is_some_and(|(_, &v)| v > 0.)
+            || keys.range(end..).next().is_some_and(|(_, &v)| v > 0.)
+        {
+            return None;
+        }
+    }
+    Some([(start, 0.), (peak, 1.), (end, 0.)])
+}
+
+/// Scalar face tracks use authored frame times, including fractional shutter
+/// samples. Hold the ends; older actors keep their exact linear interpolation.
+pub fn face_value(keys: &BTreeMap<u32, f32>, frame: f32, smooth: bool) -> f32 {
     if !frame.is_finite() || frame < 0. { return 0.; }
     let Some((&left, &a)) = keys.range(..=frame.floor() as u32).next_back() else { return 0.; };
     use std::ops::Bound::{Excluded, Unbounded};
     let Some((&right, &b)) = keys.range((Excluded(left), Unbounded)).next() else { return a; };
-    a + (b - a) * ((frame - left as f32) / (right - left) as f32).clamp(0., 1.)
+    let span = (right - left) as f32;
+    let t = ((frame - left as f32) / span).clamp(0., 1.);
+    if !smooth || a == b || t == 0. { return a + (b - a) * t; }
+
+    // Shape-preserving cubic Hermite interpolation. A weighted harmonic
+    // mean gives the same velocity on both sides of a key even when the
+    // time intervals differ. Stops, reversals, and endpoints ease to rest.
+    fn tangent(h0: f32, h1: f32, d0: f32, d1: f32) -> f32 {
+        if d0 * d1 <= 0. { return 0.; }
+        let w0 = 2. * h1 + h0;
+        let w1 = h1 + 2. * h0;
+        (w0 + w1) / (w0 / d0 + w1 / d1)
+    }
+    let slope = (b - a) / span;
+    let enter = keys.range(..left).next_back().map_or(0., |(&f, &v)| {
+        let h = (left - f) as f32;
+        tangent(h, span, (a - v) / h, slope)
+    });
+    let leave = keys.range((Excluded(right), Unbounded)).next().map_or(0., |(&f, &v)| {
+        let h = (f - right) as f32;
+        tangent(span, h, slope, (v - b) / h)
+    });
+    let u = 1. - t;
+    let eased = a + (b - a) * t * t * (3. - 2. * t);
+    (eased + span * t * u * (u * enter - t * leave)).clamp(a.min(b), a.max(b))
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+enum BlinkRule {
+    #[default]
+    None,
+    Blend,
+    Block,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BlinkRules([BlinkRule; Face::ALL.len()]);
+
+impl BlinkRules {
+    /// VRM 1.0 overrideBlink, only for supported non-blink face presets.
+    /// Work on the sampled weights, never the keys or the dialogue channel.
+    pub(crate) fn apply(&self, face: &mut [f32; Face::ALL.len()], binary: &[bool; MORPH_COUNT]) {
+        let mut suppression = 0.;
+        for (i, weight) in face.iter_mut().enumerate() {
+            if binary[5 + i] { *weight = if *weight > 0.5 { 1. } else { 0. }; }
+            match self.0[i] {
+                BlinkRule::Block if *weight > 0. => suppression = 1.,
+                BlinkRule::Blend => suppression += *weight,
+                _ => {}
+            }
+        }
+        if suppression <= 0. { return; }
+        let remaining = (1.0_f32 - suppression).max(0.);
+        for blink in [Face::Blink, Face::BlinkLeft, Face::BlinkRight] {
+            let i = blink.slot();
+            face[i] *= if binary[5 + i] { 0. } else { remaining };
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -198,6 +277,7 @@ struct Binding {
 pub struct Bindings {
     by_shape: [Vec<Binding>; MORPH_COUNT],
     pub binary: [bool; MORPH_COUNT],
+    pub(crate) blink_rules: BlinkRules,
     by_node: bool,
 }
 
@@ -248,6 +328,14 @@ impl Bindings {
             for (i, name) in ["happy", "angry", "sad", "relaxed", "surprised", "blink", "blinkLeft", "blinkRight"].iter().enumerate() {
                 if let Some(v) = presets.get(*name) {
                     out.read_shape(i + 5, v, "morphTargetBinds", "node", 1.);
+                    // A blink cannot suppress its own family of channels.
+                    if !matches!(Face::ALL[i], Face::Blink | Face::BlinkLeft | Face::BlinkRight) {
+                        out.blink_rules.0[i] = match v["overrideBlink"].as_str() {
+                            Some("block") => BlinkRule::Block,
+                            Some("blend") => BlinkRule::Blend,
+                            _ => BlinkRule::None,
+                        };
+                    }
                 }
             }
             for (slot, name) in ["aa", "ih", "ou", "ee", "oh"].iter().enumerate() {
@@ -375,6 +463,115 @@ pub(crate) fn test_avatar(path: &std::path::Path) -> anyhow::Result<()> {
     v["extensions"] = json!({"VRMC_vrm":{"specVersion":"1.0","expressions":{"preset":{"aa":{"morphTargetBinds":[{"node":0,"index":0,"weight":1}]},"happy":{"morphTargetBinds":[{"node":0,"index":0,"weight":0.5}]}}}}});
     glb.json = serde_json::to_vec(&v)?.into();
     std::fs::write(path, glb.to_vec()?)?;
+    Ok(())
+}
+
+#[test]
+fn smooth_face_curves_preserve_timing_bounds_and_velocity() {
+    let keys = BTreeMap::from([(7, 0.), (11, 0.4), (28, 1.), (30, 1.), (31, 0.1), (43, 0.)]);
+    let at = |t| face_value(&keys, t, true);
+    assert_eq!(at(f32::NAN), 0.);
+    assert_eq!(at(6.99), 0.);
+    assert_eq!(at(44.), 0.);
+    for (&frame, &value) in &keys {
+        assert_eq!(at(frame as f32), value);
+    }
+    assert!(at(8.) < face_value(&keys, 8., false));
+    let incoming = (at(11.) - at(10.99)) / 0.01;
+    let outgoing = (at(11.01) - at(11.)) / 0.01;
+    assert!(incoming > 0. && (incoming - outgoing).abs() < 0.001);
+    for (first, last) in keys.iter().zip(keys.iter().skip(1)) {
+        let ((&a, &x), (&b, &y)) = (first, last);
+        let mut prev = x;
+        for sub in a * 32 + 1..=b * 32 {
+            let now = at(sub as f32 / 32.);
+            assert!((x.min(y)..=x.max(y)).contains(&now));
+            assert!((now - prev) * (y - x) >= 0.);
+            prev = now;
+        }
+    }
+}
+
+#[test]
+fn blink_gesture_respects_frame_rate_bounds_and_authored_winks() {
+    let mut tracks = FaceKeys::new();
+    assert_eq!(blink_keys(&tracks, 12, 24, 18), Some([(12, 0.), (14, 1.), (18, 0.)]));
+    assert_eq!(blink_keys(&tracks, 12, 60, 27), Some([(12, 0.), (17, 1.), (27, 0.)]));
+    assert!(blink_keys(&tracks, 12, 24, 17).is_none());
+    tracks.insert(Face::BlinkLeft, BTreeMap::from([(0, 1.), (25, 0.)]));
+    assert!(blink_keys(&tracks, 12, 24, 50).is_none());
+    tracks.insert(Face::BlinkLeft, BTreeMap::from([(15, 0.)]));
+    assert!(blink_keys(&tracks, 12, 24, 50).is_none());
+    assert!(blink_keys(&tracks, 16, 24, 50).is_some());
+}
+
+#[test]
+fn vrm_blink_rules_respect_block_blend_binary_and_channel_families() {
+    use Face::*;
+    let bindings = Bindings::read(&serde_json::json!({
+        "extensions":{"VRMC_vrm":{"expressions":{"preset":{
+            "happy":{"overrideBlink":"blend"}, "angry":{"overrideBlink":"blend"},
+            "sad":{"overrideBlink":"block", "isBinary":true},
+            "blink":{"overrideBlink":"block"}, "blinkRight":{"isBinary":true}
+        }}}}
+    }));
+    let evaluate = |happy, angry, sad| {
+        let mut weights = [happy, angry, sad, 0., 0., 1., 0.5, 1.];
+        bindings.blink_rules.apply(&mut weights, &bindings.binary);
+        (weights[Blink.slot()], weights[BlinkLeft.slot()], weights[BlinkRight.slot()])
+    };
+    assert_eq!(evaluate(0., 0., 0.5), (1., 0.5, 1.));
+    assert_eq!(evaluate(0., 0., 0.51), (0., 0., 0.));
+    assert_eq!(evaluate(0.25, 0.25, 0.), (0.5, 0.25, 0.));
+    assert_eq!(evaluate(0.75, 0.5, 0.), (0., 0., 0.));
+}
+
+#[cfg(test)]
+pub(crate) fn test_blink_avatar(path: &std::path::Path) -> anyhow::Result<()> {
+    use serde_json::json;
+    test_avatar(path)?;
+    let file = std::fs::read(path)?;
+    let mut glb = gltf::binary::Glb::from_slice(&file)?;
+    let mut root: Value = serde_json::from_slice(&glb.json)?;
+    let presets = &mut root["extensions"]["VRMC_vrm"]["expressions"]["preset"];
+    presets["happy"]["overrideBlink"] = json!("blend");
+    presets["blink"] = json!({"morphTargetBinds":[{"node":0,"index":0,"weight":1}]});
+    glb.json = serde_json::to_vec(&root)?.into();
+    std::fs::write(path, glb.to_vec()?)?;
+    Ok(())
+}
+
+#[test]
+fn smooth_face_changes_visible_blink_on_opt_in_only_and_survives_reopen() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("smile.vrm");
+    test_blink_avatar(&source)?;
+    let mut project = crate::project::Project::open(dir.path())?;
+    let asset = project.import(&source)?;
+    let id = project.place(asset)?;
+    let actor = &mut project.actors[id];
+    actor.face_keys.insert(Face::Happy, BTreeMap::from([(0, 0.), (8, 1.)]));
+    actor.face_keys.insert(Face::Blink, BTreeMap::from([(2, 0.), (4, 1.), (8, 0.)]));
+    let rig = project.assets[asset].mesh.rig.as_ref().unwrap();
+    let legacy = actor.rig_sample(rig, 4., 24);
+    assert_eq!(legacy.face[Face::Blink.slot()], 1.);
+    assert!(serde_json::to_value(&*actor)?.get("smooth_face").is_none());
+    actor.smooth_face = true;
+    let peak = actor.rig_sample(rig, 4., 24);
+    assert_eq!(peak.face[Face::Happy.slot()], 0.5);
+    assert_eq!(peak.face[Face::Blink.slot()], 0.5);
+    let old = rig.skin_sample(legacy).unwrap();
+    let new = rig.skin_sample(peak).unwrap();
+    assert!(old.iter().zip(new).any(|(a, b)| (a.position[0] - b.position[0]).abs() > 0.01));
+    let between = actor.rig_sample(rig, 2.5, 24);
+    project.save()?;
+    let saved = crate::project::Project::open_existing(dir.path())?;
+    let actor = &saved.actors[id];
+    let rig = saved.assets[asset].mesh.rig.as_ref().unwrap();
+    assert!(actor.smooth_face);
+    assert_eq!(actor.face_keys[&Face::Blink][&4], 1.);
+    assert_eq!(actor.rig_sample(rig, 2.5, 24), between);
+    assert_eq!(actor.rig_sample(rig, 4., 24), peak);
     Ok(())
 }
 

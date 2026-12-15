@@ -161,7 +161,7 @@ fn content_folder_tile(ui: &mut egui::Ui, title: &str) -> egui::Response {
 #[derive(Default)]
 struct PhysicsPreview {
     time: f32,
-    inputs: Vec<(usize, crate::physics::Body)>,
+    playback: crate::physics::Playback,
     ground_key: Option<(crate::physics::GroundTransform, u64)>,
     transforms: std::collections::BTreeMap<usize, glam::Mat4>,
 }
@@ -195,23 +195,6 @@ fn physics_inputs<'a>(
                 },
             ))
         })
-        .collect()
-}
-
-fn physics_transforms(
-    inputs: &[(usize, crate::physics::Body)],
-    time: f32,
-    ground: impl Fn(f32, f32) -> Option<f32>,
-) -> std::collections::BTreeMap<usize, glam::Mat4> {
-    if inputs.is_empty() {
-        return Default::default();
-    }
-    let bodies: Vec<_> = inputs.iter().map(|(_, b)| *b).collect();
-    inputs
-        .iter()
-        .zip(crate::physics::sample_bodies_with_ground(&bodies, time, ground))
-        .filter(|((_, b), _)| b.settings.enabled)
-        .map(|((id, _), world)| (*id, world))
         .collect()
 }
 
@@ -1602,18 +1585,18 @@ impl Editor {
             let revision = self.meshes.get(self.project.actors[index].asset).map_or(0, GpuMesh::revision);
             (map, revision)
         });
-        if self.physics_preview.time == time && self.physics_preview.inputs == inputs
-            && self.physics_preview.ground_key == ground_key
-        {
+        let preview = &mut self.physics_preview;
+        if preview.playback.inputs() != inputs || preview.ground_key != ground_key {
+            preview.playback = crate::physics::Playback::new(inputs);
+            preview.ground_key = ground_key;
+        } else if preview.time == time {
             return;
         }
-        self.physics_preview.transforms = physics_transforms(&inputs, time, |x, z| {
+        preview.transforms = preview.playback.transforms(time, |x, z| {
             let (_, map, terrain) = ground?;
             map.height(terrain, x, z)
         });
-        self.physics_preview.inputs = inputs;
-        self.physics_preview.ground_key = ground_key;
-        self.physics_preview.time = time;
+        preview.time = time;
     }
 
     fn open_model_export(&mut self, asset: usize) {

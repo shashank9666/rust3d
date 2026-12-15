@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 const STEP_HZ: f32 = 120.0;
 const STEP: f32 = 1.0 / STEP_HZ;
-const MAX_TIME: f32 = 30.0;
+const CHECKPOINT_STEPS: usize = STEP_HZ as usize;
 const GRAVITY: f32 = 9.81;
 const REST_SPEED: f32 = 0.65;
 
@@ -241,57 +241,103 @@ fn step(states: &mut [Option<State>], order: &mut [usize], ground: &impl Fn(f32,
     }
 }
 
-/// Sample world transforms at a specific sequence time in seconds. The
-/// original input is never mutated, so seeking backward is deterministic.
-/// Simulation is bounded to the first 30 seconds and subframes interpolate
-/// two consecutive fixed steps rather than integrating a variable last step.
+/// Per-preview or per-export timeline. Rebuild it when frame-zero bodies or
+/// landscape data change. Checkpoint complete solver state once a second, not
+/// interpolated poses: seeking and out-of-order shutter samples stay exact.
+#[derive(Default)]
+pub(crate) struct Playback {
+    inputs: Vec<(usize, Body)>,
+    checkpoints: Vec<Vec<Option<State>>>,
+    states: Vec<Option<State>>,
+    tick: usize,
+    order: Vec<usize>,
+}
+
+impl Playback {
+    pub(crate) fn new(inputs: Vec<(usize, Body)>) -> Self {
+        let states: Vec<_> = inputs.iter().map(|(_, body)| State::from_body(body)).collect();
+        Self {
+            inputs,
+            checkpoints: vec![states.clone()],
+            order: (0..states.len()).collect(),
+            states,
+            tick: 0,
+        }
+    }
+
+    pub(crate) fn inputs(&self) -> &[(usize, Body)] {
+        &self.inputs
+    }
+
+    pub(crate) fn transforms(
+        &mut self,
+        time: f32,
+        ground: impl Fn(f32, f32) -> Option<f32>,
+    ) -> std::collections::BTreeMap<usize, Mat4> {
+        let poses = self.sample(time, ground);
+        self.inputs.iter().zip(poses)
+            .filter(|((_, body), _)| body.settings.enabled)
+            .map(|((id, _), pose)| (*id, pose))
+            .collect()
+    }
+
+    fn sample(&mut self, time: f32, ground: impl Fn(f32, f32) -> Option<f32>) -> Vec<Mat4> {
+        if !time.is_finite() || time <= 0.0 || self.inputs.is_empty() {
+            return self.inputs.iter().map(|(_, body)| body.transform).collect();
+        }
+        // Bound malformed requests by the existing sequence envelope, never
+        // by a shorter independent simulation duration.
+        let slowest_fps = crate::sequence::RATES.into_iter().min().unwrap_or(1);
+        let max_time = crate::sequence::MAX_DURATION_FRAMES as f32 / slowest_fps as f32;
+        let frame = time.min(max_time) * STEP_HZ;
+        let target = frame.floor() as usize;
+        let checkpoint = (target / CHECKPOINT_STEPS).min(self.checkpoints.len() - 1);
+        let restore_tick = checkpoint * CHECKPOINT_STEPS;
+        if self.tick > target || self.tick < restore_tick {
+            self.states.clone_from(&self.checkpoints[checkpoint]);
+            self.tick = restore_tick;
+        }
+        // The sweep sorts by position and body index on every pass, so its
+        // scratch ordering is not part of a checkpoint.
+        while self.tick < target {
+            step(&mut self.states, &mut self.order, &ground);
+            self.tick += 1;
+            if self.tick == self.checkpoints.len() * CHECKPOINT_STEPS {
+                self.checkpoints.push(self.states.clone());
+            }
+        }
+        let fraction = frame.fract();
+        let next = (fraction > 0.0).then(|| {
+            let mut next = self.states.clone();
+            step(&mut next, &mut self.order, &ground);
+            next
+        });
+        self.inputs.iter().enumerate().map(|(i, (_, body))| {
+            let mut transform = body.transform;
+            if let (Some(state), Some(start)) = (self.states[i], self.checkpoints[0][i]) {
+                if state.inverse_mass > 0.0 {
+                    let center = next.as_ref().and_then(|next| next[i])
+                        .map_or(state.center, |next| state.center.lerp(next.center, fraction));
+                    transform.w_axis += Vec4::from((center - start.center, 0.0));
+                }
+            }
+            transform
+        }).collect()
+    }
+}
+
 #[cfg(test)]
 pub fn sample_bodies(bodies: &[Body], time: f32) -> Vec<Mat4> {
     sample_bodies_with_ground(bodies, time, |_, _| None)
 }
 
-pub(crate) fn sample_bodies_with_ground(
+#[cfg(test)]
+fn sample_bodies_with_ground(
     bodies: &[Body],
     time: f32,
     ground: impl Fn(f32, f32) -> Option<f32>,
 ) -> Vec<Mat4> {
-    if !time.is_finite() || time <= 0.0 || !bodies.iter().any(|body| body.settings.enabled) {
-        return bodies.iter().map(|body| body.transform).collect();
-    }
-    let mut states: Vec<_> = bodies.iter().map(State::from_body).collect();
-    let starts: Vec<_> = states.iter().map(|state| state.map(|s| s.center)).collect();
-    let mut order: Vec<_> = (0..states.len()).collect();
-    let frame = time.min(MAX_TIME) * STEP_HZ;
-    for _ in 0..frame.floor() as usize {
-        step(&mut states, &mut order, &ground);
-    }
-    let fraction = frame.fract();
-    let next = if fraction > 0.0 {
-        let mut next = states.clone();
-        step(&mut next, &mut order, &ground);
-        Some(next)
-    } else {
-        None
-    };
-    bodies
-        .iter()
-        .enumerate()
-        .map(|(i, body)| {
-            let mut transform = body.transform;
-            if let (Some(state), Some(start)) = (states[i], starts[i]) {
-                if state.inverse_mass > 0.0 {
-                    let center = next
-                        .as_ref()
-                        .and_then(|next| next[i])
-                        .map_or(state.center, |next| {
-                            state.center.lerp(next.center, fraction)
-                        });
-                    transform.w_axis += Vec4::from((center - start, 0.0));
-                }
-            }
-            transform
-        })
-        .collect()
+    Playback::new(bodies.iter().copied().enumerate().collect()).sample(time, ground)
 }
 
 #[cfg(test)]
@@ -308,6 +354,75 @@ mod tests {
                 ..PhysicsSettings::default()
             },
         }
+    }
+
+    #[test]
+    fn full_minute_advances_through_30s_without_replaying_each_frame() {
+        use std::cell::Cell;
+        let mut moving = body(0., 1.);
+        // Exactly 1/64 unit per step, so added roundoff cannot mask a dropped tick.
+        moving.settings.linear_velocity = Vec3::X * 1.875;
+        let mut playback = Playback::new(vec![(37, moving)]);
+        let calls = Cell::new(0usize);
+        let ground = |_, _| {
+            calls.set(calls.get() + 1);
+            Some(2.)
+        };
+        for frame in 0..=1440 {
+            let time = frame as f32 / 24.;
+            let position = playback.transforms(time, ground)[&37].w_axis;
+            assert!((position.x - time * 1.875).abs() < 0.0001, "frame {frame}");
+            assert_eq!(position.y, if frame == 0 { 1. } else { 2.5 });
+        }
+        assert_eq!(playback.tick, 7200);
+        assert_eq!(playback.checkpoints.len(), 61);
+        // Three terrain probes per tick plus at most one extra tick per subframe.
+        assert!(calls.get() <= 3 * (7200 + 1440));
+        let probes = calls.get();
+        for time in [30., 10., 60.] {
+            assert_eq!(playback.transforms(time, ground)[&37].w_axis.x, time * 1.875);
+        }
+        assert_eq!(calls.get(), probes, "whole-second seeks should restore snapshots");
+    }
+
+    #[test]
+    fn late_collision_and_shuffled_shutter_samples_match_cold_replay() {
+        let mut moving = body(0., 2.);
+        moving.settings.gravity_scale = 0.;
+        moving.settings.restitution = 1.;
+        moving.settings.linear_velocity = Vec3::X * 1.875;
+        let mut wall = body(76., 2.);
+        wall.settings.enabled = false;
+        wall.settings.restitution = 1.;
+        let bodies = [moving, wall];
+        let mut playback = Playback::new(vec![(7, moving), (9, wall)]);
+        let poses = playback.transforms(60., |_, _| None);
+        assert_eq!(poses.len(), 1, "static collider must not override animation");
+        assert!((poses[&7].w_axis.x - 37.5).abs() < 0.02, "bounce after second 40");
+        for time in [40.25, 40.0125, 39.9875, 30.004, 0., 49.0125, 60., 40.0125] {
+            let poses = playback.sample(time, |_, _| None);
+            assert_eq!(poses, sample_bodies(&bodies, time), "seek {time}");
+            assert_eq!(poses[1], wall.transform);
+        }
+        assert_eq!(playback.checkpoints.len(), 61);
+    }
+
+    #[test]
+    fn physics_covers_the_longest_authored_sequence_but_bounds_invalid_times() {
+        let mut moving = body(0., 2.);
+        moving.settings.gravity_scale = 0.;
+        moving.settings.linear_velocity = Vec3::X * 1.875;
+        let mut playback = Playback::new(vec![(2, moving)]);
+        let fps = crate::sequence::RATES.into_iter().min().unwrap() as f32;
+        let end = crate::sequence::MAX_LAST_FRAME as f32 / fps;
+        let last = playback.transforms(end, |_, _| None)[&2];
+        assert!((last.w_axis.x - end * 1.875).abs() < 0.001);
+        playback.transforms(f32::MAX, |_, _| None);
+        assert!(playback.tick <= ((end + 1. / fps) * STEP_HZ).ceil() as usize);
+        for time in [-1., 0., f32::NAN, f32::INFINITY] {
+            assert_eq!(playback.transforms(time, |_, _| None)[&2], moving.transform);
+        }
+        assert_eq!(playback.transforms(end, |_, _| None)[&2], last);
     }
 
     #[test]

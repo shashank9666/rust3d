@@ -31,6 +31,8 @@ This filter is preview-only and skips views using depth of field. It does not ro
 4. For motion blur, start with the root default of four samples at a 180° shutter. More temporal samples increase cost. Samples are clipped at camera cuts.
 5. Export H.264 MP4 with FFmpeg or choose lossless PNG frames without FFmpeg. PNG sequences carry no audio; video includes dialogue if it overlaps the range. Editor guides and overlays do not render.
 
+**Cancel Export** stops FFmpeg even if it has stopped reading frames. Wait for cancellation to finish, then choose **Start Export** to retry the same unused path. Rust3D discards the partial MP4 and never overwrites an existing movie. If the GPU is still compiling shaders or reading back a frame, the editor must wait for that operation to return.
+
 ## Troubleshooting
 
 | Symptom | Check |

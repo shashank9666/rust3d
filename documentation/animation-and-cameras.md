@@ -46,6 +46,17 @@ The shared pose evaluator applies VRM 1.0 aim, roll and rotation constraints aft
 
 On a compatible VRM or humanoid GLB, use **Sequencer → Pose → Plant Current Foot** under Left or Right Foot Plant. Move the character with the Transform track, then add **Release** at toe-off. Filled markers plant; hollow markers release. A plant holds the ankle position in world space until release or a new plant, subject to the leg's reach. New plants on compatible rigs also hold ankle orientation and blend out over four frames. Legacy position-only keys retain their old behavior. There is no automatic ground detection, heel/toe roll or hip compensation. Rigs need a mapped, consecutive thigh → shin → ankle chain without nonuniform joint scaling.
 
+## Match an in-place walk to the path
+
+Key a straight, level actor path. Use an in-place walk clip; for retargeted animation, leave **Include Hip Motion** off. In Sequencer, right-click the skeletal section and choose **Fit Walk to Path**. Rust3D measures the retargeted stride, then saves a stride and cadence adjustment for that section. Choose **Clear Walk Fit** to restore the original motion.
+
+Refit after changing the path, clip trim, or timing. Split off turns and slopes rather than fitting them as part of the same walk. The fit does not sample terrain and does not replace authored foot-plant keys.
+
 ## Facial expression keys
 
-Select an imported, rigged VRM with expression presets and open **Face** in Sequencer. Add a zero key before the action, raise the expression at a later frame, then key zero again to return to neutral. The Facial Expressions row marks keyframes; reopen Face at a key to update or delete it. Channels blend independently and can layer over the Mouth track. Facial capture, arbitrary glTF morph names, material-only presets, and VRM expression override rules are not supported by this editor yet.
+Select a rigged VRM with expression presets or a rigged GLB with recognized named face morphs. Open **Sequencer → Face**. Add a zero key before the action, raise the expression at a later frame, then key zero again to return to neutral. Reopen Face at a marked frame to edit or delete a key.
+
+- **Smooth expressions** is saved per actor. It eases in and out and preserves the range between each pair of keys, including between frames during movie export. It also respects the [VRM 1.0 blink override](https://github.com/vrm-c/vrm-specification/blob/master/specification/VRMC_vrm-1.0/expressions.md#procedural-override) on supported emotion presets. For example, a 60% smile with a blend override leaves 40% of the keyed blink. Face displays the authored weight, not the reduced result. Leave this option off for the original linear, independent channels.
+- **Insert Blink** adds three editable keys to a supported Blink channel, closing faster than it opens. At 24 fps a blink inserted at frame 12 peaks at 14 and finishes at 18. It needs an open, unkeyed interval on all eyelid channels and room before the end of the sequence. One Undo removes all three keys.
+
+These controls do not change the Mouth track or imported clip curves. Facial capture, arbitrary glTF morph names, material-only presets, gaze and mouth override rules are not supported here.

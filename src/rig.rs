@@ -619,6 +619,8 @@ const MAX_KEYS: usize = 131_072;
 #[serde(deny_unknown_fields)]
 pub struct Playback {
     pub clip: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) walk: Option<walk_fit::WalkFit>,
     pub start_frame: u32,
     pub speed: f32,
     pub repeat: bool,
@@ -643,6 +645,7 @@ impl Playback {
     pub fn new(clip: usize) -> Self {
         Self {
             clip,
+            walk: None,
             start_frame: 0,
             speed: 1.,
             repeat: true,
@@ -664,6 +667,7 @@ impl Playback {
         rig.clips.get(self.clip).is_some_and(|clip| self.source_range(clip.duration).is_some())
             && self.start_frame <= crate::sequence::MAX_LAST_FRAME
             && (0.05..=4.).contains(&self.speed)
+            && self.walk.is_none_or(|fit| fit.valid())
     }
 }
 
@@ -695,6 +699,7 @@ impl Section {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Moment {
+    walk: Option<walk_fit::WalkFit>,
     clip: usize,
     time: f32,
 }
@@ -790,6 +795,9 @@ pub struct Span {
     pub morphs: [Vec<[Vec3; 2]>; crate::mouth::MORPH_COUNT],
 }
 
+#[path = "walk_fit.rs"]
+mod walk_fit;
+
 #[path = "vrm_constraints.rs"]
 mod vrm_constraints;
 
@@ -804,6 +812,7 @@ pub struct Rig {
     pub spans: Vec<Span>,
     pub source: Vec<Vertex>,
     pub binary_morphs: [bool; crate::mouth::MORPH_COUNT],
+    pub(crate) blink_rules: crate::mouth::BlinkRules,
     left_arm: Option<[usize; 3]>,
     legs: [Option<[usize; 3]>; 2],
     humanoid: Bindings,
@@ -1017,6 +1026,7 @@ impl Rig {
             spans: Vec::new(),
             source: Vec::new(),
             binary_morphs: [false; crate::mouth::MORPH_COUNT],
+            blink_rules: Default::default(),
             left_arm: None,
             legs: [None; 2],
         }))
@@ -1394,13 +1404,15 @@ impl Rig {
         let (source_in, source_out) = play.source_range(self.clips[play.clip].duration)?;
         let duration = source_out - source_in;
         let origin = i64::from(play.start_frame) - i64::from(play.phase_frames);
-        let elapsed = (frame - origin as f32) * play.speed / fps.max(1) as f32;
+        let speed = play.speed * play.walk.map_or(1., |fit| fit.cadence);
+        let elapsed = (frame - origin as f32) * speed / fps.max(1) as f32;
         let time = if play.repeat && duration > 1e-6 {
             elapsed.rem_euclid(duration)
         } else {
             elapsed.min(duration)
         };
         Some(Moment {
+            walk: play.walk,
             clip: play.clip,
             time: source_in + time,
         })
@@ -1448,7 +1460,7 @@ impl Rig {
 
     fn sample_local(&self, moment: Option<Moment>) -> Vec<Pose> {
         let mut local = self.local.clone();
-        if let Some(Moment { clip, time }) = moment {
+        if let Some(Moment { clip, time, walk }) = moment {
             for c in &self.clips[clip].channels {
                 let value = c.sample(time);
                 let node = &mut local[c.node];
@@ -1463,6 +1475,9 @@ impl Rig {
                     }
                     _ => {}
                 }
+            }
+            if let Some(fit) = walk {
+                self.apply_walk_fit(&mut local, fit);
             }
         }
         local
@@ -1539,7 +1554,12 @@ impl Rig {
         self.apply_limb(self.left_arm?, local, global, target)
     }
 
-    fn apply_limb(&self, [upper, lower, hand]: [usize; 3], local: &mut [Pose], global: &[Mat4], target: Vec3) -> Option<()> {
+    fn apply_limb(&self, chain: [usize; 3], local: &mut [Pose], global: &[Mat4], target: Vec3) -> Option<()> {
+        self.apply_limb_with_pole(chain, local, global, target, None)
+    }
+
+    fn apply_limb_with_pole(&self, [upper, lower, hand]: [usize; 3], local: &mut [Pose],
+        global: &[Mat4], target: Vec3, pole: Option<Vec3>) -> Option<()> {
         let point = |i: usize| global[i].w_axis.truncate();
         if point(hand).distance_squared(target) <= 1e-12 {
             return None;
@@ -1559,7 +1579,7 @@ impl Rig {
         }) {
             return None;
         }
-        let solved = crate::pose_ik::solve(point(upper), point(lower), point(hand), target, None)?;
+        let solved = crate::pose_ik::solve(point(upper), point(lower), point(hand), target, pole)?;
         let lower_parent = solved.upper_delta * old_lower_parent;
         local[upper].rotation =
             (upper_parent.conjugate() * solved.upper_delta * upper_parent * local[upper].rotation)

@@ -16,6 +16,7 @@ From the Project Browser, create a Blank or Landscape project, or open an existi
 ## Documentation
 
 - [Documentation index](documentation/README.md)
+- [Agent skill and MCP workflow](.agents/skills/rust3d/SKILL.md)
 - [Editor and scene tools](documentation/editor-and-scene.md)
 - [Animation and cameras](documentation/animation-and-cameras.md)
 - [Rendering and export](documentation/rendering-and-export.md)

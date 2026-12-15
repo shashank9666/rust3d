@@ -50,6 +50,16 @@ const ERROR: C = C::from_rgb(240, 122, 122);
 #[derive(Clone, Copy)]
 struct MeshDrag(usize);
 
+fn animated_rig<'a>(
+    project: &'a Project,
+    actor: &crate::project::Actor,
+) -> Option<&'a std::sync::Arc<crate::rig::Rig>> {
+    if !actor.visible || actor.scene.is_some() || !actor.has_skeletal_animation() {
+        return None;
+    }
+    project.assets.get(actor.asset)?.mesh.rig.as_ref()
+}
+
 struct PosedMesh {
     original: u64,
     rig: std::sync::Arc<crate::rig::Rig>,
@@ -1238,31 +1248,31 @@ impl Editor {
         }
     }
 
-    fn refresh_rig_poses(&mut self, selected: Option<usize>) {
+    fn refresh_rig_poses(&mut self, selected: Option<usize>) -> usize {
         let frame = self.transport.frame();
         let fps = self.project.sequence.fps;
         let mut active = [usize::MAX; crate::rig::ACTIVE_RIGS];
-        let entries = self
-            .project
-            .actors
-            .iter()
-            .enumerate()
-            .filter_map(|(i, actor)| {
-                if !actor.visible || actor.scene.is_some() {
-                    return None;
-                }
-                if !actor.has_skeletal_animation() {
-                    return None;
-                }
-                let rig = self.project.assets.get(actor.asset)?.mesh.rig.as_ref()?;
+        // Keep the character being edited live in both previews. The asset-mode
+        // mesh selection is independent (the animation workspace passes None).
+        let priority = self.selected_actor;
+        let entries = priority
+            .into_iter()
+            .chain((0..self.project.actors.len()).filter(|&i| Some(i) != priority))
+            .filter_map(|i| {
+                let actor = self.project.actors.get(i)?;
+                let rig = animated_rig(&self.project, actor)?;
                 let base = self
                     .asset_modes
                     .mesh_for(&self.project, selected, i)
                     .or_else(|| self.meshes.get(actor.asset))?;
                 Some((i, rig, base))
-            })
-            .take(crate::rig::ACTIVE_RIGS);
+            });
+        let mut total = 0;
         for (slot, (i, rig, base)) in entries.enumerate() {
+            total += 1;
+            if slot >= active.len() {
+                continue;
+            }
             let actor = &self.project.actors[i];
             let sample = actor.evaluated_rig_sample(rig, frame as f32, fps, || {
                 self.widget_ui.actor_transform(i, self.actor_visual_transform(i, actor))
@@ -1289,6 +1299,7 @@ impl Editor {
             }
         }
         self.posed_meshes.retain(|i, _| active.contains(i));
+        total
     }
 
     fn actor_details(&mut self, ui: &mut egui::Ui) {
@@ -2769,7 +2780,7 @@ impl Editor {
                 self.refresh_modeling_preview();
                 self.prepare_asset_modes(self.modes.active == modes::EditorMode::Fracture);
                 let (view_camera, config) = self.displayed_view();
-                self.refresh_rig_poses(self.selected_actor);
+                let animated_count = self.refresh_rig_poses(self.selected_actor);
                 let effects: Vec<_> = self
                     .project
                     .actors
@@ -2952,6 +2963,21 @@ impl Editor {
                     if self.chrome.show.landscape {
                         self.paint_landscape_proxy_outline(ui, rect);
                     }
+                }
+                if !self.window_ui.hide_viewport_ui && self.chrome.show.skeletal
+                    && animated_count > self.posed_meshes.len()
+                {
+                    let live = self.posed_meshes.len();
+                    let message = format!(
+                        "Preview: {live}/{animated_count} rigs animated. Select a rig to preview it. Export evaluates all."
+                    );
+                    let overlay = painter.with_clip_rect(rect);
+                    let color = C::from_rgb(255, 211, 132);
+                    let text = overlay.layout(message, egui::FontId::proportional(13.), color,
+                        (rect.width() - 24.).max(1.));
+                    let pos = rect.center_bottom() - egui::vec2(text.size().x * 0.5, text.size().y + 12.);
+                    overlay.rect_filled(Rect::from_min_size(pos, text.size()).expand(5.), 3., C::from_black_alpha(212));
+                    overlay.galley(pos, text, color);
                 }
                 self.chrome.aux_views.truncate(cells.len() - 1);
                 let mut promote = None;

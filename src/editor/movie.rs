@@ -450,6 +450,14 @@ impl Options {
     }
 }
 
+// ACTIVE_RIGS is an interactive CPU budget, not a limit on the cast.
+// Preserve actor indices, including holes for hidden and static actors.
+fn movie_rigs(project: &crate::project::Project) -> Vec<Option<Arc<crate::rig::Rig>>> {
+    project.actors.iter()
+        .map(|actor| crate::editor::animated_rig(project, actor).cloned())
+        .collect()
+}
+
 struct MovieScene {
     actors: Vec<Actor>,
     meshes: Vec<Option<GpuMesh>>,
@@ -518,7 +526,7 @@ impl MovieScene {
         frame: u32,
         subframe: f32,
         temporal: Option<(usize, usize)>,
-    ) {
+    ) -> Result<()> {
         let adjustments = self
             .blueprint
             .evaluate_subframe(subframe, self.sequence.fps);
@@ -573,21 +581,18 @@ impl MovieScene {
                 .map(|(index, (actor, &transform))| (index, actor, transform)),
             &self.sequence, &self.blueprint, true,
         );
-        let posed: Vec<_> = self
-            .rigs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, rig)| {
-                let rig = rig.as_ref()?;
-                let mesh = self.meshes[i].as_ref()?;
-                let sample = self.rig_pose_at(i, rig, subframe, transforms[i]);
-                let data = rig.skin_sample(sample)?;
-                Some((
-                    i,
-                    viewport.upload_variant(mesh, &data, "movie character pose"),
-                ))
-            })
-            .collect();
+        let mut posed = std::collections::HashMap::new();
+        for (i, rig) in self.rigs.iter().enumerate() {
+            let Some(rig) = rig else { continue };
+            let mesh = self.meshes[i].as_ref().with_context(|| {
+                format!("Missing render mesh for {} at frame {frame}", self.actors[i].name)
+            })?;
+            let sample = self.rig_pose_at(i, rig, subframe, transforms[i]);
+            let data = rig.skin_sample(sample).with_context(|| {
+                format!("Cannot pose {} at frame {frame} ({subframe})", self.actors[i].name)
+            })?;
+            posed.insert(i, viewport.upload_variant(mesh, &data, "movie character pose"));
+        }
         let instances: Vec<_> = self
             .meshes
             .iter()
@@ -595,16 +600,14 @@ impl MovieScene {
             .enumerate()
             .filter_map(|(i, (mesh, &transform))| {
                 mesh.as_ref().map(|mesh| Instance {
-                    mesh: posed
-                        .iter()
-                        .find(|(k, _)| *k == i)
-                        .map_or(mesh, |(_, mesh)| mesh),
+                    mesh: posed.get(&i).unwrap_or(mesh),
                     transform,
                     selected: false,
                 })
             })
             .collect();
         viewport.render_movie_sample(size, &camera, &instances, temporal);
+        Ok(())
     }
 }
 
@@ -988,31 +991,7 @@ impl Editor {
         let physics = super::physics_inputs(&self.project, |_, a| self.meshes.get(a.asset));
         let physics_ground = (!physics.is_empty()).then(|| self.project.physics_landscape()).flatten()
             .map(|(_, map, terrain)| (map, terrain.clone()));
-        let mut rigs_remaining = crate::rig::ACTIVE_RIGS;
-        let rigs = self
-            .project
-            .actors
-            .iter()
-            .map(|actor| {
-                if rigs_remaining == 0
-                    || !actor.visible
-                    || actor.scene.is_some()
-                    || !actor.has_skeletal_animation()
-                {
-                    return None;
-                }
-                let rig = self
-                    .project
-                    .assets
-                    .get(actor.asset)?
-                    .mesh
-                    .rig
-                    .as_ref()?
-                    .clone();
-                rigs_remaining -= 1;
-                Some(rig)
-            })
-            .collect();
+        let rigs = movie_rigs(&self.project);
         let dialogue = self.project.sequence.dialogue.as_ref()
             .filter(|_| opts.format == ExportFormat::Mp4)
             .map(|clip| {
@@ -1141,7 +1120,7 @@ fn render_frames(
             if frame == opts.first {
                 progress.sample.store((i + 1) as u32, Relaxed);
             }
-            scene.render(viewport, size, source, time, (n > 1).then_some((i, n)));
+            scene.render(viewport, size, source, time, (n > 1).then_some((i, n)))?;
         }
         output(viewport, &mut staging, frame)?;
         progress.written.fetch_add(1, Relaxed);
@@ -1874,7 +1853,7 @@ mod tests {
         std::fs::create_dir_all(&output)?;
         let render = |scene: &MovieScene, viewport: &mut Viewport, frame, suffix: &str| -> Result<Vec<u8>> {
             let size = [960, 540];
-            scene.render(viewport, size, frame, frame as f32, None);
+            scene.render(viewport, size, frame, frame as f32, None)?;
             let mut rgba = Vec::new();
             viewport.read_rgba(size, &mut None, &mut rgba)?;
             image::save_buffer(output.join(format!("{frame:04}-{suffix}.png")), &rgba, size[0], size[1], image::ColorType::Rgba8)?;
@@ -1962,7 +1941,7 @@ mod tests {
         let mut viewport = Viewport::new_capture(&gpu);
         let mut staging = None;
         let mut render = |frame, t| -> Result<Vec<u8>> {
-            scene.render(&mut viewport, [128, 80], frame, t, None);
+            scene.render(&mut viewport, [128, 80], frame, t, None)?;
             let mut pixels = Vec::new();
             viewport.read_rgba([128, 80], &mut staging, &mut pixels)?;
             Ok(pixels)
@@ -2016,13 +1995,13 @@ mod tests {
             unlit: false, baked_shadow: None, physics: vec![], physics_ground: None, dialogue: None,
         };
         let mut viewport = Viewport::new_capture(&gpu);
-        scene.render(&mut viewport, [64, 64], 2, 2., None);
+        scene.render(&mut viewport, [64, 64], 2, 2., None)?;
         let depth = viewport.focus_blur.unwrap();
         assert_eq!(depth.focal_distance, lens.focus_distance);
         assert_eq!(depth.normalized_radius, lens.focus_blur().unwrap().normalized_radius);
-        scene.render(&mut viewport, [64, 64], 2, 2.5, None);
+        scene.render(&mut viewport, [64, 64], 2, 2.5, None)?;
         assert_eq!(viewport.focus_blur.unwrap().focal_distance, 7.5);
-        scene.render(&mut viewport, [64, 64], 8, 8., None);
+        scene.render(&mut viewport, [64, 64], 8, 8., None)?;
         assert_eq!(viewport.focus_blur.unwrap().focal_distance, 7.);
         Ok(())
     }
@@ -2067,16 +2046,102 @@ mod tests {
             dialogue: None,
         };
         let mut viewport = Viewport::new_capture(&gpu);
-        scene.render(&mut viewport, [64, 64], 5, 5.0, None);
+        scene.render(&mut viewport, [64, 64], 5, 5.0, None)?;
         assert!((viewport.fov_deg - fov).abs() < 1e-5);
         assert_eq!(viewport.focus_blur.unwrap().focal_distance, 3.);
-        scene.render(&mut viewport, [64, 64], 5, 5.5, None);
+        scene.render(&mut viewport, [64, 64], 5, 5.5, None)?;
         assert!(viewport.fov_deg < fov);
         let blur = viewport.focus_blur.unwrap();
         assert!((blur.focal_distance - 3.5).abs() < 1e-5);
         let height = crate::project::CineLens::default().sensor_height_mm / 1000.;
         let expected_radius = 0.031_f32.powi(2) / (2. * 4.2 * (3.5 - 0.031) * height);
         assert!((blur.normalized_radius - expected_radius).abs() < 1e-6);
+        Ok(())
+    }
+
+    fn nine_rig_project(root: &Path) -> Result<(Project, usize)> {
+        let mut project = Project::open(root)?;
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/two-joint-arm.glb");
+        let asset = project.import(&source)?;
+        let mut hero = 0;
+        for n in 0..9 {
+            hero = project.place(asset)?;
+            let actor = &mut project.actors[hero];
+            // Only the ninth arm is in frame. A frozen bind pose must fail the movie check.
+            actor.position.x = (8 - n) as f32 * 10.;
+            actor.playback = Some(crate::rig::Playback {
+                speed: 4.,
+                repeat: false,
+                ..crate::rig::Playback::new(0)
+            });
+        }
+        project.save()?;
+        Ok((Project::open(&project.root)?, hero))
+    }
+
+    #[test]
+    fn movie_rigs_keep_all_nine_actors_and_preserve_hidden_and_static_slots() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut project, hero) = nine_rig_project(dir.path())?;
+        assert_eq!(movie_rigs(&project).iter().flatten().count(), 9);
+        project.actors[hero - 2].visible = false;
+        project.actors[hero - 1].playback = None;
+        let rigs = movie_rigs(&project);
+        assert_eq!(rigs.len(), project.actors.len());
+        assert_eq!(rigs.iter().flatten().count(), 7);
+        assert!(rigs[hero - 2].is_none() && rigs[hero - 1].is_none() && rigs[hero].is_some());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "native wgpu adapter and FFmpeg required"]
+    fn ninth_rig_gets_preview_priority_and_moves_in_decoded_movie() -> Result<()> {
+        let gpu = crate::editor::tests::offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;
+        eprintln!("Nine-arm adapter: {:?}", gpu.adapter.get_info());
+        let dir = tempfile::tempdir()?;
+        let (project, hero) = nine_rig_project(dir.path())?;
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        app.selected_actor = Some(hero);
+        assert_eq!(app.refresh_rig_poses(None), 9);
+        assert_eq!(app.posed_meshes.len(), crate::rig::ACTIVE_RIGS);
+        assert!(app.posed_meshes.contains_key(&hero));
+        // The movie must not use the limited preview snapshot or depend on selection.
+        app.selected_actor = None;
+        assert_eq!(app.refresh_rig_poses(None), 9);
+        assert!(!app.posed_meshes.contains_key(&hero));
+        app.camera = OrbitCamera {
+            target: Vec3::new(0., 0.8, 0.),
+            distance: 3.,
+            yaw: 0.,
+            pitch: 0.,
+        };
+        app.gpu.unlit = true;
+        let opts = Options::new(dir.path(), "ninth.mp4", [320, 180], 0, 6)?;
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let started = Instant::now();
+        app.start_movie(opts.clone(), &ctx)?;
+        while app.movie.job.is_some() && started.elapsed() < Duration::from_secs(120) {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| app.movie_export_ui(ctx));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(app.movie.job.is_none() && app.status.0, "{}", app.status.1);
+        let elapsed = started.elapsed();
+        let ffmpeg = std::env::var_os("RE5_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
+        let decoded = Command::new(ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&opts.path)
+            .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+            .output()?;
+        assert!(decoded.status.success(), "{}", String::from_utf8_lossy(&decoded.stderr));
+        let stride = 320 * 180 * 3;
+        assert_eq!(decoded.stdout.len(), 7 * stride);
+        let changed = decoded.stdout[..stride].chunks_exact(3)
+            .zip(decoded.stdout[6 * stride..].chunks_exact(3))
+            .filter(|(a, b)| (0..3).any(|c| a[c].abs_diff(b[c]) > 30))
+            .count();
+        eprintln!("9 two-joint arms, 7 frames at 320x180, export {elapsed:?}, {changed} changed pixels");
+        assert!(changed > 100, "the only arm in frame must visibly deform");
         Ok(())
     }
 

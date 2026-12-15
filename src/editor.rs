@@ -1246,17 +1246,16 @@ impl Editor {
                     return None;
                 }
                 let rig = self.project.assets.get(actor.asset)?.mesh.rig.as_ref()?;
-                let sample = actor.rig_sample(rig, frame as f32, fps);
                 let base = self
                     .asset_modes
                     .mesh_for(&self.project, selected, i)
                     .or_else(|| self.meshes.get(actor.asset))?;
-                Some((i, sample, rig, base))
+                Some((i, rig, base))
             })
             .take(crate::rig::ACTIVE_RIGS);
-        for (slot, (i, mut sample, rig, base)) in entries.enumerate() {
+        for (slot, (i, rig, base)) in entries.enumerate() {
             let actor = &self.project.actors[i];
-            actor.apply_foot_plants(&mut sample, frame as f32, || {
+            let sample = actor.evaluated_rig_sample(rig, frame as f32, fps, || {
                 self.widget_ui.actor_transform(i, self.actor_visual_transform(i, actor))
             });
             active[slot] = i;

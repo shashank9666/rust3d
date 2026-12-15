@@ -172,18 +172,7 @@ impl Editor {
             self.transport.frame(),
             self.project.sequence.fps,
         );
-        if pose.is_some() || procedural.is_some() {
-            let mut displayed = actor.clone();
-            if let Some(pose) = pose {
-                pose.apply(&mut displayed);
-            }
-            if let Some(adjustment) = procedural {
-                adjustment.apply(&mut displayed);
-            }
-            displayed.transform()
-        } else {
-            actor.transform()
-        }
+        actor.authored_transform(pose, procedural.as_ref())
     }
 
     pub(super) fn active_scene_camera(&self) -> Option<(OrbitCamera, f32)> {
@@ -292,8 +281,7 @@ impl Editor {
                 .filter(|_| actor.has_skeletal_animation())
                 .and_then(|rig| {
                     let frame = self.transport.frame() as f32;
-                    let mut sample = actor.rig_sample(rig, frame, self.project.sequence.fps);
-                    actor.apply_foot_plants(&mut sample, frame, || world);
+                    let sample = actor.evaluated_rig_sample(rig, frame, self.project.sequence.fps, || world);
                     rig.skin_sample(sample)
                 });
             let vertices = posed.as_deref().unwrap_or(&mesh.vertices);
@@ -821,7 +809,7 @@ impl Editor {
                     ui,
                     "Layer Height (m)",
                     &mut cloud.thickness,
-                    5. ..=1000.,
+                    crate::project::CloudSettings::THICKNESS_METRES,
                     1., defaults.thickness,
                 );
                 changed |= number(

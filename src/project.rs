@@ -480,6 +480,10 @@ pub struct CloudSettings {
     pub wind_heading_deg: f32,
 }
 
+impl CloudSettings {
+    pub(crate) const THICKNESS_METRES: std::ops::RangeInclusive<f32> = 5. ..=10_000.;
+}
+
 impl Default for CloudSettings {
     fn default() -> Self {
         Self {
@@ -491,6 +495,22 @@ impl Default for CloudSettings {
             wind_heading_deg: 32.,
         }
     }
+}
+
+#[test]
+fn extended_cloud_layer_height_survives_project_reopen() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut project = Project::open(dir.path())?;
+    let index = project.place_scene_actor(SceneActorKind::VolumetricCloud, Vec3::ZERO)?;
+    let Some(SceneActor::VolumetricCloud(cloud)) = &mut project.actors[index].scene else {
+        unreachable!()
+    };
+    cloud.thickness = 10_000.;
+    let expected = *cloud;
+    project.save()?;
+    let reopened = Project::open(&project.root)?;
+    assert_eq!(reopened.actors[index].scene, Some(SceneActor::VolumetricCloud(expected)));
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -635,7 +655,7 @@ impl SceneActor {
                 (0.0..=1.).contains(&c.coverage)
                     && (0.0..=1.).contains(&c.opacity)
                     && (5. ..=5000.).contains(&c.altitude)
-                    && (5. ..=1000.).contains(&c.thickness)
+                    && CloudSettings::THICKNESS_METRES.contains(&c.thickness)
                     && (0. ..=150.).contains(&c.wind_speed)
                     && (-360. ..=360.).contains(&c.wind_heading_deg)
             }
@@ -768,6 +788,38 @@ impl Actor {
         }
         sample.left_hand = crate::pose_ik::sample_hand(&self.left_hand_keys, frame);
         sample
+    }
+
+    /// Evaluate the same authored body, face and IK layers at any timeline time.
+    /// The caller supplies its resolved world transform (including preview-only overrides).
+    pub(crate) fn evaluated_rig_sample(
+        &self,
+        rig: &crate::rig::Rig,
+        frame: f32,
+        fps: u32,
+        world: impl FnOnce() -> Mat4,
+    ) -> crate::rig::Sample {
+        let mut sample = self.rig_sample(rig, frame, fps);
+        self.apply_foot_plants(&mut sample, frame, world);
+        sample
+    }
+
+    pub(crate) fn authored_transform(
+        &self,
+        pose: Option<crate::sequence::Pose>,
+        procedural: Option<&crate::blueprint::Adjustment>,
+    ) -> Mat4 {
+        if pose.is_none() && procedural.is_none() {
+            return self.transform();
+        }
+        let mut actor = self.clone();
+        if let Some(pose) = pose {
+            pose.apply(&mut actor);
+        }
+        if let Some(procedural) = procedural {
+            procedural.apply(&mut actor);
+        }
+        actor.transform()
     }
 
     pub(crate) fn apply_foot_plants(

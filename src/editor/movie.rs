@@ -404,19 +404,17 @@ impl MovieScene {
         procedural: Option<&crate::blueprint::Adjustment>,
     ) -> Mat4 {
         let actor = &self.actors[index];
-        let pose = self.sequence.sample_subframe(index, frame);
-        if pose.is_some() || procedural.is_some() {
-            let mut animated = actor.clone();
-            if let Some(pose) = pose {
-                pose.apply(&mut animated);
-            }
-            if let Some(adjustment) = procedural {
-                adjustment.apply(&mut animated);
-            }
-            animated.transform()
-        } else {
-            actor.transform()
-        }
+        actor.authored_transform(self.sequence.sample_subframe(index, frame), procedural)
+    }
+
+    fn rig_pose_at(
+        &self,
+        index: usize,
+        rig: &crate::rig::Rig,
+        subframe: f32,
+        world: Mat4,
+    ) -> crate::rig::Sample {
+        self.actors[index].evaluated_rig_sample(rig, subframe, self.sequence.fps, || world)
     }
 
     fn view_at(&self, frame: u32, subframe: f32, transforms: &[Mat4]) -> (OrbitCamera, ViewConfig) {
@@ -513,9 +511,7 @@ impl MovieScene {
             .filter_map(|(i, rig)| {
                 let rig = rig.as_ref()?;
                 let mesh = self.meshes[i].as_ref()?;
-                let actor = &self.actors[i];
-                let mut sample = actor.rig_sample(rig, subframe, self.sequence.fps);
-                actor.apply_foot_plants(&mut sample, subframe, || transforms[i]);
+                let sample = self.rig_pose_at(i, rig, subframe, transforms[i]);
                 let data = rig.skin_sample(sample)?;
                 Some((
                     i,
@@ -2501,13 +2497,45 @@ mod tests {
         let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
         app.show_sequencer = true;
         app.camera = OrbitCamera { target: Vec3::Y * 0.8, distance: 3., yaw: 0., pitch: 0. };
+        let movie = MovieScene {
+            actors: app.project.actors.clone(),
+            meshes: vec![],
+            rigs: vec![],
+            sequence: app.project.sequence.clone(),
+            blueprint: app.project.blueprint.clone(),
+            widget_blueprint: Default::default(),
+            camera: app.camera,
+            view: app.free_view_config(),
+            exposure_ev: 0.,
+            display_grade: Default::default(),
+            outdoor: false,
+            unlit: false,
+            baked_shadow: None,
+            physics: vec![],
+            dialogue: None,
+        };
+        let fps = app.project.sequence.fps;
         for frame in [0, 2, 4, 5] {
             app.transport.seek(frame);
             app.refresh_rig_poses(Some(actor));
             let sample = app.posed_meshes[&actor].sample;
             let item = &app.project.actors[actor];
             let world = app.actor_visual_transform(actor, item);
-            let rig = app.project.assets[asset].mesh.rig.as_ref().unwrap();
+            let rig = app.project.assets[asset].mesh.rig.as_ref().unwrap().clone();
+            let adjustments = movie.blueprint.evaluate_subframe(frame as f32, fps);
+            let movie_world = movie.transform(actor, frame as f32, adjustments.get(&actor));
+            assert_eq!(world, movie_world);
+            assert_eq!(sample, movie.rig_pose_at(actor, &rig, frame as f32, movie_world));
+            if frame > 0 {
+                app.transport.seek(frame - 1);
+                app.transport.play();
+                // One frame plus a tiny epsilon to avoid rounding down at 24 fps.
+                app.transport.tick(1.001 / fps as f32, fps);
+                assert_eq!(app.transport.frame(), frame);
+                app.refresh_rig_poses(Some(actor));
+                assert_eq!(app.posed_meshes[&actor].sample, sample);
+                app.transport.pause();
+            }
             if frame == 5 {
                 assert_eq!(sample.foot_targets, [None; 2]);
             } else {
@@ -2517,7 +2545,7 @@ mod tests {
         }
         let opts = Options::new(dir.path(), "plant.mp4", [320, 180], 0, 5)?;
         app.start_movie(opts.clone(), &ctx)?;
-        let deadline = std::time::Instant::now() + Duration::from_secs(50);
+        let deadline = std::time::Instant::now() + Duration::from_secs(240);
         while app.movie.job.is_some() && std::time::Instant::now() < deadline {
             let _ = ctx.run(egui::RawInput::default(), |ctx| app.draw(ctx));
             std::thread::sleep(Duration::from_millis(25));

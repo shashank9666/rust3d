@@ -602,13 +602,11 @@ impl Editor {
             .context("Select a rigged actor")?;
         let source = &self.project.assets[actor.asset].mesh;
         let rig = source.rig.as_ref().context("Selected mesh has no skin")?;
-        let mut sample = actor.rig_sample(rig, frame as f32, self.project.sequence.fps);
-        let mut authored = actor.clone();
-        if let Some(pose) = self.project.sequence.sample(index, frame) { pose.apply(&mut authored); }
-        if let Some(adjustment) = self.project.blueprint.adjustment(index, frame, self.project.sequence.fps) {
-            adjustment.apply(&mut authored);
-        }
-        actor.apply_foot_plants(&mut sample, frame as f32, || authored.transform());
+        let fps = self.project.sequence.fps;
+        let sample = actor.evaluated_rig_sample(rig, frame as f32, fps, || {
+            let procedural = self.project.blueprint.adjustment(index, frame, fps);
+            actor.authored_transform(self.project.sequence.sample(index, frame), procedural.as_ref())
+        });
         let vertices = rig
             .skin_sample(sample)
             .context("Could not evaluate the current pose")?;
@@ -751,8 +749,7 @@ impl Editor {
                 ui.weak(if planted { "Planted in world space" } else { "Following body animation" });
                 ui.horizontal(|ui| {
                     if ui.button("Plant Current Foot").clicked() {
-                        let mut sample = actor.rig_sample(rig, frame as f32, self.project.sequence.fps);
-                        actor.apply_foot_plants(&mut sample, frame as f32, || world);
+                        let sample = actor.evaluated_rig_sample(rig, frame as f32, self.project.sequence.fps, || world);
                         if let Some(p) = rig.foot_position(sample, foot) {
                             edit = Some((foot, Some(FootKey::Plant(world.transform_point3(p)))));
                         }

@@ -723,6 +723,7 @@ impl InstanceData {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DisplayGrade {
     pub filmic: bool,
+    pub aces_sdr: bool,
     pub contrast: f32,
     pub saturation: f32,
     pub vignette: f32,
@@ -738,6 +739,7 @@ impl Default for DisplayGrade {
     fn default() -> Self {
         Self {
             filmic: false,
+            aces_sdr: false,
             contrast: 1.,
             saturation: 1.,
             vignette: 0.,
@@ -763,6 +765,16 @@ const DISPLAY_SHADER: &str = r#"
 struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec4<f32>, bloom: vec4<f32> };
 @group(0) @binding(1) var<uniform> display: Display;
 @group(0) @binding(2) var scene_depth: texture_depth_2d;
+@group(1) @binding(0) var aces_lut: texture_3d<f32>;
+@group(1) @binding(1) var aces_sampler: sampler;
+
+fn aces_sdr(rgb: vec3<f32>) -> vec3<f32> {
+    // From scene-linear Rec.709 to display-linear sRGB. An sRGB attachment
+    // performs the only output encoding, after display-linear effects.
+    let u = log2(vec3<f32>(1.) + 100. * clamp(rgb, vec3<f32>(0.), vec3<f32>(64.))) / log2(6401.);
+    let lut_uv = (u * 48. + vec3<f32>(0.5)) / 49.;
+    return textureSampleLevel(aces_lut, aces_sampler, lut_uv, 0.).rgb;
+}
 
 @vertex
 fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -942,7 +954,9 @@ fn apply_grade(source: vec3<f32>, pixel: vec2<f32>) -> vec4<f32> {
     }
     let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     rgb = max(mix(vec3<f32>(luma), rgb, grade.z), vec3<f32>(0.0));
-    if grade.x > 0.5 {
+    if grade.x > 1.5 {
+        rgb = aces_sdr(rgb);
+    } else if grade.x > 0.5 {
         // Neutral film-style shoulder, using the peak channel to preserve hue.
         let peak = max(rgb.r, max(rgb.g, rgb.b));
         let shoulder = max(peak - 0.5, 0.0);
@@ -1936,6 +1950,7 @@ pub struct Viewport {
     last_focus_blur: Option<FocusBlur>,
     grade_buffer: wgpu::Buffer,
     grade_layout: wgpu::BindGroupLayout,
+    aces_lut_group: wgpu::BindGroup,
     grade_pipeline: wgpu::RenderPipeline,
     accumulation_pipeline: wgpu::RenderPipeline,
     resolve_motion_pipeline: wgpu::RenderPipeline,
@@ -2361,6 +2376,70 @@ impl Viewport {
                 },
             ],
         });
+        let aces_lut_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ACES 1.3 display LUT"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        const ACES_SIZE: u32 = 49;
+        const ACES_LUT: &[u8; (ACES_SIZE as usize).pow(3) * 8] =
+            include_bytes!("shaders/luts/aces13_srgb_49_rgba16f.bin");
+        let aces_lut = device.create_texture_with_data(
+            &state.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("ACES 1.3 / sRGB SDR LUT"),
+                size: wgpu::Extent3d {
+                    width: ACES_SIZE,
+                    height: ACES_SIZE,
+                    depth_or_array_layers: ACES_SIZE,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D3,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            ACES_LUT,
+        );
+        let aces_lut_view = aces_lut.create_view(&Default::default());
+        let aces_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ACES 1.3 trilinear sampler"),
+            min_filter: wgpu::FilterMode::Linear,
+            mag_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let aces_lut_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ACES 1.3 display LUT and sampler"),
+            layout: &aces_lut_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&aces_lut_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&aces_sampler),
+                },
+            ],
+        });
         let grade_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("display grade"),
             source: wgpu::ShaderSource::Wgsl(DISPLAY_SHADER.into()),
@@ -2368,7 +2447,7 @@ impl Viewport {
         let grade_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("display grade"),
-                bind_group_layouts: &[&grade_layout],
+                bind_group_layouts: &[&grade_layout, &aces_lut_layout],
                 push_constant_ranges: &[],
             });
         let make_display_pass = |entry, format, blend| {
@@ -2512,6 +2591,7 @@ impl Viewport {
             last_draw_distance: None,
             grade_buffer,
             grade_layout,
+            aces_lut_group,
             grade_pipeline,
             accumulation_pipeline,
             resolve_motion_pipeline,
@@ -3270,7 +3350,7 @@ impl Viewport {
         let focus = self.focus_blur.filter(|_| !ortho && !mode.diagnostic());
         let display_values = [
             [
-                f32::from(grade.filmic),
+                if grade.aces_sdr { 2. } else { f32::from(grade.filmic) },
                 grade.contrast,
                 grade.saturation,
                 temporal.map_or(0., |(_, count)| 1. / count as f32),
@@ -3313,6 +3393,7 @@ impl Viewport {
             });
             pass.set_pipeline(&self.accumulation_pipeline);
             pass.set_bind_group(0, &self.target.grade_group, &[]);
+            pass.set_bind_group(1, &self.aces_lut_group, &[]);
             pass.draw(0..3, 0..1);
         }
         if taa || temporal.is_none_or(|(i, count)| i + 1 == count) {
@@ -3345,6 +3426,7 @@ impl Viewport {
                 pass.set_pipeline(&self.grade_pipeline);
                 pass.set_bind_group(0, &self.target.grade_group, &[]);
             }
+            pass.set_bind_group(1, &self.aces_lut_group, &[]);
             pass.draw(0..3, 0..1);
         }
         let mut encoder = Some(encoder);
@@ -5571,6 +5653,81 @@ mod tests {
         draw(&mut viewport, None);
         assert_eq!(read64(&state, &viewport), clean, "threshold suppresses sub-threshold scenery");
     }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn aces_sdr_matches_reference_in_preview_and_movie_resolve() {
+        let state = gpu_fixture();
+        let mut v = Viewport::new(&state);
+        let mut movie = Viewport::new_capture(&state);
+        let camera = OrbitCamera {
+            target: Vec3::ZERO,
+            distance: 4.,
+            yaw: 0.,
+            pitch: 0.,
+        };
+        for viewport in [&mut v, &mut movie] {
+            viewport.show_grid = false;
+            viewport.unlit = true;
+            viewport.display_grade.aces_sdr = true;
+            viewport.display_grade.filmic = true; // ACES overrides the legacy flag.
+        }
+        // Reference bytes from OCIO 2.4.2, ACES 1.3 CG, sRGB SDR view.
+        // Inspect actual output attachment bytes, so a double encode fails.
+        for (color, expected) in [
+            ([0.18; 3], [91u8; 3]),
+            ([1.0; 3], [207; 3]),
+            ([4.0; 3], [244; 3]),
+            ([16.0; 3], [255; 3]),
+            ([4.0, 0.5, 0.1], [255, 190, 105]),
+            ([0.03, 0.17, 0.9], [0, 88, 203]),
+        ] {
+            let mesh = Mesh {
+                vertices: [
+                    [-2., -2., 0.], [2., -2., 0.], [2., 2., 0.],
+                    [-2., -2., 0.], [2., 2., 0.], [-2., 2., 0.],
+                ].into_iter().map(|position| Vertex {
+                    position, normal: [0., 0., 1.], color,
+                }).collect(),
+                ..Mesh::default()
+            };
+            let g = v.upload(&mesh);
+            let m = movie.upload(&mesh);
+            v.render([64, 64], &camera, &[Instance {
+                mesh: &g, transform: Mat4::IDENTITY, selected: false,
+            }]);
+            for i in 0..2 {
+                movie.render_temporal([64, 64], &camera, &[Instance {
+                    mesh: &m, transform: Mat4::IDENTITY, selected: false,
+                }], Some((i, 2)));
+            }
+            let preview = read64(&state, &v);
+            let exported = read64(&state, &movie);
+            let center = (32 * 64 + 32) * 4;
+            assert_eq!(preview, exported, "ACES must be shared by preview and export");
+            assert!(
+                preview[center..center + 3].iter().zip(expected)
+                    .all(|(value, expected)| value.abs_diff(expected) <= 3),
+                "{color:?}: got {:?}, expected {expected:?}", &preview[center..center + 3],
+            );
+            if color == [1.; 3] {
+                let instances = [Instance { mesh: &g, transform: Mat4::IDENTITY, selected: false }];
+                v.display_grade.filmic = false;
+                v.render([64, 64], &camera, &instances);
+                assert_eq!(read64(&state, &v), preview, "ACES never chains the legacy shoulder");
+                v.exposure_ev = 2.;
+                v.render([64, 64], &camera, &instances);
+                assert!(read64(&state, &v)[center].abs_diff(244) <= 3, "+2 EV should match the separate 4.0 patch");
+                v.exposure_ev = 0.;
+                v.display_grade.filmic = true;
+                v.display_grade.aces_sdr = false;
+                v.render([64, 64], &camera, &instances);
+                assert!(read64(&state, &v)[center].abs_diff(expected[0]) > 5, "legacy Filmic is not ACES");
+                v.display_grade.aces_sdr = true;
+            }
+        }
+    }
+
 
     #[test]
     #[ignore = "requires a wgpu adapter"]

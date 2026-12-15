@@ -26,6 +26,8 @@ struct Defaults {
     fov: f32,
     exposure: f32,
     filmic: bool,
+    #[serde(default, skip_serializing_if = "disabled")]
+    aces_sdr: bool,
     contrast: f32,
     saturation: f32,
     #[serde(default)]
@@ -55,6 +57,7 @@ impl Default for Defaults {
             fov: ViewConfig::default().fov_deg,
             exposure: 0.,
             filmic: false,
+            aces_sdr: false,
             contrast: 1.,
             saturation: 1.,
             vignette: 0.,
@@ -226,6 +229,7 @@ impl Editor {
             values.exposure,
             crate::viewport::DisplayGrade {
                 filmic: values.filmic,
+                aces_sdr: values.aces_sdr,
                 contrast: values.contrast,
                 saturation: values.saturation,
                 vignette: values.vignette,
@@ -731,6 +735,7 @@ fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
                 "Rendering",
                 [
                     "Filmic Tonemapping",
+                    "ACES 1.3 SDR (sRGB)",
                     "Exposure Compensation",
                     "Contrast",
                     "Saturation",
@@ -746,8 +751,19 @@ fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
                         "Filmic Tonemapping",
                         "filmic",
                         |ui: &mut egui::Ui| {
-                            let r = ui.checkbox(&mut v.filmic, "");
+                            let r = ui.add_enabled(!v.aces_sdr, egui::Checkbox::without_text(&mut v.filmic))
+                                .on_disabled_hover_text("Turn off ACES to use the legacy Filmic curve.");
                             record(ui, "ps-test-filmic", &r);
+                        }
+                    );
+                    field!(
+                        ui,
+                        "Default Postprocessing",
+                        "ACES 1.3 SDR (sRGB)",
+                        "aces_sdr",
+                        |ui: &mut egui::Ui| {
+                            ui.checkbox(&mut v.aces_sdr, "")
+                                .on_hover_text("Use the OCIO ACES SDR display transform instead of legacy Filmic.");
                         }
                     );
                     field!(
@@ -842,6 +858,7 @@ fn settings_file_validation_and_section_merge_do_not_clobber_other_defaults() ->
     let path = root.path().join(FILE);
     let values = Defaults {
         filmic: true,
+        aces_sdr: true,
         vignette: 0.5,
         film_grain: 0.2,
         bloom: 0.65,
@@ -858,15 +875,17 @@ fn settings_file_validation_and_section_merge_do_not_clobber_other_defaults() ->
         ..Defaults::default()
     };
     state.merge(values, PageKind::Rendering);
-    assert!(state.filmic);
+    assert!(state.filmic && state.aces_sdr);
     assert_eq!((state.vignette, state.film_grain), (0.5, 0.2));
     assert_eq!((state.bloom, state.bloom_threshold), (0.65, 1.6));
     let mut legacy = serde_json::to_value(values)?;
+    legacy.as_object_mut().unwrap().remove("aces_sdr");
     legacy.as_object_mut().unwrap().remove("vignette");
     legacy.as_object_mut().unwrap().remove("film_grain");
     legacy.as_object_mut().unwrap().remove("bloom");
     legacy.as_object_mut().unwrap().remove("bloom_threshold");
     let legacy: Defaults = serde_json::from_value(legacy)?;
+    assert!(legacy.filmic && !legacy.aces_sdr);
     assert_eq!((legacy.vignette, legacy.film_grain), (0., 0.));
     assert_eq!((legacy.bloom, legacy.bloom_threshold), (0., 1.));
     assert_eq!(state.draw_distance, Some(99.));

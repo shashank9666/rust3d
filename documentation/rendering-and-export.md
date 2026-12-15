@@ -6,6 +6,17 @@ Use Lit, Unlit, Wireframe, and available material views to inspect lights, geome
 
 The viewport uses a linear HDR scene target before converting for display. Exposure, filmic grading, vignette and grain can change the output look. MP4 is SDR. Viewport scalability and screen percentage affect the working viewport, not the export size. Cinematic shadows use a 2048×2048 live directional shadow map instead of 1024×1024 on supported adapters; baked and spot shadows do not change. The five AA presets range from Off to spatial AA combined with stationary temporal accumulation. Ambient occlusion remains an optional contact effect, not global illumination. Reflections in the root build have limited coverage.
 
+### SDR display transforms
+
+In **Edit > Project Settings > Rendering > Default Postprocessing**, choose
+**ACES 1.3 SDR (sRGB)** for the OCIO CG config's **ACES 1.0 - SDR Video** view.
+It is opt-in and replaces the legacy **Filmic Tonemapping** curve rather than
+stacking with it. Disabling ACES restores the saved legacy setting. Lighting,
+exposure, bloom and shutter accumulation remain scene-linear; the display
+transform runs once before sRGB encoding in the viewport and export. It is an
+SDR display look, not HDR output or an interchange transform. See
+[the LUT recipe and caveats](../src/shaders/luts/README.md).
+
 ### Viewport anti-aliasing
 
 Open **Visibility & Anti-Aliasing** in the viewport performance menu and enable **Spatial Edge AA** to reduce stair-steps on angled, high-contrast edges on the first frame. It can be used independently of **Temporal AA (stationary)**. For a per-project default, use **Edit > Project Settings > Rendering > Default Viewport** and apply the setting.

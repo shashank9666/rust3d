@@ -468,7 +468,9 @@ impl Editor {
                             );
                             ui.small("The same grade is used for MP4 export.");
                             let grade = &mut self.camera_menu.display_grade;
-                            ui.checkbox(&mut grade.filmic, "Filmic Tonemapping");
+                            ui.checkbox(&mut grade.aces_sdr, "ACES 1.3 SDR (sRGB)");
+                            ui.add_enabled(!grade.aces_sdr, egui::Checkbox::new(&mut grade.filmic, "Filmic Tonemapping"))
+                                .on_disabled_hover_text("Turn off ACES to use the legacy Filmic curve.");
                             ui.add(
                                 egui::Slider::new(&mut grade.contrast, 0.6..=1.6).text("Contrast"),
                             );

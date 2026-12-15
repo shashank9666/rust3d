@@ -2484,7 +2484,10 @@ impl PostShowFlags {
             grade.saturation = default.saturation;
         }
         if !self.film_grain { grade.film_grain = default.film_grain; }
-        if !self.tonemapper { grade.filmic = default.filmic; }
+        if !self.tonemapper {
+            grade.filmic = default.filmic;
+            grade.aces_sdr = default.aces_sdr;
+        }
         if !self.vignette { grade.vignette = default.vignette; }
         grade
     }

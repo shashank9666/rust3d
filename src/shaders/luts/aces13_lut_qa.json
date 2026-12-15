@@ -1,0 +1,173 @@
+{
+  "ocio_version": "2.4.2",
+  "config": "ocio://cg-config-v2.2.0_aces-v1.3_ocio-v2.4",
+  "source": "Linear Rec.709 (sRGB)",
+  "display": "sRGB - Display",
+  "view": "ACES 1.0 - SDR Video",
+  "size": 49,
+  "bytes": 941192,
+  "file": "aces13_srgb_49_rgba16f.bin",
+  "sha256": "5a487b7a69f3896d62b78032b45a527ed92e4f8eb50bcbae26ca0e164bf0177f",
+  "encoding": "little-endian RGBA f16, display-linear sRGB RGB, alpha 1",
+  "order": "red/x fastest, green/y, blue/z slowest",
+  "shape": "log2(1 + 100.0*clamp(scene,0,64.0))/log2(6401.0)",
+  "texture_coordinate": "(shaped*48+0.5)/49",
+  "metrics": {
+    "creative_scene": {
+      "sample_count": 30000,
+      "mean_abs_channel_error_in_8bit_steps": 0.09503,
+      "p99_max_channel_error_in_8bit_steps": 0.752835,
+      "maximum_channel_error_in_8bit_steps": 6.22647
+    },
+    "independent_channels": {
+      "sample_count": 30000,
+      "mean_abs_channel_error_in_8bit_steps": 0.082153,
+      "p99_max_channel_error_in_8bit_steps": 1.218529,
+      "maximum_channel_error_in_8bit_steps": 13.623233
+    },
+    "neutral": {
+      "sample_count": 8192,
+      "mean_abs_channel_error_in_8bit_steps": 0.047031,
+      "p99_max_channel_error_in_8bit_steps": 0.351872,
+      "maximum_channel_error_in_8bit_steps": 0.431021
+    },
+    "saturated": {
+      "sample_count": 24576,
+      "mean_abs_channel_error_in_8bit_steps": 0.054585,
+      "p99_max_channel_error_in_8bit_steps": 1.229128,
+      "maximum_channel_error_in_8bit_steps": 15.747578
+    }
+  },
+  "gpu_regression_inputs": [
+    [
+      0.18000000715255737,
+      0.18000000715255737,
+      0.18000000715255737
+    ],
+    [
+      1.0,
+      1.0,
+      1.0
+    ],
+    [
+      4.0,
+      4.0,
+      4.0
+    ],
+    [
+      16.0,
+      16.0,
+      16.0
+    ],
+    [
+      4.0,
+      0.5,
+      0.10000000149011612
+    ],
+    [
+      0.029999999329447746,
+      0.17000000178813934,
+      0.8999999761581421
+    ]
+  ],
+  "gpu_regression_reference_8bit": [
+    [
+      91,
+      91,
+      91
+    ],
+    [
+      207,
+      207,
+      207
+    ],
+    [
+      244,
+      244,
+      244
+    ],
+    [
+      255,
+      255,
+      255
+    ],
+    [
+      255,
+      190,
+      105
+    ],
+    [
+      0,
+      88,
+      203
+    ]
+  ],
+  "gpu_regression_lut_8bit": [
+    [
+      91,
+      91,
+      91
+    ],
+    [
+      207,
+      207,
+      207
+    ],
+    [
+      244,
+      244,
+      244
+    ],
+    [
+      255,
+      255,
+      255
+    ],
+    [
+      255,
+      190,
+      106
+    ],
+    [
+      2,
+      88,
+      203
+    ]
+  ],
+  "neutral_input": [
+    0.0,
+    0.0010000000474974513,
+    0.009999999776482582,
+    0.18000000715255737,
+    1.0,
+    2.0,
+    4.0,
+    10.0,
+    16.0,
+    64.0
+  ],
+  "neutral_reference_8bit": [
+    0,
+    0,
+    3,
+    91,
+    207,
+    230,
+    244,
+    253,
+    255,
+    255
+  ],
+  "neutral_lut_8bit": [
+    0,
+    0,
+    3,
+    91,
+    207,
+    230,
+    244,
+    253,
+    255,
+    255
+  ]
+}

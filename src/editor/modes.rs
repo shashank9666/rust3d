@@ -260,6 +260,43 @@ impl ModelingCategory {
     }
 }
 
+fn modeling_category_button(ui: &mut egui::Ui, category: ModelingCategory, selected: bool) -> egui::Response {
+    const PAD: f32 = 7.;
+    const ICON: f32 = 12.;
+    const GAP: f32 = 6.;
+    let label = ui.painter().layout_no_wrap(
+        category.label().to_owned(),
+        egui::FontId::proportional(12.),
+        TEXT,
+    );
+    let width = (PAD * 2. + ICON + GAP + label.size().x).max(65.);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(
+        egui::WidgetType::SelectableLabel, ui.is_enabled(), selected, category.label(),
+    ));
+    let visuals = ui.style().interact(&response);
+    ui.painter().rect_filled(rect, 3., if selected { BLUE } else if response.hovered() { visuals.bg_fill } else { TOOL });
+    if response.has_focus() {
+        ui.painter().rect_stroke(rect, 3., visuals.fg_stroke, egui::StrokeKind::Inside);
+    }
+    let icon_rect = Rect::from_center_size(
+        rect.left_center() + egui::vec2(PAD + ICON * 0.5, 0.),
+        Vec2::splat(ICON),
+    );
+    paint_glyph(ui.painter(), icon_rect, category.icon(), TEXT);
+    let text_rect = Rect::from_min_size(
+        rect.left_center() + egui::vec2(PAD + ICON + GAP, -label.size().y * 0.5),
+        label.size(),
+    );
+    ui.painter().galley(text_rect.min, label, TEXT);
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(egui::Id::new(("test-model-category-layout", category.label())), (rect, icon_rect, text_rect));
+    });
+    mode_test_rect(ui, ("test-model-category", category.label()), &response);
+    response
+}
+
 impl Modes {
     pub(super) fn preview_mesh_for(&self, index: usize) -> Option<(&crate::viewport::GpuMesh, Vec3)> {
         self.preview.as_ref()
@@ -464,38 +501,36 @@ impl Editor {
     }
 
     fn modeling_panel(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(63.);
-                for category in ModelingCategory::ALL {
-                    let selected = self.modes.modeling_category == category;
-                    let button = ui.add(
-                        egui::Button::new(format!("  {}", category.label()))
-                            .min_size(egui::vec2(60., 35.))
-                            .fill(if selected { BLUE } else { TOOL }),
-                    );
-                    paint_glyph(
-                        ui.painter(),
-                        Rect::from_center_size(
-                            Pos2::new(button.rect.left() + 8., button.rect.center().y),
-                            Vec2::splat(11.),
-                        ),
-                        category.icon(),
-                        TEXT,
-                    );
-                    if button.clicked() {
-                        self.cancel_modeling_preview();
-                        self.modes.modeling_category = category;
-                        self.modes.model_tool = None;
-                    }
-                }
-            });
+        if ui.available_width() < 250. {
+            // On a narrow dock, put categories above tools so descriptions
+            // and actions get the full width rather than a squeezed column.
+            ui.horizontal_wrapped(|ui| self.modeling_categories(ui));
+            ui.add_space(5.);
             ui.separator();
-            ui.vertical(|ui| {
-                ui.set_width(ui.available_width());
-                self.modeling_category_panel(ui);
+            ui.add_space(3.);
+            self.modeling_category_panel(ui);
+        } else {
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(76.);
+                    self.modeling_categories(ui);
+                });
+                ui.separator();
+                ui.vertical(|ui| self.modeling_category_panel(ui));
             });
-        });
+        }
+    }
+
+    fn modeling_categories(&mut self, ui: &mut egui::Ui) {
+        for category in ModelingCategory::ALL {
+            let selected = self.modes.modeling_category == category;
+            let button = modeling_category_button(ui, category, selected);
+            if button.clicked() && !selected {
+                self.cancel_modeling_preview();
+                self.modes.modeling_category = category;
+                self.modes.model_tool = None;
+            }
+        }
     }
 
     fn modeling_category_panel(&mut self, ui: &mut egui::Ui) {
@@ -524,9 +559,17 @@ impl Editor {
                 return;
             };
             ui.label(format!("{triangles} triangles"));
+            ui.add_space(3.);
             for &tool in self.modes.modeling_category.tools() {
-                let response = ui.selectable_value(&mut self.modes.model_tool, Some(tool), tool.label());
+                let selected = self.modes.model_tool == Some(tool);
+                let response = ui.add_sized(
+                    [ui.available_width(), 24.],
+                    egui::Button::new(tool.label()).selected(selected),
+                );
                 mode_test_rect(ui, ("test-model-tool", tool.label()), &response);
+                if response.clicked() {
+                    self.modes.model_tool = Some(tool);
+                }
             }
             if let Some(tool) = self.modes.model_tool {
                 ui.add_space(6.);
@@ -1217,6 +1260,33 @@ mod tests {
     }
 
     #[test]
+    fn modeling_category_icon_has_space_from_its_label_at_windows_scales() {
+        for scale in [1., 1.25, 1.5, 2.] {
+            let ctx = egui::Context::default();
+            theme(&ctx);
+            ctx.set_pixels_per_point(scale);
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(184., 440.))),
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for category in ModelingCategory::ALL {
+                            modeling_category_button(ui, category, false);
+                            let (button, icon, text): (Rect, Rect, Rect) = ctx.data(|d|
+                                d.get_temp(egui::Id::new(("test-model-category-layout", category.label())))
+                            ).unwrap();
+                            assert!(button.contains_rect(icon) && button.contains_rect(text));
+                            assert!((text.left() - icon.right()) * scale >= 6.);
+                            assert!(button.right() <= ui.max_rect().right());
+                        }
+                    });
+                });
+            });
+        }
+    }
+
+    #[test]
     #[ignore = "requires a native wgpu adapter; drives Modeling preview and scene history through the editor"]
     fn modeling_preview_cancel_accept_undo_redo_and_reopen() -> anyhow::Result<()> {
         let state = offscreen_gpu()?;
@@ -1270,6 +1340,10 @@ mod tests {
             for _ in 0..2 { frame(app, vec![]); }
         };
         for _ in 0..3 { frame(&mut app, vec![]); }
+        click(&mut app, egui::Id::new(("test-model-category", "Model")));
+        assert_eq!(app.modes.modeling_category, ModelingCategory::Model);
+        click(&mut app, egui::Id::new(("test-model-category", "Mesh")));
+        assert_eq!(app.modes.modeling_category, ModelingCategory::Mesh);
         click(&mut app, egui::Id::new(("test-model-tool", "Subdivide")));
         begin(&mut app);
         assert_eq!(app.modes.preview.as_ref().unwrap().mesh.vertices.len(), count * 4);

@@ -201,11 +201,28 @@ impl Performance {
     fn percent(self) -> u16 {
         self.override_percent.unwrap_or(self.preset.percent())
     }
+    fn set_aa_tier(&mut self, tier: u8) {
+        self.temporal_aa = tier >= 4;
+        self.edge_aa = matches!(tier, 2 | 4);
+        self.fxaa = matches!(tier, 3 | 5);
+    }
+
+    fn aa_tier(self) -> Option<u8> {
+        match (self.temporal_aa, self.edge_aa, self.fxaa) {
+            (false, false, false) => Some(1),
+            (false, true, false) => Some(2),
+            (false, false, true) => Some(3),
+            (true, true, false) => Some(4),
+            (true, false, true) => Some(5),
+            _ => None, // Individually selected controls can be custom.
+        }
+    }
+
     fn apply_preset(&mut self, preset: PreviewQuality) {
         self.preset = preset;
         self.material = preset.material();
         self.draw_distance = preset_distance(preset);
-        self.temporal_aa = matches!(preset, PreviewQuality::Epic | PreviewQuality::Cinematic);
+        self.set_aa_tier(1 + preset as u8);
         self.fx_tier = 1 + preset as u8;
         self.shadow_tier = 1 + preset as u8;
         self.post_quality = preset;
@@ -228,6 +245,8 @@ pub(super) struct Workspace {
     transform_query: String,
     pub(super) show: ShowFlags,
     show_query: String,
+    scalability_anchor: Option<Rect>,
+    scalability_rect: Option<Rect>,
     view_command: String,
     pub(super) world: bool,
     collapsed: bool,
@@ -727,6 +746,10 @@ impl Editor {
         let initial_fov = self.free_view_config().fov_deg;
         let mut fov = initial_fov;
         let settings = &mut self.chrome.performance;
+        let panel_anchor = &mut self.chrome.scalability_anchor;
+        let panel_rect = &mut self.chrome.scalability_rect;
+        let mut parent_rect = None;
+        let mut toggled = false;
         let popup = pict_menu(ui, Icon::Performance, "", TEXT, |ui| {
             ui.set_min_width(224.);
             let realtime = ui.checkbox(&mut settings.realtime, "Realtime Viewport");
@@ -748,9 +771,14 @@ impl Editor {
                 );
             });
             ui.separator();
-            ui.menu_button("Viewport Scalability", |ui| {
-                scalability_panel(ui, settings);
-            });
+            let row = ui.selectable_label(panel_anchor.is_some(), "‹  Viewport Scalability");
+            record(ui, "test-scalability-menu", &row);
+            if row.clicked() {
+                toggled = true;
+                *panel_anchor = if panel_anchor.is_some() { None } else { Some(row.rect) };
+            } else if panel_anchor.is_some() {
+                *panel_anchor = Some(row.rect);
+            }
             ui.menu_button("Visibility & Anti-Aliasing", |ui| {
                 ui.checkbox(&mut settings.temporal_aa, "Temporal AA (stationary)");
                 ui.weak("Accumulates four jittered samples while the view is still.");
@@ -818,10 +846,40 @@ impl Editor {
                         .color(DIM),
                 );
             });
+            parent_rect = Some(ui.min_rect().expand(7.));
         })
         .response
         .on_hover_text("Performance and scalability tools for this viewport");
         record(ui, "test-performance-menu", &popup);
+        let ctx = ui.ctx();
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)
+            || (!toggled && i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|pos|
+                !panel_rect.is_some_and(|r| r.contains(pos))
+                    && !parent_rect.is_some_and(|r| r.contains(pos)))))
+        {
+            *panel_anchor = None;
+        }
+        if let Some(anchor) = *panel_anchor {
+            let screen = ctx.screen_rect();
+            let (pivot, position) = scalability_position(screen, anchor, parent_rect);
+            let shown = egui::Area::new(egui::Id::new("viewport-scalability-flyout"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(position)
+                .pivot(pivot)
+                .show(ctx, |ui| {
+                    egui::Frame::menu(ui.style()).show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height((screen.bottom() - position.y - 18.).max(80.))
+                            .show(ui, |ui| {
+                                scalability_panel(ui, settings, &mut self.chrome.show.post.ambient_occlusion);
+                            });
+                    });
+                });
+            *panel_rect = Some(shown.response.rect);
+            record(ui, "test-scalability-panel", &shown.response);
+        } else {
+            *panel_rect = None;
+        }
         if !settings.realtime
             && ui
                 .small_button(RichText::new("!").color(C::YELLOW))
@@ -2449,8 +2507,24 @@ impl Default for ShowFlags {
     }
 }
 
-fn scalability_panel(ui: &mut egui::Ui, settings: &mut Performance) {
-    ui.set_min_width(490.);
+const SCALABILITY_WIDTH: f32 = 465.;
+
+// Keep the flyout on the viewport side of the menu. On a narrow window
+// use the space below the parent instead of overlapping its choices.
+fn scalability_position(screen: Rect, anchor: Rect, parent: Option<Rect>) -> (egui::Align2, Pos2) {
+    let left_edge = anchor.left() - 12.;
+    if left_edge - screen.left() >= SCALABILITY_WIDTH + 20. {
+        let y = anchor.top().min((screen.bottom() - 410.).max(screen.top()));
+        (egui::Align2::RIGHT_TOP, egui::pos2(left_edge, y))
+    } else {
+        let bottom = parent.map_or(anchor.top() + 270., |r| r.bottom().max(anchor.top() + 210.));
+        let y = bottom.min((screen.bottom() - 105.).max(screen.top()));
+        (egui::Align2::LEFT_TOP, egui::pos2(screen.left() + 4., y))
+    }
+}
+
+fn scalability_panel(ui: &mut egui::Ui, settings: &mut Performance, ao: &mut bool) {
+    ui.set_min_width(SCALABILITY_WIDTH.min((ui.ctx().screen_rect().width() - 24.).max(220.)));
     ui.heading("Scalability Groups");
     ui.horizontal_wrapped(|ui| {
         if ui.button("Default").clicked() {
@@ -2508,13 +2582,7 @@ fn scalability_panel(ui: &mut egui::Ui, settings: &mut Performance) {
                     let tier = p as u8 + 1;
                     let active = match row {
                         0 => settings.draw_distance == preset_distance(p),
-                        1 => {
-                            if settings.temporal_aa {
-                                tier == 5
-                            } else {
-                                tier == 1
-                            }
-                        }
+                        1 => settings.aa_tier() == Some(tier),
                         2 => settings.post_quality == p,
                         3 => {
                             if settings.shadow_tier == 0 {
@@ -2529,7 +2597,7 @@ fn scalability_panel(ui: &mut egui::Ui, settings: &mut Performance) {
                     };
                     let enabled = match row {
                         0 | 2 | 3 | 7 => true,
-                        1 => matches!(tier, 1 | 5),
+                        1 => true,
                         9 => tier < 5,
                         _ => false,
                     };
@@ -2541,8 +2609,23 @@ fn scalability_panel(ui: &mut egui::Ui, settings: &mut Performance) {
                     let button = ui.add_enabled(enabled, egui::Button::new(title).selected(active));
                     if !enabled {
                         button.clone().on_disabled_hover_text(match row {
-                            1 => "Use Low for no temporal AA, or Cinematic for stationary temporal AA.",
-                            _ => "This quality tier is not supported by the native renderer.",
+                            4 => "Global illumination quality tiers are not implemented. Ambient occlusion below is separate.",
+                            5 => "The viewport has sky reflections but no scalable scene-reflection pass.",
+                            6 => "Imported mipmaps are used, but this menu cannot set texture residency or a streaming budget.",
+                            8 => "Foliage renders at authored density; there is no viewport density scaler.",
+                            10 => "Landscape quality tiers require terrain LOD controls.",
+                            _ => "Epic is the highest implemented shading tier.",
+                        });
+                    }
+                    if row == 1 {
+                        button.clone().on_hover_text([
+                            "Off", "Fast spatial edge AA", "FXAA-style spatial AA",
+                            "Fast spatial AA + stationary temporal AA",
+                            "FXAA-style spatial AA + stationary temporal AA",
+                        ][p as usize]);
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(egui::Id::new(("test-scalability-aa", tier)), button.rect)
                         });
                     }
                     if row == 3 {
@@ -2551,7 +2634,7 @@ fn scalability_panel(ui: &mut egui::Ui, settings: &mut Performance) {
                             2 => "Single-sample live shadow",
                             3 => "Five-tap live shadow",
                             4 => "Nine-tap live shadow",
-                            _ => "Weighted 25-tap live shadow; uses the same 1024 map",
+                            _ => "2048x2048 live directional depth map with weighted filtering",
                         });
                     }
                     if row == 7 && tier == 5 {
@@ -2568,7 +2651,7 @@ fn scalability_panel(ui: &mut egui::Ui, settings: &mut Performance) {
                     if button.clicked() {
                         match row {
                             0 => settings.draw_distance = preset_distance(p),
-                            1 => settings.temporal_aa = tier == 5,
+                            1 => settings.set_aa_tier(tier),
                             2 => settings.post_quality = p,
                             3 => settings.shadow_tier = tier,
                             7 => settings.fx_tier = tier,
@@ -2580,6 +2663,7 @@ fn scalability_panel(ui: &mut egui::Ui, settings: &mut Performance) {
                 ui.end_row();
             }
         });
+    ui.checkbox(ao, "Ambient Occlusion (Experimental)");
     ui.checkbox(&mut settings.monitor, "Monitor Editor Performance");
     if settings.monitor {
         let ms = 1000. * ui.input(|i| i.stable_dt);
@@ -2611,7 +2695,7 @@ fn scalability_panel(ui: &mut egui::Ui, settings: &mut Performance) {
             }
         }
     });
-    ui.weak("Preview only. Play-In-Editor and Unreal-only tiers are unavailable.");
+    ui.weak("Viewport preview only. Disabled tiers do not change the renderer.");
 }
 
 impl Editor {
@@ -3367,6 +3451,27 @@ fn outliner_context_actions_target_the_row_not_the_previously_selected_actor() -
     assert_eq!(app.project.actors[second].effective_scale(), Vec3::ONE);
     assert_eq!(app.project.actors[second].position, Vec3::new(-8., 0., 10.));
     Ok(())
+}
+
+#[test]
+fn scalability_prefers_left_and_native_aa_tiers_are_distinct() {
+    let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1360., 800.));
+    let row = Rect::from_min_size(egui::pos2(950., 160.), egui::vec2(225., 20.));
+    let parent = row.expand(8.);
+    let (pivot, position) = scalability_position(screen, row, Some(parent));
+    assert_eq!(pivot, egui::Align2::RIGHT_TOP);
+    assert!(position.x < parent.left());
+    let narrow_row = row.translate(egui::vec2(-650., 0.));
+    assert_eq!(scalability_position(screen, narrow_row, None).0, egui::Align2::LEFT_TOP);
+    let mut settings = Performance::default();
+    for preset in PreviewQuality::ALL {
+        settings.apply_preset(preset);
+        assert_eq!(settings.aa_tier(), Some(1 + preset as u8));
+    }
+    settings.set_aa_tier(2);
+    assert!(settings.edge_aa && !settings.fxaa && !settings.temporal_aa);
+    settings.set_aa_tier(3);
+    assert!(settings.fxaa && !settings.edge_aa && !settings.temporal_aa);
 }
 
 #[test]

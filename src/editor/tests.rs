@@ -1857,6 +1857,15 @@ fn ue_viewport_flight_and_performance_menu() -> Result<()> {
     click(&mut app, rect("test-performance-menu").center());
     click(&mut app, rect("test-realtime-viewport").center());
     assert!(!app.chrome.performance.realtime);
+    let row = rect("test-scalability-menu");
+    click(&mut app, row.center());
+    frame(&mut app, vec![]);
+    let panel = rect("test-scalability-panel");
+    assert!(panel.right() <= row.left(), "scalability must not cover its parent: {panel:?}, {row:?}");
+    let aa = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(("test-scalability-aa", 3_u8)))).unwrap();
+    click(&mut app, aa.center());
+    assert!(app.chrome.performance.fxaa);
+    assert!(app.gpu.display_grade.fxaa);
     frame(&mut app, vec![key(Key::Escape, true)]);
     frame(&mut app, vec![key(Key::Escape, false)]);
     let passes = app.gpu.render_passes;

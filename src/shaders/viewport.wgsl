@@ -299,8 +299,7 @@ fn live_visibility(world: vec3<f32>, normal: vec3<f32>, cosine: f32, receiver_pl
         return mix(visibility, 1.0, smoothstep(0.83, 1.0, max(abs(p.x), abs(p.y))));
     }
     let tier = (u32(scene.display.w) >> 3u) & 7u;
-    // Same bounded 1024 map on all tiers. Spend more taps on the edge,
-    // rather than allocating larger textures on limited-VRAM adapters.
+    // Cinematic also uses a denser live directional depth map.
     let radius = select(select(1, 0, tier == 2u), 2, tier >= 5u);
     // Filter comparisons, not depth. Fold four shifted PCF kernels into one
     // neighborhood (16 taps instead of 36 for the default 3x3 filter).

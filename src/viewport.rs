@@ -1619,6 +1619,39 @@ impl SceneEffects {
 
 // One compact, non-virtual directional depth map shared by viewport and capture.
 const LIVE_SHADOW_EDGE: u32 = 1024;
+const CINEMATIC_SHADOW_EDGE: u32 = 2048;
+
+fn live_shadow_edge(tier: u32, limit: u32) -> u32 {
+    (if tier >= 5 { CINEMATIC_SHADOW_EDGE } else { LIVE_SHADOW_EDGE }).min(limit)
+}
+
+fn live_sun_depth_view(device: &wgpu::Device, edge: u32) -> wgpu::TextureView {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("live sun depth map"),
+        size: wgpu::Extent3d { width: edge, height: edge, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: DEPTH,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    }).create_view(&Default::default())
+}
+
+fn bind_camera_effects<'a>(
+    device: &wgpu::Device, layout: &wgpu::BindGroupLayout,
+    resources: [wgpu::BindingResource<'a>; 9],
+) -> wgpu::BindGroup {
+    let mut index = 0;
+    let entries = resources.map(|resource| {
+        let entry = wgpu::BindGroupEntry { binding: index, resource };
+        index += 1;
+        entry
+    });
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("viewport camera and effects"), layout, entries: &entries,
+    })
+}
 const LIVE_SPOT_SHADOW_EDGE: u32 = 512;
 const CONTACT_DEPTH_EDGE: u32 = 512;
 
@@ -1649,7 +1682,7 @@ impl SceneEffects {
     }
 }
 
-fn live_sun_projection(basis: &ViewBasis, distance: f32, toward_sun: Vec3) -> Mat4 {
+fn live_sun_projection(basis: &ViewBasis, distance: f32, toward_sun: Vec3, edge: u32) -> Mat4 {
     let radius = (distance * 1.25).clamp(16., 96.);
     let up = if toward_sun.y.abs() > 0.98 {
         Vec3::Z
@@ -1658,7 +1691,7 @@ fn live_sun_projection(basis: &ViewBasis, distance: f32, toward_sun: Vec3) -> Ma
     };
     let light_view = Mat4::look_to_rh(Vec3::ZERO, -toward_sun, up);
     let center = light_view.transform_point3(basis.eye - basis.back * radius * 0.45);
-    let texel = 2. * radius / LIVE_SHADOW_EDGE as f32;
+    let texel = 2. * radius / edge as f32;
     let snapped = (center / texel).round() * texel;
     Mat4::orthographic_rh(-radius, radius, -radius, radius, 0., 384.)
         * Mat4::from_translation(Vec3::new(-snapped.x, -snapped.y, -snapped.z - 192.))
@@ -1920,6 +1953,7 @@ pub struct Viewport {
     shadow_buffer: wgpu::Buffer,
     shadow_texture: wgpu::Texture,
     live_sun: LiveDepthShadow,
+    live_sun_edge: u32,
     live_spot: LiveDepthShadow,
     contact_depth: LiveDepthShadow,
     baked_shadow: Option<std::sync::Arc<crate::light_bake::Shadow>>,
@@ -2033,23 +2067,8 @@ impl Viewport {
             view_formats: &[],
         });
         let shadow_view = shadow_texture.create_view(&Default::default());
-        let live_view = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("live sun depth map"),
-                size: wgpu::Extent3d {
-                    width: LIVE_SHADOW_EDGE,
-                    height: LIVE_SHADOW_EDGE,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: DEPTH,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
+        let live_sun_edge = live_shadow_edge(0, device.limits().max_texture_dimension_2d);
+        let live_view = live_sun_depth_view(device, live_sun_edge);
         let live_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("live sun transform"),
             size: 144,
@@ -2199,48 +2218,13 @@ impl Viewport {
                 },
             ],
         });
-        let camera_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("viewport camera and effects"),
-            layout: &camera_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: camera.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: scene_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: shadow_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&shadow_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: live_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&live_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: spot_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(&spot_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::TextureView(&contact_view),
-                },
-            ],
-        });
+        let camera_group = bind_camera_effects(device, &camera_layout, [
+            camera.as_entire_binding(), scene_buffer.as_entire_binding(),
+            shadow_buffer.as_entire_binding(), wgpu::BindingResource::TextureView(&shadow_view),
+            live_buffer.as_entire_binding(), wgpu::BindingResource::TextureView(&live_view),
+            spot_buffer.as_entire_binding(), wgpu::BindingResource::TextureView(&spot_view),
+            wgpu::BindingResource::TextureView(&contact_view),
+        ]);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("viewport pipeline layout"),
             bind_group_layouts: &[&camera_layout],
@@ -2544,6 +2528,7 @@ impl Viewport {
             shadow_buffer,
             shadow_texture,
             live_sun,
+            live_sun_edge,
             live_spot,
             contact_depth,
             baked_shadow: None,
@@ -3067,12 +3052,29 @@ impl Viewport {
         let live_enabled = !self.unlit
             && !mode.diagnostic()
             && (((self.scene_effects.display[3] as u32) >> 3) & 7) != 1;
-        let live_projection = live_enabled.then(|| {
-            let slot = self.scene_effects.live_shadow_slot(1.)?;
+        let sun_slot = live_enabled.then(|| self.scene_effects.live_shadow_slot(1.)).flatten();
+        let tier = ((self.scene_effects.display[3] as u32) >> 3) & 7;
+        let edge = live_shadow_edge(if sun_slot.is_some() { tier } else { 0 },
+            device.limits().max_texture_dimension_2d);
+        if edge != self.live_sun_edge {
+            self.live_sun.view = live_sun_depth_view(device, edge);
+            self.live_sun_edge = edge;
+            self.live_sun.previous = None;
+            self.live_sun.casters.clear();
+            let baked = self.shadow_texture.create_view(&Default::default());
+            self.camera_group = bind_camera_effects(device, &self.lake_camera_layout, [
+                self.camera.as_entire_binding(), self.scene_buffer.as_entire_binding(),
+                self.shadow_buffer.as_entire_binding(), wgpu::BindingResource::TextureView(&baked),
+                self.live_sun.buffer.as_entire_binding(), wgpu::BindingResource::TextureView(&self.live_sun.view),
+                self.live_spot.buffer.as_entire_binding(), wgpu::BindingResource::TextureView(&self.live_spot.view),
+                wgpu::BindingResource::TextureView(&self.contact_depth.view),
+            ]);
+        }
+        let live_projection = sun_slot.map(|slot| {
             let direction = self.scene_effects.lights[slot].direction_range;
             let toward = -Vec3::new(direction[0], direction[1], direction[2]);
-            Some((slot, live_sun_projection(&basis, camera.distance, toward)))
-        }).flatten();
+            (slot, live_sun_projection(&basis, camera.distance, toward, edge))
+        });
         let spot_projection = live_enabled.then(|| self.scene_effects.live_spot_projection()).flatten();
         let contact_enabled = live_enabled && mode == ViewMode::Lit
             && self.scene_effects.lights.iter().any(|light| {
@@ -3508,6 +3510,13 @@ fn upload_vertices(device: &wgpu::Device, vertices: &[Vertex], label: &str) -> G
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cinematic_live_shadow_resolution_respects_device_limit() {
+        assert_eq!(live_shadow_edge(4, 4096), 1024);
+        assert_eq!(live_shadow_edge(5, 4096), 2048);
+        assert_eq!(live_shadow_edge(5, 1024), 1024);
+    }
 
     #[test]
 
@@ -5680,9 +5689,10 @@ mod tests {
         let pose = Mat4::from_quat(glam::Quat::from_rotation_arc(Vec3::Z, light));
         let camera = OrbitCamera { target: Vec3::new(0., 0., -44.), distance: 48., yaw: 0., pitch: 0. };
         let size = [512, 320];
-        let render = |v: &mut Viewport| -> anyhow::Result<Vec<u8>> {
+        let render = |v: &mut Viewport, tier: u32| -> anyhow::Result<Vec<u8>> {
             v.show_grid = false;
             v.set_scene_effects([(&key, pose)]);
+            v.scene_effects.display[3] = (tier << 3) as f32;
             v.render(size, &camera, &[
                 Instance { mesh: &receiver, transform: Mat4::IDENTITY, selected: false },
                 Instance { mesh: &caster, transform: Mat4::from_translation(light * 1.9)
@@ -5692,11 +5702,20 @@ mod tests {
             v.read_rgba(size, &mut None, &mut rgba)?;
             Ok(rgba)
         };
-        let before = render(&mut old)?;
-        let after = render(&mut current)?;
+        let before = render(&mut old, 4)?;
+        let after = render(&mut current, 4)?;
+        assert_eq!(current.live_sun_edge, 1024);
+        let cinematic = render(&mut current, 5)?;
+        assert_eq!(current.live_sun_edge, 2048);
+        let restored = render(&mut current, 4)?;
+        assert_eq!(current.live_sun_edge, 1024);
+        assert_eq!(restored, after, "switching back must restore the standard shadow render");
         let pixel = |a: &[u8], x: usize, y: usize| a[(y * size[0] as usize + x) * 4 + 1];
         let levels = |a: &[u8]| (70..250).flat_map(|y| (155..323).map(move |x| pixel(a,x,y)))
             .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(pixel(&cinematic, 256, 160), pixel(&after, 256, 160), "cinematic preserves the shadow core");
+        assert_eq!(pixel(&cinematic, 45, 160), pixel(&after, 45, 160), "cinematic preserves lit areas");
+        assert_ne!(cinematic, after, "the denser map must change the rendered edge");
         let a = levels(&before);
         let b = levels(&after);
         assert_eq!(pixel(&before, 256, 160), pixel(&after, 256, 160), "shadow core");
@@ -5706,7 +5725,7 @@ mod tests {
         eprintln!("Distinct edge intensity levels: {} -> {}", a.len(), b.len());
         if let Some(folder) = std::env::var_os("RUST3D_EDGE_QA") {
             let folder = std::path::PathBuf::from(folder);
-            for (label, rgba) in [("Before", before), ("Fractional", after)] {
+            for (label, rgba) in [("Before", before), ("Epic1024", after), ("Cinematic2048", cinematic)] {
                 image::save_buffer(folder.join(format!("Shadow Edge {label}.png")),
                     &rgba, size[0], size[1], image::ColorType::Rgba8)?;
             }

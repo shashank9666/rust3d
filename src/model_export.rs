@@ -113,6 +113,7 @@ struct Glb {
     textures: Vec<Value>,
     image_index: HashMap<usize, usize>,
     any_unlit: bool,
+    any_clearcoat: bool,
 }
 
 impl Glb {
@@ -245,6 +246,12 @@ impl Glb {
         if mat.unlit {
             self.any_unlit = true;
             material["extensions"] = json!({"KHR_materials_unlit": {}});
+        } else if mat.clearcoat[0] > 0. {
+            self.any_clearcoat = true;
+            material["extensions"] = json!({"KHR_materials_clearcoat": {
+                "clearcoatFactor": mat.clearcoat[0],
+                "clearcoatRoughnessFactor": mat.clearcoat[1],
+            }});
         }
         if let Some(map) = &mat.base_color_texture {
             material["pbrMetallicRoughness"]["baseColorTexture"] = self.texture(map, 0)?;
@@ -364,8 +371,12 @@ impl Glb {
             root["samplers"] = json!(self.samplers);
             root["textures"] = json!(self.textures);
         }
-        if self.any_unlit {
-            root["extensionsUsed"] = json!(["KHR_materials_unlit"]);
+        let extensions_used = [
+            self.any_unlit.then_some("KHR_materials_unlit"),
+            self.any_clearcoat.then_some("KHR_materials_clearcoat"),
+        ].into_iter().flatten().collect::<Vec<_>>();
+        if !extensions_used.is_empty() {
+            root["extensionsUsed"] = json!(extensions_used);
         }
         let mut metadata = serde_json::to_vec(&root)?;
         while metadata.len() % 4 != 0 {

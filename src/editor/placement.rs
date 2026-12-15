@@ -246,12 +246,8 @@ impl Editor {
         let Some(SceneActor::CineCamera(settings)) = self.project.actors.get(index)?.scene else {
             return None;
         };
-        let (camera, fov_deg) = self.scene_camera_at(index)?;
-        let config = ViewConfig {
-            projection: crate::viewport::Projection::Perspective,
-            fov_deg,
-            ..self.free_view_config()
-        };
+        let (camera, evaluated) = self.resolved_scene_camera_at(index)?;
+        let config = evaluated.view_config(self.free_view_config());
         let gate = settings
             .lens
             .and_then(crate::project::CineLens::gate_aspect)
@@ -600,6 +596,17 @@ impl Editor {
                     0.7..=64.,
                     0.1, defaults.aperture,
                 );
+                if kind == SceneActorKind::CineCamera {
+                    let mut custom_near = camera.near_clip_m.is_some();
+                    if checkbox(ui, "Override Near Clip", &mut custom_near, false) {
+                        camera.near_clip_m = custom_near.then_some(0.10);
+                        changed = true;
+                    }
+                    if let Some(near) = &mut camera.near_clip_m {
+                        changed |= number(ui, "Near Clip (m)", near, 0.001..=10., 0.005, 0.10);
+                        ui.weak("Higher values separate distant surfaces more precisely, but clip objects near the camera.");
+                    }
+                }
                 egui::CollapsingHeader::new("Focus Settings")
                     .default_open(true)
                     .show(ui, |ui| {
@@ -835,6 +842,9 @@ impl Editor {
             (SceneActor::ParticleEmitter(emitter), SceneActor::ParticleEmitter(defaults)) => {
                 ui.strong("Emission");
                 changed |= number(ui, "Rate / sec", &mut emitter.rate, 0.0..=96., 1., defaults.rate);
+                changed |= number(ui, "Start (sec)", &mut emitter.start_seconds, 0.0..=86_400., 0.01, defaults.start_seconds);
+                changed |= number(ui, "Duration (sec)", &mut emitter.duration_seconds, 0.0..=86_400., 0.01, defaults.duration_seconds);
+                ui.small("Duration 0 emits continuously. Existing particles fade out after emission stops.");
                 changed |= number(ui, "Lifetime (sec)", &mut emitter.lifetime, 0.05..=8., 0.05, defaults.lifetime);
                 changed |= number(ui, "Speed", &mut emitter.speed, 0.0..=50., 0.1, defaults.speed);
                 changed |= number(

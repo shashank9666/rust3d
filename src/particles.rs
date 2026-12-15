@@ -1,11 +1,21 @@
 //! Stateless, seed-driven particles evaluated at a timeline time in seconds.
-use crate::mesh::{ImportedImage, Material, Mesh, Primitive, TexCoords, TextureMap, Vertex, Wrap};
+use crate::{
+    blueprint::Blueprint,
+    mesh::{ImportedImage, Material, Mesh, Primitive, TexCoords, TextureMap, Vertex, Wrap},
+    project::Actor,
+    sequence::Sequence,
+};
 use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
 
 pub const MAX_PARTICLES: usize = 192;
 const FADE_STEPS: usize = 12;
+const MAX_TIMELINE_SECONDS: f32 = 86_400.;
+
+fn is_zero(value: &f32) -> bool {
+    *value == 0.
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -19,6 +29,12 @@ pub struct Emitter {
     pub gravity: f32,
     pub color: [f32; 3],
     pub seed: u32,
+    /// Sequencer time at which deterministic emission starts.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub start_seconds: f32,
+    /// Zero emits continuously after the start. Existing particles outlive the stop.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub duration_seconds: f32,
 }
 
 impl Default for Emitter {
@@ -32,6 +48,8 @@ impl Default for Emitter {
             gravity: -4.5,
             color: [1., 0.46, 0.10],
             seed: 1,
+            start_seconds: 0.,
+            duration_seconds: 0.,
         }
     }
 }
@@ -44,11 +62,90 @@ impl Emitter {
             && (0. ..=180.).contains(&self.spread_deg)
             && (0.005..=10.).contains(&self.size)
             && (-100. ..=100.).contains(&self.gravity)
+            && (0. ..=MAX_TIMELINE_SECONDS).contains(&self.start_seconds)
+            && (0. ..=MAX_TIMELINE_SECONDS).contains(&self.duration_seconds)
             && self
                 .color
                 .into_iter()
                 .all(|channel| (0. ..=1.).contains(&channel))
     }
+}
+
+/// All renderer inputs that affect a particle mesh, including birth poses. This
+/// lets repeated stationary frames reuse GPU meshes without hiding path edits
+/// made earlier on the timeline.
+#[derive(Clone, PartialEq)]
+pub(crate) struct RenderInput {
+    settings: Emitter,
+    current: Mat4,
+    birth_poses: Vec<Mat4>,
+}
+
+impl RenderInput {
+    pub(crate) fn stationary(settings: Emitter, current: Mat4) -> Self {
+        Self { settings, current, birth_poses: Vec::new() }
+    }
+
+    pub(crate) fn timeline(
+        settings: Emitter,
+        current: Mat4,
+        time: f32,
+        actor: &Actor,
+        index: usize,
+        sequence: &Sequence,
+        blueprint: &Blueprint,
+        use_keys: bool,
+    ) -> Self {
+        let mut input = Self::stationary(settings, current);
+        let keyed = use_keys && sequence.tracks.get(&index).is_some_and(|keys| !keys.is_empty());
+        let procedural = blueprint.affects_actor(index);
+        if keyed || procedural {
+            let fps = sequence.fps.max(1);
+            input.birth_poses = live_births(settings, time).map(|(_, born, _)| {
+                let frame = born * fps as f32;
+                let pose = keyed.then(|| sequence.sample_subframe(index, frame)).flatten();
+                let adjustment = blueprint.adjustment_subframe(index, frame, fps);
+                actor.authored_transform(pose, adjustment.as_ref())
+            }).collect();
+        }
+        input
+    }
+
+    pub(crate) fn mesh(&self, time: f32, eye: Vec3) -> Mesh {
+        if self.birth_poses.is_empty() {
+            mesh(self.settings, time, self.current, eye)
+        } else {
+            let mut history = self.birth_poses.iter().copied();
+            mesh_with(self.settings, time, |_| history.next().unwrap_or(self.current), eye)
+        }
+    }
+}
+
+fn live_births(settings: Emitter, time_seconds: f32) -> impl Iterator<Item = (u32, f32, f32)> {
+    let valid = settings.valid()
+        && settings.rate > 0.
+        && (settings.start_seconds..=MAX_TIMELINE_SECONDS).contains(&time_seconds);
+    let rate = f64::from(settings.rate);
+    let start = f64::from(settings.start_seconds);
+    let time = f64::from(time_seconds) - start;
+    let (earliest, latest) = if valid {
+        let mut latest = (time * rate).floor() as u32;
+        if settings.duration_seconds > 0. {
+            let duration = f64::from(settings.duration_seconds);
+            let last_in_window = (duration * rate).ceil() as u32 - 1;
+            latest = latest.min(last_in_window);
+        }
+        let earliest = (((time - settings.lifetime as f64) * rate).ceil().max(0.) as u32)
+            .max(latest.saturating_sub(MAX_PARTICLES as u32 - 1));
+        (earliest, latest)
+    } else {
+        (1, 0)
+    };
+    (earliest..=latest).filter_map(move |id| {
+        let birth_time = f64::from(id) / rate;
+        let age = (time - birth_time) as f32;
+        (age >= 0. && age < settings.lifetime).then_some((id, (start + birth_time) as f32, age))
+    })
 }
 
 fn draw_random(seed: u32, birth_index: u32, channel: u32) -> f32 {
@@ -123,23 +220,14 @@ pub fn mesh_with(
         name: "Particles".into(),
         ..Mesh::default()
     };
-    if !settings.valid()
-        || settings.rate == 0.
-        || !time_seconds.is_finite()
-        || !(0. ..=86_400.).contains(&time_seconds)
-        || !camera_position.is_finite()
-    {
+    if !camera_position.is_finite() {
         return mesh;
     }
-    let rate = settings.rate as f64;
-    let time = time_seconds as f64;
-    let latest = (time * rate).floor() as u32;
-    let earliest = (((time - settings.lifetime as f64) * rate).ceil().max(0.) as u32)
-        .max(latest.saturating_sub(MAX_PARTICLES as u32 - 1));
-    if earliest > latest {
+    let mut births = live_births(settings, time_seconds).peekable();
+    if births.peek().is_none() {
         return mesh;
     }
-    let count = (latest - earliest + 1) as usize;
+    let count = births.size_hint().1.unwrap_or(MAX_PARTICLES).min(MAX_PARTICLES);
     mesh.vertices.reserve(count * 6);
     mesh.uvs.reserve(count * 6);
     mesh.primitives.reserve(count);
@@ -150,6 +238,7 @@ pub fn mesh_with(
             base_color: [1., 1., 1., (i + 1) as f32 / FADE_STEPS as f32],
             metallic: 0.,
             roughness: 1.,
+            clearcoat: [0.; 2],
             base_color_texture: Some(sprite.clone()),
             metal_rough_texture: None,
             normal_texture: None,
@@ -165,13 +254,8 @@ pub fn mesh_with(
         });
     }
     let cone_min = settings.spread_deg.to_radians().cos();
-    for id in earliest..=latest {
-        let birth_time = f64::from(id) / rate;
-        let age = (time - birth_time) as f32;
-        if age < 0. || age >= settings.lifetime {
-            continue;
-        }
-        let transform = transform_at_birth(birth_time as f32);
+    for (id, birth_time, age) in births {
+        let transform = transform_at_birth(birth_time);
         if !transform.is_finite() {
             continue;
         }
@@ -269,6 +353,78 @@ mod tests {
         assert!(at(sparse, 2.9).vertices.is_empty());
         emitter.size = f32::NAN;
         assert!(at(emitter, 1.).vertices.is_empty());
+    }
+
+    #[test]
+    fn animated_render_input_keeps_old_births_and_tracks_path_edits() -> anyhow::Result<()> {
+        use crate::{
+            blueprint::{Channel, Node, NodeKind, Wire},
+            project::{Project, SceneActorKind},
+            sequence::Pose,
+        };
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::open(dir.path())?;
+        let index = project.place_scene_actor(SceneActorKind::ParticleEmitter, Vec3::ZERO)?;
+        let actor = &project.actors[index];
+        let settings = Emitter { rate: 1., speed: 0., gravity: 0., ..Emitter::default() };
+        let start = Pose::capture(actor);
+        let end = Pose { position: Vec3::X * 12., ..start };
+        project.sequence.key(index, 0, start)?;
+        project.sequence.key(index, 30, end)?;
+        let current = actor.authored_transform(Some(end), None);
+        let eye = Vec3::new(0., 5., 10.);
+        let center = |mesh: &Mesh, start: usize| {
+            (Vec3::from_array(mesh.vertices[start].position)
+                + Vec3::from_array(mesh.vertices[start + 2].position)) * 0.5
+        };
+        let render = |sequence: &Sequence, blueprint: &Blueprint, use_keys| {
+            RenderInput::timeline(settings, current, 1.25, actor, index, sequence, blueprint, use_keys)
+        };
+        let original = render(&project.sequence, &project.blueprint, true);
+        let mesh = original.mesh(1.25, eye);
+        assert_eq!(mesh.primitives.len(), 2);
+        assert!(center(&mesh, 0).abs_diff_eq(Vec3::ZERO, 1e-5));
+        assert!(center(&mesh, 6).abs_diff_eq(9.6 * Vec3::X, 1e-5));
+
+        let free = render(&project.sequence, &project.blueprint, false).mesh(1.25, eye);
+        assert!(center(&free, 0).abs_diff_eq(end.position, 1e-5));
+
+        project.sequence.key(index, 0, Pose { position: Vec3::X * 3., ..start })?;
+        let edited = render(&project.sequence, &project.blueprint, true);
+        assert!(original != edited, "past key edits must invalidate a mesh at the same current pose");
+        let mesh = edited.mesh(1.25, eye);
+        assert!(center(&mesh, 0).abs_diff_eq(3. * Vec3::X, 1e-5));
+
+        let mut graph = Blueprint::default();
+        graph.nodes.insert(0, Node { position: [0., 0.], kind: NodeKind::Time });
+        graph.nodes.insert(1, Node { position: [130., 0.],
+            kind: NodeKind::Output { actor: Some(index), channel: Channel::MoveX },
+        });
+        graph.wires.push(Wire { source: 0, target: 1, input: 0 });
+        let mesh = render(&project.sequence, &graph, false).mesh(1.25, eye);
+        assert!(center(&mesh, 0).abs_diff_eq(Vec3::ZERO, 1e-5));
+        assert!(center(&mesh, 6).abs_diff_eq(Vec3::X, 1e-5));
+        Ok(())
+    }
+
+    #[test]
+    fn timed_emission_keeps_the_tail_and_uses_absolute_birth_time() -> anyhow::Result<()> {
+        let old: Emitter = serde_json::from_str("{}")?;
+        assert_eq!(old, Emitter::default());
+        let e = Emitter {
+            rate: 4., lifetime: 1., start_seconds: 2., duration_seconds: 0.5,
+            ..old
+        };
+        assert_eq!(serde_json::from_str::<Emitter>(&serde_json::to_string(&e)?)?, e);
+        let births = |t| live_births(e, t).map(|(_, born, _)| born).collect::<Vec<_>>();
+        assert!(births(1.99).is_empty());
+        assert_eq!(births(2.), [2.]);
+        assert_eq!(births(2.5), [2., 2.25]);
+        assert_eq!(births(3.125), [2.25]);
+        assert!(births(3.25).is_empty());
+        assert_eq!(births(2.5), [2., 2.25], "seeking back is deterministic");
+        assert!(!Emitter { duration_seconds: f32::NAN, ..e }.valid());
+        Ok(())
     }
 
     #[test]

@@ -651,6 +651,44 @@ impl ImageCache {
     }
 }
 
+const CLEARCOAT: &str = "KHR_materials_clearcoat";
+
+fn scalar_clearcoat(
+    value: Option<&serde_json::Value>,
+    name: &str,
+    unlit: bool,
+    warnings: &mut Vec<String>,
+) -> [f32; 2] {
+    let Some(value) = value else { return [0.; 2] };
+    if unlit {
+        warnings.push(format!("Material {name}: {CLEARCOAT} is not used with unlit materials."));
+        return [0.; 2];
+    }
+    let Some(object) = value.as_object() else {
+        warnings.push(format!("Material {name}: malformed {CLEARCOAT}; clearcoat disabled."));
+        return [0.; 2];
+    };
+    let mut factor = |field| {
+        let Some(value) = object.get(field) else { return 0. };
+        match value.as_f64() {
+            Some(v) if (0. ..=1.).contains(&v) => v as f32,
+            _ => {
+                warnings.push(format!("Material {name}: invalid {CLEARCOAT}.{field}; using 0."));
+                0.
+            }
+        }
+    };
+    let result = [factor("clearcoatFactor"), factor("clearcoatRoughnessFactor")];
+    for field in ["clearcoatTexture", "clearcoatRoughnessTexture", "clearcoatNormalTexture"] {
+        if object.contains_key(field) {
+            warnings.push(format!(
+                "Material {name}: {CLEARCOAT}.{field} is unsupported; using scalar clearcoat with the geometric surface normal."
+            ));
+        }
+    }
+    result
+}
+
 fn read_material(
     material: gltf::Material<'_>,
     bin: &[u8],
@@ -684,11 +722,13 @@ fn read_material(
     let occlusion_texture = occlusion
         .as_ref()
         .and_then(|t| cache.map(t.texture(), t.tex_coord(), t.extension_value(UV_TRANSFORM), bin, warnings));
+    let clearcoat = scalar_clearcoat(material.extension_value(CLEARCOAT), &name, material.unlit(), warnings);
     Material {
         name,
         base_color: pbr.base_color_factor(),
         metallic: pbr.metallic_factor(),
         roughness: pbr.roughness_factor(),
+        clearcoat,
         base_color_texture,
         metal_rough_texture,
         normal_texture,
@@ -843,6 +883,34 @@ mod tests {
         assert_eq!(mesh.vertices.len(), expected);
         assert!(mesh.warnings.is_empty(), "{:?}", mesh.warnings);
         assert!(mesh.materials.iter().any(|m| m.base_color_texture.is_some()));
+        Ok(())
+    }
+
+    #[test]
+    fn scalar_clearcoat_import_defaults_and_warns_about_unsupported_maps() -> Result<()> {
+        use serde_json::json;
+        let fixture = transformed_material_fixture();
+        let mut container = gltf::binary::Glb::from_slice(&fixture)?;
+        let mut doc: serde_json::Value = serde_json::from_slice(&container.json)?;
+        let mut value_to_mesh = |extension: Option<serde_json::Value>| -> Result<crate::mesh::Mesh> {
+            if let Some(extension) = extension {
+                doc["materials"][0]["extensions"][super::CLEARCOAT] = extension;
+            }
+            container.json = std::borrow::Cow::Owned(serde_json::to_vec(&doc)?);
+            let mut mesh = crate::mesh::Mesh::default();
+            super::glb(&container.to_vec()?, &mut mesh)?;
+            Ok(mesh)
+        };
+        assert_eq!(value_to_mesh(None)?.materials[0].clearcoat, [0.; 2]);
+        let painted = value_to_mesh(Some(json!({"clearcoatFactor":1.0,"clearcoatRoughnessFactor":0.03})))?;
+        assert_eq!(painted.materials[0].clearcoat, [1., 0.03]);
+        assert!(painted.warnings.is_empty(), "{:?}", painted.warnings);
+        let mapped = value_to_mesh(Some(json!({"clearcoatFactor":0.7,"clearcoatNormalTexture":{"index":0}})))?;
+        assert_eq!(mapped.materials[0].clearcoat, [0.7, 0.]);
+        assert!(mapped.warnings.iter().any(|w| w.contains("clearcoatNormalTexture is unsupported")));
+        let invalid = value_to_mesh(Some(json!({"clearcoatFactor":-10,"clearcoatRoughnessFactor":2})))?;
+        assert_eq!(invalid.materials[0].clearcoat, [0.; 2]);
+        assert!(invalid.warnings.iter().any(|w| w.contains("invalid KHR_materials_clearcoat")));
         Ok(())
     }
 

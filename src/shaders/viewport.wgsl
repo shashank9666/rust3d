@@ -45,7 +45,7 @@ struct BakedShadow { world_to_atlas: mat4x4<f32>, params: vec4<f32> };
 @group(0) @binding(8) var contact_depth_map: texture_depth_2d;
 
 struct Material {
-    base: vec4<f32>, params: vec4<f32>, flags: vec4<f32>, emissive: vec4<f32>,
+    base: vec4<f32>, params: vec4<f32>, flags: vec4<f32>, emissive: vec4<f32>, clearcoat: vec4<f32>,
 };
 @group(1) @binding(0) var<uniform> material: Material;
 @group(1) @binding(1) var base_map: texture_2d<f32>;
@@ -499,24 +499,71 @@ fn direct_brdf(base: vec3<f32>, f0: vec3<f32>, metal: f32, rough: f32,
     return diffuse_pi + fresnel * (d_pi * visibility);
 }
 
+// Scalar KHR_materials_clearcoat: fixed IOR 1.5 and its own (unmapped)
+// surface normal. The specular-only lobe is weighted by Fresnel once.
+fn coat_weight(geom: vec3<f32>, v: vec3<f32>, factor: f32) -> f32 {
+    let x = 1.0 - clamp(abs(dot(geom, v)), 0.0, 1.0);
+    return factor * (0.04 + 0.96 * x * x * x * x * x);
+}
+
+fn coat_brdf_pi(geom: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rough: f32) -> f32 {
+    let nv = clamp(dot(geom, v), 0.0, 1.0);
+    let nl = clamp(dot(geom, l), 0.0, 1.0);
+    if nv <= 0.0 || nl <= 0.0 { return 0.0; }
+    let sum = v + l;
+    let h = sum * inverseSqrt(max(dot(sum, sum), 1e-8));
+    let nh = clamp(dot(geom, h), 0.0, 1.0);
+    // A small perceptual roughness floor limits a delta-like highlight in this
+    // renderer; retain the original authored factor for export.
+    let r = max(rough, 0.07);
+    let a2 = r * r * r * r;
+    let spread = max(1.0 - nh * nh, 0.0) + nh * nh * a2;
+    let d_pi = a2 / (spread * spread);
+    let gv = nl * sqrt(nv * nv * (1.0 - a2) + a2);
+    let gl = nv * sqrt(nl * nl * (1.0 - a2) + a2);
+    return d_pi * 0.5 / max(gv + gl, 1e-6);
+}
+
+fn layer_direct(
+    base: vec3<f32>, f0: vec3<f32>, metal: f32, rough: f32,
+    n: vec3<f32>, geom: vec3<f32>, v: vec3<f32>, l: vec3<f32>,
+    nl: f32, geometric_nl: f32, coat: vec2<f32>
+) -> vec3<f32> {
+    var bottom = vec3<f32>(0.0);
+    if nl > 0.0 { bottom = direct_brdf(base, f0, metal, rough, n, v, l, nl) * nl; }
+    if coat.x <= 0.0 { return bottom; }
+    return mix(bottom, vec3<f32>(coat_brdf_pi(geom, v, l, coat.y) * geometric_nl), coat.x);
+}
+
 fn authored_direct_pbr(base: vec3<f32>, f0: vec3<f32>, metal: f32, rough: f32,
-                       n: vec3<f32>, geom: vec3<f32>, v: vec3<f32>, world: vec3<f32>, receiver_plane: vec3<f32>) -> vec3<f32> {
+                       n: vec3<f32>, geom: vec3<f32>, v: vec3<f32>, world: vec3<f32>, receiver_plane: vec3<f32>, coat: vec2<f32>) -> vec3<f32> {
     var total = vec3<f32>(0.0);
     for (var i = 0u; i < u32(scene.control.x); i += 1u) {
         let light = sample_light(scene.lights[i], world);
         let nl = clamp(dot(n, light.toward), 0.0, 1.0);
         let geometric_nl = dot(geom, light.toward);
-        if nl <= 0.0 || geometric_nl <= 0.0 { continue; }
+        if geometric_nl <= 0.0 || (nl <= 0.0 && coat.x <= 0.0) { continue; }
         let visibility = light_visibility(i, world, geom, geometric_nl, receiver_plane);
-        total += direct_brdf(base, f0, metal, rough, n, v, light.toward, nl)
-            * light.radiance * (nl * visibility);
+        if coat.x <= 0.0 {
+            total += direct_brdf(base, f0, metal, rough, n, v, light.toward, nl)
+                * light.radiance * (nl * visibility);
+        } else {
+            total += layer_direct(base, f0, metal, rough, n, geom, v, light.toward, nl, geometric_nl, coat)
+                * light.radiance * visibility;
+        }
     }
     // Retain the default outdoor key in legacy worlds lacking an atmosphere sun.
     if legacy_sun() {
         let l = normalize(vec3<f32>(0.90, 0.305, -0.435));
         let nl = clamp(dot(n, l), 0.0, 1.0);
-        if nl > 0.0 && dot(geom, l) > 0.0 {
-            total += direct_brdf(base, f0, metal, rough, n, v, l, nl) * vec3<f32>(1.18,1.10,0.99) * nl;
+        let geometric_nl = dot(geom, l);
+        if geometric_nl > 0.0 && (nl > 0.0 || coat.x > 0.0) {
+            if coat.x <= 0.0 {
+                total += direct_brdf(base, f0, metal, rough, n, v, l, nl) * vec3<f32>(1.18,1.10,0.99) * nl;
+            } else {
+                total += layer_direct(base, f0, metal, rough, n, geom, v, l, nl, geometric_nl, coat)
+                    * vec3<f32>(1.18,1.10,0.99);
+            }
         }
     }
     return total;
@@ -808,10 +855,23 @@ fn mesh_textured(in: Projected, @builtin(front_facing) facing: bool) -> @locatio
         let analytic_sky = upper_sky * reflectance * scene.sky_ambient.rgb *
             clamp(scene.atmosphere.w, 0.0, 1.0) * mix(0.82, 0.24, rough) *
             (0.28 + 0.72 * smoothstep(-0.20, 0.25, reflection.y));
-        let direct = authored_direct_pbr(reflectance_color, f0, metal, rough, n, geometry_normal, view_dir, in.world, receiver_plane);
+        let weight = coat_weight(geometry_normal, view_dir, material.clearcoat.x);
+        let direct = authored_direct_pbr(reflectance_color, f0, metal, rough, n, geometry_normal, view_dir, in.world, receiver_plane,
+            vec2<f32>(weight, material.clearcoat.y));
         var ambient_visibility = 1.0;
         if material.flags.z <= 0.5 { ambient_visibility = screen_ambient_visibility(in.world, contact_plane_normal(geometry_normal, receiver_plane)); }
-        let shaded = direct + (diffuse * authored_ambient(n) * ambient_visibility + analytic_sky) * ao + glow;
+        var shaded = direct + (diffuse * authored_ambient(n) * ambient_visibility + analytic_sky) * ao + glow;
+        if weight > 0.0 {
+            let coat_ray = reflect(-view_dir, geometry_normal);
+            let coat_rough = material.clearcoat.y;
+            let coat_sky = atmosphere_color(normalize(mix(
+                vec3<f32>(coat_ray.x, max(coat_ray.y, 0.015), coat_ray.z), vec3<f32>(0.0, 1.0, 0.0),
+                coat_rough * coat_rough * 0.72))) * scene.sky_ambient.rgb *
+                clamp(scene.atmosphere.w, 0.0, 1.0) * mix(0.82, 0.24, coat_rough) *
+                (0.28 + 0.72 * smoothstep(-0.20, 0.25, coat_ray.y));
+            let lower = (diffuse * authored_ambient(n) * ambient_visibility + analytic_sky) * ao + glow;
+            shaded = direct + mix(lower, coat_sky * ao, weight);
+        }
         return material_output(authored_fog(select_color(shaded, in.selection), in.world), rgba.a);
     }
     let v = normalize(camera.eye.xyz - in.world);
@@ -834,7 +894,13 @@ fn mesh_textured(in: Projected, @builtin(front_facing) facing: bool) -> @locatio
     let ambient = base * mix(0.36, 0.20, metal);
     var ambient_visibility = 1.0;
     if material.flags.z <= 0.5 { ambient_visibility = screen_ambient_visibility(in.world, contact_plane_normal(geometry_normal, receiver_plane)); }
-    let shaded = ambient * ao * ambient_visibility + (diffuse + specular) * nl * 1.55 + glow;
+    var shaded = ambient * ao * ambient_visibility + (diffuse + specular) * nl * 1.55 + glow;
+    if material.clearcoat.x > 0.0 {
+        let weight = coat_weight(geometry_normal, v, material.clearcoat.x);
+        let highlight = coat_brdf_pi(geometry_normal, v, l, material.clearcoat.y) *
+            max(dot(geometry_normal, l), 0.0) * (1.55 / 3.14159);
+        shaded = mix(shaded, vec3<f32>(highlight), weight);
+    }
     return material_output(authored_fog(select_color(shaded, in.selection), in.world), rgba.a);
 }
 
@@ -941,7 +1007,7 @@ fn mesh(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4
         if scene.control.y > 0.5 || legacy_sun() {
             let delta = camera.eye.xyz - in.world;
             let view = delta * inverseSqrt(max(dot(delta, delta), 1e-8));
-            let direct = authored_direct_pbr(base, vec3<f32>(0.04), 0., swatch.y, n, n, view, in.world, receiver);
+            let direct = authored_direct_pbr(base, vec3<f32>(0.04), 0., swatch.y, n, n, view, in.world, receiver, vec2<f32>(0.0));
             let shaded = direct + base * 0.96 * authored_ambient(n) * screen_ambient_visibility(in.world, n);
             return exposed(terrain_border(in, authored_fog(select_color(shaded, in.selection), in.world)));
         }

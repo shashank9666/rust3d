@@ -413,11 +413,12 @@ impl Blueprint {
     }
 
     pub fn adjustment(&self, actor: usize, frame: u32, fps: u32) -> Option<Adjustment> {
+        self.adjustment_subframe(actor, frame as f32, fps)
+    }
+
+    pub(crate) fn adjustment_subframe(&self, actor: usize, frame: f32, fps: u32) -> Option<Adjustment> {
         self.affects_actor(actor)
-            .then(|| {
-                self.evaluate_with(frame as f32, fps, Some(actor))
-                    .remove(&actor)
-            })
+            .then(|| self.evaluate_with(frame, fps, Some(actor)).remove(&actor))
             .flatten()
     }
 

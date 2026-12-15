@@ -232,9 +232,9 @@ impl Editor {
 
     fn set_bookmark(&mut self, index: usize) {
         let mut config = self.free_view_config();
-        let camera = if let Some((camera, fov)) = self.active_scene_camera() {
-            config.projection = Projection::Perspective;
-            config.fov_deg = fov;
+        let camera = if let Some((camera, settings)) = self.active_camera_index()
+            .and_then(|actor| self.resolved_scene_camera_at(actor)) {
+            config = settings.view_config(config);
             camera
         } else {
             self.camera

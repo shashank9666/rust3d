@@ -385,15 +385,17 @@ impl Editor {
                 });
             });
         if let Some((import, page)) = action {
-            let dialog = rfd::FileDialog::new()
-                .add_filter("Rust3D Project Settings", &["json"])
-                .set_directory(&self.project.root)
-                .set_file_name("rust3d-settings.json");
-            if let Some(path) = if import {
-                dialog.pick_file()
-            } else {
-                dialog.save_file()
-            } {
+            #[cfg(windows)]
+            let path = {
+                let dialog = rfd::FileDialog::new()
+                    .add_filter("Rust3D Project Settings", &["json"])
+                    .set_directory(&self.project.root)
+                    .set_file_name("rust3d-settings.json");
+                if import { dialog.pick_file() } else { dialog.save_file() }
+            };
+            #[cfg(not(windows))]
+            let path = Some(self.project.root.join("rust3d-settings.json"));
+            if let Some(path) = path {
                 let result = if import {
                     File::open(&path)
                         .map_err(anyhow::Error::from)

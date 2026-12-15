@@ -70,6 +70,7 @@ pub struct Material {
     pub base_color: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,
+    pub clearcoat: [f32; 2], // factor, perceptual roughness
     pub base_color_texture: Option<TextureMap>,
     pub metal_rough_texture: Option<TextureMap>,
     pub normal_texture: Option<TextureMap>,

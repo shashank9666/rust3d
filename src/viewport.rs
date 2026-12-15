@@ -82,6 +82,42 @@ struct ViewBasis {
     grid_normal: f32,
 }
 
+// Centered subpixel patterns, in pixel units. The two-, four-, and
+// eight-sample sets each average to exactly zero in both axes.
+fn export_pixel_offset(index: usize, count: usize) -> Option<[f32; 2]> {
+    let pattern: &[[f32; 2]] = match count {
+        2 => &[[-0.25, 0.25], [0.25, -0.25]],
+        4 => &[[-0.375, -0.125], [0.125, -0.375], [0.375, 0.125], [-0.125, 0.375]],
+        8 => &[
+            [-0.4375, -0.1875], [0.1875, -0.4375],
+            [0.3125, 0.0625], [-0.0625, 0.3125],
+            [0.4375, 0.1875], [-0.1875, 0.4375],
+            [-0.3125, -0.0625], [0.0625, -0.3125],
+        ],
+        _ => return None,
+    };
+    pattern.get(index).copied()
+}
+
+#[cfg(test)]
+#[test]
+fn export_subpixel_patterns_stay_centered_and_distinct() {
+    for n in [2, 4, 8] {
+        let mut offsets = Vec::new();
+        for i in 0..n {
+            let p = export_pixel_offset(i, n).unwrap();
+            assert!(p.into_iter().all(|v| v.abs() < 0.5));
+            assert!(!offsets.contains(&p));
+            offsets.push(p);
+        }
+        for axis in 0..2 {
+            assert_eq!(offsets.iter().map(|p| p[axis]).sum::<f32>(), 0.0);
+        }
+    }
+    assert_eq!(export_pixel_offset(0, 1), None);
+    assert_eq!(export_pixel_offset(4, 4), None);
+}
+
 impl ViewBasis {
     fn view_projection(&self, aspect: f32, config: ViewConfig) -> Mat4 {
         let view = Mat4::look_to_rh(self.eye, -self.back, self.up);
@@ -353,6 +389,7 @@ struct MaterialData {
     params: [f32; 4], // metallic, roughness, normal scale, has normal map
     flags: [f32; 4],  // alpha cutoff (negative when off), unlit, alpha blend, AO strength
     emissive: [f32; 4],
+    clearcoat: [f32; 4],
 }
 
 impl MaterialResources {
@@ -588,6 +625,7 @@ impl MaterialResources {
                 },
             ],
             emissive: Vec3::from_array(mat.emissive).extend(0.).to_array(),
+            clearcoat: [mat.clearcoat[0], mat.clearcoat[1], 0., 0.],
         };
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(&mat.name),
@@ -822,7 +860,7 @@ fn scene_with_focus(pixel: vec2<i32>) -> vec3<f32> {
 
 // A scalable ring filter gathers HDR highlights before tonemapping. Off costs no
 // extra texture reads; gate clamping keeps the filter out of black bars.
-fn bloom_light(pixel: vec2<i32>, averaged: bool) -> vec3<f32> {
+fn bloom_light(pixel: vec2<i32>) -> vec3<f32> {
     if display.bloom.x <= 0.0 || display.bloom.z <= 0.0 { return vec3<f32>(0.0); }
     let lo = vec2<i32>(display.gate.xy);
     let hi = lo + vec2<i32>(display.gate.zw) - 1;
@@ -847,7 +885,7 @@ fn bloom_light(pixel: vec2<i32>, averaged: bool) -> vec3<f32> {
         for (var i = 0u; i < directions; i += 1u) {
             let q = clamp(pixel + vec2<i32>(round(taps[i * stride] * radius)), lo, hi);
             let sample = textureLoad(scene, q, 0);
-            let rgb = max(sample.rgb / select(1.0, max(sample.a, 0.00001), averaged), vec3<f32>(0.0));
+            let rgb = max(sample.rgb, vec3<f32>(0.0));
             let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
             let threshold = display.bloom.y;
             let excess = max(luma - threshold, 0.0);
@@ -982,19 +1020,23 @@ fn apply_grade(source: vec3<f32>, pixel: vec2<f32>) -> vec4<f32> {
 @fragment
 fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(p.xy);
-    return apply_grade(spatial_edge(pixel, scene_with_focus(pixel)) + bloom_light(pixel, false), p.xy);
+    return apply_grade(spatial_edge(pixel, scene_with_focus(pixel)) + bloom_light(pixel), p.xy);
 }
 
 @fragment
 fn accumulate(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
-    return vec4<f32>(scene_with_focus(vec2<i32>(p.xy)) * display.grade.w, display.grade.w);
+    let pixel = vec2<i32>(p.xy);
+    // Bloom extraction includes a threshold, so filtering the resolved exposure
+    // would erase a highlight that crosses the threshold for only part of the shutter.
+    let rgb = scene_with_focus(pixel) + bloom_light(pixel);
+    return vec4<f32>(rgb * display.grade.w, display.grade.w);
 }
 
 @fragment
 fn resolve_motion(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let accumulated = textureLoad(scene, vec2<i32>(p.xy), 0);
     let rgb = accumulated.rgb / max(accumulated.a, 0.00001);
-    return apply_grade(rgb + bloom_light(vec2<i32>(p.xy), true), p.xy);
+    return apply_grade(rgb, p.xy);
 }
 "#;
 
@@ -1977,8 +2019,8 @@ pub struct Viewport {
     lake_pass: Option<LakePass>,
     pub(crate) particle_time: f32,
     pub(crate) cloud_time: f32,
-    emitters: Vec<(crate::particles::Emitter, Mat4)>,
-    particle_inputs: Vec<(crate::particles::Emitter, Mat4)>,
+    emitters: Vec<crate::particles::RenderInput>,
+    particle_inputs: Vec<crate::particles::RenderInput>,
     particle_view: Option<(f32, Vec3)>,
     particle_meshes: Vec<GpuMesh>,
     last_scene_effects: Option<SceneEffects>,
@@ -2712,15 +2754,46 @@ impl Viewport {
         &mut self,
         actors: impl IntoIterator<Item = (&'a crate::project::SceneActor, Mat4)>,
     ) {
+        self.set_scene_effects_sampled(
+            actors.into_iter().map(|(scene, world)| ((), scene, world)),
+            |(), settings, _, world| crate::particles::RenderInput::stationary(settings, world),
+        );
+    }
+
+    /// Same authored motion sampling for editor displays and movies; only visible
+    /// scene actors supplied by the caller contribute effects.
+    pub(crate) fn set_timeline_scene_effects<'a>(
+        &mut self,
+        actors: impl IntoIterator<Item = (usize, &'a crate::project::Actor, Mat4)>,
+        sequence: &crate::sequence::Sequence,
+        blueprint: &crate::blueprint::Blueprint,
+        use_keys: bool,
+    ) {
+        self.set_scene_effects_sampled(
+            actors.into_iter().filter_map(|(index, actor, world)| {
+                actor.scene.as_ref().map(|scene| ((index, actor), scene, world))
+            }),
+            |(index, actor), settings, time, world| crate::particles::RenderInput::timeline(
+                settings, world, time, actor, index, sequence, blueprint, use_keys,
+            ),
+        );
+    }
+
+    fn set_scene_effects_sampled<'a, K>(
+        &mut self,
+        actors: impl IntoIterator<Item = (K, &'a crate::project::SceneActor, Mat4)>,
+        mut trace: impl FnMut(K, crate::particles::Emitter, f32, Mat4) -> crate::particles::RenderInput,
+    ) {
         self.emitters.clear();
-        self.scene_effects =
-            SceneEffects::from_actors(actors.into_iter().inspect(|(actor, transform)| {
-                if let crate::project::SceneActor::ParticleEmitter(settings) = actor {
-                    if self.emitters.len() < 16 {
-                        self.emitters.push((*settings, *transform));
-                    }
+        let time = self.particle_time;
+        self.scene_effects = SceneEffects::from_actors(actors.into_iter().map(|(key, scene, world)| {
+            if let crate::project::SceneActor::ParticleEmitter(settings) = scene {
+                if self.emitters.len() < 16 {
+                    self.emitters.push(trace(key, *settings, time, world));
                 }
-            }));
+            }
+            (scene, world)
+        }));
     }
 
     pub(crate) fn apply_editor_show_flags(
@@ -2763,9 +2836,7 @@ impl Viewport {
         self.particle_meshes = self
             .emitters
             .iter()
-            .map(|&(settings, transform)| {
-                crate::particles::mesh(settings, self.particle_time, transform, eye)
-            })
+            .map(|input| input.mesh(self.particle_time, eye))
             .filter(|mesh| !mesh.vertices.is_empty())
             .map(|mesh| self.upload(&mesh))
             .collect();
@@ -2895,6 +2966,27 @@ impl Viewport {
         camera: &OrbitCamera,
         instances: &[Instance<'_>],
         temporal: Option<(usize, usize)>,
+    ) {
+        self.render_sample(size, camera, instances, temporal, false);
+    }
+
+    pub(crate) fn render_movie_sample(
+        &mut self,
+        size: [u32; 2],
+        camera: &OrbitCamera,
+        instances: &[Instance<'_>],
+        temporal: Option<(usize, usize)>,
+    ) {
+        self.render_sample(size, camera, instances, temporal, true);
+    }
+
+    fn render_sample(
+        &mut self,
+        size: [u32; 2],
+        camera: &OrbitCamera,
+        instances: &[Instance<'_>],
+        temporal: Option<(usize, usize)>,
+        movie_jitter: bool,
     ) {
         debug_assert!(temporal.is_none_or(|(i, count)| count >= 2 && i < count));
         let size = self.drawable_size(size);
@@ -3090,10 +3182,16 @@ impl Viewport {
         let basis = camera.basis(config);
         let ortho = config.projection.is_orthographic();
         let mut view_projection = basis.view_projection(aspect, config);
-        if taa {
-            // Stationary history only; screen-space jitter is reset on any scene or view shift.
-            let [x, y] =
-                [[0., 0.], [-0.375, -0.250], [0.375, -0.125], [0., 0.375]][self.taa_samples];
+        let jitter = if taa {
+            // Editor history is stationary only and resets on view or scene changes.
+            Some([[0., 0.], [-0.375, -0.250], [0.375, -0.125], [0., 0.375]][self.taa_samples])
+        } else if movie_jitter {
+            // Each movie frame owns its accumulation; no history crosses a camera cut.
+            temporal.and_then(|(index, count)| export_pixel_offset(index, count))
+        } else {
+            None
+        };
+        if let Some([x, y]) = jitter {
             view_projection =
                 Mat4::from_translation(Vec3::new(2. * x / gate[2], 2. * y / gate[3], 0.))
                     * view_projection;
@@ -3808,6 +3906,152 @@ mod tests {
             assert!(stats.live.textures >= 1);
             drop(meshes);
             assert_eq!(view.texture_memory().live.bytes(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan adapter; optional RUST3D_CLEARCOAT_CARS and RUST3D_CLEARCOAT_PNG_DIR"]
+    fn clearcoat_wraps_the_base_and_renders_actual_car_paint() -> anyhow::Result<()> {
+        use crate::project::{LightSettings, SceneActor};
+        let state = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        let mut view = Viewport::new_capture(&state);
+        view.show_grid = false;
+        let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0. };
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/material-panels.glb");
+        let mut material = crate::import::load(&fixture)?.materials[0].clone();
+        material.base_color = [0.12, 0.21, 0.32, 1.];
+        material.base_color_texture = None;
+        material.metal_rough_texture = None;
+        material.normal_texture = None;
+        material.occlusion_texture = None;
+        material.emissive_texture = None;
+        material.emissive = [0.; 3];
+        material.alpha_cutoff = None;
+        material.alpha_blend = false;
+        material.roughness = 0.7;
+        material.metallic = 0.;
+        material.unlit = false;
+        let mut mesh = Mesh {
+            vertices: [[-2., -2., 0.], [2., -2., 0.], [0., 2., 0.]]
+                .map(|position| Vertex { position, normal: [0.,0.,1.], color: [1.;3] })
+                .to_vec(),
+            uvs: vec![TexCoords::default(); 3],
+            primitives: vec![Primitive { first: 0, count: 3, material: 0 }],
+            materials: vec![material],
+            ..Mesh::default()
+        };
+        let light = LightSettings {
+            intensity: 0.5, color: [1.;3], range: 100., cone_deg: 45., width: 5., height: 3.,
+            atmosphere_sun: false, live_shadows: None, shadow_source_size: None, contact_shadow_length: None,
+            temperature_kelvin: None,
+        };
+        let key = SceneActor::DirectionalLight(light);
+        let render = |view: &mut Viewport, mesh: &Mesh, camera: &OrbitCamera, size| -> anyhow::Result<Vec<u8>> {
+            let gpu = view.upload(mesh);
+            view.render(size, camera, &[Instance { mesh: &gpu, transform: Mat4::IDENTITY, selected: false }]);
+            let mut pixels = Vec::new();
+            view.read_rgba(size, &mut None, &mut pixels)?;
+            Ok(pixels)
+        };
+        let sample = |pixels: Vec<u8>| -> [u8;3] { pixels[(32*64+32)*4..][..3].try_into().unwrap() };
+        view.set_scene_effects([(&key, Mat4::IDENTITY)]);
+        mesh.materials[0].clearcoat = [0., 0.8];
+        let bare = sample(render(&mut view, &mesh, &camera, [64, 64])?);
+        mesh.materials[0].clearcoat = [0., 0.3];
+        assert_eq!(bare, sample(render(&mut view, &mesh, &camera, [64, 64])?));
+        mesh.materials[0].clearcoat = [1., 0.3];
+        let coated = sample(render(&mut view, &mesh, &camera, [64, 64])?);
+        assert!(coated.iter().zip(bare).all(|(a,b)| *a > b+15), "{bare:?} -> {coated:?}");
+        view.set_scene_effects([(&key, Mat4::from_rotation_y(63_f32.to_radians()))]);
+        let off_peak = sample(render(&mut view, &mesh, &camera, [64,64])?);
+        mesh.materials[0].clearcoat = [0.;2];
+        let bare_off_peak = sample(render(&mut view, &mesh, &camera, [64,64])?);
+        assert!(off_peak[2] < bare_off_peak[2], "coat must attenuate base outside its lobe: {bare_off_peak:?} -> {off_peak:?}");
+        eprintln!("Synthetic clearcoat RGB: {bare:?} -> {coated:?}; off-peak {bare_off_peak:?} -> {off_peak:?}");
+
+        if let Some(folder) = std::env::var_os("RUST3D_CLEARCOAT_CARS") {
+            let folder = std::path::PathBuf::from(folder);
+            let out = std::env::var_os("RUST3D_CLEARCOAT_PNG_DIR").map(std::path::PathBuf::from);
+            for (name, expected_names) in [
+                ("Executive-Sedan", &["Paint_Blue"][..]),
+                ("Muscle-Coupe", &["Paint_Black", "Paint_Orange"][..]),
+            ] {
+                let car = crate::import::load(&folder.join(format!("{name}.glb")))?;
+                let coats = car.materials.iter().filter(|m| m.clearcoat[0] > 0.).collect::<Vec<_>>();
+                assert_eq!(coats.len(), expected_names.len());
+                for expected in expected_names {
+                    assert!(coats.iter().any(|m| m.name == *expected && m.clearcoat == [1.0, 0.03]));
+                }
+                let mut bare_car = car.clone();
+                for m in &mut bare_car.materials { m.clearcoat = [0.;2]; }
+                let tight = std::env::var_os("RUST3D_CLEARCOAT_TIGHT").is_some();
+                let car_cam = if tight {
+                    OrbitCamera { target: Vec3::new(0.11,0.73,1.18), distance: 3.8, yaw: 0.57, pitch: 0.48 }
+                } else {
+                    OrbitCamera { target: Vec3::new(0.,0.6,0.), distance: 7.4, yaw: 0.66, pitch: 0.31 }
+                };
+                let warm = Mat4::from_rotation_y(0.31) * Mat4::from_rotation_x(-0.63);
+                let fill = SceneActor::SkyLight(LightSettings { intensity: 0.54, color:[0.83,0.91,1.], ..light });
+                let mut spot = SceneActor::SpotLight(light);
+                let mut spot_transform = Mat4::IDENTITY;
+                if tight {
+                    // Select the visible surface under the framing center. Put the real
+                    // spotlight along its mirror direction, not at an arbitrarily amplified
+                    // intensity. A/B differ only in whether the imported coat is enabled.
+                    let toward_eye = car_cam.offset_direction();
+                    let eye = car_cam.target + toward_eye * car_cam.distance;
+                    let ray = -toward_eye;
+                    let mut hit = None;
+                    for prim in &car.primitives {
+                        let coated = car.materials[prim.material].clearcoat[0] > 0.0;
+                        let span = prim.first as usize..(prim.first + prim.count) as usize;
+                        for t in car.vertices[span].chunks_exact(3) {
+                            let a = Vec3::from_array(t[0].position);
+                            let e1 = Vec3::from_array(t[1].position) - a;
+                            let e2 = Vec3::from_array(t[2].position) - a;
+                            let h = ray.cross(e2);
+                            let det = e1.dot(h);
+                            if det.abs() < 1e-8 { continue; }
+                            let v = eye - a;
+                            let u = v.dot(h) / det;
+                            let q = v.cross(e1);
+                            let w = ray.dot(q) / det;
+                            let distance = e2.dot(q) / det;
+                            if u < 0. || w < 0. || u + w > 1. || distance <= 0. { continue; }
+                            if hit.is_some_and(|(old, _, _)| old <= distance) { continue; }
+                            let normal = (Vec3::from_array(t[0].normal) * (1. - u - w) +
+                                Vec3::from_array(t[1].normal) * u + Vec3::from_array(t[2].normal) * w).normalize();
+                            hit = Some((distance, normal, coated));
+                        }
+                    }
+                    let (distance, normal, coated) = hit.expect("center ray should hit car");
+                    assert!(coated, "{name}: framing center did not hit painted surface, distance {distance}");
+                    let aim = eye + ray * distance;
+                    let mirror = (2.0 * normal * normal.dot(toward_eye) - toward_eye).normalize();
+                    let position = aim + mirror * 2.2;
+                    let orientation = glam::Quat::from_rotation_arc(-Vec3::Z, -mirror);
+                    spot_transform = Mat4::from_rotation_translation(orientation, position);
+                    spot = SceneActor::SpotLight(LightSettings { intensity: 0.58, cone_deg: 38., range: 14., ..light });
+                    view.display_grade.filmic = true;
+                    eprintln!("{name}: aim {aim:?}, normal {normal:?}, light {position:?}");
+                }
+                let mut lights = vec![(&key, warm), (&fill, Mat4::IDENTITY)];
+                if tight { lights.push((&spot, spot_transform)); }
+                view.set_scene_effects(lights);
+                let size = if tight { [768, 432] } else { [640, 360] };
+                let off = render(&mut view, &bare_car, &car_cam, size)?;
+                let on = render(&mut view, &car, &car_cam, size)?;
+                let delta = off.chunks_exact(4).zip(on.chunks_exact(4))
+                    .filter(|(a,b)| a[..3].iter().zip(&b[..3]).any(|(x,y)| x.abs_diff(*y) >= 3)).count();
+                assert!(delta > 30, "{name}: too little changed ({delta} pixels)");
+                eprintln!("{name}: {delta} visible pixels changed by at least 3 SDR levels; imported clearcoat {expected_names:?}");
+                if let Some(out) = &out {
+                    for (suffix, rgba) in [("off", off), ("on", on)] {
+                        image::save_buffer(out.join(format!("{name}{}-{suffix}.png", if tight { "-tight" } else { "" })), &rgba, size[0], size[1], image::ColorType::Rgba8)?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -5638,7 +5882,11 @@ mod tests {
         assert_eq!(glowed[at(5)], clean[at(5)]);
         draw(&mut viewport, Some((0, 2)));
         draw(&mut viewport, Some((1, 2)));
-        assert_eq!(read64(&state, &viewport), glowed, "capture uses the same bloom");
+        let capture = read64(&state, &viewport);
+        let max_delta = capture.iter().zip(&glowed)
+            .map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        // The composite passes through an additional f16 blend/rounding stage.
+        assert!(max_delta <= 1, "stationary preview and capture differ by {max_delta} sRGB codes");
         viewport.display_grade.bloom_taps = 4;
         draw(&mut viewport, None);
         let compact = read64(&state, &viewport);
@@ -5652,6 +5900,25 @@ mod tests {
         viewport.display_grade.bloom_threshold = 16.;
         draw(&mut viewport, None);
         assert_eq!(read64(&state, &viewport), clean, "threshold suppresses sub-threshold scenery");
+        // Pulse at linear luminance 8 for one of two equal samples. Its
+        // mean luminance is only 4; a threshold of 6 must not erase the halo.
+        viewport.display_grade.bloom_threshold = 6.;
+        let draw_pulse = |v: &mut Viewport| {
+            draw(v, Some((0, 2)));
+            v.render_temporal([64, 64], &camera, &[], Some((1, 2)));
+        };
+        draw_pulse(&mut viewport);
+        let pulse = read64(&state, &viewport);
+        viewport.display_grade.bloom = 0.;
+        draw_pulse(&mut viewport);
+        let pulse_off = read64(&state, &viewport);
+        let halo_delta = (20..30).map(|x| pulse[at(x)].saturating_sub(pulse_off[at(x)]))
+            .max().unwrap();
+        eprintln!("stationary max delta: {max_delta}; pulse halo delta: {halo_delta}");
+        assert!(halo_delta > 8,
+            "bloom from one subframe survives threshold on the lower-average frame");
+        assert_eq!(pulse[at(5)], pulse_off[at(5)]);
+
     }
 
     #[test]

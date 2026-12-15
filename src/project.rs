@@ -73,6 +73,7 @@ impl SceneActorKind {
             focus_blur_scale: 1.,
             look_at: None,
             focus_tracking: None,
+            near_clip_m: None,
         };
         let light = LightSettings {
             intensity: 4.,
@@ -153,6 +154,9 @@ pub struct CameraSettings {
     /// Independent of framing; replaces manual focus only for a valid target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus_tracking: Option<LookAtTracking>,
+    /// Optional per-shot clipping distance for better depth precision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub near_clip_m: Option<f32>,
 }
 
 fn default_focus_blur_scale() -> f32 { 1. }
@@ -236,6 +240,15 @@ impl CineLens {
 }
 
 impl CameraSettings {
+    pub(crate) fn view_config(self, fallback: crate::viewport::ViewConfig) -> crate::viewport::ViewConfig {
+        crate::viewport::ViewConfig {
+            fov_deg: self.fov_deg,
+            projection: crate::viewport::Projection::Perspective,
+            near_clip: self.near_clip_m.or(fallback.near_clip),
+            ..fallback
+        }
+    }
+
     /// Shared by editor previews and each movie subframe. No previous-frame state.
     pub(crate) fn orbit_view(
         self,
@@ -621,6 +634,7 @@ impl SceneActor {
                     && (0.7..=64.).contains(&c.aperture)
                     && (0.01..=100_000.).contains(&c.focus_distance)
                     && (1. ..=24.).contains(&c.focus_blur_scale)
+                    && c.near_clip_m.is_none_or(|near| (0.001..=10.).contains(&near))
                     && c.lens.is_none_or(CineLens::valid)
                     && [c.look_at, c.focus_tracking].into_iter().flatten().all(|track| {
                         track.offset.is_finite() && track.offset.abs().max_element() <= 10_000.
@@ -2251,4 +2265,25 @@ mod tests {
         assert_eq!(fs::read_dir(project.root.join("Content"))?.count(), 0);
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cine_near_clip_roundtrips_without_changing_legacy_camera() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut project = Project::open(dir.path())?;
+    let a = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::ZERO)?;
+    let b = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::ZERO)?;
+    let Some(SceneActor::CineCamera(c)) = project.actors[a].scene.as_mut() else { unreachable!() };
+    c.near_clip_m = Some(0.1);
+    project.save()?;
+    let reopened = Project::open_existing(dir.path())?;
+    let Some(SceneActor::CineCamera(a)) = reopened.actors[a].scene else { unreachable!() };
+    let Some(SceneActor::CineCamera(b)) = reopened.actors[b].scene else { unreachable!() };
+    let fallback = crate::viewport::ViewConfig { near_clip: Some(0.02), far_clip: Some(250.), ..Default::default() };
+    assert_eq!(a.view_config(fallback).near_clip, Some(0.1));
+    assert_eq!(a.view_config(fallback).far_clip, Some(250.));
+    assert_eq!(b.view_config(fallback).near_clip, Some(0.02));
+    assert!(!SceneActor::CineCamera(CameraSettings { near_clip_m: Some(-1.), ..a }).valid());
+    Ok(())
 }

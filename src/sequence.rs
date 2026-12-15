@@ -12,7 +12,9 @@ pub const DEFAULT_LAST_FRAME: u32 = DEFAULT_DURATION_FRAMES - 1;
 fn default_duration() -> u32 { DEFAULT_DURATION_FRAMES }
 fn is_default_duration(value: &u32) -> bool { *value == DEFAULT_DURATION_FRAMES }
 pub const RATES: [u32; 4] = [24, 25, 30, 60];
-const MAX_KEYS: usize = 2048;
+// An imported minute at 24 fps can need one key per frame on time-critical
+// tracks such as rotating wheels. Keep the manifest's size/load checks.
+const MAX_KEYS: usize = 16_384;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -844,5 +846,38 @@ fn shot_edit_keeps_source_times_when_reordered() -> anyhow::Result<()> {
     let reopened: Sequence = serde_json::from_str(&serde_json::to_string(&seq)?)?;
     reopened.validate(&[])?;
     assert_eq!(reopened.shots(), seq.shots());
+    Ok(())
+}
+
+#[test]
+fn dense_minute_transform_tracks_survive_project_save_and_keep_cut_boundaries() -> Result<()> {
+    use crate::project::{Project, SceneActorKind};
+    let folder = tempfile::tempdir()?;
+    let mut project = Project::open(folder.path())?;
+    let subjects: Vec<_> = (0..3).map(|_| project.place_scene_actor(SceneActorKind::Empty, Vec3::ZERO))
+        .collect::<Result<_>>()?;
+    let wide = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::Y * 4.)?;
+    let close = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::Y * 2.)?;
+    project.sequence.set_duration(1440, &project.actors)?;
+    for &subject in &subjects {
+        for frame in 0..1440 {
+            let mut pose = Pose::capture(&project.actors[subject]);
+            pose.position.x = frame as f32 / 24.;
+            pose.rotation.x = frame as f32 * 95.;
+            project.sequence.key(subject, frame, pose)?;
+        }
+    }
+    project.sequence.set_cut(0, wide, &project.actors)?;
+    project.sequence.set_cut(720, close, &project.actors)?;
+    project.save()?;
+    let reopened = Project::open(folder.path())?;
+    assert_eq!(reopened.sequence.cut_at(719), Some(wide));
+    assert_eq!(reopened.sequence.cut_at(720), Some(close));
+    for subject in subjects {
+        let sample = reopened.sequence.sample_subframe(subject, 719.5).unwrap();
+        assert!((sample.position.x - 719.5 / 24.).abs() < 1e-4);
+        assert_eq!(sample.rotation.x, 719.5 * 95.);
+        assert!(reopened.sequence.sample(subject, 1439).is_some());
+    }
     Ok(())
 }

@@ -2363,15 +2363,9 @@ impl Editor {
 
     fn displayed_view(&self) -> (OrbitCamera, ViewConfig) {
         let config = self.free_view_config();
-        if let Some((camera, fov_deg)) = self.active_scene_camera() {
-            (
-                camera,
-                ViewConfig {
-                    projection: Projection::Perspective,
-                    fov_deg,
-                    ..config
-                },
-            )
+        if let Some((camera, settings)) = self.active_camera_index()
+            .and_then(|index| self.resolved_scene_camera_at(index)) {
+            (camera, settings.view_config(config))
         } else {
             (self.camera, config)
         }
@@ -2789,11 +2783,8 @@ impl Editor {
                                     Some(crate::project::SceneActor::ParticleEmitter(_))
                                 ))
                     })
-                    .filter_map(|(i, a)| {
-                        a.scene
-                            .as_ref()
-                            .map(|scene| (scene, self.widget_ui.actor_transform(i, self.actor_visual_transform(i, a))))
-                    })
+                    .filter(|(_, actor)| actor.scene.is_some())
+                    .map(|(i, a)| (i, a, self.widget_ui.actor_transform(i, self.actor_visual_transform(i, a))))
                     .collect();
                 self.gpu.particle_time =
                     self.transport.frame() as f32 / self.project.sequence.fps.max(1) as f32;
@@ -2805,7 +2796,9 @@ impl Editor {
                 } else {
                     self.free_cloud_time
                 };
-                self.gpu.set_scene_effects(effects.iter().copied());
+                self.gpu.set_timeline_scene_effects(
+                    effects.iter().copied(), &self.project.sequence, &self.project.blueprint, self.show_sequencer,
+                );
                 self.gpu.apply_editor_show_flags(
                     self.chrome.show.atmosphere,
                     self.chrome.show.cloud,
@@ -3032,6 +3025,8 @@ impl Editor {
                     let lens = lens_settings.lens.unwrap_or_default();
                     preview.outdoor = self.project.outdoor;
                     preview.fov_deg = fov;
+                    preview.near_clip = lens_settings.near_clip_m.or(config.near_clip);
+                    preview.far_clip = config.far_clip;
                     preview.exposure_ev = self.gpu.exposure_ev;
                     preview.display_grade = self.gpu.display_grade;
                     preview.finish_frame = self.gpu.finish_frame;
@@ -3043,7 +3038,9 @@ impl Editor {
                     preview.show_grid = false;
                     preview.particle_time = self.gpu.particle_time;
                     preview.cloud_time = preview.particle_time;
-                    preview.set_scene_effects(effects.iter().copied());
+                    preview.set_timeline_scene_effects(
+                        effects.iter().copied(), &self.project.sequence, &self.project.blueprint, self.show_sequencer,
+                    );
                     preview.set_baked_shadow(shadow);
                     let clean: Vec<_> = instances
                         .iter()

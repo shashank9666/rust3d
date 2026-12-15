@@ -464,6 +464,7 @@ mod tests {
             base_color: [1.; 4],
             metallic: 0.,
             roughness: 0.6,
+            clearcoat: [0.; 2],
             base_color_texture: None,
             metal_rough_texture: None,
             normal_texture: None,

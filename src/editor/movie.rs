@@ -2,7 +2,7 @@ use super::{Editor, ERROR};
 use crate::{
     project::{Actor, SceneActor},
     sequence::{Sequence, DEFAULT_LAST_FRAME, MAX_LAST_FRAME, RATES},
-    viewport::{GpuMesh, Instance, OrbitCamera, Projection, ViewConfig, Viewport},
+    viewport::{GpuMesh, Instance, OrbitCamera, ViewConfig, Viewport},
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use eframe::egui;
@@ -109,6 +109,29 @@ impl Shutter {
         }
         (times, n)
     }
+}
+
+// Do not repeat or extend the exposure at a cut, trim, or zero-degree
+// shutter. Reuse the exact source pose with distinct subpixel samples instead.
+fn preserve_export_coverage(
+    (times, count): ([f32; 8], usize),
+    requested: u32,
+) -> ([f32; 8], usize) {
+    if count == 1 && SAMPLE_COUNTS.contains(&requested) {
+        ([times[0]; 8], requested as usize)
+    } else {
+        (times, count)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn export_keeps_spatial_samples_without_crossing_cut_or_trim() {
+    assert_eq!(preserve_export_coverage(([8.; 8], 1), 4), ([8.; 8], 4));
+    assert_eq!(preserve_export_coverage(([8.; 8], 1), 1), ([8.; 8], 1));
+    assert_eq!(preserve_export_coverage(([8.; 8], 1), 99), ([8.; 8], 1));
+    let motion = ([7.75, 8.25, 8., 8., 8., 8., 8., 8.], 2);
+    assert_eq!(preserve_export_coverage(motion, 2), motion);
 }
 
 const SIZES: [([u32; 2], &str); 4] = [
@@ -484,11 +507,7 @@ impl MovieScene {
         };
         (
             camera,
-            ViewConfig {
-                fov_deg: settings.fov_deg,
-                projection: Projection::Perspective,
-                ..self.view
-            },
+            settings.view_config(self.view),
         )
     }
 
@@ -548,15 +567,12 @@ impl MovieScene {
             });
         viewport.particle_time = time;
         viewport.cloud_time = time;
-        viewport.set_scene_effects(self.actors.iter().zip(&transforms).filter_map(
-            |(actor, &transform)| {
-                actor
-                    .scene
-                    .as_ref()
-                    .filter(|_| actor.visible)
-                    .map(|scene| (scene, transform))
-            },
-        ));
+        viewport.set_timeline_scene_effects(
+            self.actors.iter().zip(&transforms).enumerate()
+                .filter(|(_, (actor, _))| actor.visible)
+                .map(|(index, (actor, &transform))| (index, actor, transform)),
+            &self.sequence, &self.blueprint, true,
+        );
         let posed: Vec<_> = self
             .rigs
             .iter()
@@ -588,7 +604,7 @@ impl MovieScene {
                 })
             })
             .collect();
-        viewport.render_temporal(size, &camera, &instances, temporal);
+        viewport.render_movie_sample(size, &camera, &instances, temporal);
     }
 }
 
@@ -835,9 +851,9 @@ impl Editor {
                 });
                 ui.add_space(3.);
                 ui.separator();
-                ui.strong("Motion Blur");
+                ui.strong("Anti-Aliasing & Motion Blur");
                 ui.horizontal_wrapped(|ui| {
-                    export_field(ui, "Temporal samples");
+                    export_field(ui, "Samples per frame");
                     egui::ComboBox::from_id_salt("movie-temporal-samples")
                         .selected_text(if self.movie.shutter.samples == 1 {
                             "Off".into()
@@ -880,7 +896,7 @@ impl Editor {
                             .on_hover_text("Sample after (Open), around (Center), or before (Close) each frame. Samples never cross a cut.");
                     });
                 });
-                ui.weak("More samples improve motion blur but make export slower.");
+                ui.weak("Higher counts smooth edges and slow export. At 0° they add no motion blur.");
                 });
             }
             ui.add_space(4.);
@@ -1110,12 +1126,13 @@ fn render_frames(
     let mut staging = None;
     for frame in opts.first..=opts.last {
         check_cancel(progress)?;
-        let (source, (times, n)) = if opts.shot_edit {
+        let (source, exposure) = if opts.shot_edit {
             let shot = scene.sequence.shot_at(frame).context("Missing shot at export frame")?;
             (shot.source, opts.shutter.times_in(&scene.sequence, shot.source, shot.first, shot.last))
         } else {
             (frame, opts.shutter.times(&scene.sequence, frame))
         };
+        let (times, n) = preserve_export_coverage(exposure, opts.shutter.samples);
         if frame == opts.first {
             progress.samples.store(n as u32, Relaxed);
         }

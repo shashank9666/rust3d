@@ -79,16 +79,8 @@ impl Editor {
         let free = self.free_view_config();
         let frame = self.transport.frame();
         if let Some(actor) = self.project.sequence.cut_at(frame) {
-            if let Some((camera, fov_deg)) = self.scene_camera_at(actor) {
-                return (
-                    camera,
-                    ViewConfig {
-                        projection: Projection::Perspective,
-                        fov_deg,
-                        ..free
-                    },
-                    Some(actor),
-                );
+            if let Some((camera, settings)) = self.resolved_scene_camera_at(actor) {
+                return (camera, settings.view_config(free), Some(actor));
             }
         }
         (self.camera, free, None)
@@ -139,8 +131,9 @@ impl Editor {
             .actors
             .iter()
             .zip(&transforms)
-            .filter(|(actor, _)| actor.visible)
-            .filter_map(|(actor, &transform)| actor.scene.as_ref().map(|scene| (scene, transform)));
+            .enumerate()
+            .filter(|(_, (actor, _))| actor.visible)
+            .map(|(index, (actor, &transform))| (index, actor, transform));
         let instances: Vec<_> = project
             .actors
             .iter()
@@ -183,7 +176,7 @@ impl Editor {
         preview.focus_blur = focus_blur;
         preview.particle_time = self.transport.frame() as f32 / project.sequence.fps.max(1) as f32;
         preview.cloud_time = preview.particle_time;
-        preview.set_scene_effects(effects);
+        preview.set_timeline_scene_effects(effects, &project.sequence, &project.blueprint, self.show_sequencer);
         preview.set_baked_shadow(shadow);
         let dpr = ui.ctx().pixels_per_point();
         let size = [

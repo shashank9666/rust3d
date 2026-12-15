@@ -319,6 +319,10 @@ impl Editor {
         self.pose_draft = None;
     }
 
+    pub(super) fn auto_key_active(&self) -> bool {
+        self.show_sequencer && self.auto_key
+    }
+
     pub(super) fn set_transform_key(&mut self, actor: usize) {
         self.transport.playing = false;
         let pose = self
@@ -327,7 +331,7 @@ impl Editor {
         self.write_transform_key(actor, pose);
     }
 
-    fn write_transform_key(&mut self, actor: usize, pose: Pose) {
+    pub(super) fn write_transform_key(&mut self, actor: usize, pose: Pose) {
         let frame = self.transport.frame();
         let before = self.history_snapshot();
         match self.project.sequence.key(actor, frame, pose) {
@@ -887,7 +891,7 @@ impl Editor {
             }
             SeqSplit | SeqTrimLeft | SeqTrimRight => self.edit_selected_animation_section(action),
             SeqSearch => self.focus_track_search = true,
-            SeqKey | SeqEnterKey => {
+            SeqKey | SeqInsertKey | SeqEnterKey => {
                 if let Some(actor) = self.selected_actor { self.set_transform_key(actor); }
             }
             _ => {}
@@ -1035,7 +1039,7 @@ impl Editor {
             });
         });
         ui.separator();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let add = tool(ui, Icon::Add, "Add", selected.is_some() && !bound)
                 .on_hover_text("Add the selected actor as a transform track");
             if add.clicked() {
@@ -1061,8 +1065,9 @@ impl Editor {
                 self.track_search.clear();
             }
             let key = ui
-                .add_enabled(bound, egui::Button::new("◇  Key Transform"))
-                .on_hover_text("Set or replace the selected actor's transform key at the playhead");
+                .add_enabled(selected.is_some(), egui::Button::new("◇  Key Transform"))
+                .on_hover_text(format!("Set a transform key at the playhead ({})",
+                    self.shortcut_display(super::commands::Action::SeqInsertKey)));
             if key.clicked() {
                 if let Some(actor) = selected {
                     self.set_transform_key(actor);
@@ -1071,6 +1076,14 @@ impl Editor {
             #[cfg(test)]
             ui.ctx()
                 .data_mut(|d| d.insert_temp(egui::Id::new("test-seq-key"), key.rect));
+            let auto = ui.selectable_label(self.auto_key, "Auto Key")
+                .on_hover_text("Key transform changes from the viewport gizmo and Details at the playhead. Starts a track when needed.");
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-seq-auto-key"), auto.rect));
+            if auto.clicked() {
+                self.auto_key = !self.auto_key;
+                self.status = (true, if self.auto_key { "Auto Key on" } else { "Auto Key off" }.into());
+            }
             let camera = tool(ui, Icon::Camera, "Camera", true).on_hover_text(
                 "Create a Cine Camera from the viewport and set a cut at the playhead",
             );

@@ -38,6 +38,7 @@ pub(crate) enum Action {
     SeqPrevEdit,
     SeqNextEdit,
     SeqKey,
+    SeqInsertKey,
     SeqEnterKey,
     SeqSplit,
     SeqTrimLeft,
@@ -105,6 +106,9 @@ impl Binding {
         let Some(key) = egui::Key::from_name(&self.key) else {
             return false;
         };
+        if action == Action::SeqInsertKey && key == I && !self.command && !self.alt && !self.shift {
+            return true;
+        }
         if action.sequencer() && !self.alt && matches!(key, ArrowUp | ArrowDown | ArrowLeft | ArrowRight | Space | Enter | Comma | Period | Slash) {
             return true;
         }
@@ -126,7 +130,7 @@ impl Binding {
     }
 }
 impl Action {
-    const ALL: [Self; 49] = [
+    const ALL: [Self; 50] = [
         Self::New,
         Self::Open,
         Self::Save,
@@ -160,6 +164,7 @@ impl Action {
         Self::SeqPrevEdit,
         Self::SeqNextEdit,
         Self::SeqKey,
+        Self::SeqInsertKey,
         Self::SeqEnterKey,
         Self::SeqSplit,
         Self::SeqTrimLeft,
@@ -179,7 +184,7 @@ impl Action {
     ];
     pub(super) fn sequencer(self) -> bool {
         matches!(self,
-            Self::SeqToggle | Self::SeqPlay | Self::SeqPause | Self::SeqStart | Self::SeqEnd | Self::SeqPrev | Self::SeqNext | Self::SeqJumpBack | Self::SeqJumpForward | Self::SeqShuttleBack | Self::SeqShuttleForward | Self::SeqPrevEdit | Self::SeqNextEdit | Self::SeqKey | Self::SeqEnterKey | Self::SeqSplit | Self::SeqTrimLeft | Self::SeqTrimRight | Self::SeqSearch)
+            Self::SeqToggle | Self::SeqPlay | Self::SeqPause | Self::SeqStart | Self::SeqEnd | Self::SeqPrev | Self::SeqNext | Self::SeqJumpBack | Self::SeqJumpForward | Self::SeqShuttleBack | Self::SeqShuttleForward | Self::SeqPrevEdit | Self::SeqNextEdit | Self::SeqKey | Self::SeqInsertKey | Self::SeqEnterKey | Self::SeqSplit | Self::SeqTrimLeft | Self::SeqTrimRight | Self::SeqSearch)
     }
     fn qualified_label(self) -> String {
         if self.sequencer() { format!("Sequencer: {}", self.label()) } else { self.label().into() }
@@ -218,6 +223,7 @@ impl Action {
             Self::SeqShuttleForward => "Shuttle Forward",
             Self::SeqPrevEdit => "Previous Key or Section Edge",
             Self::SeqNextEdit => "Next Key or Section Edge",
+            Self::SeqInsertKey => "Insert Transform Key (Viewport or Sequencer)",
             Self::SeqKey => "Key Selected Transform",
             Self::SeqEnterKey => "Key Selected Transform (alternate)",
             Self::SeqSplit => "Split Selected Section at Playhead",
@@ -253,6 +259,7 @@ impl Action {
             Self::SeqShuttleForward => return Some(Binding::new(L, false, false, false)),
             Self::SeqPrevEdit => return Some(Binding::new(Comma, false, false, false)),
             Self::SeqNextEdit => return Some(Binding::new(Period, false, false, false)),
+            Self::SeqInsertKey => return Some(Binding::new(I, false, false, false)),
             Self::SeqKey => return Some(Binding::new(S, false, false, false)),
             Self::SeqEnterKey => return Some(Binding::new(Enter, false, false, false)),
             Self::SeqSplit => return Some(Binding::new(Slash, true, false, false)),
@@ -638,7 +645,7 @@ impl Editor {
                     self.frame_selected();
                 }
             }
-            a @ (Action::SeqToggle | Action::SeqPlay | Action::SeqPause | Action::SeqStart | Action::SeqEnd | Action::SeqPrev | Action::SeqNext | Action::SeqJumpBack | Action::SeqJumpForward | Action::SeqShuttleBack | Action::SeqShuttleForward | Action::SeqPrevEdit | Action::SeqNextEdit | Action::SeqKey | Action::SeqEnterKey | Action::SeqSplit | Action::SeqTrimLeft | Action::SeqTrimRight | Action::SeqSearch) => self.run_sequence_shortcut(a),
+            a @ (Action::SeqToggle | Action::SeqPlay | Action::SeqPause | Action::SeqStart | Action::SeqEnd | Action::SeqPrev | Action::SeqNext | Action::SeqJumpBack | Action::SeqJumpForward | Action::SeqShuttleBack | Action::SeqShuttleForward | Action::SeqPrevEdit | Action::SeqNextEdit | Action::SeqKey | Action::SeqInsertKey | Action::SeqEnterKey | Action::SeqSplit | Action::SeqTrimLeft | Action::SeqTrimRight | Action::SeqSearch) => self.run_sequence_shortcut(a),
             Action::Immersive => {
                 self.chrome.immersive = !self.chrome.immersive;
                 self.drawer_open = false;
@@ -689,6 +696,32 @@ impl Editor {
             }) {
                 self.run_sequence_shortcut(action);
             }
+        }
+    }
+
+    pub(super) fn viewport_insert_key_shortcut(&mut self, ctx: &egui::Context) {
+        if !self.show_sequencer || self.selected_actor.is_none() || self.drawer_open
+            || self.command_ui.shortcuts_open || ctx.memory(|m| m.any_popup_open())
+            || ctx.input(|i| i.pointer.primary_down() || i.pointer.secondary_down())
+            || ctx.memory(|m| m.focused())
+                .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
+        {
+            return;
+        }
+        let Some(binding) = self.binding(Action::SeqInsertKey) else { return; };
+        let Some(key) = egui::Key::from_name(&binding.key) else { return; };
+        if ctx.input_mut(|i| {
+            let mut hit = false;
+            i.events.retain(|event| {
+                let matches = matches!(event, egui::Event::Key {
+                    key: pressed, pressed: true, repeat: false, modifiers, ..
+                } if *pressed == key && modifiers.matches_exact(binding.pattern()));
+                hit |= matches;
+                !matches
+            });
+            hit
+        }) {
+            self.run_sequence_shortcut(Action::SeqInsertKey);
         }
     }
 
@@ -1036,6 +1069,9 @@ fn sequencer_shortcuts_scrub_key_and_respect_context() -> anyhow::Result<()> {
         draw(app, vec![egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: mods }]);
     };
     use egui::{Key::*, Modifiers as M};
+    let viewport = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new("test-viewport-rect"))).unwrap().center();
+    key(&mut app, viewport, I, M::NONE);
+    assert!(app.project.sequence.tracks[&actor].contains_key(&0), "I should create the first track from the viewport");
     key(&mut app, ruler, ArrowRight, M::NONE);
     assert_eq!(app.transport.frame(), 1);
     key(&mut app, ruler, ArrowRight, M::SHIFT);

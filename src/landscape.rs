@@ -517,6 +517,7 @@ impl TerrainRecord {
 }
 
 /// Height field lives on the asset, so all actor instances see the same edits.
+#[derive(Clone)]
 pub(crate) struct Terrain {
     pub record: TerrainRecord,
     base: Vec<f32>,
@@ -666,6 +667,10 @@ impl Terrain {
         let [cx, cz] = self.record.component_at(Vec3::new(x, 0., z))?;
         self.record.component_enabled(cx, cz)
             .then(|| self.interpolate(x, z, |i, j| self.grid_y(i, j)))
+    }
+
+    pub(crate) fn physics_surface_height(&self, x: f32, z: f32) -> Option<f32> {
+        self.surface_height(x, z).filter(|_| !self.hidden_at(Vec2::new(x, z)))
     }
 
     fn update_grid_normal(&mut self, x: usize, z: usize) {

@@ -494,11 +494,15 @@ impl Editor {
             }
             if !down {
                 let drag = self.gizmo.drag.take().unwrap();
-                if !drag.is_preview && drag.preview != Pose::capture(&drag.initial) {
-                    let before = self.history_snapshot();
-                    drag.preview.apply(&mut self.project.actors[drag.index]);
-                    self.record_edit("Transform Actor", before);
-                    self.dirty = true;
+                if drag.preview != Pose::capture(&drag.initial) {
+                    if drag.is_preview && self.auto_key_active() {
+                        self.write_transform_key(drag.index, drag.preview);
+                    } else if !drag.is_preview {
+                        let before = self.history_snapshot();
+                        drag.preview.apply(&mut self.project.actors[drag.index]);
+                        self.record_edit("Transform Actor", before);
+                        self.dirty = true;
+                    }
                 }
             }
             return;
@@ -545,7 +549,7 @@ impl Editor {
                 camera: self.camera,
                 view: self.free_view_config(),
                 frame: self.transport.frame(),
-                is_preview: self.animated_pose(index).is_some(),
+                is_preview: self.animated_pose(index).is_some() || self.auto_key_active(),
                 previous_draft: self.pose_draft,
             });
         }
@@ -970,9 +974,40 @@ mod tests {
         assert_eq!(actor.scale % 0.25, 0.);
         assert_eq!(actor.scale_axes, base.scale_axes, "center should preserve proportions");
         let keyed = Pose::capture(&actor);
-        app.project.sequence.key(index, 12, keyed)?;
+        // The viewport shortcut captures the edited draft, not the base actor.
+        frame(&mut app, key(egui::Key::I));
+        assert_eq!(app.project.sequence.tracks[&index][&0], keyed);
+        assert!(app.pose_draft.is_none());
+
+        let auto = widget(egui::Id::new("test-seq-auto-key")).center();
+        for pressed in [true, false] { frame(&mut app, button(auto, pressed)); }
+        assert!(app.auto_key_active());
+        app.seek_sequence(12);
+        frame(&mut app, vec![]);
+        let (_, _, guide) = app.gizmo_guide(rect).unwrap();
+        let end = guide.origin + egui::vec2(50., -28.);
+        frame(&mut app, button(guide.origin, true));
+        frame(&mut app, move_mouse(end));
+        assert!(!app.project.sequence.tracks[&index].contains_key(&12));
+        frame(&mut app, button(end, false));
+        let moved_key = app.project.sequence.tracks[&index][&12];
+        assert_ne!(moved_key.scale, keyed.scale);
+        assert_eq!(Pose::capture(&app.project.actors[index]), base);
+
+        app.seek_sequence(23);
+        frame(&mut app, vec![]);
+        let reset = widget(egui::Id::new(("test-details-reset", "Location"))).center();
+        for pressed in [true, false] { frame(&mut app, button(reset, pressed)); }
+        assert_eq!(app.project.sequence.tracks[&index][&23].position, Vec3::ZERO);
+        assert_eq!(Pose::capture(&app.project.actors[index]), base);
+        app.run_command(&ctx, super::super::commands::Action::Undo);
+        assert!(!app.project.sequence.tracks[&index].contains_key(&23));
+        app.run_command(&ctx, super::super::commands::Action::Redo);
+        assert_eq!(app.project.sequence.tracks[&index][&23].position, Vec3::ZERO);
         assert!(app.save());
-        assert_eq!(Project::open(&app.project.root)?.sequence.sample(index, 12), Some(keyed));
+        let reopened = Project::open(&app.project.root)?;
+        assert_eq!(reopened.sequence.sample(index, 12), Some(moved_key));
+        assert_eq!(reopened.sequence.sample(index, 23).unwrap().position, Vec3::ZERO);
         Ok(())
     }
 }

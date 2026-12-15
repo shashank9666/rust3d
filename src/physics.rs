@@ -2,7 +2,8 @@
 //!
 //! Simulate at 120 Hz from authored initial transforms regardless of playback
 //! direction. Bounds stay axis aligned in world space: no contact torque,
-//! continuous collision detection, or triangle-mesh/heightfield collisions.
+//! or continuous collision detection. Static landscape support is a height sample,
+//! not a general triangle-mesh collider.
 
 use glam::{Mat4, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
@@ -47,6 +48,47 @@ impl PhysicsSettings {
             && self.linear_velocity.abs().max_element() <= 250.0
             && self.floor_height.is_finite()
             && self.floor_height.abs() <= 100_000.0
+    }
+}
+
+/// Only an explicit frame-zero key overrides the actor's starting pose.
+pub(crate) fn initial_transform(
+    actor: &crate::project::Actor,
+    key_at_zero: Option<&crate::sequence::Pose>,
+) -> Mat4 {
+    if let Some(key) = key_at_zero {
+        let mut start = actor.clone();
+        key.apply(&mut start);
+        start.transform()
+    } else {
+        actor.transform()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct GroundTransform {
+    to_world: Mat4,
+    from_world: Mat4,
+}
+
+impl GroundTransform {
+    /// An upright Landscape is single-valued in world X/Z, even after yaw or scaling.
+    pub(crate) fn new(to_world: Mat4) -> Option<Self> {
+        if !to_world.is_finite() || to_world.y_axis.y <= 0.
+            || to_world.y_axis.truncate().normalize_or_zero().dot(Vec3::Y) < 1. - 1e-6
+            || to_world.x_axis.y.abs() > 1e-5 || to_world.z_axis.y.abs() > 1e-5
+        {
+            return None;
+        }
+        let from_world = to_world.inverse();
+        from_world.is_finite().then_some(Self { to_world, from_world })
+    }
+
+    pub(crate) fn height(self, terrain: &crate::landscape::Terrain, x: f32, z: f32) -> Option<f32> {
+        let p = self.from_world.transform_point3(Vec3::new(x, 0., z));
+        let y = terrain.physics_surface_height(p.x, p.z)?;
+        let world_y = self.to_world.transform_point3(Vec3::new(p.x, y, p.z)).y;
+        world_y.is_finite().then_some(world_y)
     }
 }
 
@@ -109,11 +151,17 @@ impl State {
         })
     }
 
-    fn floor_contact(&mut self) {
-        if self.inverse_mass == 0.0 || self.center.y - self.half.y >= self.floor {
+    fn floor_contact(&mut self, ground: &impl Fn(f32, f32) -> Option<f32>) {
+        if self.inverse_mass == 0.0 {
             return;
         }
-        self.center.y = self.floor + self.half.y;
+        let floor = ground(self.center.x, self.center.z)
+            .filter(|height| height.is_finite())
+            .map_or(self.floor, |height| self.floor.max(height));
+        if self.center.y - self.half.y >= floor {
+            return;
+        }
+        self.center.y = floor + self.half.y;
         if self.velocity.y < 0.0 {
             let bounce = -self.velocity.y * self.restitution;
             self.velocity.y = if bounce >= REST_SPEED { bounce } else { 0.0 };
@@ -158,12 +206,12 @@ fn collide(a: &mut State, b: &mut State) {
     }
 }
 
-fn step(states: &mut [Option<State>], order: &mut [usize]) {
+fn step(states: &mut [Option<State>], order: &mut [usize], ground: &impl Fn(f32, f32) -> Option<f32>) {
     for state in states.iter_mut().flatten() {
         if state.inverse_mass > 0.0 {
             state.velocity.y -= state.gravity * STEP;
             state.center += state.velocity * STEP;
-            state.floor_contact();
+            state.floor_contact(ground);
         }
     }
 
@@ -189,7 +237,7 @@ fn step(states: &mut [Option<State>], order: &mut [usize]) {
                 states[b] = Some(second);
             }
         }
-        states.iter_mut().flatten().for_each(State::floor_contact);
+        states.iter_mut().flatten().for_each(|state| state.floor_contact(ground));
     }
 }
 
@@ -197,7 +245,16 @@ fn step(states: &mut [Option<State>], order: &mut [usize]) {
 /// original input is never mutated, so seeking backward is deterministic.
 /// Simulation is bounded to the first 30 seconds and subframes interpolate
 /// two consecutive fixed steps rather than integrating a variable last step.
+#[cfg(test)]
 pub fn sample_bodies(bodies: &[Body], time: f32) -> Vec<Mat4> {
+    sample_bodies_with_ground(bodies, time, |_, _| None)
+}
+
+pub(crate) fn sample_bodies_with_ground(
+    bodies: &[Body],
+    time: f32,
+    ground: impl Fn(f32, f32) -> Option<f32>,
+) -> Vec<Mat4> {
     if !time.is_finite() || time <= 0.0 || !bodies.iter().any(|body| body.settings.enabled) {
         return bodies.iter().map(|body| body.transform).collect();
     }
@@ -206,12 +263,12 @@ pub fn sample_bodies(bodies: &[Body], time: f32) -> Vec<Mat4> {
     let mut order: Vec<_> = (0..states.len()).collect();
     let frame = time.min(MAX_TIME) * STEP_HZ;
     for _ in 0..frame.floor() as usize {
-        step(&mut states, &mut order);
+        step(&mut states, &mut order, &ground);
     }
     let fraction = frame.fract();
     let next = if fraction > 0.0 {
         let mut next = states.clone();
-        step(&mut next, &mut order);
+        step(&mut next, &mut order, &ground);
         Some(next)
     } else {
         None
@@ -254,6 +311,28 @@ mod tests {
     }
 
     #[test]
+    fn frame_zero_transform_key_sets_the_actual_simulation_start() -> anyhow::Result<()> {
+        use crate::{project::{Project, SceneActorKind}, sequence::Pose};
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::open(dir.path())?;
+        let i = project.place_scene_actor(SceneActorKind::Empty, Vec3::new(1., 3., 2.))?;
+        let actor = &project.actors[i];
+        assert_eq!(initial_transform(actor, None), actor.transform());
+        let mut key = Pose::capture(actor);
+        key.position = Vec3::new(8., 6., 4.);
+        key.scale = 2.;
+        let mut simulated = body(0., 0.);
+        simulated.transform = initial_transform(actor, Some(&key));
+        assert_eq!(sample_bodies(&[simulated], 0.)[0].w_axis.truncate(), key.position);
+        let falling = sample_bodies(&[simulated], 0.5)[0];
+        assert!(falling.w_axis.y < 6. && falling.w_axis.y > 3.);
+        assert_eq!(falling.w_axis.x, 8.);
+        assert_eq!(falling.x_axis.length(), 2.);
+        assert_eq!(actor.position, Vec3::new(1., 3., 2.));
+        Ok(())
+    }
+
+    #[test]
     fn falls_then_rests_on_the_ground() {
         let body = body(0.0, 4.0);
         let input = [body];
@@ -263,6 +342,32 @@ mod tests {
         assert_eq!(y(5.0), 0.5);
         assert_eq!(y(9.0), 0.5);
         assert_eq!(y(0.5), y(0.5)); // repeated random-access sample
+    }
+
+    #[test]
+    fn elevated_landscape_catches_a_body_and_absent_landscape_uses_floor() -> anyhow::Result<()> {
+        let terrain = crate::landscape::Terrain::new(crate::landscape::TerrainRecord::flat())?;
+        let world = Mat4::from_scale_rotation_translation(
+            Vec3::new(2., 3., 2.),
+            glam::Quat::from_rotation_y(0.4),
+            Vec3::new(7., 2., -8.),
+        );
+        let mapped = GroundTransform::new(world).unwrap();
+        assert_eq!(mapped.height(&terrain, 7., -8.), Some(2.));
+        assert_eq!(mapped.height(&terrain, 100_000., 100_000.), None);
+        assert!(GroundTransform::new(Mat4::from_rotation_x(0.35)).is_none());
+
+        let mut moving = body(7., 9.);
+        moving.transform.w_axis.z = -8.;
+        let bodies = [moving];
+        let sample = |time| sample_bodies_with_ground(&bodies, time, |x, z| mapped.height(&terrain, x, z));
+        assert_eq!(sample(0.)[0], moving.transform);
+        assert!(sample(0.5)[0].w_axis.y < 9.);
+        assert_eq!(sample(5.)[0].w_axis.y, 2.5);
+        assert_eq!(sample_bodies(&bodies, 5.)[0].w_axis.y, 0.5);
+        let rewind = sample(0.5);
+        assert_eq!(rewind, sample(0.5));
+        Ok(())
     }
 
     #[test]

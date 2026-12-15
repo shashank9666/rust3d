@@ -34,3 +34,6 @@ This filter is preview-only and skips views using depth of field. It does not ro
 ### Volumetric cloud lighting
 
 With default, High, Epic, or Cinematic Effects, clouds attenuate sunlight through their own density. Low and Medium use simpler lighting; Cinematic takes more samples toward the sun. The setting does not add moving cloud shadows to terrain.
+
+
+The export dialog reports encoder startup, GPU pipeline preparation, the first shutter samples, frame counts, and finalization separately. The output can remain at 0% while shaders compile. Start with a short range and one sample when checking framing.

@@ -42,16 +42,29 @@ fn main() -> eframe::Result {
             std::process::exit(2);
         }
     }
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_inner_size(launcher::SPLASH_SIZE)
+        .with_decorations(false)
+        .with_resizable(false);
+    if let Ok(icon) = image::load_from_memory_with_format(
+        include_bytes!("assets/rust3d-icon.png"),
+        image::ImageFormat::Png,
+    ) {
+        let icon = icon.into_rgba8();
+        let (width, height) = icon.dimensions();
+        viewport = viewport.with_icon(eframe::egui::IconData {
+            rgba: icon.into_raw(),
+            width,
+            height,
+        });
+    }
     eframe::run_native(
         "Rust3D",
         eframe::NativeOptions {
             renderer: eframe::Renderer::Wgpu,
             centered: true,
             wgpu_options: native_graphics(),
-            viewport: eframe::egui::ViewportBuilder::default()
-                .with_inner_size(launcher::SPLASH_SIZE)
-                .with_decorations(false)
-                .with_resizable(false),
+            viewport,
             ..Default::default()
         },
         Box::new(move |cc| {

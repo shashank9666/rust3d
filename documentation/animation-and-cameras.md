@@ -1,5 +1,7 @@
 # Animation and cameras
 
+With Sequencer open, select an actor and press I in the viewport or click **Key Transform**. The first key creates the track. Enable **Auto Key** to record gizmo and Details transform edits at the playhead; with Auto Key off, edits to an already animated actor remain a preview until you key them.
+
 ## Sequencer
 
 The timeline defaults to frames **0–239** at **24, 25, 30 or 60 fps**. Set a Transform key, change the actor at another frame, and set a second key. Use Linear, Hold, or Ease In/Out on a segment. **Curves** displays transform channels, which share their key times. Open **Window → Cinematics → Animation Editor** for the separate shot preview and timeline.

@@ -152,13 +152,15 @@ fn content_folder_tile(ui: &mut egui::Ui, title: &str) -> egui::Response {
 struct PhysicsPreview {
     time: f32,
     inputs: Vec<(usize, crate::physics::Body)>,
+    ground_key: Option<(crate::physics::GroundTransform, u64)>,
     transforms: std::collections::BTreeMap<usize, glam::Mat4>,
 }
 
 fn physics_inputs<'a>(
-    actors: &[crate::project::Actor],
+    project: &Project,
     mesh_for: impl Fn(usize, &crate::project::Actor) -> Option<&'a GpuMesh>,
 ) -> Vec<(usize, crate::physics::Body)> {
+    let actors = &project.actors;
     if !actors
         .iter()
         .any(|a| a.visible && a.physics.is_some_and(|s| s.enabled))
@@ -174,7 +176,9 @@ fn physics_inputs<'a>(
             Some((
                 i,
                 crate::physics::Body {
-                    transform: a.transform(),
+                    transform: crate::physics::initial_transform(
+                        a, project.sequence.tracks.get(&i).and_then(|keys| keys.get(&0)),
+                    ),
                     bounds_min,
                     bounds_max,
                     settings,
@@ -187,6 +191,7 @@ fn physics_inputs<'a>(
 fn physics_transforms(
     inputs: &[(usize, crate::physics::Body)],
     time: f32,
+    ground: impl Fn(f32, f32) -> Option<f32>,
 ) -> std::collections::BTreeMap<usize, glam::Mat4> {
     if inputs.is_empty() {
         return Default::default();
@@ -194,7 +199,7 @@ fn physics_transforms(
     let bodies: Vec<_> = inputs.iter().map(|(_, b)| *b).collect();
     inputs
         .iter()
-        .zip(crate::physics::sample_bodies(&bodies, time))
+        .zip(crate::physics::sample_bodies_with_ground(&bodies, time, ground))
         .filter(|((_, b), _)| b.settings.enabled)
         .map(|((id, _), world)| (*id, world))
         .collect()
@@ -266,6 +271,8 @@ pub struct Editor {
     track_search: String,
     focus_track_search: bool,
     pose_draft: Option<(usize, u32, Pose)>,
+    auto_key: bool,
+    pending_details_key: bool,
     dirty: bool,
     autosave: autosave::Autosave,
     baked_lighting: Option<baked_lighting::BakedLighting>,
@@ -872,6 +879,8 @@ impl Editor {
             track_search: String::new(),
             focus_track_search: false,
             pose_draft: None,
+            auto_key: false,
+            pending_details_key: false,
             dirty: false,
             autosave: Default::default(),
             baked_lighting: None,
@@ -1358,8 +1367,10 @@ impl Editor {
                 }
                 ui.separator();
                 ui.label(RichText::new("Transform").strong());
-                if animated.is_some() {
-                    ui.small("Sequence preview · Key Transform to save edits");
+                if self.auto_key_active() {
+                    ui.small("Auto Key on · transform edits are keyed at the playhead");
+                } else if animated.is_some() {
+                    ui.small("Sequence preview · press I or Key Transform to keep edits");
                 }
 
                 if matches!(actor.scene, Some(crate::project::SceneActor::DirectionalLight(light)) if light.atmosphere_sun) {
@@ -1474,8 +1485,9 @@ impl Editor {
             self.remove_selected();
             return;
         }
+        let auto_key = self.auto_key_active();
         let old = &self.project.actors[index];
-        let actor_edit = (changed && animated.is_none() && Pose::capture(&actor) != initial_pose)
+        let actor_edit = (changed && !auto_key && animated.is_none() && Pose::capture(&actor) != initial_pose)
             || scene_changed
             || actor.visible != old.visible
             || actor.mobility != old.mobility
@@ -1511,8 +1523,9 @@ impl Editor {
             let pose = Pose::capture(&actor);
             if pose != initial_pose {
                 self.transport.playing = false;
-                if animated.is_some() {
+                if animated.is_some() || auto_key {
                     self.pose_draft = Some((index, self.transport.frame(), pose));
+                    self.pending_details_key = auto_key;
                 } else {
                     pose.apply(&mut self.project.actors[index]);
                     self.dirty = true;
@@ -1563,20 +1576,32 @@ impl Editor {
                     });
                     reset_vector_header(ui, "Initial velocity (units/sec)", &mut body.linear_velocity, defaults.linear_velocity);
                     xyz(ui, &mut body.linear_velocity, -250.0..=250., 0.1, None);
-                    ui.weak("Starts from the authored pose at frame 0. Simulated positions override transform keys.");
+                    ui.weak("Starts from the frame 0 transform key, or the actor pose if absent. Play or scrub forward to see simulation; later transform keys do not drive this body.");
+                    ui.weak("Contacts upright, visible Landscape above the Floor Y plane. Mesh colliders use box bounds.");
                 }
             }
         });
     }
 
     fn refresh_physics(&mut self) {
-        let inputs = physics_inputs(&self.project.actors, |_, a| self.meshes.get(a.asset));
+        let inputs = physics_inputs(&self.project, |_, a| self.meshes.get(a.asset));
         let time = self.transport.frame() as f32 / self.project.sequence.fps.max(1) as f32;
-        if self.physics_preview.time == time && self.physics_preview.inputs == inputs {
+        let ground = (!inputs.is_empty()).then(|| self.project.physics_landscape()).flatten();
+        let ground_key = ground.map(|(index, map, _)| {
+            let revision = self.meshes.get(self.project.actors[index].asset).map_or(0, GpuMesh::revision);
+            (map, revision)
+        });
+        if self.physics_preview.time == time && self.physics_preview.inputs == inputs
+            && self.physics_preview.ground_key == ground_key
+        {
             return;
         }
-        self.physics_preview.transforms = physics_transforms(&inputs, time);
+        self.physics_preview.transforms = physics_transforms(&inputs, time, |x, z| {
+            let (_, map, terrain) = ground?;
+            map.height(terrain, x, z)
+        });
         self.physics_preview.inputs = inputs;
+        self.physics_preview.ground_key = ground_key;
         self.physics_preview.time = time;
     }
 
@@ -3186,6 +3211,9 @@ impl Editor {
                     ]
                     .contains(&layer.id)
                 });
+        if drawer_shortcuts && !over_dedicated_editor {
+            self.viewport_insert_key_shortcut(ctx);
+        }
         if !self.exit_prompt && self.project_prompt.is_none() && !self.movie.is_open() && !self.file_ui.modal_open() {
             if self.project_settings.open
                 && !ctx.wants_keyboard_input()
@@ -3249,6 +3277,16 @@ impl Editor {
         if !self.chrome.immersive && !self.chrome.hide_sidebar
             && (!self.window_ui.hide_outliner || !self.window_ui.hide_details) {
             self.sidebars(ctx);
+        }
+        if self.pending_details_key && !ctx.input(|i| i.pointer.primary_down()) {
+            self.pending_details_key = false;
+            if let Some((actor, frame, pose)) = self.pose_draft {
+                if self.auto_key_active() && self.selected_actor == Some(actor)
+                    && self.transport.frame() == frame
+                {
+                    self.write_transform_key(actor, pose);
+                }
+            }
         }
         if !self.chrome.immersive {
             self.draw_modes(ctx);

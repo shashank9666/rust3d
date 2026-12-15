@@ -17,6 +17,6 @@ Use **Q/W/E/R** to select, move, rotate and scale. Drag a handle, and press **Es
 | Landscape | Sculpt and tint the native heightfield; import supported heightmaps and export height data |
 | Placement | Add cameras, sun/point/spot/rect/sky lights, fog, sky and available scene actors |
 | Particles | Seeded billboards driven by sequence time; edit emission, spread, lifetime and size |
-| Physics | Basic deterministic rigid-body motion using axis-aligned collision bounds and a flat floor. No live cloth or arbitrary terrain collision in the root workflow |
+| Physics | Deterministic, translation-only rigid bodies with axis-aligned mesh bounds, contact against upright visible Landscape under the body center, and a fallback Floor Y plane. The explicit frame 0 key initializes the body; later keys do not drive it. Play or scrub past frame 0 to see simulation. No contact-driven rotation, arbitrary mesh collision, or live cloth |
 
 Use a copy for destructive geometry experiments. Full history-based mesh editing, arbitrary material graphs, and open-world streaming should not be assumed.

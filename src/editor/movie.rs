@@ -16,7 +16,7 @@ use std::{
         atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
         mpsc, Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[path = "movie_spatial_aa.rs"]
@@ -291,6 +291,7 @@ impl Default for MovieUi {
 struct MovieJob {
     counts: Arc<Progress>,
     total: u32,
+    started: Instant,
     finished: mpsc::Receiver<Result<PathBuf>>,
 }
 
@@ -304,6 +305,54 @@ impl Drop for MovieJob {
 struct Progress {
     cancel: AtomicBool,
     written: AtomicU32,
+    phase: AtomicU32,
+    sample: AtomicU32,
+    samples: AtomicU32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum ExportPhase {
+    Preparing = 0,
+    Encoder,
+    Pipelines,
+    Frames,
+    Finalizing,
+}
+
+impl Progress {
+    fn set_phase(&self, phase: ExportPhase) {
+        self.phase.store(phase as u32, Relaxed);
+    }
+
+    fn caption(&self, total: u32, elapsed: Duration) -> String {
+        let done = self.written.load(Relaxed);
+        let phase = self.phase.load(Relaxed);
+        let caption = if self.cancel.load(Relaxed) {
+            "Cancelling export".into()
+        } else if phase == ExportPhase::Encoder as u32 {
+            "Starting FFmpeg encoder".into()
+        } else if phase == ExportPhase::Pipelines as u32 {
+            "Preparing GPU render pipelines".into()
+        } else if done == total || phase == ExportPhase::Finalizing as u32 {
+            "Finalizing output".into()
+        } else if phase == ExportPhase::Frames as u32 {
+            let sample = self.sample.load(Relaxed);
+            let samples = self.samples.load(Relaxed);
+            if done == 0 && samples > 1 {
+                format!("Rendering first frame · sample {sample}/{samples}")
+            } else {
+                format!("Rendering {done} / {total} frames")
+            }
+        } else {
+            "Preparing export".into()
+        };
+        if elapsed.as_secs() >= 3 {
+            format!("{caption} · {}s elapsed", elapsed.as_secs())
+        } else {
+            caption
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -393,6 +442,7 @@ struct MovieScene {
     unlit: bool,
     baked_shadow: Option<Arc<crate::light_bake::Shadow>>,
     physics: Vec<(usize, crate::physics::Body)>,
+    physics_ground: Option<(crate::physics::GroundTransform, crate::landscape::Terrain)>,
     dialogue: Option<Vec<u8>>,
 }
 
@@ -454,7 +504,10 @@ impl MovieScene {
             .blueprint
             .evaluate_subframe(subframe, self.sequence.fps);
         let time = subframe / self.sequence.fps.max(1) as f32;
-        let physics = super::physics_transforms(&self.physics, time);
+        let physics = super::physics_transforms(&self.physics, time, |x, z| {
+            let (map, terrain) = self.physics_ground.as_ref()?;
+            map.height(terrain, x, z)
+        });
         let transforms: Vec<_> = (0..self.actors.len())
             .map(|index| {
                 physics
@@ -635,18 +688,33 @@ impl Editor {
         let mut preview_framing = false;
         #[cfg(target_os = "windows")]
         let mut browse = false;
-        let res = egui::Modal::new(egui::Id::new("mp4_export")).show(ctx, |ui| {
-            ui.set_min_width(405.);
+        let screen = ctx.screen_rect();
+        let res = egui::Modal::new(egui::Id::new("mp4_export"))
+            .frame(egui::Frame::popup(&ctx.style()).inner_margin(egui::Margin::same(16)))
+            .show(ctx, |ui| {
+            ui.set_width((screen.width() - 42.).clamp(260., 535.));
+            ui.spacing_mut().item_spacing = egui::vec2(9., 7.);
+            ui.spacing_mut().interact_size.y = 27.;
             ui.heading(if self.movie.shot_edit { "Export Shot Edit" } else { "Export Sequencer" });
-            ui.label(if self.movie.shot_edit {
-                "Frame numbers refer to the assembled edit; animation and dialogue follow each source range."
+            if locked {
+                let format = if self.movie.format == ExportFormat::Mp4 { "MP4" } else { "PNG Sequence" };
+                let path = if self.movie.format == ExportFormat::Mp4 { &self.movie.destination } else { &self.movie.frame_folder };
+                ui.add(egui::Label::new(path).truncate()).on_hover_text(path);
+                ui.weak(format!("{format}  ·  {}  ·  {fps} fps  ·  Frames {}–{}",
+                    SIZES[self.movie.size].1, self.movie.first, self.movie.last));
             } else {
-                "Camera cuts are always used. Frames before the first cut use the free viewport."
-            });
-            ui.add_space(6.);
-            ui.add_enabled_ui(!locked, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Format");
+                ui.label(if self.movie.shot_edit {
+                    "Animation and dialogue follow the assembled shot ranges."
+                } else {
+                    "Uses camera cuts when present, and the free viewport before the first cut."
+                });
+                ui.add_space(5.);
+                egui::ScrollArea::vertical().id_salt("export-settings-scroll")
+                    .max_height((screen.height() - 180.).max(130.))
+                    .show(ui, |ui| {
+                ui.strong("Output");
+                ui.horizontal_wrapped(|ui| {
+                    export_field(ui, "Format");
                     ui.selectable_value(&mut self.movie.format, ExportFormat::Mp4, "MP4");
                     let png = ui.selectable_value(&mut self.movie.format, ExportFormat::PngSequence, "PNG Sequence");
                     #[cfg(test)]
@@ -658,8 +726,23 @@ impl Editor {
                     ExportFormat::Mp4 => ui.weak("H.264 with optional dialogue. FFmpeg must be available."),
                     ExportFormat::PngSequence => ui.weak("Lossless PNG frames in a new folder. No audio or FFmpeg required."),
                 };
-                ui.horizontal(|ui| {
-                    ui.label("Quality Preset");
+                ui.horizontal_wrapped(|ui| {
+                    let png = self.movie.format == ExportFormat::PngSequence;
+                    export_field(ui, if png { "Frames folder" } else { "Output file" });
+                    let path = if png { &mut self.movie.frame_folder } else { &mut self.movie.destination };
+                    ui.add(egui::TextEdit::singleline(path).desired_width((ui.available_width() - 90.).clamp(100., 285.)));
+                    #[cfg(target_os = "windows")]
+                    if !png {
+                        browse = ui.button("Browse.").clicked();
+                    }
+                });
+                ui.weak("Relative paths use the project folder.")
+                    .on_hover_text(self.project.root.display().to_string());
+                ui.add_space(3.);
+                ui.separator();
+                ui.strong("Quality");
+                ui.horizontal_wrapped(|ui| {
+                    export_field(ui, "Preset");
                     let mut selection = None;
                     let picker = egui::ComboBox::from_id_salt("movie-quality-presets")
                         .selected_text("Load Preset")
@@ -687,9 +770,10 @@ impl Editor {
                         self.movie.preset_notice = None;
                     }
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    export_field(ui, "Preset name");
                     ui.add(egui::TextEdit::singleline(&mut self.movie.preset_name)
-                        .hint_text("Preset name").desired_width(140.).char_limit(64));
+                        .hint_text("New preset").desired_width(132.).char_limit(64));
                     let name = self.movie.preset_name.trim();
                     let existing = self.movie.presets.0.contains_key(name);
                     let save = ui.add_enabled(valid_preset_name(name) && !existing, egui::Button::new("Save New Preset"));
@@ -705,24 +789,8 @@ impl Editor {
                 if let Some((ok, message)) = &self.movie.preset_notice {
                     if *ok { ui.weak(message); } else { ui.colored_label(ERROR, message); }
                 }
-                ui.weak("Presets save resolution, render scale and motion blur.");
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let png = self.movie.format == ExportFormat::PngSequence;
-                    ui.label(if png { "New frames folder" } else { "Output" });
-                    let path = if png { &mut self.movie.frame_folder } else { &mut self.movie.destination };
-                    ui.add(egui::TextEdit::singleline(path).desired_width(255.));
-                    #[cfg(target_os = "windows")]
-                    if !png {
-                        browse = ui.button("Browse.").clicked();
-                    }
-                });
-                ui.weak(format!(
-                    "Relative paths are saved in {}",
-                    self.project.root.display()
-                ));
-                ui.horizontal(|ui| {
-                    ui.label("Resolution");
+                ui.horizontal_wrapped(|ui| {
+                    export_field(ui, "Resolution");
                     egui::ComboBox::from_id_salt("movie-size")
                         .selected_text(SIZES[self.movie.size].1)
                         .show_ui(ui, |ui| {
@@ -752,8 +820,8 @@ impl Editor {
                 ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-export-widget-overlay"), widget_overlay.rect));
                 #[cfg(not(test))]
                 let _ = widget_overlay;
-                ui.horizontal(|ui| {
-                    ui.label("Frames");
+                ui.horizontal_wrapped(|ui| {
+                    export_field(ui, "Frame range");
                     let last_frame = if self.movie.shot_edit {
                         self.project.sequence.shot_edit_end().unwrap_or(0)
                     } else {
@@ -765,10 +833,11 @@ impl Editor {
                     if ui.small_button("Full Sequence").clicked() { self.movie.first = 0; self.movie.last = last_frame; }
                     ui.weak("(inclusive)");
                 });
+                ui.add_space(3.);
                 ui.separator();
                 ui.strong("Motion Blur");
-                ui.horizontal(|ui| {
-                    ui.label("Temporal Samples");
+                ui.horizontal_wrapped(|ui| {
+                    export_field(ui, "Temporal samples");
                     egui::ComboBox::from_id_salt("movie-temporal-samples")
                         .selected_text(if self.movie.shutter.samples == 1 {
                             "Off".into()
@@ -798,8 +867,8 @@ impl Editor {
                     );
                 });
                 ui.add_enabled_ui(self.movie.shutter.samples > 1 && self.movie.shutter.angle > 0.0, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Shutter Timing");
+                    ui.horizontal_wrapped(|ui| {
+                        export_field(ui, "Shutter timing");
                         egui::ComboBox::from_id_salt("movie-shutter-timing")
                             .selected_text(self.movie.shutter.timing.label())
                             .show_ui(ui, |ui| {
@@ -811,26 +880,26 @@ impl Editor {
                             .on_hover_text("Sample after (Open), around (Center), or before (Close) each frame. Samples never cross a cut.");
                     });
                 });
-                ui.weak("Export only. 4 samples at 180° is a good starting point.");
-            });
+                ui.weak("More samples improve motion blur but make export slower.");
+                });
+            }
+            ui.add_space(4.);
+            ui.separator();
             if let Some(error) = &self.movie.error {
                 ui.colored_label(ERROR, error);
             }
             if let Some(job) = &self.movie.job {
                 let done = job.counts.written.load(Relaxed);
-                let caption = if job.counts.cancel.load(Relaxed) {
-                    "Cancelling…".into()
-                } else if done == job.total {
-                    "Finalizing output.".into()
-                } else {
-                    format!("Rendering {done} / {} frames", job.total)
-                };
-                ui.add(egui::ProgressBar::new(done as f32 / job.total as f32).text(caption));
+                let caption = job.counts.caption(job.total, job.started.elapsed());
+                ui.label(caption);
+                let fraction = done as f32 / job.total as f32;
+                let bar = egui::ProgressBar::new(fraction).show_percentage().desired_width(ui.available_width());
+                ui.add(bar);
                 ui.horizontal(|ui| {
-                    if ui.small_button("Cancel export").clicked() {
+                    if ui.button("Cancel Export").clicked() {
                         job.counts.cancel.store(true, Relaxed);
                     }
-                    close = ui.small_button("Hide").clicked();
+                    close = ui.button("Hide").clicked();
                 });
             } else {
                 ui.horizontal(|ui| {
@@ -900,7 +969,9 @@ impl Editor {
         ensure!(opts.last <= opts.end_in(&self.project.sequence)?, "Export range goes past the sequence end");
         validate_destination(&opts.path)?;
         self.prepare_asset_modes(false);
-        let physics = super::physics_inputs(&self.project.actors, |_, a| self.meshes.get(a.asset));
+        let physics = super::physics_inputs(&self.project, |_, a| self.meshes.get(a.asset));
+        let physics_ground = (!physics.is_empty()).then(|| self.project.physics_landscape()).flatten()
+            .map(|(_, map, terrain)| (map, terrain.clone()));
         let mut rigs_remaining = crate::rig::ACTIVE_RIGS;
         let rigs = self
             .project
@@ -966,6 +1037,7 @@ impl Editor {
             unlit: self.gpu.unlit,
             baked_shadow: self.active_baked_shadow(),
             physics,
+            physics_ground,
             dialogue,
         };
         let state = self.gpu.render_state();
@@ -985,11 +1057,18 @@ impl Editor {
         self.movie.job = Some(MovieJob {
             counts,
             total,
+            started: Instant::now(),
             finished,
         });
         self.status = (true, "Rendering Sequencer output…".into());
         Ok(())
     }
+}
+
+fn export_field(ui: &mut egui::Ui, label: &str) {
+    ui.allocate_ui_with_layout(egui::vec2(112., 27.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.add(egui::Label::new(label).truncate());
+    });
 }
 
 fn validate_destination(path: &Path) -> Result<()> {
@@ -1026,6 +1105,7 @@ fn render_frames(
     size: [u32; 2],
     mut output: impl FnMut(&Viewport, &mut Option<wgpu::Buffer>, u32) -> Result<()>,
 ) -> Result<()> {
+    progress.set_phase(ExportPhase::Frames);
     viewport.set_baked_shadow(scene.baked_shadow.clone());
     let mut staging = None;
     for frame in opts.first..=opts.last {
@@ -1036,8 +1116,14 @@ fn render_frames(
         } else {
             (frame, opts.shutter.times(&scene.sequence, frame))
         };
+        if frame == opts.first {
+            progress.samples.store(n as u32, Relaxed);
+        }
         for (i, &time) in times[..n].iter().enumerate() {
             check_cancel(progress)?;
+            if frame == opts.first {
+                progress.sample.store((i + 1) as u32, Relaxed);
+            }
             scene.render(viewport, size, source, time, (n > 1).then_some((i, n)));
         }
         output(viewport, &mut staging, frame)?;
@@ -1085,6 +1171,7 @@ fn render_png_sequence(
         Ok(())
     })?;
     check_cancel(progress)?;
+    progress.set_phase(ExportPhase::Finalizing);
     // Claim a brand-new directory only after all frames are encoded. Never reuse
     // existing folders or files, even if the destination changed during capture.
     std::fs::create_dir(&opts.path).with_context(|| format!("Create new folder {}", opts.path.display()))?;
@@ -1109,6 +1196,7 @@ fn export_movie(
     opts: &Options,
     progress: &Progress,
 ) -> Result<PathBuf> {
+    progress.set_phase(ExportPhase::Preparing);
     check_cancel(progress)?;
     ensure!(opts.last <= opts.end_in(&scene.sequence)?, "Export range goes past the sequence end");
     ensure!(
@@ -1131,14 +1219,21 @@ fn export_movie(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let render_size = capture_size(opts.size, opts.supersample);
-    let mut viewport = Viewport::new_capture(state);
-    ensure!(
-        viewport.drawable_size(render_size) == render_size,
-        "Render scale exceeds this GPU's texture limit; try 100% render scale."
-    );
+    let capture_viewport = || -> Result<Viewport> {
+        progress.set_phase(ExportPhase::Pipelines);
+        check_cancel(progress)?;
+        let viewport = Viewport::new_capture(state);
+        check_cancel(progress)?;
+        ensure!(
+            viewport.drawable_size(render_size) == render_size,
+            "Render scale exceeds this GPU's texture limit; try 100% render scale."
+        );
+        Ok(viewport)
+    };
     if opts.format == ExportFormat::PngSequence {
-        return render_png_sequence(scene, &mut viewport, opts, progress, render_size);
+        return render_png_sequence(scene, &mut capture_viewport()?, opts, progress, render_size);
     }
+    progress.set_phase(ExportPhase::Encoder);
     let temporary = tempfile::Builder::new()
         .prefix(".re5-export-")
         .suffix(".mp4")
@@ -1226,6 +1321,9 @@ fn export_movie(
         .context("Could not start FFmpeg. Install a build with libx264 and add it to PATH, or set RE5_FFMPEG to the executable")?;
 
     let rendering = (|| -> Result<()> {
+        // Start FFmpeg before expensive shader compilation so a missing executable
+        // is reported immediately rather than looking like a frozen first frame.
+        let mut viewport = capture_viewport()?;
         let mut input = child.stdin.take().context("FFmpeg input unavailable")?;
         render_frames(scene, &mut viewport, opts, progress, render_size, |viewport, staging, _| {
             if spatial.is_none() && overlay.is_none() {
@@ -1244,10 +1342,21 @@ fn export_movie(
             input.write_all(image).context("send resolved frame to FFmpeg")
         })
     })();
+    progress.set_phase(ExportPhase::Finalizing);
     if rendering.is_err() {
         let _ = child.kill();
     }
-    let status = child.wait().context("wait for FFmpeg")?;
+    let status = loop {
+        if let Some(status) = child.try_wait().context("poll FFmpeg")? {
+            break status;
+        }
+        if progress.cancel.load(Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            check_cancel(progress)?;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
     check_cancel(progress)?;
     if !status.success() || rendering.is_err() {
         use std::io::{Seek, SeekFrom};
@@ -1275,6 +1384,24 @@ mod tests {
         project::{Project, SceneActorKind, Starter},
     };
     use glam::Vec3;
+
+    #[test]
+    fn zero_frame_export_reports_setup_and_first_shutter_sample_distinctly() {
+        let progress = Progress::default();
+        assert_eq!(progress.caption(51, Duration::ZERO), "Preparing export");
+        progress.set_phase(ExportPhase::Encoder);
+        assert_eq!(progress.caption(51, Duration::ZERO), "Starting FFmpeg encoder");
+        progress.set_phase(ExportPhase::Pipelines);
+        assert_eq!(progress.caption(51, Duration::from_secs(47)), "Preparing GPU render pipelines · 47s elapsed");
+        progress.set_phase(ExportPhase::Frames);
+        progress.samples.store(4, Relaxed);
+        progress.sample.store(2, Relaxed);
+        assert_eq!(progress.caption(51, Duration::ZERO), "Rendering first frame · sample 2/4");
+        progress.written.store(1, Relaxed);
+        assert_eq!(progress.caption(51, Duration::ZERO), "Rendering 1 / 51 frames");
+        progress.set_phase(ExportPhase::Finalizing);
+        assert_eq!(progress.caption(51, Duration::ZERO), "Finalizing output");
+    }
 
     #[test]
     #[ignore = "Windows/workstation GPU and FFmpeg; exercises the Shot Edit editor and worker"]
@@ -1686,7 +1813,7 @@ mod tests {
         let project = Project::open(std::path::Path::new(&project_dir))?;
         let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
         app.prepare_asset_modes(false);
-        let physics = super::super::physics_inputs(&app.project.actors, |_, a| app.meshes.get(a.asset));
+        let physics = super::super::physics_inputs(&app.project, |_, a| app.meshes.get(a.asset));
         let meshes: Vec<_> = app.project.actors.iter().map(|a| {
             (a.visible && a.scene.is_none()).then(|| app.meshes.get(a.asset).cloned()).flatten()
         }).collect();
@@ -1700,7 +1827,7 @@ mod tests {
             widget_blueprint: Default::default(), camera: app.camera,
             view: app.free_view_config(), exposure_ev: app.viewport_exposure_ev(),
             display_grade: app.display_grade(), outdoor: app.project.outdoor, unlit: false,
-            baked_shadow: app.active_baked_shadow(), physics, dialogue: None,
+            baked_shadow: app.active_baked_shadow(), physics, physics_ground: None, dialogue: None,
         };
         if let Ok(raw) = std::env::var("R3D_CONTACT_FOOT_ACTOR") {
             let index: usize = raw.parse()?;
@@ -1800,7 +1927,7 @@ mod tests {
             sequence: app.project.sequence.clone(), blueprint: Default::default(),
             widget_blueprint: Default::default(), camera: OrbitCamera::default(),
             view: ViewConfig::default(), exposure_ev: 0., display_grade: Default::default(),
-            outdoor: false, unlit: true, baked_shadow: None, physics: vec![], dialogue: None,
+            outdoor: false, unlit: true, baked_shadow: None, physics: vec![], physics_ground: None, dialogue: None,
         };
         let camera_at = |time| {
             let matrices: Vec<_> = (0..scene.actors.len()).map(|i| scene.transform(i, time, None)).collect();
@@ -1864,7 +1991,7 @@ mod tests {
             camera: OrbitCamera::default(),
             view: ViewConfig::default(),
             exposure_ev: 0., display_grade: Default::default(), outdoor: false,
-            unlit: false, baked_shadow: None, physics: vec![], dialogue: None,
+            unlit: false, baked_shadow: None, physics: vec![], physics_ground: None, dialogue: None,
         };
         let mut viewport = Viewport::new_capture(&gpu);
         scene.render(&mut viewport, [64, 64], 2, 2., None);
@@ -1914,6 +2041,7 @@ mod tests {
             unlit: false,
             baked_shadow: None,
             physics: vec![],
+            physics_ground: None,
             dialogue: None,
         };
         let mut viewport = Viewport::new_capture(&gpu);
@@ -2512,6 +2640,7 @@ mod tests {
             unlit: false,
             baked_shadow: None,
             physics: vec![],
+            physics_ground: None,
             dialogue: None,
         };
         let fps = app.project.sequence.fps;
@@ -2865,7 +2994,7 @@ mod tests {
             !app.follow_camera_cuts,
             "export is independent of editor lock"
         );
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let deadline = std::time::Instant::now() + Duration::from_secs(300);
         while app.movie.job.is_some() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(40));
             draw(&mut app, vec![]);

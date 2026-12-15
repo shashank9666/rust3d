@@ -1759,6 +1759,15 @@ impl Project {
         }
     }
 
+    pub(crate) fn physics_landscape(
+        &self,
+    ) -> Option<(usize, crate::physics::GroundTransform, &landscape::Terrain)> {
+        let index = self.terrain_actor()?;
+        let actor = self.actors.get(index)?.visible.then_some(&self.actors[index])?;
+        let ground = crate::physics::GroundTransform::new(actor.transform())?;
+        Some((index, ground, self.terrain.as_ref()?))
+    }
+
     pub fn terrain_local_height(&self, x: f32, z: f32) -> Option<f32> {
         self.terrain.as_ref()?.surface_height(x, z)
     }

@@ -341,6 +341,26 @@ impl MovieUi {
         self.open
     }
 
+    fn options(&self, root: &Path) -> Result<Options> {
+        let mut opts = Options::for_format(
+            root,
+            match self.format {
+                ExportFormat::Mp4 => &self.destination,
+                ExportFormat::PngSequence => &self.frame_folder,
+            },
+            SIZES[self.size].0,
+            self.first,
+            self.last,
+            self.format,
+        )?;
+        opts.shutter = self.shutter;
+        opts.supersample = self.supersample;
+        opts.cinematic_shadows = self.cinematic_shadows;
+        opts.widget_overlay = self.widget_overlay;
+        opts.shot_edit = self.shot_edit;
+        Ok(opts)
+    }
+
     fn apply_preset(&mut self, preset: RenderPreset) {
         if let Some(size) = SIZES.iter().position(|(size, _)| *size == preset.size) {
             self.size = size;
@@ -550,6 +570,31 @@ impl Options {
     fn total(&self) -> u32 {
         self.last - self.first + 1
     }
+
+    fn preflight(&self, sequence: &Sequence) -> Result<RenderPreflight> {
+        ensure!(self.first <= self.last, "First frame must not follow the last frame.");
+        let end = self.end_in(sequence)?;
+        ensure!(self.last <= end, "Export range goes past the sequence end (frame {end}).");
+        validate_destination(&self.path)?;
+        Ok(RenderPreflight {
+            first_camera: if self.shot_edit {
+                sequence.shot_edit_map().at(self.first, sequence.camera_cuts())
+                    .context("No shot covers the first output frame.")?.camera
+            } else {
+                sequence.cut_at(self.first)
+            },
+            frames: self.total(),
+            duration_s: f64::from(self.total()) / f64::from(sequence.fps.max(1)),
+            omits_dialogue: self.format == ExportFormat::PngSequence && sequence.dialogue.is_some(),
+        })
+    }
+}
+
+struct RenderPreflight {
+    first_camera: Option<usize>,
+    frames: u32,
+    duration_s: f64,
+    omits_dialogue: bool,
 }
 
 // ACTIVE_RIGS is an interactive CPU budget, not a limit on the cast.
@@ -1113,8 +1158,26 @@ impl Editor {
                     close = ui.button("Hide").clicked();
                 });
             } else {
+                let preflight = self.movie.options(&self.project.root)
+                    .and_then(|opts| opts.preflight(&self.project.sequence));
+                ui.strong("Render Check");
+                match &preflight {
+                    Ok(check) => {
+                        ui.weak(format!("{} frames  |  {:.2} s", check.frames, check.duration_s));
+                        if let Some(camera) = check.first_camera.and_then(|id| self.project.actors.get(id)) {
+                            let caption = format!("Opening camera: {}", camera.name);
+                            ui.add(egui::Label::new(&caption).truncate()).on_hover_text(caption);
+                        } else {
+                            ui.label("First frame uses the free viewport. Add a camera cut if unintended.");
+                        }
+                        if check.omits_dialogue {
+                            ui.label("PNG frames do not include the sequence audio. Choose MP4 for sound.");
+                        }
+                    }
+                    Err(error) => { ui.colored_label(ERROR, format!("{error:#}")); }
+                }
                 ui.horizontal(|ui| {
-                    let submit = ui.button("Start Export");
+                    let submit = ui.add_enabled(preflight.is_ok(), egui::Button::new("Start Export"));
                     #[cfg(test)]
                     ui.ctx().data_mut(|d| {
                         d.insert_temp(egui::Id::new("test-export-start"), submit.rect)
@@ -1151,25 +1214,8 @@ impl Editor {
             self.open_animation_editor();
         }
         if start {
-            let result = Options::for_format(
-                &self.project.root,
-                match self.movie.format {
-                    ExportFormat::Mp4 => &self.movie.destination,
-                    ExportFormat::PngSequence => &self.movie.frame_folder,
-                },
-                SIZES[self.movie.size].0,
-                self.movie.first,
-                self.movie.last,
-                self.movie.format,
-            )
-            .and_then(|mut opts| {
-                opts.shutter = self.movie.shutter;
-                opts.supersample = self.movie.supersample;
-                opts.cinematic_shadows = self.movie.cinematic_shadows;
-                opts.widget_overlay = self.movie.widget_overlay;
-                opts.shot_edit = self.movie.shot_edit;
-                self.start_movie(opts, ctx)
-            });
+            let result = self.movie.options(&self.project.root)
+                .and_then(|opts| self.start_movie(opts, ctx));
             if let Err(error) = result {
                 self.movie.error = Some(format!("{error:#}"));
             }
@@ -1254,8 +1300,7 @@ impl Editor {
 
     fn start_movie(&mut self, opts: Options, ctx: &egui::Context) -> Result<()> {
         ensure!(self.movie.job.is_none(), "An export is already running");
-        ensure!(opts.last <= opts.end_in(&self.project.sequence)?, "Export range goes past the sequence end");
-        validate_destination(&opts.path)?;
+        opts.preflight(&self.project.sequence)?;
         let scene = self.movie_snapshot(&opts)?;
         let state = self.gpu.render_state();
         let seed = self.gpu.capture_pipeline_seed();
@@ -3182,6 +3227,41 @@ mod tests {
         progress.cancel.store(true, Relaxed);
         assert!(check_cancel(&progress).is_err());
         assert_eq!(std::fs::read_to_string(&opts.path)?, "existing video");
+        Ok(())
+    }
+
+    #[test]
+    fn render_preflight_matches_opening_cut_and_blocks_bad_output() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut project = Project::open(tmp.path())?;
+        let camera = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::ZERO)?;
+        project.sequence.set_cut(8, camera, &project.actors)?;
+        let mut opts = Options::new(tmp.path(), "check.mp4", [1920, 1080], 7, 9)?;
+
+        let check = opts.preflight(&project.sequence)?;
+        assert_eq!(check.first_camera, None);
+        assert_eq!(check.frames, 3);
+        assert!((check.duration_s - 3.0 / f64::from(project.sequence.fps)).abs() < 1e-8);
+        assert!(!check.omits_dialogue);
+
+        opts.first = 8;
+        assert_eq!(opts.preflight(&project.sequence)?.first_camera, Some(camera));
+        opts.shot_edit = true;
+        assert!(opts.preflight(&project.sequence).err().unwrap().to_string()
+            .contains("Add a shot"));
+        opts.shot_edit = false;
+        opts.last = project.sequence.last_frame() + 1;
+        assert!(opts.preflight(&project.sequence).err().unwrap().to_string()
+            .contains("past the sequence end"));
+
+        opts.last = 9;
+        std::fs::write(&opts.path, "existing output")?;
+        assert!(opts.preflight(&project.sequence).err().unwrap().to_string()
+            .contains("already exists"));
+        assert_eq!(std::fs::read_to_string(&opts.path)?, "existing output");
+        opts.path = tmp.path().join("missing").join("output.mp4");
+        assert!(opts.preflight(&project.sequence).err().unwrap().to_string()
+            .contains("folder does not exist"));
         Ok(())
     }
 

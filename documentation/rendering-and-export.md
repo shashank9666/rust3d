@@ -37,6 +37,8 @@ This filter is preview-only and skips views using depth of field. It does not ro
 4. In **Anti-Aliasing & Motion Blur**, choose **Sampled shutter** for the existing multi-render method, or **Fast motion vectors** to shade once and blur from camera and rigid-object motion. The shutter timing is clipped to the current shot; neither mode samples the previous camera across a cut.
 5. Export H.264 MP4 with FFmpeg or choose lossless PNG frames without FFmpeg. PNG sequences carry no audio; video includes dialogue if it overlaps the range. Editor guides and overlays do not render.
 
+Before starting, **Render Check** shows the inclusive output frame count, runtime, and opening camera for the selected range. If the first frame would use the free viewport, the check warns without preventing the export. PNG export warns when the sequence has audio that the image files cannot carry. An invalid range or destination blocks the job before starting the encoder or GPU work. Encoder and device failures can still be reported after the job starts.
+
 **Fast motion vectors** exports one shaded color image per frame plus a cheap
 motion/depth pass. It approximates camera and rigid-object blur with a bounded
 screen-space trail. Use **Sampled shutter** when hair, cloth, facial or skin

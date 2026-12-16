@@ -802,6 +802,10 @@ pub(crate) mod face_bones;
 #[path = "walk_fit.rs"]
 mod walk_fit;
 
+#[cfg(test)]
+#[path = "clip_continuity.rs"]
+mod clip_continuity;
+
 #[path = "vrm_constraints.rs"]
 mod vrm_constraints;
 
@@ -845,6 +849,21 @@ pub(crate) fn similarity_rotation(m: Mat4) -> Option<Quat> {
         return None;
     }
     Some(Quat::from_mat3(&glam::Mat3::from_cols(x, y, z)).normalize())
+}
+
+/// Carry the sampled bend direction from the hip-to-ankle axis onto the
+/// planted axis. Projecting the old knee directly onto the new axis can
+/// flip its bend mid-turn when the target ray passes through the knee.
+fn planted_knee_pole(hip: Vec3, knee: Vec3, ankle: Vec3, target: Vec3) -> Option<Vec3> {
+    let from = (ankle - hip).try_normalize()?;
+    let to = (target - hip).try_normalize()?;
+    let thigh = knee - hip;
+    let bend = thigh.reject_from_normalized(from);
+    // Degenerate source pose or ambiguous half-turn: keep the IK fallback.
+    if bend.length_squared() <= thigh.length_squared() * 1e-8 || from.dot(to) < -0.9999 {
+        return None;
+    }
+    Some(hip + Quat::from_rotation_arc(from, to) * bend)
 }
 
 impl Rig {
@@ -1630,7 +1649,8 @@ impl Rig {
             }
             if weight <= 0. { continue; }
             let target = original.lerp(contact.position, weight);
-            if self.apply_limb(chain, &mut local, &global, target).is_some() {
+            let pole = planted_knee_pole(point(upper), point(lower), original, target);
+            if self.apply_limb_with_pole(chain, &mut local, &global, target, pole).is_some() {
                 global = self.global_poses(&local);
             }
             // Match the ankle's world orientation independently of knee/hip

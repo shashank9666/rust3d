@@ -1007,10 +1007,7 @@ impl Editor {
         }
     }
 
-    fn start_movie(&mut self, opts: Options, ctx: &egui::Context) -> Result<()> {
-        ensure!(self.movie.job.is_none(), "An export is already running");
-        ensure!(opts.last <= opts.end_in(&self.project.sequence)?, "Export range goes past the sequence end");
-        validate_destination(&opts.path)?;
+    fn movie_snapshot(&mut self, opts: &Options) -> Result<MovieScene> {
         self.prepare_asset_modes(false);
         let physics = super::physics_inputs(&self.project, |_, a| self.meshes.get(a.asset));
         let physics_ground = (!physics.is_empty()).then(|| self.project.physics_landscape()).flatten()
@@ -1027,7 +1024,7 @@ impl Editor {
             })
             .transpose()?
             .flatten();
-        let scene = MovieScene {
+        Ok(MovieScene {
             actors: self.project.actors.clone(),
             rigs,
             meshes: self
@@ -1059,7 +1056,14 @@ impl Editor {
             physics: crate::physics::Playback::new(physics).into(),
             physics_ground,
             dialogue,
-        };
+        })
+    }
+
+    fn start_movie(&mut self, opts: Options, ctx: &egui::Context) -> Result<()> {
+        ensure!(self.movie.job.is_none(), "An export is already running");
+        ensure!(opts.last <= opts.end_in(&self.project.sequence)?, "Export range goes past the sequence end");
+        validate_destination(&opts.path)?;
+        let scene = self.movie_snapshot(&opts)?;
         let state = self.gpu.render_state();
         let total = opts.total();
         let counts = Arc::new(Progress::default());
@@ -1345,6 +1349,10 @@ fn export_movie(
         })
     })
 }
+
+#[cfg(test)]
+#[path = "movie_cut_test.rs"]
+mod movie_cut_test;
 
 #[cfg(test)]
 #[path = "face_export_test.rs"]

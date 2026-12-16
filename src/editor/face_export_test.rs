@@ -7,6 +7,33 @@ use crate::{
 };
 use glam::Vec3;
 
+#[path = "face_layers_test.rs"]
+mod layers;
+
+// Inspect the movie worker's pose sampler without constructing render meshes.
+// The separate start_movie calls below exercise real output.
+fn pose_snapshot(app: &Editor) -> MovieScene {
+    MovieScene {
+        actors: app.project.actors.clone(),
+        meshes: vec![],
+        rigs: movie_rigs(&app.project),
+        sequence: app.project.sequence.clone(),
+        blueprint: app.project.blueprint.clone(),
+        widget_blueprint: Default::default(),
+        camera: app.camera,
+        view: app.free_view_config(),
+        exposure_ev: 0.,
+        display_grade: Default::default(),
+        outdoor: false,
+        unlit: false,
+        cinematic_shadows: false,
+        baked_shadow: None,
+        physics: Default::default(),
+        physics_ground: None,
+        dialogue: None,
+    }
+}
+
 #[test]
 #[ignore = "native wgpu adapter and FFmpeg required"]
 fn eye_jaw_keys_reach_sequencer_and_export_without_a_body_track() -> Result<()> {
@@ -107,25 +134,7 @@ fn eye_jaw_keys_reach_sequencer_and_export_without_a_body_track() -> Result<()> 
         yaw: 0.,
         pitch: 0.,
     };
-    let movie = MovieScene {
-        actors: app.project.actors.clone(),
-        meshes: vec![],
-        rigs: movie_rigs(&app.project),
-        sequence: app.project.sequence.clone(),
-        blueprint: app.project.blueprint.clone(),
-        widget_blueprint: Default::default(),
-        camera: app.camera,
-        view: app.free_view_config(),
-        exposure_ev: 0.,
-        display_grade: Default::default(),
-        outdoor: false,
-        unlit: false,
-        cinematic_shadows: false,
-        baked_shadow: None,
-        physics: Default::default(),
-        physics_ground: None,
-        dialogue: None,
-    };
+    let movie = pose_snapshot(&app);
     let rig = movie.rigs[actor]
         .as_ref()
         .context("missing face-only movie rig")?;

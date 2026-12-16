@@ -3838,6 +3838,10 @@ fn upload_vertices(device: &wgpu::Device, vertices: &[Vertex], label: &str) -> G
 }
 
 #[cfg(test)]
+#[path = "shadow_motion_tests.rs"]
+mod shadow_motion_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -4259,7 +4263,7 @@ mod tests {
     fn gpu_fixture() -> egui_wgpu::RenderState {
         gpu_fixture_with_preference(wgpu::PowerPreference::None)
     }
-    fn gpu_fixture_with_preference(power_preference: wgpu::PowerPreference) -> egui_wgpu::RenderState {
+    pub(super) fn gpu_fixture_with_preference(power_preference: wgpu::PowerPreference) -> egui_wgpu::RenderState {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
         let adapter =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference, ..Default::default() }))
@@ -6511,25 +6515,34 @@ mod tests {
     #[test]
     #[ignore = "requires a wgpu adapter"]
     fn hdr_lens_flare_follows_bright_source_and_matches_shutter() {
-        let state = gpu_fixture();
+        let state = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        eprintln!("Lens flare adapter: {:?}", state.adapter.get_info());
         let mut v = Viewport::new_capture(&state);
         v.show_grid = false;
         v.unlit = true;
         v.exposure_ev = 3.;
         let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0. };
-        let mesh = v.upload(&Mesh {
+        let panel = |color| v.upload(&Mesh {
             vertices: [
-                [-1.6,-0.14,0.], [-0.95,-0.14,0.], [-0.95,0.14,0.],
-                [-1.6,-0.14,0.], [-0.95,0.14,0.], [-1.6,0.14,0.],
+                [0., -0.5, 0.], [1., -0.5, 0.], [1., 0.5, 0.],
+                [0., -0.5, 0.], [1., 0.5, 0.], [0., 0.5, 0.],
             ].into_iter().map(|position| Vertex {
-                position, normal: [0.,0.,1.], color: [1.;3],
+                position, normal: [0., 0., 1.], color,
             }).collect(),
             ..Mesh::default()
         });
+        let mesh = panel([1.; 3]);
+        let blocker = panel([0.; 3]);
+        // Place quads on exact pixel boundaries, even at different depths.
+        let slope = camera.basis(v.view_config()).vertical_half / 32.;
+        let rect = |left: f32, width: f32, z: f32| {
+            let unit = (camera.distance - z) * slope;
+            Mat4::from_translation(Vec3::new((left - 32.) * unit, 0., z))
+                * Mat4::from_scale(Vec3::new(width * unit, 6. * unit, 1.))
+        };
+        let lamp = Instance { mesh: &mesh, transform: rect(1., 13., 0.), selected: false };
         let draw = |v: &mut Viewport, temporal| {
-            v.render_temporal([64,64], &camera, &[Instance {
-                mesh: &mesh, transform: Mat4::IDENTITY, selected: false,
-            }], temporal);
+            v.render_temporal([64, 64], &camera, &[lamp], temporal);
         };
         draw(&mut v, None);
         let off = read64(&state, &v);
@@ -6537,19 +6550,72 @@ mod tests {
         draw(&mut v, None);
         let on = read64(&state, &v);
         let center_byte = |x: usize| (32 * 64 + x) * 4 + 2;
-        let peak = (38..55).map(|x| {
-            on[center_byte(x)].saturating_sub(off[center_byte(x)])
-        }).max().unwrap();
+        let delta = |rgba: &[u8], x| rgba[center_byte(x)].saturating_sub(off[center_byte(x)]);
+        let ghost_peak = |rgba: &[u8]| (38..56).map(|x| delta(rgba, x)).max().unwrap();
+        let peak = ghost_peak(&on);
         assert!(peak >= 12, "bright source did not produce an opposite-side ghost: {peak}");
-        draw(&mut v, Some((0,2)));
-        draw(&mut v, Some((1,2)));
+        draw(&mut v, Some((0, 2)));
+        draw(&mut v, Some((1, 2)));
         let parity = read64(&state, &v).iter().zip(&on)
             .map(|(a,b)| a.abs_diff(*b)).max().unwrap();
         assert!(parity <= 1, "stationary HDR preview vs shutter delta: {parity}");
         v.display_grade.lens_flare_threshold = 16.;
         draw(&mut v, None);
         assert!(read64(&state, &v) == off, "sub-threshold input should match disabled flare");
-        eprintln!("lens ghost peak +{peak} sRGB codes; shutter delta {parity}");
+        v.display_grade.lens_flare_threshold = 2.;
+        v.display_grade.lens_flare = 0.15;
+        draw(&mut v, None);
+        let dim = ghost_peak(&read64(&state, &v));
+        assert!(dim > 0 && dim < peak, "adjustable ghost intensity: {dim} vs {peak}");
+
+        // Pixel 14 borders the lamp but sits outside the nearest green ghost.
+        v.display_grade.lens_flare = 0.;
+        v.display_grade.bloom = 1.;
+        draw(&mut v, None);
+        let bloom = read64(&state, &v);
+        let halo = delta(&bloom, 14);
+        assert!(halo >= 12 && ghost_peak(&bloom) == 0 && delta(&on, 14) == 0);
+        v.display_grade.lens_flare = 0.6;
+        draw(&mut v, None);
+        let both = read64(&state, &v);
+        assert_eq!((delta(&both, 14), ghost_peak(&both)), (halo, peak));
+        v.display_grade.bloom = 0.;
+
+        // Opaque foreground geometry hides progressively more of the lamp.
+        let energy = |rgba: &[u8]| (38..56).map(|x| u32::from(delta(rgba, x))).sum::<u32>();
+        let masked = [7., 14.].map(|width| {
+            let screen = Instance { mesh: &blocker, transform: rect(0., width, 2.), selected: false };
+            v.render([64, 64], &camera, &[lamp, screen]);
+            energy(&read64(&state, &v))
+        });
+        assert!(energy(&on) > masked[0] && masked[0] > 0 && masked[1] == 0,
+            "occluded ghost energy: {} -> {masked:?}", energy(&on));
+
+        // The first three positions show the same three lit columns: the
+        // ghost must fade *before* the lens clips any part of the lamp.
+        let fade = [7., 1., 0., -5.].map(|left| {
+            let strip = Instance { transform: rect(left, 3., 0.), ..lamp };
+            v.render([64, 64], &camera, &[strip]);
+            ghost_peak(&read64(&state, &v))
+        });
+        assert!(fade.windows(2).all(|pair| pair[0] > pair[1]) && fade[3] == 0,
+            "moving the lamp through the gate should taper its ghosts: {fade:?}");
+
+        // Cut between two cameras without clearing any targets ourselves.
+        // The next shot's first four-sample frame must match a clean render.
+        let away = OrbitCamera { target: Vec3::X * 4., ..camera };
+        let frame = |v: &mut Viewport, cam: &OrbitCamera| {
+            for i in 0..4 {
+                v.render_movie_sample([64, 64], cam, &[lamp], Some((i, 4)));
+            }
+            read64(&state, v)
+        };
+        let clean = frame(&mut v, &away);
+        assert_eq!(ghost_peak(&clean), 0);
+        assert!(ghost_peak(&frame(&mut v, &camera)) >= 12);
+        assert!(frame(&mut v, &away) == clean, "previous shot leaked through the camera cut");
+        eprintln!("lens ghost +{peak}, dim +{dim}, halo +{halo}, shutter delta {parity}, \
+            occlusion {} -> {masked:?}, edge {fade:?}, shot cut exact", energy(&on));
     }
 
     #[test]
@@ -7465,7 +7531,8 @@ mod tests {
     #[ignore = "requires a native wgpu adapter"]
     fn height_and_aerial_fog_compose_independently_at_near_and_far_depths() {
         use crate::project::{AtmosphereSettings, FogSettings, SceneActor};
-        let state = gpu_fixture();
+        let state = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        eprintln!("Fog acceptance adapter: {:?}", state.adapter.get_info());
         let mut view = Viewport::new_capture(&state);
         view.show_grid = false;
         view.outdoor = true;
@@ -7515,6 +7582,9 @@ mod tests {
         let high_uniform = render(&mut view, 90., 20., 0.012, 0., 0.).0;
         assert!(high_height[1].abs_diff(high_none[1]) < 10 && high_uniform[1] > high_height[1] + 30,
             "height falloff must clear high objects without clearing the lower deck: {high_none:?}, {high_height:?}, {high_uniform:?}");
+        eprintln!("Fog RGB off/height/aerial/both: near={:?}, far={:?}; elevated green off/height/uniform={:?}; sky stable.",
+            [near_none, near_height, near_aerial, near_both], [far_none, far_height, far_aerial, far_both],
+            [high_none[1], high_height[1], high_uniform[1]]);
     }
 
     #[test]

@@ -290,9 +290,16 @@ fn directional_kernel(offset: vec2<i32>, radius: i32, tier: u32) -> f32 {
 }
 
 fn live_visibility(world: vec3<f32>, normal: vec3<f32>, cosine: f32, receiver_plane: vec3<f32>, source: f32) -> f32 {
-    let p = (live_shadow.world_to_atlas * vec4<f32>(world + normal * 0.045, 1.0)).xyz;
-    if max(abs(p.x), abs(p.y)) >= 1.0 || p.z < 0.0 || p.z >= 1.0 { return 1.0; }
     let size = vec2<i32>(textureDimensions(live_shadow_map));
+    let m = live_shadow.world_to_atlas;
+    let px_per_m = length(vec3<f32>(m[0].x, m[1].x, m[2].x)) * f32(size.x) * 0.5;
+    // Receiver-plane correction already handles the depth change per tap.
+    // A fixed 45 mm offset translates thin shadows by several texels up close.
+    // Keep the previous fallback on degenerate/grazing receivers.
+    let correction = select(0.0, smoothstep(0.06, 0.12, cosine), any(receiver_plane != vec3<f32>(0.0)));
+    let lift = mix(0.045, min(0.045, 0.25 / px_per_m), correction);
+    let p = (m * vec4<f32>(world + normal * lift, 1.0)).xyz;
+    if max(abs(p.x), abs(p.y)) >= 1.0 || p.z < 0.0 || p.z >= 1.0 { return 1.0; }
     let texel = (p.xy * vec2<f32>(0.5, -0.5) + 0.5) * vec2<f32>(size);
     let pixel = vec2<i32>(texel);
     var depth_step = vec2<f32>(0.0);
@@ -301,8 +308,6 @@ fn live_visibility(world: vec3<f32>, normal: vec3<f32>, cosine: f32, receiver_pl
     }
     let bias = mix(0.00028, 0.00009, cosine);
     if source > 0.0 {
-        let m = live_shadow.world_to_atlas;
-        let px_per_m = length(vec3<f32>(m[0].x, m[1].x, m[2].x)) * f32(size.x) * 0.5;
         let visibility = soft_visibility(live_shadow_map, texel, p.z, bias, depth_step,
                                          px_per_m, source, vec2<f32>(0.0, 384.0));
         return mix(visibility, 1.0, smoothstep(0.83, 1.0, max(abs(p.x), abs(p.y))));

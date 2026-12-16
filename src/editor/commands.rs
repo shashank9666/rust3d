@@ -55,6 +55,7 @@ pub(crate) enum Action {
     ProjectDirectory,
     ViewportToolbar,
     NativeFullscreen,
+    ExportUsd,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,7 +131,7 @@ impl Binding {
     }
 }
 impl Action {
-    const ALL: [Self; 50] = [
+    const ALL: [Self; 51] = [
         Self::New,
         Self::Open,
         Self::Save,
@@ -177,6 +178,7 @@ impl Action {
         Self::SaveAll,
         Self::ChooseSave,
         Self::ExportAll,
+        Self::ExportUsd,
         Self::ZipProject,
         Self::ProjectDirectory,
         Self::ViewportToolbar,
@@ -236,6 +238,7 @@ impl Action {
             Self::SaveAll => "Save All",
             Self::ChooseSave => "Choose Files to Save...",
             Self::ExportAll => "Export All...",
+            Self::ExportUsd => "Export Scene to USD...",
             Self::ZipProject => "Zip Project...",
             Self::ProjectDirectory => "Open Current Project Directory",
             Self::ViewportToolbar => "Show Viewport Toolbar",
@@ -626,7 +629,7 @@ impl Editor {
             Action::ViewportToolbar => self.toggle_viewport_toolbar(),
             Action::NativeFullscreen => self.toggle_native_fullscreen(ctx),
             Action::LevelNew | Action::LevelOpen | Action::AssetOpen | Action::SaveAs
-            | Action::ChooseSave | Action::ExportAll | Action::ZipProject | Action::ProjectDirectory => self.file_command(action),
+            | Action::ChooseSave | Action::ExportAll | Action::ExportUsd | Action::ZipProject | Action::ProjectDirectory => self.file_command(action),
             Action::ExportModel => {
                 if let Some(i) = self.command_export_asset() {
                     self.open_model_export(i);
@@ -822,7 +825,7 @@ impl Editor {
             Action::LevelOpen | Action::Open | Action::ProjectDirectory => Some(Icon::Folder),
             Action::AssetOpen => Some(Icon::Mesh),
             Action::Save | Action::SaveAs | Action::SaveAll | Action::ChooseSave => Some(Icon::Save),
-            Action::Import | Action::ExportAll | Action::ExportModel => Some(Icon::Import),
+            Action::Import | Action::ExportAll | Action::ExportModel | Action::ExportUsd => Some(Icon::Import),
             Action::ZipProject => Some(Icon::Scene),
             _ => None,
         };

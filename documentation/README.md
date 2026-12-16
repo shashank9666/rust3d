@@ -4,6 +4,7 @@
 | --- | --- |
 | [Install and run](getting-started.md) | Requirements, first scene, first export |
 | [Projects and files](projects-and-files.md) | Levels, imports, recovery, and archives |
+| [Interchange acceptance](interchange-acceptance.md) | Format priorities and cross-application validation |
 | [Editor and scene tools](editor-and-scene.md) | Viewport, Outliner, materials, modeling, terrain, lighting and effects |
 | [Landscape and environment](landscape-environment-editor.md) | Landscape, weather, seasons and HDRI |
 | [Baked room lighting](room-lighting.md) | Local diffuse bounce and rough reflections |

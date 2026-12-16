@@ -1,8 +1,11 @@
-//! Non-destructive whole-mesh tools for the triangle-list modeling workspace.
+//! Non-destructive tools for the triangle-list modeling workspace.
 use crate::mesh::{Mesh, TexCoords, Vertex};
 use anyhow::{ensure, Result};
 use glam::{DVec3, Vec3};
 use std::collections::HashMap;
+
+mod face_region;
+pub(crate) use face_region::{extrude_face_region, FaceRegionStats};
 
 const MAX_VERTICES: usize = 3_000_000;
 
@@ -27,6 +30,7 @@ pub enum Tool {
     PlaneCutX,
     PlaneCutY,
     PlaneCutZ,
+    ExtrudeFaceRegion,
 }
 
 impl Tool {
@@ -60,6 +64,7 @@ impl Tool {
             Self::PlaneCutX => "Plane Cut +X",
             Self::PlaneCutY => "Plane Cut +Y",
             Self::PlaneCutZ => "Plane Cut +Z",
+            Self::ExtrudeFaceRegion => "Extrude Face Region",
         }
     }
 }
@@ -466,6 +471,7 @@ pub(crate) fn apply_with_cut_offset(source: &Mesh, tool: Tool, offset: f32) -> R
         PlaneCutX | PlaneCutY | PlaneCutZ => {
             plane_cut(source, &mut mesh, tool.cut_axis().unwrap(), offset)?
         }
+        ExtrudeFaceRegion => anyhow::bail!("Select a face to extrude its region"),
     }
     validate(&mesh)?;
     Ok(mesh)
@@ -539,6 +545,149 @@ mod tests {
             materials: vec![mat(), mat()],
             warnings: Vec::new(),
         }
+    }
+
+    fn extrusion_fixture(solid: bool) -> Mesh {
+        let top = [[0., 0., 0.], [2., 0., 0.], [2., 2., 0.], [0., 2., 0.]];
+        let bottom = top.map(|[x, y, _]| [x, y, -1.]);
+        let mut triangles = vec![
+            [top[0], top[1], top[2]],
+            [top[0], top[2], top[3]],
+        ];
+        if solid {
+            triangles.push([bottom[0], bottom[2], bottom[1]]);
+            triangles.push([bottom[0], bottom[3], bottom[2]]);
+            for i in 0..4 {
+                let j = (i + 1) % 4;
+                triangles.push([bottom[i], bottom[j], top[j]]);
+                triangles.push([bottom[i], top[j], top[i]]);
+            }
+        }
+        let mut mesh = test_mesh();
+        mesh.vertices = triangles.into_iter().flat_map(|t| {
+            let [a, b, c] = t.map(Vec3::from_array);
+            let normal = (b - a).cross(c - a).normalize().to_array();
+            t.map(|position| Vertex { position, normal, color: [0.1, 0.2, 0.3] })
+        }).collect();
+        mesh.uvs = (0..mesh.vertices.len()).map(|i| TexCoords {
+            base: [i as f32 / 32., 0.27],
+            normal: [i as f32 / 61., 0.31],
+            metal_rough: [i as f32 / 64., 0.47],
+            emissive: [i as f32 / 71., 0.73],
+            occlusion: [i as f32 / 79., 0.11],
+        }).collect();
+        let count = mesh.vertices.len() as u32;
+        mesh.primitives = vec![
+            Primitive { first: 0, count: 3, material: 0 },
+            Primitive { first: 3, count: 3, material: 1 },
+        ];
+        if solid { mesh.primitives.push(Primitive { first: 6, count: count - 6, material: 0 }); }
+        mesh.draw_sections = mesh.primitives.iter().map(|p| p.first..p.first + p.count).collect();
+        mesh
+    }
+
+    fn assert_closed_with_consistent_winding(mesh: &Mesh) {
+        let mut uses = HashMap::new();
+        for t in mesh.vertices.chunks_exact(3) {
+            assert!(!degenerate(t));
+            let geometric = face_cross(t).normalize().as_vec3();
+            assert!(t.iter().all(|v| geometric.dot(Vec3::from_array(v.normal)) > 0.999));
+            for i in 0..3 {
+                let a = smooth_key(t[i].position);
+                let b = smooth_key(t[(i + 1) % 3].position);
+                let entry = uses.entry([a.min(b), a.max(b)]).or_insert((0usize, 0i32));
+                entry.0 += 1;
+                entry.1 += if a < b { 1 } else { -1 };
+            }
+        }
+        assert!(uses.values().all(|use_| *use_ == (2, 0)));
+    }
+
+    #[test]
+    fn face_region_spans_uv_and_material_seams_without_an_internal_wall() -> Result<()> {
+        let original = extrusion_fixture(true);
+        let before = bytemuck::cast_slice::<_, u8>(&original.vertices).to_vec();
+        for distance in [0.5, -0.25] {
+            let (mesh, stats) = extrude_face_region(&original, 0, distance)?;
+            assert_eq!(stats, FaceRegionStats {
+                triangles: 2, boundary_edges: 4, closed_sheet: false,
+            });
+            assert_eq!(mesh.vertices.len(), 60);
+            assert_eq!(mesh.primitives.iter().map(|p| (p.first, p.count, p.material)).collect::<Vec<_>>(),
+                vec![(0, 15, 0), (15, 15, 1), (30, 30, 0)]);
+            assert_eq!(mesh.draw_sections, [0..15, 15..30, 30..60]);
+            for (src, dst) in [(0, 0), (3, 15)] {
+                assert!(mesh.vertices[dst..dst + 3].iter().all(|v| v.position[2] == distance));
+                assert_eq!(bytemuck::cast_slice::<_, u8>(&mesh.uvs[dst..dst+3]),
+                    bytemuck::cast_slice::<_, u8>(&original.uvs[src..src+3]));
+            }
+            assert_eq!(bytemuck::cast_slice::<_, u8>(&mesh.vertices[30..]),
+                &before[6 * std::mem::size_of::<Vertex>()..]);
+            // New walls are continuous around the region and get nonzero UV area.
+            let [a, b, c] = [mesh.uvs[3].base, mesh.uvs[4].base, mesh.uvs[5].base]
+                .map(glam::Vec2::from_array);
+            assert!((b-a).perp_dot(c-a).abs() > 0.01);
+            assert_closed_with_consistent_winding(&mesh);
+        }
+        assert_eq!(bytemuck::cast_slice::<_, u8>(&original.vertices), before.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn extruding_an_isolated_sheet_builds_an_outward_closed_shell_in_either_direction() -> Result<()> {
+        let original = extrusion_fixture(false);
+        for distance in [0.5, -0.5] {
+            let (mesh, stats) = extrude_face_region(&original, 1, distance)?;
+            assert_eq!(stats, FaceRegionStats { triangles: 2, boundary_edges: 4, closed_sheet: true });
+            assert_eq!(mesh.vertices.len(), 36);
+            assert_closed_with_consistent_winding(&mesh);
+            let volume: f64 = mesh.vertices.chunks_exact(3).map(|t| {
+                let [a, b, c] = [t[0], t[1], t[2]].map(|v| Vec3::from_array(v.position).as_dvec3());
+                a.dot(b.cross(c)) / 6.
+            }).sum();
+            assert!((volume - 2.).abs() < 1e-9);
+        }
+        assert_eq!(original.vertices.len(), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn face_region_does_not_move_a_disconnected_coplanar_island() -> Result<()> {
+        let mut source = extrusion_fixture(false);
+        source.primitives.clear();
+        source.draw_sections.clear();
+        let mut island = source.vertices.clone();
+        for v in &mut island { v.position[0] += 3.; }
+        let uvs = source.uvs.clone();
+        source.vertices.extend_from_slice(&island);
+        source.uvs.extend_from_slice(&uvs);
+        let (mesh, stats) = extrude_face_region(&source, 0, 0.25)?;
+        assert_eq!(stats.triangles, 2);
+        assert_eq!(bytemuck::cast_slice::<_, u8>(&mesh.vertices[36..]),
+            bytemuck::cast_slice::<_, u8>(&island));
+        assert_eq!(bytemuck::cast_slice::<_, u8>(&mesh.uvs[36..]),
+            bytemuck::cast_slice::<_, u8>(&uvs));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_face_region_and_invalid_distance_do_not_mutate_the_source() {
+        let mut source = extrusion_fixture(true);
+        source.primitives.clear();
+        source.draw_sections.clear();
+        let duplicate = [source.vertices[0], source.vertices[1], source.vertices[2]];
+        source.vertices.extend(duplicate);
+        source.uvs.extend([TexCoords::default(); 3]);
+        let before = bytemuck::cast_slice::<_, u8>(&source.vertices).to_vec();
+        assert!(extrude_face_region(&source, 0, 0.25).unwrap_err().to_string().contains("non-manifold"));
+        for distance in [0., f32::INFINITY, f32::NAN] {
+            assert!(extrude_face_region(&source, 0, distance).is_err());
+        }
+        assert!(extrude_face_region(&source, 10_000, 0.25).is_err());
+        assert_eq!(bytemuck::cast_slice::<_, u8>(&source.vertices), before.as_slice());
+        let mut reversed = extrusion_fixture(true);
+        reversed.vertices.swap(4, 5);
+        assert!(extrude_face_region(&reversed, 0, 0.25).unwrap_err().to_string().contains("winding"));
     }
 
     #[test]

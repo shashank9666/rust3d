@@ -4,6 +4,137 @@ use anyhow::{ensure, Context, Result};
 use glam::{Mat4, Quat, Vec3, Vec4};
 use gltf::animation::{util::ReadOutputs, Interpolation, Property};
 
+
+#[cfg(test)]
+pub(crate) fn test_vrma_source(path: &std::path::Path) -> Result<()> {
+    use serde_json::{json, Map, Value};
+    let bones = [
+        ("hips", None, [0., 1., 0.]),
+        ("spine", Some(0), [0., 0.3, 0.]),
+        ("head", Some(1), [0., 0.4, 0.]),
+        ("leftUpperArm", Some(1), [0.15, 0.25, 0.]),
+        ("leftLowerArm", Some(3), [0.25, 0., 0.]),
+        ("leftHand", Some(4), [0.2, 0., 0.]),
+        ("rightUpperArm", Some(1), [-0.15, 0.25, 0.]),
+        ("rightLowerArm", Some(6), [-0.25, 0., 0.]),
+        ("rightHand", Some(7), [-0.2, 0., 0.]),
+        ("leftUpperLeg", Some(0), [0.1, 0., 0.]),
+        ("leftLowerLeg", Some(9), [0., -0.5, 0.]),
+        ("leftFoot", Some(10), [0., -0.5, 0.]),
+        ("rightUpperLeg", Some(0), [-0.1, 0., 0.]),
+        ("rightLowerLeg", Some(12), [0., -0.5, 0.]),
+        ("rightFoot", Some(13), [0., -0.5, 0.]),
+    ];
+    let mut nodes = Vec::new();
+    let mut roles = Map::new();
+    for (i, (_, _, position)) in bones.iter().enumerate() {
+        let children: Vec<_> = bones.iter().enumerate()
+            .filter_map(|(j, bone)| (bone.1 == Some(i)).then_some(j)).collect();
+        let mut node = json!({"name":format!("marker_{i}"), "translation":position});
+        if !children.is_empty() { node["children"] = json!(children); }
+        nodes.push(node);
+        roles.insert(bones[i].0.to_owned(), json!({"node":i}));
+    }
+    let times = [0., 1.];
+    let rotations = [
+        Quat::IDENTITY.to_array(),
+        Quat::from_rotation_z(0.85).to_array(),
+    ];
+    let translations = [[0., 1., 0.], [0.25, 1., 0.]];
+    let mut data = Vec::new();
+    for x in times.into_iter().chain(rotations.into_iter().flatten()).chain(translations.into_iter().flatten()) {
+        data.extend(x.to_le_bytes());
+    }
+    let metadata = json!({
+        "asset":{"version":"2.0"},
+        "scene":0, "scenes":[{"nodes":[0]}], "nodes":nodes,
+        "extensionsUsed":["VRMC_vrm_animation"], "extensionsRequired":["VRMC_vrm_animation"],
+        "extensions":{"VRMC_vrm_animation":{"specVersion":"1.0","humanoid":{"humanBones":Value::Object(roles)}}},
+        "buffers":[{"byteLength":data.len()}],
+        "bufferViews":[
+            {"buffer":0,"byteOffset":0,"byteLength":8},
+            {"buffer":0,"byteOffset":8,"byteLength":32},
+            {"buffer":0,"byteOffset":40,"byteLength":24}
+        ],
+        "accessors":[
+            {"bufferView":0,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]},
+            {"bufferView":1,"componentType":5126,"count":2,"type":"VEC4"},
+            {"bufferView":2,"componentType":5126,"count":2,"type":"VEC3"}
+        ],
+        "animations":[{
+            "name":"Greeting",
+            "samplers":[{"input":0,"output":1,"interpolation":"LINEAR"},{"input":0,"output":2,"interpolation":"LINEAR"}],
+            "channels":[{"sampler":0,"target":{"node":4,"path":"rotation"}},
+                        {"sampler":1,"target":{"node":0,"path":"translation"}}]
+        }]
+    });
+    let document = gltf::binary::Glb {
+        header: gltf::binary::Header { magic: *b"glTF", version: 2, length: 0 },
+        json: serde_json::to_vec(&metadata)?.into(),
+        bin: Some(data.into()),
+    };
+    std::fs::write(path, document.to_vec()?)?;
+    Ok(())
+}
+
+#[test]
+fn vrma_rest_space_body_clip_and_optional_hip_travel_survive_project_reopen() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut project = crate::project::Project::open(dir.path())?;
+    let motion = dir.path().join("greeting.vrma");
+    let avatar = dir.path().join("hand.vrm");
+    test_vrma_source(&motion)?;
+    test_hand_avatar(&avatar)?;
+    let source = project.import(&motion)?;
+    let target = project.import(&avatar)?;
+    assert!(project.assets[source].animation_only());
+    assert!(project.assets[source].mesh.vertices.is_empty());
+    assert!(project.place(source).is_err());
+    assert!(project.install_retargeted_clip(source, target, 0, false).is_err());
+    let actor = project.place(target)?;
+    let installed = project.install_retargeted_clip(target, source, 0, false)?;
+    assert_eq!(project.install_retargeted_clip(target, source, 0, false)?, installed);
+    let playback = Playback { repeat: false, ..Playback::new(installed) };
+    project.actors[actor].animation_sections = vec![Section { playback, end: 25 }];
+
+    let hip_avatar = dir.path().join("hips.vrm");
+    face_bones::test_avatar(&hip_avatar)?;
+    let bytes = std::fs::read(&hip_avatar)?;
+    let mut glb = gltf::binary::Glb::from_slice(&bytes)?;
+    let mut json: serde_json::Value = serde_json::from_slice(&glb.json)?;
+    json["nodes"][1]["translation"] = serde_json::json!([0.,2.,0.]);
+    glb.json = serde_json::to_vec(&json)?.into();
+    std::fs::write(&hip_avatar, glb.to_vec()?)?;
+    let hip_target = project.import(&hip_avatar)?;
+    let travel = project.install_retargeted_clip(hip_target, source, 0, true)?;
+    let hip_actor = project.place(hip_target)?;
+    let hip_play = Playback { repeat: false, ..Playback::new(travel) };
+    project.actors[hip_actor].animation_sections = vec![Section { playback: hip_play, end: 25 }];
+    project.save()?;
+    std::fs::remove_file(&motion)?;
+    let reopened = crate::project::Project::open_existing(project.root.as_path())?;
+    let rig = reopened.assets[target].mesh.rig.as_ref().unwrap();
+    assert_eq!(rig.clips[installed].name, "VRM Animation: Greeting");
+    let positions = |time| rig.skin_sample(reopened.actors[actor].rig_sample(rig, time, 24))
+        .unwrap().iter().map(|v| v.position).collect::<Vec<_>>();
+    assert_ne!(positions(0.), positions(24.), "VRMA rotation must drive the target skin");
+    assert_ne!(positions(0.), positions(12.), "VRMA must interpolate through the target clip");
+    let rig = reopened.assets[hip_target].mesh.rig.as_ref().unwrap();
+    let point = |time| rig.joint_position(reopened.actors[hip_actor].rig_sample(rig, time, 24), 1).unwrap();
+    assert!((point(24.) - point(0.) - Vec3::new(0.5,0.,0.)).length() < 1e-5,
+        "hip motion must scale from the source rest height to the target rest height");
+    Ok(())
+}
+
+#[test]
+fn vrma_rejects_renamed_avatar() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("not-motion.vrma");
+    test_hand_avatar(&path)?;
+    assert!(format!("{:#}", crate::import::load(&path).unwrap_err()).contains("VRMC_vrm_animation"));
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) fn test_hand_avatar(path: &std::path::Path) -> Result<()> {
     use serde_json::json;
@@ -882,7 +1013,37 @@ fn planted_knee_pole(hip: Vec3, knee: Vec3, ankle: Vec3, target: Vec3) -> Option
 
 impl Rig {
     pub fn read(gltf: &gltf::Document, bytes: &[u8]) -> Result<Option<Self>> {
-        if gltf.skins().len() == 0 {
+        Self::read_with_bindings(gltf, bytes, None)
+    }
+
+    pub(crate) fn read_vrma(
+        document: &gltf::Document, bytes: &[u8], metadata: &serde_json::Value,
+    ) -> Result<Self> {
+        let extension = metadata.pointer("/extensions/VRMC_vrm_animation")
+            .context("Missing VRMC_vrm_animation extension; a renamed GLB is not VRM Animation")?;
+        ensure!(extension.get("specVersion").and_then(serde_json::Value::as_str) == Some("1.0"),
+            "Only VRM Animation 1.0 is supported");
+        ensure!(metadata.pointer("/extensions/VRMC_vrm").is_none()
+            && metadata.pointer("/extensions/VRM").is_none() && document.skins().len() == 0
+            && document.meshes().len() == 0,
+            "VRM Animation sources must not contain a model or skin");
+        ensure!(extension.pointer("/humanoid/humanBones").is_some_and(serde_json::Value::is_object),
+            "This VRM Animation has no humanoid body track");
+        let bindings = clip_retarget::bindings(metadata, document.nodes().map(|node| (node.index(), None)))?;
+        ensure!(bindings.contains_key("hips") && !bindings.contains_key("leftEye")
+            && !bindings.contains_key("rightEye"), "Invalid VRM Animation humanoid bindings");
+        let mut rig = Self::read_with_bindings(document, bytes, Some(bindings))?
+            .context("Missing VRM Animation rig")?;
+        rig.clips.retain(|clip| !clip.channels.is_empty() && clip.duration > 0.);
+        rig.embedded_count = rig.clips.len();
+        ensure!(rig.embedded_count > 0, "No supported VRM Animation body keys");
+        Ok(rig)
+    }
+
+    pub(crate) fn animation_only(&self) -> bool { self.skins.is_empty() }
+
+    fn read_with_bindings(gltf: &gltf::Document, bytes: &[u8], animation_bones: Option<Bindings>) -> Result<Option<Self>> {
+        if gltf.skins().len() == 0 && animation_bones.is_none() {
             return Ok(None);
         }
         let count = gltf.nodes().len();
@@ -979,6 +1140,12 @@ impl Rig {
                     continue;
                 }
                 let node = target.node().index();
+                if let Some(bones) = &animation_bones {
+                    if !bones.values().any(|&bone| bone == node) { continue; }
+                    ensure!(kind == Property::Rotation
+                        || (kind == Property::Translation && bones.get("hips") == Some(&node)),
+                        "VRM Animation body tracks allow rotations and hips translation only");
+                }
                 ensure!(
                     local[node].matrix.is_none(),
                     "animated rig node uses a matrix instead of TRS"
@@ -1059,7 +1226,7 @@ impl Rig {
             embedded_count: clips.len(),
             clips,
             constraints: Default::default(),
-            humanoid: Bindings::new(),
+            humanoid: animation_bones.unwrap_or_default(),
             vrm_humanoid: false,
             spans: Vec::new(),
             source: Vec::new(),
@@ -1119,6 +1286,7 @@ impl Rig {
     }
 
     pub(crate) fn retarget_destination(&self) -> bool {
+        if self.animation_only() { return false; }
         if self.vrm_humanoid { return true; }
         // A complete named humanoid can be a target too. Do not extrapolate a
         // biped from a partial binding on miscellaneous skinned GLB assets.
@@ -1191,7 +1359,7 @@ impl Rig {
         ensure!(self.retarget_destination(), "Choose a VRM or GLB with humanoid joint bindings");
         let clip = source.retarget_sources().get(index).context("No compatible embedded source clip")?;
         let mut rest = self.retarget_rest_pose();
-        self.align_arm_rest(source, clip, &mut rest);
+        if !source.animation_only() { self.align_arm_rest(source, clip, &mut rest); }
         let map = clip_retarget::map_joints(&source.humanoid, &self.humanoid,
             &source.retarget_rest_pose(), &rest, None)?;
         let hip_scale = if hip_motion {
@@ -1201,8 +1369,22 @@ impl Rig {
                 let globals = rig.global_poses(&rig.local);
                 rig.parents[joint].map_or(1., |p| globals[p].x_axis.truncate().length())
             };
-            let ratio = parent_scale(source, s) / parent_scale(self, t);
-            ensure!((0.01..=100.).contains(&ratio), "Unsupported hips parent scale");
+            let mut ratio = parent_scale(source, s) / parent_scale(self, t);
+            if source.animation_only() {
+                let height = |rig: &Rig, hips: usize| {
+                    let globals = rig.global_poses(&rig.local);
+                    let ground = ["leftFoot", "rightFoot"].into_iter()
+                        .filter_map(|name| rig.humanoid.get(name).map(|&node| globals[node].w_axis.y))
+                        .reduce(f32::min).unwrap_or(0.);
+                    globals[hips].w_axis.y - ground
+                };
+                let from = height(source, s);
+                let to = height(self, t);
+                ensure!(from > 1e-4 && to > 1e-4,
+                    "VRM Animation hip travel requires positive rest hip height on both rigs");
+                ratio *= to / from;
+            }
+            ensure!((0.01..=100.).contains(&ratio), "Unsupported hips scale ratio");
             Some((s, ratio))
         } else {
             None
@@ -1247,7 +1429,8 @@ impl Rig {
         ensure!(!channels.is_empty() && clip.duration.is_finite() && clip.duration > 0.,
             "Source clip has no compatible animated humanoid channels");
         let tag = if hip_motion { " (Hip Motion)" } else { "" };
-        Ok(Clip { name: format!("Retargeted: {}{tag}", clip.name), duration: clip.duration, channels })
+        let prefix = if source.animation_only() { "VRM Animation" } else { "Retargeted" };
+        Ok(Clip { name: format!("{prefix}: {}{tag}", clip.name), duration: clip.duration, channels })
     }
 
     /// Minimal procedural in-place clips for unanimated VRM avatars.

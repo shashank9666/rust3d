@@ -970,6 +970,12 @@ pub struct Asset {
     pub builtin: Option<Builtin>,
 }
 
+impl Asset {
+    pub(crate) fn animation_only(&self) -> bool {
+        self.mesh.rig.as_ref().is_some_and(|rig| rig.animation_only())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
@@ -1482,25 +1488,29 @@ impl Project {
             .unwrap_or("")
             .to_ascii_lowercase();
         if !import::EXTENSIONS.contains(&ext.as_str()) {
-            bail!("choose a .glb, .vrm, .fbx, or .obj file");
+            bail!("choose a .glb, .gltf, .vrm, .vrma, .fbx, or .obj file");
         }
         let content = self.root.join("Content").canonicalize()?;
         if content.parent() != Some(self.root.as_path()) {
             bail!("invalid project Content directory");
         }
-        let mut input = fs::File::open(source).with_context(|| format!("open {name}"))?;
-        if !input.metadata()?.is_file() {
-            bail!("choose a regular mesh file");
-        }
-        let suffix = format!(".{ext}");
+        let saved_ext = if ext == "gltf" { "glb" } else { &ext };
+        let suffix = format!(".{saved_ext}");
         let mut copy = tempfile::Builder::new()
             .prefix(".import-")
             .suffix(&suffix)
             .tempfile_in(&content)?;
-        std::io::copy(&mut input, copy.as_file_mut())?;
+        if ext == "gltf" {
+            let bytes = crate::gltf_package::pack(source).with_context(|| format!("pack {name}"))?;
+            copy.as_file_mut().write_all(&bytes)?;
+        } else {
+            let mut input = fs::File::open(source).with_context(|| format!("open {name}"))?;
+            ensure!(input.metadata()?.is_file(), "choose a regular asset file");
+            std::io::copy(&mut input, copy.as_file_mut())?;
+        }
         let mesh = import::load(copy.path()).with_context(|| format!("import {name}"))?;
         for i in 1..=10000 {
-            let file = format!("asset-{i:04}.{ext}");
+            let file = format!("asset-{i:04}.{saved_ext}");
             let dest = content.join(&file);
             match copy.persist_noclobber(&dest) {
                 Ok(_) => {
@@ -1554,7 +1564,7 @@ impl Project {
             .get(actor.asset)
             .context("invalid actor asset index")?;
         ensure!(
-            !actor.name.trim().is_empty()
+            !asset.animation_only() && !actor.name.trim().is_empty()
                 && actor.position.is_finite()
                 && actor.position.abs().max_element() <= 100_000.
                 && actor.rotation.is_finite()
@@ -1633,6 +1643,7 @@ impl Project {
 
     pub fn place(&mut self, asset: usize) -> Result<usize> {
         let item = self.assets.get(asset).context("select an imported asset")?;
+        ensure!(!item.animation_only(), "VRM Animation is a motion source: add it through Sequencer on a humanoid actor");
         ensure!(
             item.builtin != Some(Builtin::SceneProxy),
             "choose a scene actor type to place"

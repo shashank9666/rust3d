@@ -195,7 +195,7 @@ impl Editor {
                     }
                     if rig.retarget_destination() {
                         ui.separator();
-                        let submenu = ui.menu_button("Retarget from imported GLB", |ui| {
+                        let submenu = ui.menu_button("Imported glTF / GLB / VRMA", |ui| {
                             let hip_motion = ui.checkbox(&mut self.chrome.retarget_hip_motion, "Include Hip Motion")
                                 .on_hover_text("Also transfer mapped hips translation. Actor transforms and scale stay unchanged.");
                             #[cfg(test)]
@@ -206,7 +206,7 @@ impl Editor {
                             ui.weak("Off: rotations only (in place).");
                             let mut found = false;
                             for (source, asset) in self.project.assets.iter().enumerate() {
-                                if source == item.asset || !asset.file.ends_with(".glb") {
+                                if source == item.asset || !(asset.file.ends_with(".glb") || asset.animation_only()) {
                                     continue;
                                 }
                                 let Some(source_rig) = asset.mesh.rig.as_ref() else { continue; };
@@ -222,7 +222,7 @@ impl Editor {
                                 }
                             }
                             if !found {
-                                ui.weak("Import a skinned humanoid GLB with embedded animation first.");
+                                ui.weak("Import a skinned humanoid glTF/GLB with embedded animation or a VRM Animation (.vrma) first.");
                             }
                         });
                         #[cfg(test)]

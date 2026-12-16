@@ -315,6 +315,7 @@ struct ModelingPreview {
     actor_state: Vec<u8>,
     tool: crate::modeling::Tool,
     cut: Option<CutAdjustment>,
+    extrusion: Option<ExtrudeAdjustment>,
     mesh: crate::mesh::Mesh,
     gpu: crate::viewport::GpuMesh,
     delta: Vec3,
@@ -323,6 +324,13 @@ struct ModelingPreview {
 struct CutAdjustment {
     position: f32,
     range: [f32; 2],
+    error: Option<String>,
+}
+
+struct ExtrudeAdjustment {
+    seed: usize,
+    distance: f32,
+    region: crate::modeling::FaceRegionStats,
     error: Option<String>,
 }
 
@@ -572,6 +580,32 @@ impl Editor {
                     ui.weak("Showing the last valid preview. Move the plane to accept.");
                 }
             }
+            if let Some(extrusion) = self.modes.preview.as_ref()
+                .and_then(|preview| preview.extrusion.as_ref())
+            {
+                let mut distance = extrusion.distance;
+                let region = extrusion.region;
+                ui.label(format!("{} connected faces · {} boundary edges",
+                    region.triangles, region.boundary_edges));
+                if region.closed_sheet { ui.weak("The isolated sheet will become a capped solid."); }
+                ui.label("Distance along face normal");
+                let size = ui.add(
+                    egui::DragValue::new(&mut distance)
+                        .range(-10_000.0..=10_000.0)
+                        .speed(0.01)
+                        .max_decimals(6)
+                        .suffix(" m"),
+                ).on_hover_text("Drag or enter a local distance. A negative value pushes an attached face inward.");
+                mode_test_rect(ui, "test-model-extrude-distance", &size);
+                if size.changed() { self.set_modeling_extrude_distance(distance); }
+                if let Some(error) = self.modes.preview.as_ref()
+                    .and_then(|preview| preview.extrusion.as_ref())
+                    .and_then(|extrusion| extrusion.error.as_ref())
+                {
+                    ui.colored_label(ERROR, error);
+                    ui.weak("Showing the last valid preview. Adjust the distance to accept.");
+                }
+            }
             if let Some(preview) = &self.modes.preview {
                 ui.label(format!("{} triangles in preview", preview.mesh.vertices.len() / 3));
             }
@@ -661,6 +695,14 @@ impl Editor {
     }
 
     pub(super) fn begin_modeling_preview(&mut self, index: usize, tool: crate::modeling::Tool) {
+        self.begin_modeling_operation(index, tool, None);
+    }
+
+    pub(super) fn begin_modeling_face_extrude(&mut self, index: usize, seed: usize) {
+        self.begin_modeling_operation(index, crate::modeling::Tool::ExtrudeFaceRegion, Some(seed));
+    }
+
+    fn begin_modeling_operation(&mut self, index: usize, tool: crate::modeling::Tool, face_seed: Option<usize>) {
         self.modes.preview = None;
         let result = (|| -> anyhow::Result<ModelingPreview> {
             use anyhow::Context;
@@ -687,10 +729,14 @@ impl Editor {
                 let position = if lo <= 0. && 0. < hi { 0. } else { midpoint };
                 CutAdjustment { position, range, error: None }
             });
-            let derived = if let Some(cut) = &cut {
-                crate::modeling::apply_with_cut_offset(&asset.mesh, tool, cut.position)?
+            let (derived, extrusion) = if let Some(seed) = face_seed {
+                let distance = 0.25;
+                let (mesh, region) = crate::modeling::extrude_face_region(&asset.mesh, seed, distance)?;
+                (mesh, Some(ExtrudeAdjustment { seed, distance, region, error: None }))
+            } else if let Some(cut) = &cut {
+                (crate::modeling::apply_with_cut_offset(&asset.mesh, tool, cut.position)?, None)
             } else {
-                crate::modeling::apply(&asset.mesh, tool)?
+                (crate::modeling::apply(&asset.mesh, tool)?, None)
             };
             let delta = if matches!(
                 tool,
@@ -717,6 +763,7 @@ impl Editor {
                 actor_state: serde_json::to_vec(actor)?,
                 tool,
                 cut,
+                extrusion,
                 mesh: derived,
                 gpu,
                 delta,
@@ -748,9 +795,28 @@ impl Editor {
         }
     }
 
+    pub(super) fn set_modeling_extrude_distance(&mut self, distance: f32) {
+        self.refresh_modeling_preview();
+        let Some(preview) = &mut self.modes.preview else { return; };
+        let Some(extrusion) = &mut preview.extrusion else { return; };
+        if extrusion.distance == distance { return; }
+        extrusion.distance = distance;
+        let source = &self.project.assets[preview.asset].mesh;
+        match crate::modeling::extrude_face_region(source, extrusion.seed, distance) {
+            Ok((mesh, region)) => {
+                preview.gpu = self.gpu.upload(&mesh);
+                preview.mesh = mesh;
+                extrusion.region = region;
+                extrusion.error = None;
+            }
+            Err(error) => extrusion.error = Some(error.to_string()),
+        }
+    }
+
     fn modeling_preview_can_accept(&self) -> bool {
         self.modes.preview.as_ref().is_some_and(|preview|
-            preview.cut.as_ref().is_none_or(|cut| cut.error.is_none()))
+            preview.cut.as_ref().is_none_or(|cut| cut.error.is_none())
+                && preview.extrusion.as_ref().is_none_or(|extrusion| extrusion.error.is_none()))
     }
 
     pub(super) fn refresh_modeling_preview(&mut self) {

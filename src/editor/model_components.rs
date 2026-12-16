@@ -127,6 +127,13 @@ impl Editor {
                     "{label} selected on triangle {}.",
                     hit.triangle + 1
                 ));
+                if hit.component == Component::Triangle {
+                    let action = ui.button("Extrude Face Region…")
+                        .on_hover_text("Expand this triangle to its connected flat face region, then preview an extrusion");
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-face-extrude"), action.rect));
+                    if action.clicked() { self.begin_modeling_face_extrude(hit.actor, hit.triangle); }
+                }
             } else {
                 ui.weak("Click the selected mesh. Face selection follows the triangles in the imported mesh.");
             }
@@ -303,4 +310,83 @@ mod tests {
         assert!(!app.pick_modeling_component(rect, centroid));
         Ok(())
     }
+
+    #[test]
+    #[ignore = "requires an offscreen native adapter; uses the face picker and Modeling UI action"]
+    fn face_component_extrusion_cancel_accept_and_reopen() -> anyhow::Result<()> {
+        let gpu = super::super::tests::offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::create(dir.path(), "Extrude picked face")?;
+        let source = project.import(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/triangle.glb"),
+        )?;
+        let actor = project.place(source)?;
+        let other = project.place(source)?;
+        project.actors[other].position.x += 4.;
+        let content = project.root.join("Content");
+        let src = content.join(&project.assets[source].file);
+        let bytes = std::fs::read(&src)?;
+        let file_count = || std::fs::read_dir(&content).unwrap().count();
+        let files = file_count();
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        app.modes.active = modes::EditorMode::Modeling;
+        app.select_actor(actor);
+        app.modes.components.kind = PickKind::Triangle;
+        app.camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0. };
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let (camera, cfg) = app.displayed_view();
+        let matrix = camera.matrix_for(rect.aspect_ratio(), cfg);
+        let local = &app.project.assets[source].mesh.vertices;
+        let transform = app.actor_visual_transform(actor, &app.project.actors[actor]);
+        let point = [local[0], local[1], local[2]].map(|v|
+            gizmo::project(matrix, rect, transform.transform_point3(Vec3::from_array(v.position))).unwrap().0);
+        let centroid = Pos2::new(
+            (point[0].x + point[1].x + point[2].x) / 3.,
+            (point[0].y + point[1].y + point[2].y) / 3.,
+        );
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let frame = |app: &mut Editor, events| {
+            let _ = ctx.run(egui::RawInput { screen_rect: Some(rect), events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.modeling_components_ui(ui));
+            });
+        };
+        let start = |app: &mut Editor| {
+            assert!(app.pick_modeling_component(rect, centroid));
+            frame(app, Vec::new());
+            let target = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new("test-face-extrude"))).unwrap().center();
+            for pressed in [true, false] {
+                frame(app, vec![egui::Event::PointerMoved(target), egui::Event::PointerButton {
+                    pos: target, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            assert!(app.modes.has_modeling_preview(), "{}", app.status.1);
+        };
+        start(&mut app);
+        assert!(!app.dirty);
+        assert_eq!(file_count(), files);
+        app.set_modeling_extrude_distance(0.);
+        app.accept_modeling_preview();
+        assert!(app.modes.has_modeling_preview(), "invalid distance must not accept the last valid mesh");
+        assert_eq!(app.project.actors[actor].asset, source);
+        assert_eq!(file_count(), files);
+        app.cancel_modeling_preview();
+        assert!(!app.modes.has_modeling_preview());
+        assert!(!app.dirty);
+        start(&mut app);
+        app.set_modeling_extrude_distance(0.45);
+        app.accept_modeling_preview();
+        assert!(app.status.0, "{}", app.status.1);
+        let derived = app.project.actors[actor].asset;
+        assert_ne!(derived, source);
+        assert_eq!(app.project.actors[other].asset, source);
+        assert_eq!(app.project.assets[derived].mesh.vertices.len(), 24);
+        assert_eq!(std::fs::read(&src)?, bytes);
+        assert!(app.save());
+        let reopened = Project::open(&app.project.root)?;
+        assert_eq!(reopened.actors[other].asset, source);
+        assert_eq!(reopened.assets[reopened.actors[actor].asset].mesh.vertices.len(), 24);
+        Ok(())
+    }
+
 }

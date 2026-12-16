@@ -7,7 +7,7 @@ use anyhow::{Context as _, Result};
 enum Destination { Level(Level, bool), Blank(Level), Project(PathBuf, bool) }
 
 #[derive(Clone, Debug)]
-enum Prompt { New, Open, Asset, Copy, SelectSave, Export, Zip, Switch(Destination), Recover(Destination) }
+enum Prompt { New, Open, Asset, Copy, SelectSave, Export, ExportUsd, Zip, Switch(Destination), Recover(Destination) }
 
 #[derive(Default)]
 pub(super) struct FileUi {
@@ -62,6 +62,7 @@ impl Editor {
             Action::SaveAs => Prompt::Copy,
             Action::ChooseSave => Prompt::SelectSave,
             Action::ExportAll => Prompt::Export,
+            Action::ExportUsd => Prompt::ExportUsd,
             Action::ZipProject => Prompt::Zip,
             Action::ProjectDirectory => {
                 if let Err(e) = open_directory(&self.project.root) {
@@ -76,6 +77,7 @@ impl Editor {
         self.file_ui.value = match prompt {
             Prompt::Zip => format!("{}.zip", self.project.name()),
             Prompt::Export => "Exported Models".into(),
+            Prompt::ExportUsd => "Scene.usda".into(),
             _ => String::new(),
         };
         self.file_ui.save_checked = self.dirty;
@@ -142,7 +144,7 @@ impl Editor {
         }
         for (section, actions) in [
             ("SAVE", &[Action::Save, Action::SaveAs, Action::SaveAll, Action::ChooseSave][..]),
-            ("IMPORT/EXPORT", &[Action::Import, Action::ExportAll, Action::ExportModel]),
+            ("IMPORT/EXPORT", &[Action::Import, Action::ExportAll, Action::ExportModel, Action::ExportUsd]),
             ("PROJECT", &[Action::New, Action::Open, Action::ZipProject, Action::ProjectDirectory]),
         ] {
             if actions.iter().any(|a| m(section, a.label())) || section == "PROJECT" && m(section, "Recent Projects") {
@@ -238,20 +240,22 @@ impl Editor {
                 Prompt::New => "New Level", Prompt::Open => "Open Level",
                 Prompt::Asset => "Open Asset", Prompt::Copy => "Save Current Level As",
                 Prompt::SelectSave => "Choose Files to Save", Prompt::Export => "Export All",
+                Prompt::ExportUsd => "Export Scene to USD",
                 Prompt::Zip => "Zip Project", Prompt::Switch(_) => "Save changes to the current level?",
                 Prompt::Recover(_) => "Recover the destination's autosave?",
             });
             if let Some(error) = &self.file_ui.error { ui.colored_label(ERROR, error); }
             match &prompt {
-                Prompt::New | Prompt::Copy | Prompt::Export | Prompt::Zip => {
+                Prompt::New | Prompt::Copy | Prompt::Export | Prompt::ExportUsd | Prompt::Zip => {
                     ui.label(match prompt {
                         Prompt::New => "Create an empty level in this project.",
                         Prompt::Copy => "Save a separate copy, then work in that level.",
                         Prompt::Export => "Export each placed mesh as a separate GLB in a new folder. Animation is not included.",
+                        Prompt::ExportUsd => "Write an editable .usda scene in the project folder. Includes meshes, cameras and actor transform animation. No skeletal motion, audio or render effects.",
                         _ => "Archive the saved project and Content. Unsaved level edits are not included.",
                     });
                     ui.add(egui::TextEdit::singleline(&mut self.file_ui.value).hint_text("Name").desired_width(365.));
-                    let confirm = ui.button(match prompt { Prompt::New => "Create", Prompt::Copy => "Save As", Prompt::Export => "Export", _ => "Create ZIP" });
+                    let confirm = ui.button(match prompt { Prompt::New => "Create", Prompt::Copy => "Save As", Prompt::Export | Prompt::ExportUsd => "Export", _ => "Create ZIP" });
                     #[cfg(test)] ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("file-confirm"), confirm.rect));
                     go = confirm.clicked();
                 }
@@ -311,6 +315,7 @@ impl Editor {
             Prompt::Copy => self.file_save_as(),
             Prompt::SelectSave => if self.save() { Ok(()) } else { Err(anyhow::anyhow!("{}", self.status.1)) },
             Prompt::Export => self.export_level_models(),
+            Prompt::ExportUsd => self.export_level_usd(),
             Prompt::Zip => self.zip_saved_project(),
             Prompt::Switch(target) => {
                 if go && !self.save() { Err(anyhow::anyhow!("{}", self.status.1)) }
@@ -365,6 +370,17 @@ fn open_directory(path: &Path) -> Result<()> {
 }
 
 impl Editor {
+    fn export_level_usd(&mut self) -> Result<()> {
+        let destination = self.project.root.join(usd_output_name(&self.file_ui.value)?);
+        let report = crate::usd_export::export_scene(&self.project, &destination)?;
+        self.status = (true, format!(
+            "Exported {} meshes, {} cameras and {} animated actors to {} ({} unsupported actors skipped).",
+            report.mesh_actors, report.cameras, report.animated_actors,
+            destination.display(), report.skipped_actors,
+        ));
+        Ok(())
+    }
+
     fn export_level_models(&mut self) -> Result<()> {
         let destination = self.project.root.join(output_name(&self.file_ui.value)?);
         anyhow::ensure!(!destination.exists(), "The export folder already exists");
@@ -401,6 +417,25 @@ impl Editor {
         self.status = (true, format!("Archived saved project to {}", path.display()));
         Ok(())
     }
+}
+
+fn usd_output_name(name: &str) -> Result<String> {
+    let stem = output_name(name)?;
+    match Path::new(stem).extension().and_then(|ext| ext.to_str()) {
+        None => Ok(format!("{stem}.usda")),
+        Some(ext) if ext.eq_ignore_ascii_case("usda") => Ok(stem.to_owned()),
+        _ => anyhow::bail!("Use .usda for an editable USD scene"),
+    }
+}
+
+#[test]
+fn usd_export_dialog_requires_a_safe_usda_filename() -> Result<()> {
+    assert_eq!(usd_output_name("Scène 1")?, "Scène 1.usda");
+    assert_eq!(usd_output_name("Scene.USDA")?, "Scene.USDA");
+    for unsafe_name in ["", "../scene", "C:/scene.usda", "NUL.usda", "scene.usd", "scene.usdz"] {
+        assert!(usd_output_name(unsafe_name).is_err(), "{unsafe_name}");
+    }
+    Ok(())
 }
 
 fn output_name(name: &str) -> Result<&str> {
@@ -456,6 +491,16 @@ fn file_menu_saves_a_copy_and_failed_switch_keeps_edits() -> Result<()> {
     assert!(app.switch_file(Destination::Level(Level::named("Missing")?, false)).is_err());
     assert!(app.dirty);
     assert_eq!(app.project.actors.len(), 2);
+    draw(&mut app, vec![]);
+    click(&mut app, egui::Id::new("file-command-menu"));
+    click(&mut app, egui::Id::new(("command-menu", Action::ExportUsd as u8)));
+    assert!(matches!(app.file_ui.prompt, Some(Prompt::ExportUsd)));
+    let export = app.project.root.join("Scene.usda");
+    click(&mut app, egui::Id::new("file-confirm"));
+    let stage = fs::read_to_string(&export)?;
+    assert!(stage.starts_with("#usda 1.0") && stage.contains("def Camera"));
+    assert_eq!(app.project.open_level(&Level::named("Take 2")?, false)?.actors.len(), 1);
+    assert!(app.dirty, "export does not save or alter the current level");
     app.ask_switch(Destination::Level(Level::Main, false));
     draw(&mut app, vec![]);
     assert!(matches!(app.file_ui.prompt, Some(Prompt::Switch(_))));

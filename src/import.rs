@@ -1,4 +1,4 @@
-//! Static mesh import. Imported scene transforms are baked into a right-handed,
+//! Mesh and animation interchange. Imported scene transforms are baked into a right-handed,
 //! Y-up triangle list. GLB materials use embedded PNG/JPEG maps.
 use crate::mesh::{ImportedImage, Material, Mesh, Primitive, TexCoords, TextureMap, Vertex, Wrap};
 use anyhow::{anyhow, ensure, Context, Result};
@@ -12,7 +12,7 @@ use std::{
     sync::Arc,
 };
 
-pub const EXTENSIONS: &[&str] = &["glb", "vrm", "fbx", "obj"];
+pub const EXTENSIONS: &[&str] = &["glb", "gltf", "vrm", "vrma", "fbx", "obj"];
 const VERTEX_LIMIT: usize = 3_000_000;
 const ALLOCATOR_LIMIT: usize = 256 * 1024 * 1024;
 const COLOR: [f32; 3] = [0.58, 0.68, 0.78];
@@ -25,22 +25,27 @@ pub fn load(path: &Path) -> Result<Mesh> {
         .to_ascii_lowercase();
     ensure!(
         EXTENSIONS.contains(&ext.as_str()),
-        "choose a GLB, VRM, FBX, or OBJ file"
+        "choose a GLB, glTF, VRM, VRMA, FBX, or OBJ file"
     );
-    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let metadata = file.metadata()?;
-    ensure!(metadata.is_file(), "choose a regular asset file");
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    let bytes = if ext == "gltf" {
+        crate::gltf_package::pack(path)?
+    } else {
+        let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        ensure!(file.metadata()?.is_file(), "choose a regular asset file");
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        bytes
+    };
     let mut mesh = Mesh::default();
     match ext.as_str() {
-        "glb" | "vrm" => glb(&bytes, &mut mesh)?,
+        "glb" | "gltf" | "vrm" => glb(&bytes, &mut mesh)?,
+        "vrma" => vrma(&bytes, &mut mesh)?,
         "fbx" => fbx_or_obj(&bytes, ufbx::FileFormat::Fbx, &mut mesh.vertices)?,
         "obj" => fbx_or_obj(&bytes, ufbx::FileFormat::Obj, &mut mesh.vertices)?,
         _ => unreachable!(),
     }
     ensure!(
-        !mesh.vertices.is_empty(),
+        ext == "vrma" || !mesh.vertices.is_empty(),
         "the asset contains no supported nondegenerate triangles"
     );
     mesh.name = path
@@ -100,32 +105,7 @@ fn check_accessor_range(
     Ok(())
 }
 
-fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
-    ensure!(
-        bytes.starts_with(b"glTF"),
-        "GLB/VRM files must use the binary glTF container"
-    );
-    let container = gltf::binary::Glb::from_slice(bytes)?;
-    let mut json: gltf::json::Root = gltf::json::deserialize::from_slice(&container.json)?;
-    // These extensions alter presentation, avatar semantics or animation, not the
-    // static primitive positions we read. Do not bypass geometry compression.
-    json.extensions_required.retain(|name| {
-        !matches!(
-            name.as_str(),
-            "VRM"
-                | "VRMC_vrm"
-                | "VRMC_materials_mtoon"
-                | "VRMC_springBone"
-                | "VRMC_node_constraint"
-                | "KHR_materials_unlit"
-                | UV_TRANSFORM
-        )
-    });
-    let asset = gltf::Document::from_json(json).context("validate binary glTF")?;
-    let binary = container
-        .bin
-        .as_deref()
-        .context("missing embedded GLB geometry buffer")?;
+fn validate_embedded_accessors(asset: &gltf::Document, binary: &[u8]) -> Result<()> {
     for b in asset.buffers() {
         ensure!(
             matches!(b.source(), Source::Bin) && b.length() <= binary.len(),
@@ -182,6 +162,54 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
             )?;
         }
     }
+    Ok(())
+}
+
+fn vrma(bytes: &[u8], out: &mut Mesh) -> Result<()> {
+    ensure!(bytes.starts_with(b"glTF"), "VRM Animation must use the binary glTF container");
+    let container = gltf::binary::Glb::from_slice(bytes)?;
+    let metadata: serde_json::Value = serde_json::from_slice(&container.json)?;
+    let mut json: gltf::json::Root = gltf::json::deserialize::from_slice(&container.json)?;
+    json.extensions_required.retain(|name| name != "VRMC_vrm_animation");
+    let asset = gltf::Document::from_json(json).context("validate VRM Animation glTF")?;
+    let binary = container.bin.as_deref().context("Missing embedded VRM Animation data")?;
+    ensure!(asset.buffers().len() == 1, "VRM Animation must contain one embedded buffer");
+    validate_embedded_accessors(&asset, binary)?;
+    out.rig = Some(Arc::new(crate::rig::Rig::read_vrma(&asset, binary, &metadata)?));
+    let extension = &metadata["extensions"]["VRMC_vrm_animation"];
+    if extension.get("expressions").is_some() || extension.get("lookAt").is_some() {
+        out.warnings.push("Imported humanoid body motion. VRM Animation expressions and LookAt are not supported.".into());
+    }
+    Ok(())
+}
+
+fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
+    ensure!(
+        bytes.starts_with(b"glTF"),
+        "GLB/VRM files must use the binary glTF container"
+    );
+    let container = gltf::binary::Glb::from_slice(bytes)?;
+    let mut json: gltf::json::Root = gltf::json::deserialize::from_slice(&container.json)?;
+    // These extensions alter presentation, avatar semantics or animation, not the
+    // static primitive positions we read. Do not bypass geometry compression.
+    json.extensions_required.retain(|name| {
+        !matches!(
+            name.as_str(),
+            "VRM"
+                | "VRMC_vrm"
+                | "VRMC_materials_mtoon"
+                | "VRMC_springBone"
+                | "VRMC_node_constraint"
+                | "KHR_materials_unlit"
+                | UV_TRANSFORM
+        )
+    });
+    let asset = gltf::Document::from_json(json).context("validate binary glTF")?;
+    let binary = container
+        .bin
+        .as_deref()
+        .context("missing embedded GLB geometry buffer")?;
+    validate_embedded_accessors(&asset, binary)?;
     let scene = asset
         .default_scene()
         .or_else(|| asset.scenes().next())

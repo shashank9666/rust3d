@@ -93,7 +93,7 @@ impl Editor {
             .project
             .assets
             .get(index)
-            .is_some_and(|asset| asset.builtin.is_none())
+            .is_some_and(|asset| asset.builtin.is_none() && !asset.animation_only())
         {
             self.note_file_asset(index);
             self.open_asset_target(Target::Mesh(index));

@@ -38,7 +38,9 @@ Use **Cine Camera > Details > Exposure > Override Viewport Exposure** to set a f
 
 ## Retargeting a humanoid clip
 
-Select a humanoid VRM or fully mapped humanoid GLB actor and use **Animation > Retarget from imported GLB**. Map motion from a skinned source, not an unrigged model. Common mannequin-style names such as `thigh_l`, `calf_l`, `foot_l`, and `upperarm_r` work alongside canonical and Mixamo names. Explicit VRM binding metadata takes priority. Ambiguous names, IK targets and twist helpers are not matched as humanoid bones by guesswork. Extra spine segments and nonstandard helper chains do not get a full chain solve.
+See [Animation interchange](animation-interchange.md) for glTF sidecars, VRM Animation, and current FBX limits.
+
+Select a humanoid VRM or fully mapped humanoid GLB actor and use **Animation > Imported glTF / GLB / VRMA**. Map motion from a skinned source, not an unrigged model. Common mannequin-style names such as `thigh_l`, `calf_l`, `foot_l`, and `upperarm_r` work alongside canonical and Mixamo names. Explicit VRM binding metadata takes priority. Ambiguous names, IK targets and twist helpers are not matched as humanoid bones by guesswork. Extra spine segments and nonstandard helper chains do not get a full chain solve.
 
 When the source has a clear A-pose and the VRM has a T-pose, the converter can align both arm segments before transferring animated rotations. This requires consecutive upper arm, forearm and hand joints and rotation keys on both segments. It never edits the original mesh or bind pose. Retarget recipes are evaluated on reopen, so review arm poses and existing foot anchors in older projects.
 

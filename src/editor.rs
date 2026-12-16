@@ -920,7 +920,12 @@ impl Editor {
                     true,
                     format!("Imported {} · select Add to Scene to place it", asset.name),
                 );
-                if !asset.mesh.warnings.is_empty() {
+                if asset.animation_only() {
+                    self.status = (true, format!(
+                        "Imported {} as motion. Select a humanoid, then Sequencer > Animation + > Imported glTF / GLB / VRMA. {}",
+                        asset.name, asset.mesh.warnings.join(" "),
+                    ).trim_end().to_owned());
+                } else if !asset.mesh.warnings.is_empty() {
                     self.status = (
                         false,
                         format!(
@@ -1147,10 +1152,11 @@ impl Editor {
             };
             if let Some(paths) = rfd::FileDialog::new()
                 .set_title(title)
-                .add_filter("Supported 3D meshes", crate::import::EXTENSIONS)
-                .add_filter("GLB", &["glb"])
+                .add_filter("Models and animation", crate::import::EXTENSIONS)
+                .add_filter("glTF", &["glb", "gltf"])
                 .add_filter("FBX", &["fbx"])
                 .add_filter("VRM", &["vrm"])
+                .add_filter("VRM Animation", &["vrma"])
                 .add_filter("OBJ", &["obj"])
                 .pick_files()
             {
@@ -2029,7 +2035,9 @@ impl Editor {
                     if tool(ui, Icon::Import, "Import", true).clicked() {
                         self.open_import(false);
                     }
-                    let add = tool(ui, Icon::Add, "Add to Scene", self.selected_asset.is_some());
+                    let placeable = self.selected_asset.and_then(|i| self.project.assets.get(i))
+                        .is_some_and(|asset| !asset.animation_only());
+                    let add = tool(ui, Icon::Add, "Add to Scene", placeable);
                     #[cfg(test)]
                     ui.ctx()
                         .data_mut(|d| d.insert_temp(egui::Id::new("test-add-to-scene"), add.rect));
@@ -2117,7 +2125,7 @@ impl Editor {
             ui.vertical_centered(|ui| {
                 ui.add_space(19.);
                 ui.label(RichText::new("Drop a model here, or choose Import").size(16.));
-                ui.small("Rigged GLB / VRM or static GLB / FBX / VRM / OBJ");
+                ui.small("Rigged glTF / GLB / VRM, VRM Animation, or static FBX / OBJ");
             });
             return;
         }
@@ -2288,17 +2296,19 @@ impl Editor {
                     p.text(
                         Pos2::new(r.center().x, r.top() + 72.),
                         egui::Align2::CENTER_CENTER,
-                        format!("{} triangles", asset.mesh.vertices.len() / 3),
+                        if asset.animation_only() { "VRM Animation".to_owned() } else { format!("{} triangles", asset.mesh.vertices.len() / 3) },
                         egui::FontId::proportional(11.),
                         DIM,
                     );
-                    if asset.builtin != Some(crate::project::Builtin::Landscape) { res.dnd_set_drag_payload(MeshDrag(i)); }
+                    if !asset.animation_only() && asset.builtin != Some(crate::project::Builtin::Landscape) { res.dnd_set_drag_payload(MeshDrag(i)); }
                     #[cfg(test)]
                     ui.ctx()
                         .data_mut(|d| d.insert_temp(egui::Id::new(("test-asset-tile", i)), r));
 
                     let landscape = asset.builtin == Some(crate::project::Builtin::Landscape);
-                    let tip = if landscape {
+                    let tip = if asset.animation_only() {
+                        "Animation source only. Apply to a humanoid via the Sequencer Animation track."
+                    } else if landscape {
                         "Select the scene landscape. Use Landscape mode to edit its surface."
                     } else if asset.builtin.is_some() {
                         "Drag into the viewport to place."
@@ -2312,7 +2322,7 @@ impl Editor {
                             self.selected_actor = self.project.terrain_actor();
                         } else { self.selected_asset = Some(i); }
                     }
-                    if res.double_clicked() && asset.builtin.is_none() { inspect_mesh=Some(i); }
+                    if res.double_clicked() && asset.builtin.is_none() && !asset.animation_only() { inspect_mesh=Some(i); }
                 }
             });
             if !any {
@@ -3437,7 +3447,7 @@ impl Editor {
             } else {
                 "Import Mesh"
             });
-            ui.label("Enter a local path or drop a GLB, FBX, VRM, or OBJ into the editor.");
+            ui.label("Enter a local path or drop a glTF, GLB, FBX, VRM, VRMA, or OBJ into the editor.");
             ui.add(
                 egui::TextEdit::singleline(&mut self.import_path)
                     .hint_text("Path to a model")

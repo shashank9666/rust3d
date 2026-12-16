@@ -16,8 +16,9 @@ Use **File → New/Open Project** to switch projects, or **New/Open Level** to w
 
 | Format | Use and limits |
 | --- | --- |
-| GLB/glTF | Static meshes, supported materials and compatible embedded skeletal clips. Choose GLB for a self-contained import. |
+| GLB / glTF 2.0 | Static meshes, supported materials and compatible skeletal clips. Text glTF packs local BIN and PNG/JPEG sidecars into one managed GLB so the project can reopen without the source folder. Network and parent-directory URIs are not read. |
 | VRM | Compatible humanoid rig and supported vowel expressions. Extensions and custom materials vary. |
+| VRMA | Motion-only VRM Animation 1.0 asset. Import, then retarget its supported body clips onto a compatible avatar in Sequencer. It is not a placeable model. |
 | FBX | Tested static geometry in ASCII and binary files. Do not assume skeletal FBX imports as a playable rig. |
 | OBJ | Static geometry; external MTL material behavior is not guaranteed. |
 | WAV | Dialogue: 16-bit PCM, mono/stereo, 8–96 kHz, up to 16 MiB. |
@@ -25,3 +26,11 @@ Use **File → New/Open Project** to switch projects, or **New/Open Level** to w
 3D model import does not impose a fixed source file-size cap. Large meshes and embedded textures still need enough memory to decode, edit, and render; texture dimensions and geometry validation are checked separately.
 
 **File → Export Model** writes the selected static mesh to GLB or OBJ in local coordinates. GLB keeps supported embedded materials and maps; OBJ is for mesh geometry, normals and base UVs. Model export does not include actor placement, rig or animation.
+
+**File > Export Scene to USD** writes the current level as one ASCII USD (.usda)
+stage in the project folder. Mesh topology, UVs, normals, camera properties
+and time-sampled actor transforms stay editable in USD tools. It is not a
+round-trip Rust3D project archive. Skeletal poses export at rest. Material
+networks, renderer-specific lighting and effects, sound, and a portable camera
+edit track are not included. Keep the native manifest and Content folder as
+the editable Rust3D source.

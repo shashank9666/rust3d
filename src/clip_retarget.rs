@@ -153,7 +153,9 @@ pub(crate) fn bindings<'a>(
     let joints: BTreeMap<usize, Option<&str>> = joints.into_iter().collect();
     let mut out = Bindings::new();
     let mut reverse = BTreeSet::new();
-    if let Some(bones) = json.pointer("/extensions/VRMC_vrm/humanoid/humanBones") {
+    if let Some(bones) = json.pointer("/extensions/VRMC_vrm/humanoid/humanBones")
+        .or_else(|| json.pointer("/extensions/VRMC_vrm_animation/humanoid/humanBones"))
+    {
         let bones = bones
             .as_object()
             .ok_or_else(|| anyhow::anyhow!("Invalid VRM 1 humanBones"))?;

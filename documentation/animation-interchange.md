@@ -1,0 +1,20 @@
+# Animation interchange
+
+| Input | What Rust3D imports |
+| --- | --- |
+| **.gltf** | glTF 2.0 meshes, skins and supported embedded transform clips. Local buffer and PNG/JPEG sidecars are packed into a self-contained GLB in the project's Content folder. Accepted base64 data URIs are packed too. Remote URLs, paths outside the asset folder and unsupported compression are rejected. |
+| **.glb / .vrm** | Embedded glTF geometry, skinning and skeletal transform clips; compatible VRM avatars also expose their supported expression controls. Embedded glTF morph-weight animation is not imported. |
+| **.vrma** | VRM Animation 1.0 humanoid rotation channels, plus optional hip travel. The file must contain real VRMC_vrm_animation metadata and an embedded binary buffer. Motion sources cannot be added to the scene as meshes. |
+| **.fbx** | Static geometry only. Rigged FBX animation, skinning, and FBX animation export are not supported by this importer. Use the optional [Blender conversion tool](fbx-conversion.md) for baked skeletal motion. |
+
+## Apply imported motion to a character
+
+1. Import and place a compatible humanoid VRM or glTF/GLB. A GLB target needs a complete, recognized humanoid map.
+2. Use **Import** to add the motion file. A VRMA tile in Content is an animation source, not a placeable model.
+3. Select the character. Open **Sequencer** and choose **+** on the character's skeletal animation row, then **Imported glTF / GLB / VRMA**.
+4. Select the source clip. Leave **Include Hip Motion** off for in-place body performance; turn it on if the source includes hips translation and you want to carry over travel. VRMA hip travel scales to the target's rest hip height. If you bake that travel to Transform keys, do not also apply it as an independent movement path.
+5. Trim or move the resulting animation section like another clip. Save the project to retain the generated clip, its source, and the retarget recipe.
+
+The same mapped bones can have different bind orientations across source and target. Rust3D converts the rotation through their rest-space bases rather than copying local quaternion components. The current VRMA path handles body motion only. It does not apply expression, LookAt or custom channel tracks, collapse unmatched optional bones onto neighboring target bones, or export VRMA. The skin and other sequence layers remain independent.
+
+[VRM Animation 1.0 format and rest-pose compatibility](https://github.com/vrm-c/vrm-specification/blob/master/specification/VRMC_vrm_animation-1.0/README.md). [glTF 2.0 specification](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html).

@@ -214,6 +214,8 @@ pub struct Editor {
     show_actor_icons: bool,
     show_actor_guides: bool,
     free_cloud_time: f32,
+    weather_epoch: Option<f64>,
+    weather_live_seconds: Option<f32>,
     physics_preview: PhysicsPreview,
     model_export: Option<ModelExportDialog>,
     selected_asset: Option<usize>,
@@ -845,6 +847,8 @@ impl Editor {
             show_actor_icons: true,
             show_actor_guides: true,
             free_cloud_time: 0.,
+            weather_epoch: None,
+            weather_live_seconds: None,
             physics_preview: Default::default(),
             model_export: None,
             modes: Default::default(),
@@ -2791,7 +2795,7 @@ impl Editor {
                     self.free_cloud_time
                 };
                 self.gpu.set_timeline_scene_effects(
-                    effects.iter().copied(), &self.project.sequence, &self.project.blueprint, self.show_sequencer,
+                    effects.iter().copied(), &self.project.sequence, &self.project.blueprint, self.show_sequencer, self.weather_live_seconds,
                 );
                 self.gpu.apply_editor_show_flags(
                     self.chrome.show.atmosphere,
@@ -3044,7 +3048,7 @@ impl Editor {
                     preview.particle_time = self.gpu.particle_time;
                     preview.cloud_time = preview.particle_time;
                     preview.set_timeline_scene_effects(
-                        effects.iter().copied(), &self.project.sequence, &self.project.blueprint, self.show_sequencer,
+                        effects.iter().copied(), &self.project.sequence, &self.project.blueprint, self.show_sequencer, self.weather_live_seconds,
                     );
                     preview.apply_shadow_tier(performance.shadow_tier);
                     preview.set_baked_shadow(shadow);
@@ -3181,6 +3185,7 @@ impl Editor {
 
     pub(crate) fn draw(&mut self, ctx: &egui::Context) {
         self.release_animation_preview();
+        self.tick_weather(ctx);
         let drawer_shortcuts = self.preferences.is_none()
             && !self.project_settings.open
             && !self.blueprint_ui.is_open()

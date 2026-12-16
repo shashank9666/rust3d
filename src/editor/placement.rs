@@ -765,6 +765,17 @@ impl Editor {
                     0.1..=1000.,
                     0.25, defaults.range,
                 );
+                if matches!(kind, SceneActorKind::PointLight | SceneActorKind::SpotLight) {
+                    ui.horizontal_wrapped(|ui| {
+                        let label = "Inverse Square Falloff";
+                        let response = ui.checkbox(&mut light.inverse_square_falloff, label)
+                            .on_hover_text("Double the distance for roughly one quarter of the light. Intensity is relative at 1 m; light fades to zero at the Attenuation Radius.");
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-light-inverse-square"), response.rect));
+                        changed |= response.changed();
+                        changed |= reset_value(ui, label, &mut light.inverse_square_falloff, defaults.inverse_square_falloff);
+                    });
+                }
                 if kind == SceneActorKind::SpotLight {
                     changed |= number(ui, "Outer Cone Angle", &mut light.cone_deg, 1. ..=89., 0.2, defaults.cone_deg);
                     changed |= live_shadow_control(ui, &mut light.live_shadows);

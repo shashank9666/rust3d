@@ -87,6 +87,7 @@ impl SceneActorKind {
             shadow_source_size: None,
             contact_shadow_length: None,
             temperature_kelvin: None,
+            inverse_square_falloff: false,
         };
         match self {
             K::Empty => SceneActor::Empty,
@@ -459,6 +460,9 @@ pub struct LightSettings {
     pub contact_shadow_length: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature_kelvin: Option<f32>,
+    /// Point/spot only. Missing or disabled keeps the original relative light response.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub inverse_square_falloff: bool,
 }
 
 impl LightSettings {
@@ -647,6 +651,7 @@ impl SceneActor {
             | Self::SkyLight(l) => {
                 (0.0..=1000.).contains(&l.intensity)
                     && color(l.color)
+                    && (!l.inverse_square_falloff || matches!(self, Self::PointLight(_) | Self::SpotLight(_)))
                     && l.temperature_kelvin
                         .is_none_or(|k| (1500. ..=20_000.).contains(&k))
                     && l.shadow_source_size.is_none_or(|value| {

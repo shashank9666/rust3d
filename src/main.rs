@@ -24,6 +24,7 @@ mod sequence;
 mod settings;
 mod viewport;
 mod water;
+mod weather;
 
 fn main() -> eframe::Result {
     let launch_time = std::time::Instant::now();

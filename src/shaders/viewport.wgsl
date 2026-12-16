@@ -179,8 +179,16 @@ fn sample_light(light: PreviewLight, world: vec3<f32>) -> LightSample {
     let toward = to_light / sqrt(max(distance_squared, 0.00000001));
     let range = light.direction_range.w;
     let ratio_squared = distance_squared / (range * range);
-    let window = max(1.0 - ratio_squared, 0.0);
-    var attenuation = window * window / (1.0 + 0.10 * distance_squared);
+    var attenuation: f32;
+    if light.shadow_optics.z > 0.5 {
+        // Point/spot 1/r² outside a 5 cm core. Squaring the quartic window
+        // gives zero intensity and zero slope at the finite influence radius.
+        let window = max(1.0 - ratio_squared * ratio_squared, 0.0);
+        attenuation = window * window / max(distance_squared, 0.05 * 0.05);
+    } else {
+        let window = max(1.0 - ratio_squared, 0.0);
+        attenuation = window * window / (1.0 + 0.10 * distance_squared);
+    }
     let face = dot(-toward, forward);
     if kind == 3.0 {
         let outer = light.shape.x;

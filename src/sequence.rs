@@ -277,6 +277,8 @@ pub struct Sequence {
     pub dialogue: Option<crate::audio::Dialogue>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     shots: Vec<Shot>,
+    #[serde(default, skip_serializing_if = "crate::weather::Settings::is_default")]
+    pub(crate) weather: crate::weather::Settings,
 }
 
 impl Default for Sequence {
@@ -288,6 +290,7 @@ impl Default for Sequence {
             camera_cuts: BTreeMap::new(),
             dialogue: None,
             shots: Vec::new(),
+            weather: Default::default(),
         }
     }
 }
@@ -375,6 +378,7 @@ impl Sequence {
 
     pub fn validate(&self, actors: &[Actor]) -> Result<()> {
         self.validate_duration(actors)?;
+        anyhow::ensure!(self.weather.valid(), "Invalid weather settings");
         Self::check_shots(&self.shots, self.last_frame())?;
         if let Some(dialogue) = &self.dialogue {
             dialogue.validate()?;

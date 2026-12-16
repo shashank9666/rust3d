@@ -2352,13 +2352,24 @@ fn spotlight_details_live_shadow_setting_saves_and_reopens() -> Result<()> {
     draw(&mut app, vec![]);
     click(&mut app, "test-light-shadows-on")?;
     let get = |p: &Project| match p.actors[i].scene {
-        Some(SceneActor::SpotLight(light)) => light.live_shadows,
+        Some(SceneActor::SpotLight(light)) => light,
         _ => panic!("expected a spotlight"),
     };
-    assert_eq!(get(&app.project), Some(true));
+    assert_eq!(get(&app.project).live_shadows, Some(true));
+    assert!(!get(&app.project).inverse_square_falloff);
+    draw(&mut app, vec![]);
+    click(&mut app, "test-light-inverse-square")?;
+    assert!(get(&app.project).inverse_square_falloff);
+    app.run_command(&ctx, commands::Action::Undo);
+    assert!(!get(&app.project).inverse_square_falloff);
+    assert_eq!(get(&app.project).live_shadows, Some(true));
+    app.run_command(&ctx, commands::Action::Redo);
+    assert!(get(&app.project).inverse_square_falloff);
     assert!(app.dirty);
     assert!(app.save());
-    assert_eq!(get(&Project::open(dir.path())?), Some(true));
+    let saved = get(&Project::open(dir.path())?);
+    assert_eq!(saved.live_shadows, Some(true));
+    assert!(saved.inverse_square_falloff);
     Ok(())
 }
 

@@ -1473,7 +1473,7 @@ struct SceneEffects {
     lights: [PreviewLight; MAX_PREVIEW_LIGHTS],
     lake_frame: [f32; 4],
     lakes: [crate::water::LakeGpu; crate::water::MAX_LAKES],
-    // Aerial haze scale and start in metres. Kept separate from sky color/strength.
+    // Aerial haze scale and start in metres; visible height fog marker in Z.
     aerial: [f32; 4],
 }
 
@@ -1546,6 +1546,24 @@ impl LakePass {
 }
 
 impl SceneEffects {
+    fn apply_weather(&mut self, weather: crate::weather::Sample) {
+        if self.aerial[2] > 0. {
+            self.fog[3] = weather.conditions.fog_density;
+        }
+        if self.cloud_motion[3] > 0. {
+            self.clouds[0] = weather.conditions.cloud_cover;
+            self.cloud_motion[..2].copy_from_slice(&weather.wind_xz);
+        }
+        // Attenuate the atmosphere sun consistently in the sky and on surfaces.
+        // Fill lights, interior lights, fog falloff, and aerial haze stay authored.
+        self.sun_radiance[3] *= weather.conditions.sunlight;
+        for light in &mut self.lights[..self.control[0] as usize] {
+            if light.shape[3] > 0. {
+                light.color_power[3] *= weather.conditions.sunlight;
+            }
+        }
+    }
+
     fn from_actors<'a>(
         actors: impl IntoIterator<Item = (&'a crate::project::SceneActor, Mat4)>,
     ) -> Self {
@@ -1581,6 +1599,7 @@ impl SceneEffects {
                         fog.density.max(0.0),
                     ];
                     fog_seen = true;
+                    result.aerial[2] = 1.;
                     continue;
                 }
                 SceneActor::SkyAtmosphere(atmosphere) if !atmosphere_seen => {
@@ -1665,7 +1684,9 @@ impl SceneEffects {
                     if kind == 1. || kind == 3. {
                         settings.contact_shadow_length.unwrap_or(0.).clamp(0., 1.)
                     } else { 0. },
-                    0., 0.,
+                    // Reuse a spare uniform channel without changing the light buffer layout.
+                    f32::from(settings.inverse_square_falloff && (kind == 2. || kind == 3.)),
+                    0.,
                 ],
             };
         }
@@ -2780,6 +2801,7 @@ impl Viewport {
         sequence: &crate::sequence::Sequence,
         blueprint: &crate::blueprint::Blueprint,
         use_keys: bool,
+        preview_live_seconds: Option<f32>,
     ) {
         self.set_scene_effects_sampled(
             actors.into_iter().filter_map(|(index, actor, world)| {
@@ -2789,6 +2811,12 @@ impl Viewport {
                 settings, world, time, actor, index, sequence, blueprint, use_keys,
             ),
         );
+        if let Some(weather) = sequence.weather.sample(self.particle_time, preview_live_seconds) {
+            self.scene_effects.apply_weather(weather);
+            if let Some(time) = weather.dynamic_time {
+                self.cloud_time = time;
+            }
+        }
     }
 
     fn set_scene_effects_sampled<'a, K>(
@@ -3769,6 +3797,7 @@ mod tests {
             color: [1.;3], intensity: 1.1, range: 25., cone_deg: 45., width: 1., height: 1.,
             atmosphere_sun: false, live_shadows: Some(true), shadow_source_size: None,
             contact_shadow_length: None, temperature_kelvin: None,
+            inverse_square_falloff: false,
         });
         let light_pose = Mat4::from_quat(glam::Quat::from_rotation_arc(Vec3::Z, light));
         let instances = [
@@ -3806,6 +3835,90 @@ mod tests {
         Ok(())
     }
 
+
+    #[test]
+    fn weather_samples_alter_only_visible_environment_layers() -> anyhow::Result<()> {
+        use crate::project::{Project, SceneActorKind};
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::create(dir.path(), "Weather Effects")?;
+        project.add_outdoor_lighting()?;
+        project.place_scene_actor(SceneActorKind::PointLight, Vec3::Z)?;
+        let original = SceneEffects::from_actors(project.actors.iter().filter_map(|a|
+            a.scene.as_ref().map(|s| (s, Mat4::IDENTITY))));
+        let mut expected = original;
+        let mut weather = crate::weather::Settings {
+            mode: crate::weather::Mode::Timeline,
+            ..Default::default()
+        };
+        expected.apply_weather(weather.sample(30., None).unwrap());
+        assert_eq!(expected.fog[3], weather.target.fog_density);
+        assert_eq!(expected.clouds[0], weather.target.cloud_cover);
+        assert_eq!(expected.aerial, original.aerial);
+        assert_eq!(expected.fog[..3], original.fog[..3]);
+        assert!(expected.sun_radiance[3] < original.sun_radiance[3]);
+        let point = original.lights.iter().position(|l| l.position_kind[3] == 2.).unwrap();
+        assert_eq!(expected.lights[point].color_power, original.lights[point].color_power);
+        weather.mode = crate::weather::Mode::Live;
+        let mut fallback = original;
+        fallback.apply_weather(weather.sample(30., None).unwrap());
+        assert!(expected == fallback, "live export must use the same timeline sample");
+        let mut absent = SceneEffects::from_actors([]);
+        absent.apply_weather(weather.sample(30., None).unwrap());
+        assert_eq!(absent.fog[3], 0.);
+        assert_eq!(absent.cloud_motion[3], 0.);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn weather_capture_is_visible_and_repeatable_after_seeking() -> anyhow::Result<()> {
+        use crate::project::{Project, SceneActorKind};
+        let state = gpu_fixture();
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::create(dir.path(), "Weather Render")?;
+        project.add_outdoor_lighting()?;
+        project.sequence.weather = crate::weather::Settings {
+            mode: crate::weather::Mode::Live,
+            start: crate::weather::Conditions::PRESETS[0].1,
+            target: crate::weather::Conditions::PRESETS[3].1,
+            transition_seconds: 8.,
+            loop_transition: false,
+            ..Default::default()
+        };
+        let fog = project.outdoor_role(SceneActorKind::HeightFog).unwrap();
+        if let Some(crate::project::SceneActor::HeightFog(fog)) = &mut project.actors[fog].scene {
+            fog.color = [0.1, 0.7, 0.8];
+        }
+        let mut view = Viewport::new_capture(&state);
+        view.outdoor = true;
+        view.show_grid = false;
+        view.temporal_aa = false;
+        let mesh = view.upload(&Mesh {
+            vertices: [[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]].into_iter().map(|position| Vertex {
+                position, normal: [0., 0., 1.], color: [0.6; 3],
+            }).collect(),
+            ..Mesh::default()
+        });
+        let camera = OrbitCamera { target: Vec3::ZERO, distance: 24., yaw: 0., pitch: 0.04 };
+        let draw = |view: &mut Viewport, time: f32, live| {
+            view.particle_time = time;
+            view.cloud_time = time;
+            view.set_timeline_scene_effects(project.actors.iter().enumerate()
+                .map(|(i, a)| (i, a, Mat4::IDENTITY)), &project.sequence, &project.blueprint, true, live);
+            view.render([64, 64], &camera, &[Instance {
+                mesh: &mesh, transform: Mat4::from_scale(Vec3::splat(15.)), selected: false,
+            }]);
+            read64(&state, view)
+        };
+        let clear = draw(&mut view, 0., None);
+        let mist = draw(&mut view, 8., None);
+        let pixels_changed = clear.chunks_exact(4).zip(mist.chunks_exact(4))
+            .filter(|(a, b)| a[..3].iter().zip(&b[..3]).any(|(x, y)| x.abs_diff(*y) > 8)).count();
+        assert!(pixels_changed > 64, "weather must visibly change the same scene, got {pixels_changed} pixels");
+        assert!(draw(&mut view, 0., Some(8.)) == mist, "live and export must render identically at equal weather times");
+        assert!(draw(&mut view, 0., None) == clear, "returning to frame zero must produce the same image");
+        Ok(())
+    }
 
     #[test]
     fn cinematic_live_shadow_resolution_respects_device_limit() {
@@ -4061,6 +4174,7 @@ mod tests {
             intensity: 0.5, color: [1.;3], range: 100., cone_deg: 45., width: 5., height: 3.,
             atmosphere_sun: false, live_shadows: None, shadow_source_size: None, contact_shadow_length: None,
             temperature_kelvin: None,
+            inverse_square_falloff: false,
         };
         let key = SceneActor::DirectionalLight(light);
         let render = |view: &mut Viewport, mesh: &Mesh, camera: &OrbitCamera, size| -> anyhow::Result<Vec<u8>> {
@@ -4212,6 +4326,7 @@ mod tests {
             shadow_source_size: None,
             contact_shadow_length: None,
             temperature_kelvin: None,
+            inverse_square_falloff: false,
         };
         let device = &state.device;
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -4295,6 +4410,37 @@ mod tests {
         }
         eprintln!("Verified {checked} authored-light combinations; direct lighting fits linear HDR reference.");
 
+        // Compare the centre HDR pixel before tone mapping. The same on-axis
+        // material and camera cancel out of the ratio; remove ambient first.
+        // Use a bright enough lobe to avoid half-float subnormals at 36 m.
+        mesh.materials[0].metallic = 1.;
+        mesh.materials[0].roughness = 0.5;
+        let gpu = viewport.upload(&mesh);
+        let physical = LightSettings { inverse_square_falloff: true, range: 40., ..light };
+        for actor in [SceneActor::PointLight(physical), SceneActor::SpotLight(physical)] {
+            let mut sample = |distance: f32, rotation: f32| {
+                let transform = Mat4::from_translation(Vec3::Z * distance) * Mat4::from_rotation_y(rotation);
+                viewport.set_scene_effects([(&actor, transform)]);
+                viewport.render(size, &camera, &[Instance {
+                    mesh: &gpu, transform: Mat4::IDENTITY, selected: false,
+                }]);
+                read(&viewport)[0]
+            };
+            let dark = sample(50., 0.);
+            assert_eq!(sample(40., 0.), dark);
+            let one = sample(1., 0.) - dark;
+            assert!(one > 0.01);
+            for distance in [0.01_f32, 0.05, 2., 4., 20., 36.] {
+                let ratio = (sample(distance, 0.) - dark) / one;
+                let expected = (1. - (distance / 40.).powi(4)).powi(2) / distance.max(0.05).powi(2);
+                assert!((ratio - expected).abs() < expected * 0.01,
+                    "{actor:?} at {distance}m: ratio {ratio} vs {expected}");
+            }
+            if matches!(actor, SceneActor::SpotLight(_)) {
+                assert_eq!(sample(1., std::f32::consts::FRAC_PI_2), dark);
+            }
+        }
+
         // Subpixel opposite normal tilts have the same average direction as
         // a flat normal but should yield a wider, less intense GGX lobe.
         mesh.uvs = [[0., 0.], [1., 0.], [0.5, 1.]]
@@ -4361,6 +4507,7 @@ mod tests {
             cone_deg: 45., width: 5., height: 3., atmosphere_sun: false,
             live_shadows: None, shadow_source_size: None, contact_shadow_length: None,
             temperature_kelvin: None,
+            inverse_square_falloff: false,
         });
         let light_pose = Mat4::from_rotation_y(27.0f32.to_radians())
             * Mat4::from_rotation_x(-13.0f32.to_radians());
@@ -4970,6 +5117,7 @@ mod tests {
             shadow_source_size: None,
             contact_shadow_length: None,
             temperature_kelvin: None,
+            inverse_square_falloff: false,
         });
         let sun_transform = Mat4::from_quat(glam::Quat::from_rotation_arc(
             Vec3::Z,
@@ -5069,6 +5217,7 @@ mod tests {
                 shadow_source_size: None,
                 contact_shadow_length: None,
                 temperature_kelvin: None,
+                inverse_square_falloff: false,
             });
             v.set_scene_effects([(&clouds, Mat4::IDENTITY), (&sun, transform(elev))]);
             v.render([64, 64], &camera, &[]);
@@ -6225,6 +6374,7 @@ mod tests {
             color: [1.;3], intensity: 1.1, range: 25., cone_deg: 45., width: 1., height: 1.,
             atmosphere_sun: false, live_shadows: Some(true), shadow_source_size: None,
             contact_shadow_length: None, temperature_kelvin: None,
+            inverse_square_falloff: false,
         });
         let pose = Mat4::from_quat(glam::Quat::from_rotation_arc(Vec3::Z, light));
         let camera = OrbitCamera { target: Vec3::new(0., 0., -44.), distance: 48., yaw: 0., pitch: 0. };
@@ -6301,6 +6451,7 @@ mod tests {
             color: [1.;3], intensity: 2.0, range: 25., cone_deg: 45., width: 1., height: 1.,
             atmosphere_sun: true, live_shadows: Some(true), shadow_source_size: None,
             contact_shadow_length: None, temperature_kelvin: None,
+            inverse_square_falloff: false,
         };
         let camera = OrbitCamera { target: Vec3::new(0., 0., -44.), distance: 48., yaw: 0., pitch: 0. };
         let light_dir = Vec3::new(0.96, 0.18, 0.20).normalize();
@@ -6365,6 +6516,7 @@ mod tests {
         let sun = SceneActor::DirectionalLight(LightSettings {
             color: [1.; 3], intensity: 1.5, range: 10., cone_deg: 45.,
             width: 1., height: 1., atmosphere_sun: true, live_shadows: None, shadow_source_size: None, contact_shadow_length: None, temperature_kelvin: None,
+            inverse_square_falloff: false,
         });
         let tilt = 0.32;
         let points = [[-60., -60. * tilt, -60.], [-60., -60. * tilt, 60.],
@@ -6430,6 +6582,7 @@ mod tests {
             shadow_source_size: None,
             contact_shadow_length: None,
             temperature_kelvin: None,
+            inverse_square_falloff: false,
         });
         let rotation = Mat4::from_rotation_x(-0.45);
         let camera = OrbitCamera {
@@ -6513,6 +6666,7 @@ mod tests {
             shadow_source_size: None,
             contact_shadow_length: None,
             temperature_kelvin: None,
+            inverse_square_falloff: false,
         };
         let spot = SceneActor::SpotLight(key);
         let disabled = SceneActor::SpotLight(LightSettings { live_shadows: Some(false), ..key });
@@ -6654,6 +6808,7 @@ mod tests {
             color: [1., 0., 0.], intensity: 1.6, range: 10., cone_deg: 45.,
             width: 1., height: 1., atmosphere_sun: false, live_shadows: Some(true),
             shadow_source_size: None, contact_shadow_length: None, temperature_kelvin: None,
+            inverse_square_falloff: false,
         };
         let fill = SceneActor::DirectionalLight(LightSettings {
             color: [0., 0., 1.], intensity: 0.6, live_shadows: Some(false), ..light
@@ -6722,12 +6877,38 @@ mod tests {
     }
 
     #[test]
+    fn inverse_square_falloff_is_opt_in_and_local_to_each_point_or_spot() {
+        use crate::project::{LightSettings, SceneActor, SceneActorKind};
+        let SceneActor::PointLight(base) = SceneActorKind::PointLight.settings() else { unreachable!() };
+        let json = serde_json::to_value(base).unwrap();
+        assert!(json.get("inverse_square_falloff").is_none());
+        let legacy: LightSettings = serde_json::from_value(json).unwrap();
+        assert!(!legacy.inverse_square_falloff);
+        let enabled = LightSettings { inverse_square_falloff: true, ..base };
+        assert!(!SceneActor::RectLight(enabled).valid());
+        assert!(!SceneActor::DirectionalLight(enabled).valid());
+        assert!(!SceneActor::SkyLight(enabled).valid());
+        let actors = [
+            SceneActor::PointLight(legacy),
+            SceneActor::PointLight(enabled),
+            SceneActor::SpotLight(legacy),
+            SceneActor::SpotLight(enabled),
+        ];
+        assert!(actors.iter().all(|a| a.valid()));
+        let effects = SceneEffects::from_actors(actors.iter().map(|a| (a, Mat4::IDENTITY)));
+        for (i, value) in [0., 1., 0., 1.].into_iter().enumerate() {
+            assert_eq!(effects.lights[i].shadow_optics, [0., 0., value, 0.]);
+        }
+    }
+
+    #[test]
     fn live_shadow_choices_preserve_legacy_and_ignore_atmosphere_when_explicit() {
         use crate::project::{LightSettings, SceneActor};
         let mut light = LightSettings {
             intensity: 1., color: [1.; 3], range: 10., cone_deg: 45.,
             width: 1., height: 1., atmosphere_sun: true, live_shadows: None, shadow_source_size: None, contact_shadow_length: None,
             temperature_kelvin: None,
+            inverse_square_falloff: false,
         };
         let legacy = serde_json::to_value(light).unwrap();
         assert!(legacy.get("live_shadows").is_none());
@@ -6799,6 +6980,7 @@ mod tests {
                 shadow_source_size: None,
                 contact_shadow_length: None,
                 temperature_kelvin: None,
+                inverse_square_falloff: false,
             })
         };
         viewport.set_scene_effects([
@@ -6907,6 +7089,7 @@ mod tests {
             shadow_source_size: None,
             contact_shadow_length: None,
             temperature_kelvin: None,
+            inverse_square_falloff: false,
         };
         let front = Mat4::from_translation(Vec3::Z * 3.);
         for (name, light) in [

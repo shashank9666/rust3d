@@ -23,6 +23,8 @@ impl Editor {
             record(ui, "test-env-add-missing", &setup);
             if setup.clicked() { self.mixer_create(None); }
             ui.separator();
+            self.weather_controls(ui);
+            ui.separator();
             for (kind, label) in OUTDOOR_ACTORS {
                 let active = self.project.outdoor_role(kind);
                 let mut select = false;
@@ -132,4 +134,170 @@ impl Editor {
 #[cfg(test)]
 fn record(ui: &egui::Ui, label: &str, item: &egui::Response) {
     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(label), item.rect));
+}
+
+use crate::weather::{Conditions, Mode as WeatherMode};
+
+impl Editor {
+    pub(super) fn tick_weather(&mut self, ctx: &egui::Context) {
+        self.weather_live_seconds = if self.project.sequence.weather.mode == WeatherMode::Live {
+            let now = ctx.input(|i| i.time);
+            let origin = self.weather_epoch.get_or_insert(now);
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+            Some((now - *origin).max(0.) as f32)
+        } else {
+            self.weather_epoch = None;
+            None
+        };
+    }
+
+    fn weather_controls(&mut self, ui: &mut egui::Ui) {
+        let old = self.project.sequence.weather;
+        let mut settings = old;
+        let mut gesture = None;
+        let row = egui::CollapsingHeader::new("Weather").show(ui, |ui| {
+            let options = egui::ComboBox::from_id_salt("weather-mode")
+                .selected_text(settings.mode.label())
+                .show_ui(ui, |ui| {
+                    for mode in WeatherMode::ALL {
+                        let option = ui.selectable_value(&mut settings.mode, mode, mode.label());
+                        #[cfg(test)]
+                        if mode == WeatherMode::Manual {
+                            record(ui, "test-weather-manual", &option);
+                        }
+                        #[cfg(not(test))]
+                        let _ = option;
+                    }
+                });
+            #[cfg(test)]
+            record(ui, "test-weather-mode", &options.response);
+            #[cfg(not(test))]
+            let _ = options;
+            if settings.mode == WeatherMode::Off {
+                ui.weak("Cloud, fog and sunlight follow their scene actors.");
+                return;
+            }
+            let available = [SceneActorKind::VolumetricCloud, SceneActorKind::HeightFog, SceneActorKind::DirectionalLight]
+                .into_iter().all(|kind| self.project.outdoor_role(kind).is_some_and(|i| self.project.actors[i].visible));
+            if !available {
+                ui.weak("Weather needs visible Clouds, Height Fog and an Atmosphere Sun Light. Use Add Missing Environment Actors above.");
+            }
+            if settings.mode == WeatherMode::Live {
+                ui.weak("Preview uses elapsed time. Exports use the timeline for repeatable results.");
+                if ui.small_button("Restart live cycle").clicked() {
+                    self.weather_epoch = None;
+                }
+            } else if settings.mode == WeatherMode::Timeline {
+                ui.weak("Play or scrub Sequencer to move through the transition.");
+            }
+            conditions_controls(ui, if settings.mode.dynamic() { "Start" } else { "Manual settings" }, &mut settings.start, &mut gesture);
+            if settings.mode.dynamic() {
+                conditions_controls(ui, "Target", &mut settings.target, &mut gesture);
+                weather_drag(ui, "Transition time", &mut settings.transition_seconds, 1. ..=3600., " s", 0.5, &mut gesture);
+                ui.checkbox(&mut settings.loop_transition, "Loop back to start");
+            }
+            weather_drag(ui, "Wind speed", &mut settings.wind_speed, 0. ..=80., " m/s", 0.1, &mut gesture);
+            weather_drag(ui, "Wind heading", &mut settings.wind_heading, 0. ..=360., "°", 1., &mut gesture);
+        });
+        #[cfg(test)]
+        record(ui, "test-weather-header", &row.header_response);
+        #[cfg(not(test))]
+        let _ = row;
+        if settings != old && settings.valid() {
+            let before = self.history_snapshot();
+            if settings.mode != old.mode {
+                self.weather_epoch = None;
+            }
+            self.project.sequence.weather = settings;
+            self.dirty = true;
+            let merge = gesture.is_some_and(|key| ui.ctx().data(|d| d.get_temp::<bool>(key).unwrap_or(false)));
+            let recorded = self.record_weather_edit(before, merge);
+            if let Some(key) = gesture {
+                ui.ctx().data_mut(|d| d.insert_temp(key, recorded));
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+fn conditions_controls(ui: &mut egui::Ui, label: &str, c: &mut Conditions, gesture: &mut Option<egui::Id>) {
+    ui.push_id(label, |ui| {
+        ui.strong(label);
+        ui.horizontal_wrapped(|ui| {
+            for (name, preset) in Conditions::PRESETS {
+                let button = ui.small_button(name);
+                #[cfg(test)]
+                if label == "Manual settings" && name == "Foggy" {
+                    record(ui, "test-weather-foggy", &button);
+                }
+                if button.clicked() { *c = preset; }
+            }
+        });
+        weather_drag(ui, "Cloud coverage", &mut c.cloud_cover, 0. ..=1., "", 0.01, gesture);
+        weather_drag(ui, "Fog density", &mut c.fog_density, 0. ..=0.15, "", 0.0005, gesture);
+        weather_drag(ui, "Sunlight multiplier", &mut c.sunlight, 0. ..=1., "×", 0.01, gesture);
+    });
+}
+
+fn weather_drag(
+    ui: &mut egui::Ui, label: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>,
+    suffix: &str, speed: f64, gesture: &mut Option<egui::Id>,
+) {
+    ui.push_id(label, |ui| ui.horizontal(|ui| {
+        ui.label(label);
+        let r = ui.add(egui::DragValue::new(value).range(range).suffix(suffix).speed(speed).max_decimals(4));
+        let id = r.id.with("weather-edit-gesture");
+        if r.drag_started() || !r.dragged() {
+            ui.ctx().data_mut(|d| d.remove::<bool>(id));
+        }
+        if r.changed() && r.dragged() { *gesture = Some(id); }
+    }));
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a wgpu adapter for an actual editor window workflow"]
+fn weather_mixer_changes_manual_conditions_and_reopens_without_overwriting_actors() -> anyhow::Result<()> {
+    let gpu = super::tests::offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let mut project = Project::create(dir.path(), "Weather")?;
+    project.add_outdoor_lighting()?;
+    let fog = project.outdoor_role(SceneActorKind::HeightFog).unwrap();
+    let authored = project.actors[fog].scene;
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    app.environment_mixer.open = true;
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440., 900.))),
+            events, ..Default::default()
+        }, |ctx| app.draw(ctx));
+    };
+    let click = |app: &mut Editor, id| {
+        for _ in 0..5 { draw(app, vec![]); }
+        let pos = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(id))).expect(id).center();
+        for pressed in [true, false] {
+            draw(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+    };
+    click(&mut app, "test-weather-header");
+    click(&mut app, "test-weather-mode");
+    click(&mut app, "test-weather-manual");
+    click(&mut app, "test-weather-foggy");
+    let expected = app.project.sequence.weather;
+    assert_eq!(expected.mode, WeatherMode::Manual);
+    assert_eq!(expected.start, Conditions::PRESETS[3].1);
+    assert_eq!(app.project.actors[fog].scene, authored);
+    app.run_command(&ctx, commands::Action::Undo);
+    assert_ne!(app.project.sequence.weather.start, expected.start);
+    app.run_command(&ctx, commands::Action::Redo);
+    assert_eq!(app.project.sequence.weather, expected);
+    assert!(app.save());
+    let reopened = Project::open_existing(&app.project.root)?;
+    assert_eq!(reopened.sequence.weather, expected);
+    assert_eq!(reopened.actors[fog].scene, authored);
+    Ok(())
 }

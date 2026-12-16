@@ -52,3 +52,18 @@ With default, High, Epic, or Cinematic Effects, clouds attenuate sunlight throug
 
 
 The export dialog reports encoder startup, GPU pipeline preparation, the first shutter samples, frame counts, and finalization separately. The output can remain at 0% while shaders compile. Start with a short range and one sample when checking framing.
+
+### Weather
+
+Open **Window → Environment Light Mixer → Weather**. **Use scene actors** keeps
+the authored look unchanged. In **Manual**, choose a starting preset or edit cloud
+coverage, fog density, sunlight and wind directly. Use **Add Missing Environment
+Actors** if the scene has no clouds, height fog or atmosphere sun. Weather changes
+the visible actors' render values without overwriting their authored settings.
+
+**Dynamic (timeline)** blends between two editable conditions from the beginning
+of Sequencer. Set the time to reach the target and optionally loop back to the
+start. **Dynamic (real time)** runs independently of playback in the viewport;
+exports use sequence time instead of the live clock so rerenders are repeatable.
+The system covers clouds, fog, sunlight and wind, not precipitation or location
+weather feeds. It leaves fog height/falloff, aerial haze, and local lights alone.

@@ -1,6 +1,8 @@
 # Authored material lighting
 
-Lit imported materials use single-scatter GGX, height-correlated Smith visibility, and Schlick Fresnel under placed directional, point, spot and rectangle lights. Diffuse direct reflectance falls to zero for fully metallic materials. The material occlusion channel attenuates indirect fill, not the direct light. Existing light attenuation, cone/rectangle approximations, and shadow maps remain in place.
+Lit imported materials use single-scatter GGX, height-correlated Smith visibility, and Schlick Fresnel under placed directional, point, spot and rectangle lights. Diffuse direct reflectance falls to zero for fully metallic materials. The material occlusion channel attenuates indirect fill, not the direct light. The cone/rectangle approximations and shadow maps remain in place.
+
+For a **Point Light** or **Spot Light**, enable **Details > Inverse Square Falloff** to make a lamp illuminate nearby objects much more strongly than distant ones. At 2 m the direct light is about one quarter of the 1 m level, and at 4 m about one sixteenth, well inside the attenuation radius. The falloff is capped within 5 cm and fades smoothly to zero at the radius. Intensity is still relative, not calibrated in lumens. The option is per light and off by default, including in older projects. It affects both the viewport and movie capture.
 
 The shader calibrates both BRDF lobes by pi to retain the editor's relative matte light scale. Light intensities are not physical lumen values. The lowest-quality preview keeps its cheaper diffuse path. Unlit, diagnostic modes, terrain, and the studio fallback still use their previous path.
 

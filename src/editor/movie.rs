@@ -591,7 +591,7 @@ impl MovieScene {
             self.actors.iter().zip(&transforms).enumerate()
                 .filter(|(_, (actor, _))| actor.visible)
                 .map(|(index, (actor, &transform))| (index, actor, transform)),
-            &self.sequence, &self.blueprint, true,
+            &self.sequence, &self.blueprint, true, None,
         );
         // The scene uniforms are rebuilt at every shutter sample. Apply only the
         // requested output tier, never the editor's temporary show flags.

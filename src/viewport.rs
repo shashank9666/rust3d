@@ -375,8 +375,14 @@ struct TexturedMesh {
     uv: wgpu::Buffer,
     primitives: Vec<Primitive>,
     blend_centers: Vec<Option<Vec3>>,
-    materials: Vec<wgpu::BindGroup>,
+    materials: std::sync::Arc<[wgpu::BindGroup]>,
     _texture_lease: Option<std::sync::Arc<crate::texture_telemetry::TextureLease>>,
+}
+
+#[derive(Clone)]
+struct MaterialPalette {
+    groups: std::sync::Arc<[wgpu::BindGroup]>,
+    texture_lease: Option<std::sync::Arc<crate::texture_telemetry::TextureLease>>,
 }
 
 struct MaterialResources {
@@ -457,6 +463,16 @@ impl MaterialResources {
         queue: &wgpu::Queue,
         mesh: &Mesh,
     ) -> Option<TexturedMesh> {
+        self.upload_with_palette(device, queue, mesh, None)
+    }
+
+    fn upload_with_palette(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mesh: &Mesh,
+        palette: Option<&MaterialPalette>,
+    ) -> Option<TexturedMesh> {
         if mesh.primitives.is_empty()
             || mesh.materials.is_empty()
             || mesh.uvs.len() != mesh.vertices.len()
@@ -483,13 +499,9 @@ impl MaterialResources {
             contents: bytemuck::cast_slice(uvs.as_ref()),
             usage: wgpu::BufferUsages::VERTEX,
         });
-        let mut textures = std::collections::HashMap::new();
-        let mut footprint = crate::texture_telemetry::TextureFootprint::default();
-        let materials = mesh
-            .materials
-            .iter()
-            .map(|mat| self.bind_material(device, queue, mat, &mut textures, &mut footprint))
-            .collect();
+        let palette = palette.cloned()
+            .unwrap_or_else(|| self.bind_palette(device, queue, &mesh.materials));
+        debug_assert_eq!(palette.groups.len(), mesh.materials.len());
         Some(TexturedMesh {
             uv,
             primitives: mesh.primitives.clone(),
@@ -516,9 +528,23 @@ impl MaterialResources {
                     Some(lo * 0.5 + hi * 0.5)
                 })
                 .collect(),
-            materials,
-            _texture_lease: self.texture_meter.track(footprint),
+            materials: palette.groups,
+            _texture_lease: palette.texture_lease,
         })
+    }
+
+    fn bind_palette(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        materials: &[Material],
+    ) -> MaterialPalette {
+        let mut textures = std::collections::HashMap::new();
+        let mut footprint = crate::texture_telemetry::TextureFootprint::default();
+        let groups = materials.iter()
+            .map(|mat| self.bind_material(device, queue, mat, &mut textures, &mut footprint))
+            .collect();
+        MaterialPalette { groups, texture_lease: self.texture_meter.track(footprint) }
     }
 
     fn bind_material(
@@ -2104,6 +2130,7 @@ pub struct Viewport {
     particle_inputs: Vec<crate::particles::RenderInput>,
     particle_view: Option<(f32, Vec3)>,
     particle_meshes: Vec<GpuMesh>,
+    particle_palette: Option<MaterialPalette>,
     rain_sample: Option<crate::weather::Sample>,
     rain_view: Option<(crate::weather::Sample, Vec3)>,
     rain_mesh: Option<GpuMesh>,
@@ -2762,6 +2789,7 @@ impl Viewport {
             particle_inputs: Vec::new(),
             particle_view: None,
             particle_meshes: Vec::new(),
+            particle_palette: None,
             rain_sample: None,
             rain_view: None,
             rain_mesh: None,
@@ -2989,13 +3017,24 @@ impl Viewport {
         if self.particle_view == Some(view) && self.particle_inputs == self.emitters {
             return;
         }
-        self.particle_meshes = self
-            .emitters
-            .iter()
-            .map(|input| input.mesh(self.particle_time, eye))
-            .filter(|mesh| !mesh.vertices.is_empty())
-            .map(|mesh| self.upload(&mesh))
-            .collect();
+        // Every emitter uses the same twelve sprite opacity materials; tint
+        // lives in the vertices. Rebinding the palette per emitter per sample
+        // can exhaust DX12's sampler heap even when video memory is available.
+        self.particle_meshes.clear();
+        let device = &self.state.device;
+        let queue = &self.state.queue;
+        for input in &self.emitters {
+            let mesh = input.mesh(self.particle_time, eye);
+            if mesh.vertices.is_empty() {
+                continue;
+            }
+            let palette = self.particle_palette.get_or_insert_with(|| {
+                self.materials.bind_palette(device, queue, &mesh.materials)
+            });
+            let mut gpu = upload_vertices(device, &mesh.vertices, &mesh.name);
+            gpu.textured = self.materials.upload_with_palette(device, queue, &mesh, Some(palette));
+            self.particle_meshes.push(gpu);
+        }
         self.particle_inputs.clone_from(&self.emitters);
         self.particle_view = Some(view);
     }
@@ -3895,6 +3934,53 @@ mod environment_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "native wgpu adapter; checks shared particle GPU sampler bindings"]
+    fn moving_particle_emitters_reuse_one_gpu_material_palette() -> anyhow::Result<()> {
+        use crate::particles::{Emitter, RenderInput};
+        let gpu = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        let mut view = Viewport::new_capture(&gpu);
+        view.emitters = (0..4).map(|i| RenderInput::stationary(Emitter {
+            seed: i + 1,
+            color: [0.2 * i as f32, 0.4, 1.],
+            ..Default::default()
+        }, Mat4::from_translation(Vec3::new((i as f32 - 1.5) * 0.2, 0., 0.)))).collect();
+        let camera = OrbitCamera { target: Vec3::Y, yaw: 0., pitch: 0., distance: 5. };
+        let eye = camera.basis(view.view_config()).eye;
+        view.particle_time = 0.6;
+        view.prepare_particles(eye);
+        let palette = view.particle_palette.as_ref().unwrap().groups.clone();
+        let uploaded = view.texture_memory().uploaded_bytes;
+        assert_eq!(view.particle_meshes.len(), 4);
+        assert_eq!(palette.len(), 12);
+        for time in [0.63, 0.666, 1.25, 1.09] {
+            view.particle_time = time;
+            view.prepare_particles(eye);
+            assert_eq!(view.particle_meshes.len(), 4);
+            for mesh in &view.particle_meshes {
+                assert!(std::sync::Arc::ptr_eq(&palette, &mesh.textured.as_ref().unwrap().materials));
+            }
+            assert_eq!(view.texture_memory().uploaded_bytes, uploaded);
+        }
+
+        let same = view.particle_meshes.clone();
+        let original: Vec<_> = view.emitters.iter().map(|e| view.upload(&e.mesh(view.particle_time, eye))).collect();
+        view.emitters.clear(); // Render exactly one copy of each batch.
+        let mut capture = |meshes: &[GpuMesh]| -> anyhow::Result<Vec<u8>> {
+            let instances: Vec<_> = meshes.iter().map(|mesh| Instance {
+                mesh, transform: Mat4::IDENTITY, selected: false,
+            }).collect();
+            view.render([96,54], &camera, &instances);
+            let mut rgba = Vec::new();
+            view.read_rgba([96,54], &mut None, &mut rgba)?;
+            Ok(rgba)
+        };
+        let cached = capture(&same)?;
+        assert!(cached.chunks_exact(4).any(|p| u16::from(p[2]) > u16::from(p[0]) + u16::from(p[0].min(40))), "Expected tinted particles");
+        assert!(cached == capture(&original)?, "Shared palette changed blended particle pixels");
+        Ok(())
+    }
 
     #[test]
     fn sun_texel_phase_is_stable_as_editor_camera_zooms_and_pans() {

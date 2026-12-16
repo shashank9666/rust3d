@@ -191,7 +191,7 @@ impl Guide {
     }
 }
 
-fn project(matrix: Mat4, rect: Rect, world: Vec3) -> Option<(Pos2, f32)> {
+pub(super) fn project(matrix: Mat4, rect: Rect, world: Vec3) -> Option<(Pos2, f32)> {
     let clip = matrix * world.extend(1.);
     if !clip.is_finite() || clip.w <= 0. || clip.z < 0. || clip.z > clip.w {
         return None;

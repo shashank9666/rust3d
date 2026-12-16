@@ -16,6 +16,7 @@ mod media_plate;
 mod menu_catalog;
 mod mesh_terrain_mode;
 mod modes;
+mod model_components;
 mod placement;
 mod project_settings;
 mod sequencer;
@@ -2676,7 +2677,7 @@ impl Editor {
                         egui::Color32::from_rgb(255, 221, 125),
                     );
                 }
-                if !paint_tool && !piloting && !cinematic && sun_aim.is_none() {
+                if !paint_tool && !piloting && !cinematic && sun_aim.is_none() && !self.component_pick_active() {
                     self.update_gizmo(ui, rect, &res, drawer_rect);
                 }
                 let pointer = ctx
@@ -2737,7 +2738,9 @@ impl Editor {
                             .interact_pointer_pos()
                             .filter(|p| !drawer_rect.is_some_and(|r| r.contains(*p)))
                         {
-                            if cinematic || !self.select_scene_marker(rect, p) {
+                            if !(!cinematic && self.pick_modeling_component(rect, p))
+                                && (cinematic || !self.select_scene_marker(rect, p))
+                            {
                                 self.pick_actor(rect, p);
                             }
                         }
@@ -3156,7 +3159,11 @@ impl Editor {
                         );
                     }
                     if !paint_tool {
-                        self.paint_gizmo(ui, rect);
+                        if self.component_pick_active() {
+                            self.paint_modeling_component(ui, rect);
+                        } else {
+                            self.paint_gizmo(ui, rect);
+                        }
                     }
                 }
                 if piloting {

@@ -153,6 +153,7 @@ pub(super) struct Modes {
     modeling_category: ModelingCategory,
     model_tool: Option<crate::modeling::Tool>,
     preview: Option<ModelingPreview>,
+    pub(super) components: super::model_components::ModelComponents,
     brush: BrushForm,
     animation_opened_sequencer: bool,
 }
@@ -298,6 +299,8 @@ fn modeling_category_button(ui: &mut egui::Ui, category: ModelingCategory, selec
 }
 
 impl Modes {
+    pub(super) fn has_modeling_preview(&self) -> bool { self.preview.is_some() }
+
     pub(super) fn preview_mesh_for(&self, index: usize) -> Option<(&crate::viewport::GpuMesh, Vec3)> {
         self.preview.as_ref()
             .filter(|preview| preview.actor == index)
@@ -508,6 +511,7 @@ impl Editor {
     }
 
     fn modeling_panel(&mut self, ui: &mut egui::Ui) {
+        self.modeling_components_ui(ui);
         if ui.available_width() < 250. {
             // On a narrow dock, put categories above tools so descriptions
             // and actions get the full width rather than a squeezed column.

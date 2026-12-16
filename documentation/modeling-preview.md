@@ -4,4 +4,6 @@ In **Modeling**, select an imported or generated static mesh, choose an operatio
 
 In the **Material Editor**, turn on **On Asset Slot** to see a material draft on the imported surface with the slot's own UVs. Turn it off to compare on the preview sphere. The choice only changes the preview. **Apply** updates the material for that asset in the scene; **Save** keeps the change when reopening the project.
 
-These tools operate on whole static meshes and material parameters. They do not add vertex/edge selection, mesh-paint strokes, or a material graph compiler.
+To inspect mesh components, select an editable static mesh actor and choose **Vertex**, **Edge**, or **Face** in the Modeling panel. Click the mesh to highlight one component. Face selection follows the imported triangles, not reconstructed n-gons. Switch back to **Object** for the transform gizmo. Selection does not modify the asset or mark the project dirty.
+
+Existing modeling operations still act on the whole mesh; the component picker does not yet edit individual vertices, extrude faces, or inset polygons.

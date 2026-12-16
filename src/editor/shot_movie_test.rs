@@ -15,7 +15,7 @@ fn retimed_shutter_clips_at_a_source_cut_inside_a_nested_shot() -> Result<()> {
     group.first = 2;
     let map = ShotEditMap::from_shots(&[group]);
     let cuts = [(0, 0), (12, 1)].into();
-    let shutter = Shutter {
+    let shutter = Shutter { mode: super::MotionBlurMode::Sampled,
         angle: 360.,
         samples: 8,
         timing: ShutterTiming::Center,

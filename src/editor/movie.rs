@@ -25,6 +25,8 @@ mod encoder;
 mod spatial_aa;
 #[path = "movie_widget_overlay.rs"]
 mod widget_overlay;
+#[path = "movie_velocity_timing.rs"]
+mod velocity_timing;
 
 const SAMPLE_COUNTS: [u32; 4] = [1, 2, 4, 8];
 
@@ -53,9 +55,29 @@ impl ShutterTiming {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MotionBlurMode {
+    #[default]
+    Sampled,
+    Velocity,
+}
+
+impl MotionBlurMode {
+    fn is_sampled(&self) -> bool { *self == Self::Sampled }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Sampled => "Sampled shutter",
+            Self::Velocity => "Fast motion vectors",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Shutter {
+    #[serde(default, skip_serializing_if = "MotionBlurMode::is_sampled")]
+    mode: MotionBlurMode,
     angle: f32,
     samples: u32,
     #[serde(default, skip_serializing_if = "ShutterTiming::is_center")]
@@ -65,6 +87,7 @@ struct Shutter {
 impl Default for Shutter {
     fn default() -> Self {
         Self {
+            mode: MotionBlurMode::Sampled,
             angle: 180.,
             samples: 1,
             timing: ShutterTiming::Center,
@@ -73,6 +96,38 @@ impl Default for Shutter {
 }
 
 impl Shutter {
+    fn vector_mode(self) -> bool {
+        self.mode == MotionBlurMode::Velocity
+    }
+
+    fn vector_exposure(
+        self, sequence: &Sequence, frame: u32, shot: Option<crate::sequence::ShotTime>,
+    ) -> Option<(f32, f32, f32)> {
+        if self.angle <= 0. || !self.angle.is_finite() { return None; }
+        let (reference, first, last, speed) = if let Some(shot) = shot {
+            // An edit boundary can also reuse the same camera and retime.
+            // Never blur that first incoming frame against the prior span.
+            if (shot.subframe - shot.begin).abs() < 1e-7 { return None; }
+            (shot.subframe, shot.begin, shot.end, shot.speed)
+        } else {
+            if sequence.camera_cuts().contains_key(&frame) { return None; }
+            let first = sequence.camera_cuts().range(..=frame).next_back().map_or(0, |(&f,_)| f);
+            let last = sequence.camera_cuts().range(frame.saturating_add(1)..).next()
+                .map_or(f64::from(sequence.last_frame()), |(&f,_)| f64::from(f) - 0.001);
+            (f64::from(frame), f64::from(first), last, 1.)
+        };
+        let length = f64::from(self.angle) / 360. * speed;
+        let (before, after) = match self.timing {
+            ShutterTiming::Open => (0., length),
+            ShutterTiming::Center => (length * 0.5, length * 0.5),
+            ShutterTiming::Close => (length, 0.),
+        };
+        let window = velocity_timing::for_bounds(reference, first, last, before, after)?;
+        let to_source = |t| shot.map_or(t, |item| item.source_sample(f64::from(t)));
+        let (open, close) = (to_source(window.open), to_source(window.close));
+        (close > open).then_some((open, close, open + (close - open) * 0.5))
+    }
+
     fn times(self, sequence: &Sequence, frame: u32) -> ([f32; 8], usize) {
         self.times_in(sequence, frame, 0, sequence.last_frame())
     }
@@ -136,6 +191,18 @@ impl Shutter {
         }
         (times, n)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn shutter_mode_round_trips_and_old_presets_stay_sampled() {
+    let old: Shutter = serde_json::from_str(r#"{"angle":180,"samples":4}"#).unwrap();
+    assert_eq!(old.mode, MotionBlurMode::Sampled);
+    assert_eq!(old.samples, 4);
+    assert!(serde_json::to_value(old).unwrap().get("mode").is_none());
+    let fast = Shutter { mode: MotionBlurMode::Velocity, ..old };
+    let saved = serde_json::to_string(&fast).unwrap();
+    assert_eq!(serde_json::from_str::<Shutter>(&saved).unwrap(), fast);
 }
 
 // Do not repeat or extend the exposure at a cut, trim, or zero-degree
@@ -325,7 +392,7 @@ impl Default for MovieUi {
             size: 1,
             first: 0,
             last: DEFAULT_LAST_FRAME,
-            shutter: Shutter {
+            shutter: Shutter { mode: MotionBlurMode::Sampled,
                 angle: 180.,
                 samples: 4,
                 timing: ShutterTiming::Center,
@@ -583,6 +650,10 @@ impl MovieScene {
         camera_index: Option<usize>,
         temporal: Option<(usize, usize)>,
     ) -> Result<()> {
+        self.render_at_camera_with_velocity(viewport, size, frame, subframe, camera_index, temporal, None)
+    }
+
+    fn transforms_at(&self, subframe: f32) -> Vec<Mat4> {
         let adjustments = self
             .blueprint
             .evaluate_subframe(subframe, self.sequence.fps);
@@ -591,14 +662,28 @@ impl MovieScene {
             let (map, terrain) = self.physics_ground.as_ref()?;
             map.height(terrain, x, z)
         });
-        let transforms: Vec<_> = (0..self.actors.len())
+        (0..self.actors.len())
             .map(|index| {
                 physics
                     .get(&index)
                     .copied()
                     .unwrap_or_else(|| self.transform(index, subframe, adjustments.get(&index)))
             })
-            .collect();
+            .collect()
+    }
+
+    fn render_at_camera_with_velocity(
+        &self,
+        viewport: &mut Viewport,
+        size: [u32; 2],
+        frame: u32,
+        subframe: f32,
+        camera_index: Option<usize>,
+        temporal: Option<(usize, usize)>,
+        velocity_window: Option<(f32, f32)>,
+    ) -> Result<()> {
+        let time = subframe / self.sequence.fps.max(1) as f32;
+        let transforms = self.transforms_at(subframe);
         let (camera, config) = self.view_at_camera(camera_index, subframe, &transforms);
         let shot = camera_index
             .and_then(|i| Some((i, self.actors.get(i)?.scene_at(subframe)?)));
@@ -667,7 +752,28 @@ impl MovieScene {
                 })
             })
             .collect();
-        viewport.render_movie_sample(size, &camera, &instances, temporal);
+        if let Some((open, close)) = velocity_window {
+            let a = self.transforms_at(open);
+            let b = self.transforms_at(close);
+            let motion = crate::viewport::VelocityMotion {
+                open: self.view_at_camera(camera_index, open, &a),
+                close: self.view_at_camera(camera_index, close, &b),
+                rigid: self.meshes.iter().enumerate().filter_map(|(i, m)| {
+                    m.as_ref()?;
+                    Some(self.rigs[i].is_none().then_some((a[i], b[i])))
+                }).collect(),
+                past_fraction: 0.5,
+            };
+            let moving = motion.open != motion.close
+                || motion.rigid.iter().flatten().any(|(a, b)| a != b);
+            if moving {
+                viewport.render_movie_velocity(size, &camera, &instances, &motion);
+            } else {
+                viewport.render_movie_sample(size, &camera, &instances, None);
+            }
+        } else {
+            viewport.render_movie_sample(size, &camera, &instances, temporal);
+        }
         Ok(())
     }
 }
@@ -923,8 +1029,22 @@ impl Editor {
                 ui.separator();
                 ui.strong("Anti-Aliasing & Motion Blur");
                 ui.horizontal_wrapped(|ui| {
+                    export_field(ui, "Motion blur");
+                    egui::ComboBox::from_id_salt("movie-motion-blur-mode")
+                        .selected_text(self.movie.shutter.mode.label())
+                        .show_ui(ui, |ui| {
+                            for choice in [MotionBlurMode::Sampled, MotionBlurMode::Velocity] {
+                                ui.selectable_value(&mut self.movie.shutter.mode, choice, choice.label());
+                            }
+                        });
+                });
+                let vector_mode = self.movie.shutter.vector_mode();
+                ui.horizontal_wrapped(|ui| {
                     export_field(ui, "Samples per frame");
-                    egui::ComboBox::from_id_salt("movie-temporal-samples")
+                    if vector_mode {
+                        ui.label("1 color render");
+                    } else {
+                        egui::ComboBox::from_id_salt("movie-temporal-samples")
                         .selected_text(if self.movie.shutter.samples == 1 {
                             "Off".into()
                         } else {
@@ -943,8 +1063,9 @@ impl Editor {
                                 );
                             }
                         });
+                    }
                     ui.add_enabled(
-                        self.movie.shutter.samples > 1,
+                        vector_mode || self.movie.shutter.samples > 1,
                         egui::DragValue::new(&mut self.movie.shutter.angle)
                             .range(0.0..=360.0)
                             .prefix("Shutter ")
@@ -952,7 +1073,7 @@ impl Editor {
                             .speed(1.),
                     );
                 });
-                ui.add_enabled_ui(self.movie.shutter.samples > 1 && self.movie.shutter.angle > 0.0, |ui| {
+                ui.add_enabled_ui((vector_mode || self.movie.shutter.samples > 1) && self.movie.shutter.angle > 0.0, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         export_field(ui, "Shutter timing");
                         egui::ComboBox::from_id_salt("movie-shutter-timing")
@@ -966,7 +1087,11 @@ impl Editor {
                             .on_hover_text("Sample after (Open), around (Center), or before (Close) each frame. Samples never cross a cut.");
                     });
                 });
-                ui.weak("Higher counts smooth edges and slow export. At 0° they add no motion blur.");
+                if vector_mode {
+                    ui.weak("Fast blur uses camera and rigid motion. Use Sampled shutter for skinned limbs, particles, and complex transparency.");
+                } else {
+                    ui.weak("Higher sample counts smooth edges but slow export. A zero-degree shutter adds no motion blur.");
+                }
                 });
             }
             ui.add_space(4.);
@@ -1133,6 +1258,7 @@ impl Editor {
         validate_destination(&opts.path)?;
         let scene = self.movie_snapshot(&opts)?;
         let state = self.gpu.render_state();
+        let seed = self.gpu.capture_pipeline_seed();
         let total = opts.total();
         let counts = Arc::new(Progress::default());
         let worker_counts = Arc::clone(&counts);
@@ -1141,7 +1267,7 @@ impl Editor {
         std::thread::Builder::new()
             .name("re5-movie-export".into())
             .spawn(move || {
-                let _ = tx.send(export_movie(&scene, &state, &opts, &worker_counts));
+                let _ = tx.send(export_movie_inner(&scene, &state, &opts, &worker_counts, Some(&seed)));
                 ctx.request_repaint();
             })
             .context("start Sequencer export worker")?;
@@ -1206,6 +1332,24 @@ fn render_frames(
         let shot = edit.as_ref().map(|map| {
             map.at(frame, scene.sequence.camera_cuts()).context("Missing shot at export frame")
         }).transpose()?;
+        if opts.shutter.vector_mode() {
+            if frame == opts.first {
+                progress.samples.store(1, Relaxed);
+                progress.sample.store(1, Relaxed);
+            }
+            let source = shot.map_or(frame, |record| record.source);
+            let camera = shot.map_or_else(|| scene.sequence.cut_at(frame), |record| record.camera);
+            let fallback = shot.map_or(frame as f32, |record| record.source_sample(record.subframe));
+            let window = opts.shutter.vector_exposure(&scene.sequence, frame, shot);
+            let center = window.map_or(fallback, |(_, _, center)| center);
+            scene.render_at_camera_with_velocity(
+                viewport, size, source, center, camera, None,
+                window.map(|(open, close, _)| (open, close)),
+            )?;
+            output(viewport, &mut staging, frame)?;
+            progress.written.fetch_add(1, Relaxed);
+            continue;
+        }
         let exposure = shot.map_or_else(|| opts.shutter.times(&scene.sequence, frame), |time| opts.shutter.edit_times(time));
         let (times, n) = preserve_export_coverage(exposure, opts.shutter.samples);
         if frame == opts.first {
@@ -1287,11 +1431,22 @@ fn render_png_sequence(
     Ok(opts.path.clone())
 }
 
+#[cfg(test)]
 fn export_movie(
     scene: &MovieScene,
     state: &egui_wgpu::RenderState,
     opts: &Options,
     progress: &Progress,
+) -> Result<PathBuf> {
+    export_movie_inner(scene, state, opts, progress, None)
+}
+
+fn export_movie_inner(
+    scene: &MovieScene,
+    state: &egui_wgpu::RenderState,
+    opts: &Options,
+    progress: &Progress,
+    seed: Option<&crate::viewport::CapturePipelineSeed>,
 ) -> Result<PathBuf> {
     progress.set_phase(ExportPhase::Preparing);
     check_cancel(progress)?;
@@ -1314,7 +1469,11 @@ fn export_movie(
     let capture_viewport = || -> Result<Viewport> {
         progress.set_phase(ExportPhase::Pipelines);
         check_cancel(progress)?;
-        let viewport = Viewport::new_capture(state);
+        let viewport = match seed {
+            Some(seed) => Viewport::new_capture_with_seed(state, seed)
+                .context("The render device changed. Start the export again.")?,
+            None => Viewport::new_capture(state),
+        };
         check_cancel(progress)?;
         ensure!(
             viewport.drawable_size(render_size) == render_size,
@@ -1858,7 +2017,7 @@ mod tests {
         assert!(!movie.cinematic_shadows);
         movie.cinematic_shadows = true;
         movie.widget_overlay = true;
-        movie.shutter = Shutter { angle: 90., samples: 2, timing: ShutterTiming::Open };
+        movie.shutter = Shutter { mode: MotionBlurMode::Sampled, angle: 90., samples: 2, timing: ShutterTiming::Open };
         movie.save_preset(root, false);
         assert!(movie.preset_notice.as_ref().unwrap().0);
         movie.shutter.samples = 8;
@@ -1894,7 +2053,7 @@ mod tests {
         movie.save_preset(root, false);
         reopened.apply_preset(RenderPresets::load(root)?.0["Reel"]);
         assert_eq!(SIZES[reopened.size].0, [1080, 1920]);
-        assert_eq!(reopened.shutter, Shutter { angle: 90., samples: 8, timing: ShutterTiming::Open });
+        assert_eq!(reopened.shutter, Shutter { mode: MotionBlurMode::Sampled, angle: 90., samples: 8, timing: ShutterTiming::Open });
         assert_eq!((reopened.first, reopened.last), (12, 25));
         assert_eq!(reopened.destination, "Shot 7.mp4");
         std::fs::write(root.join(PRESET_FILE), "corrupt")?;
@@ -2501,7 +2660,7 @@ mod tests {
             for f in [30,110,190] {
                 let mut opts=Options::for_format(&path,&format!("Preview {f}"),[1280,720],f,f,ExportFormat::PngSequence)?;
                 opts.supersample=true;
-                opts.shutter=Shutter{angle:0.,samples:1, timing: ShutterTiming::Center};
+                opts.shutter=Shutter { mode: MotionBlurMode::Sampled, angle: 0., samples: 1, timing: ShutterTiming::Center };
                 render(opts)?;
             }
             return Ok(());
@@ -2509,12 +2668,12 @@ mod tests {
         for (label,ss) in [("AA Check Native",false),("AA Check Supersampled",true)] {
             let mut opts=Options::for_format(&path,label,[1920,1080],111,111,ExportFormat::PngSequence)?;
             opts.supersample=ss;
-            opts.shutter=Shutter{angle:0.,samples:1, timing: ShutterTiming::Center};
+            opts.shutter=Shutter { mode: MotionBlurMode::Sampled, angle: 0., samples: 1, timing: ShutterTiming::Center };
             render(opts)?;
         }
         let mut opts=Options::new(&path,"Signal at Dusk.mp4",[1920,1080],0,239)?;
         opts.supersample=true;
-        opts.shutter=Shutter{angle:0.,samples:1, timing: ShutterTiming::Center};
+        opts.shutter=Shutter { mode: MotionBlurMode::Sampled, angle: 0., samples: 1, timing: ShutterTiming::Center };
         assert_eq!(capture_size(opts.size,opts.supersample),[2400,1350]);
         render(opts)?;
         app.project.zip_saved(&path.join("Signal at Dusk Project.zip"))?;
@@ -2617,7 +2776,7 @@ mod tests {
         let ctx = egui::Context::default();
         theme(&ctx);
         let mut opts = Options::new(&path, "Ember Basin.mp4", [1280, 720], 0, end)?;
-        opts.shutter = Shutter { angle: 180., samples: 2, timing: ShutterTiming::Center };
+        opts.shutter = Shutter { mode: MotionBlurMode::Sampled, angle: 180., samples: 2, timing: ShutterTiming::Center };
         app.start_movie(opts.clone(), &ctx)?;
         let deadline = std::time::Instant::now() + Duration::from_secs(240);
         while app.movie.job.is_some() && std::time::Instant::now() < deadline {
@@ -2679,7 +2838,7 @@ mod tests {
             assert_eq!(reopened.actors[actor].animation_sections[0].playback.clip, clip);
             let mut app = Editor::from_project(Viewport::new(&gpu), reopened)?;
             let mut opts = Options::new(folder, name, dims, first, last)?;
-            opts.shutter = Shutter { angle: 180., samples: 2, timing: ShutterTiming::Center };
+            opts.shutter = Shutter { mode: MotionBlurMode::Sampled, angle: 180., samples: 2, timing: ShutterTiming::Center };
             progress(&mut app, opts.clone())?;
             let ffmpeg = std::env::var_os("RE5_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
             let decoded = Command::new(ffmpeg).args(["-v", "error", "-i"]).arg(&opts.path)
@@ -3038,7 +3197,7 @@ mod tests {
             (ShutterTiming::Center, [4.875, 5.125]),
             (ShutterTiming::Close, [4.625, 4.875]),
         ] {
-            let shutter = Shutter { angle: 180., samples: 2, timing };
+            let shutter = Shutter { mode: MotionBlurMode::Sampled, angle: 180., samples: 2, timing };
             let (times, n) = shutter.times(seq, 5);
             assert_eq!(n, 2);
             assert_eq!(&times[..n], &expected);
@@ -3050,7 +3209,7 @@ mod tests {
                     seq.cut_at(t.floor() as u32) == cut));
             }
         }
-        let closing = Shutter { angle: 360., samples: 8, timing: ShutterTiming::Close };
+        let closing = Shutter { mode: MotionBlurMode::Sampled, angle: 360., samples: 8, timing: ShutterTiming::Close };
         assert_eq!(closing.times(seq, 8), ([8.; 8], 1));
         let opening = Shutter { timing: ShutterTiming::Open, ..closing };
         assert_eq!(opening.times_in(seq, 7, 3, 7), ([7.; 8], 1));
@@ -3064,7 +3223,7 @@ mod tests {
         let camera = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::ZERO)?;
         project.sequence.set_cut(3, camera, &project.actors)?;
         project.sequence.set_cut(4, camera, &project.actors)?;
-        let shutter = Shutter {
+        let shutter = Shutter { mode: MotionBlurMode::Sampled,
             angle: 360.,
             samples: 8,
             timing: ShutterTiming::Center,
@@ -3083,7 +3242,7 @@ mod tests {
             ));
         }
         assert_eq!(
-            Shutter {
+            Shutter { mode: MotionBlurMode::Sampled,
                 angle: 0.,
                 samples: 8,
                 timing: ShutterTiming::Center,
@@ -3176,7 +3335,7 @@ mod tests {
         app.movie.destination = output.to_string_lossy().into_owned();
         app.movie.last = 5;
         app.movie.size = 0;
-        app.movie.shutter = Shutter {
+        app.movie.shutter = Shutter { mode: MotionBlurMode::Sampled,
             angle: 180.,
             samples: 4,
             timing: ShutterTiming::Open,

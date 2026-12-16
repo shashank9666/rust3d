@@ -163,6 +163,19 @@ impl Bloom {
         }
     }
 
+    /// The layouts, static black fallback and any already built programs
+    /// are immutable. Each view/job starts with a new highlight pyramid.
+    pub(super) fn without_targets(&self) -> Self {
+        Self {
+            layout: self.layout.clone(),
+            source_layout: self.source_layout.clone(),
+            sampler: self.sampler.clone(),
+            pipelines: self.pipelines.clone(),
+            off: self.off.clone(),
+            target: None,
+        }
+    }
+
     fn pipelines(
         device: &wgpu::Device,
         source_layout: &wgpu::BindGroupLayout,

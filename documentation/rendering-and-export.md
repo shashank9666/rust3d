@@ -17,13 +17,13 @@ transform runs once before sRGB encoding in the viewport and export. It is an
 SDR display look, not HDR output or an interchange transform. See
 [the LUT recipe and caveats](../src/shaders/luts/README.md).
 
-#Bloom thresholds the linear HDR image before downsampling, so a small bright
+Bloom thresholds the linear HDR image before downsampling, so a small bright
 emitter can contribute even if a larger averaged pixel falls below threshold.
 Preview and export use the same filter. Preview scalability changes the number
 and width of the glow bands, not export settings. Bloom is independent of lens
 flare and does not affect pixels outside the camera gate.
 
-## Viewport anti-aliasing
+### Viewport anti-aliasing
 
 Open **Visibility & Anti-Aliasing** in the viewport performance menu and enable **Spatial Edge AA** to reduce stair-steps on angled, high-contrast edges on the first frame. It can be used independently of **Temporal AA (stationary)**. For a per-project default, use **Edit > Project Settings > Rendering > Default Viewport** and apply the setting.
 
@@ -34,8 +34,15 @@ This filter is preview-only and skips views using depth of field. It does not ro
 1. Verify timeline fps and the first camera cut in the export range. Before the first cut, output can use the free camera captured at export start.
 2. Open **Export MP4** in Sequencer, or **Window → Cinematics → Movie Render Queue**. Set the inclusive frame range and a new destination.
 3. Use 1920×1080 for Full HD or 1080×1920 for vertical output. The root spatial AA option captures at 125% and resolves back to the chosen size. Both MP4 and PNG average pixel coverage in linear light before writing sRGB, which avoids a darker-than-intended blend on bright/dark edges. It does not turn on viewport temporal AA.
-4. For motion blur, start with the root default of four samples at a 180° shutter. More temporal samples increase cost. Samples are clipped at camera cuts.
+4. In **Anti-Aliasing & Motion Blur**, choose **Sampled shutter** for the existing multi-render method, or **Fast motion vectors** to shade once and blur from camera and rigid-object motion. The shutter timing is clipped to the current shot; neither mode samples the previous camera across a cut.
 5. Export H.264 MP4 with FFmpeg or choose lossless PNG frames without FFmpeg. PNG sequences carry no audio; video includes dialogue if it overlaps the range. Editor guides and overlays do not render.
+
+**Fast motion vectors** exports one shaded color image per frame plus a cheap
+motion/depth pass. It approximates camera and rigid-object blur with a bounded
+screen-space trail. Use **Sampled shutter** when hair, cloth, facial or skin
+deformation, particles, alpha-blended glass, or changing shadows need to blur
+through the shutter. The 24 fps output cadence and slow-motion edits are
+unchanged by the motion-blur choice.
 
 **Quality > Cinematic Sun Shadows** is an optional MP4 and PNG export setting saved in named presets. With an active live directional shadow caster, it requests the same 2048 x 2048 shadow map and filter as the Cinematic viewport tier on supported GPUs. Existing presets and new exports default to 1024 x 1024. Camera insets and the Animation Editor follow viewport Shadows, not the export override. Render scale, baked shadows, spot lights and ambient occlusion are separate.
 
@@ -57,7 +64,7 @@ This filter is preview-only and skips views using depth of field. It does not ro
 With default, High, Epic, or Cinematic Effects, clouds attenuate sunlight through their own density. Low and Medium use simpler lighting; Cinematic takes more samples toward the sun. The setting does not add moving cloud shadows to terrain.
 
 
-The export dialog reports encoder startup, GPU pipeline preparation, the first shutter samples, frame counts, and finalization separately. The output can remain at 0% while shaders compile. Start with a short range and one sample when checking framing.
+The export dialog reports encoder startup, GPU renderer preparation, the first shutter samples, frame counts, and finalization separately. Editor-started exports reuse pipeline programs already compiled for the same graphics device, including the mesh, shadow and color passes. Each job still starts with fresh render targets, shadow state and shutter accumulation. A cold renderer or shader paths not yet used (such as water or bloom) can still compile and delay the first frame. Reuse cuts redundant startup work; it does not change per-frame shading or encoding cost. Start with a short range and one sample when checking framing.
 
 ### Weather
 

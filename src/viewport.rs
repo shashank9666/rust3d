@@ -385,11 +385,53 @@ struct MaterialPalette {
     texture_lease: Option<std::sync::Arc<crate::texture_telemetry::TextureLease>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct TextureSamplerKey([u8; 5]);
+
+impl TextureSamplerKey {
+    fn for_map(map: &TextureMap) -> Self {
+        let wrap = |mode| match mode {
+            Wrap::Clamp => 0,
+            Wrap::Repeat => 1,
+            Wrap::Mirror => 2,
+        };
+        Self([
+            wrap(map.wrap_u), wrap(map.wrap_v), u8::from(map.min_linear),
+            u8::from(map.mag_linear), u8::from(map.mip_linear == Some(true)),
+        ])
+    }
+
+    fn descriptor(&self) -> wgpu::SamplerDescriptor<'static> {
+        let [u, v, min, mag, mip] = self.0;
+        let address = |mode| match mode {
+            1 => wgpu::AddressMode::Repeat,
+            2 => wgpu::AddressMode::MirrorRepeat,
+            _ => wgpu::AddressMode::ClampToEdge,
+        };
+        let filter = |linear| if linear != 0 {
+            wgpu::FilterMode::Linear
+        } else {
+            wgpu::FilterMode::Nearest
+        };
+        wgpu::SamplerDescriptor {
+            address_mode_u: address(u),
+            address_mode_v: address(v),
+            min_filter: filter(min),
+            mag_filter: filter(mag),
+            mipmap_filter: filter(mip),
+            ..Default::default()
+        }
+    }
+}
+
 struct MaterialResources {
     layout: wgpu::BindGroupLayout,
     white: wgpu::TextureView,
     flat_normal: wgpu::TextureView,
     sampler: wgpu::Sampler,
+    // State space is 3×3 wrap modes and three binary filters (72 entries).
+    // Share sampler objects per device; it does not bypass DX12 bind-group limits.
+    samplers: std::cell::RefCell<std::collections::HashMap<TextureSamplerKey, wgpu::Sampler>>,
     texture_meter: crate::texture_telemetry::TextureMeter,
 }
 
@@ -453,6 +495,7 @@ impl MaterialResources {
                 false,
             ),
             sampler: device.create_sampler(&Default::default()),
+            samplers: Default::default(),
             texture_meter: Default::default(),
         }
     }
@@ -586,26 +629,9 @@ impl MaterialResources {
                             view
                         })
                         .clone();
-                    let address = |wrap| match wrap {
-                        Wrap::Clamp => wgpu::AddressMode::ClampToEdge,
-                        Wrap::Repeat => wgpu::AddressMode::Repeat,
-                        Wrap::Mirror => wgpu::AddressMode::MirrorRepeat,
-                    };
-                    let filter = |linear| {
-                        if linear {
-                            wgpu::FilterMode::Linear
-                        } else {
-                            wgpu::FilterMode::Nearest
-                        }
-                    };
-                    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-                        address_mode_u: address(map.wrap_u),
-                        address_mode_v: address(map.wrap_v),
-                        min_filter: filter(map.min_linear),
-                        mag_filter: filter(map.mag_linear),
-                        mipmap_filter: filter(map.mip_linear == Some(true)),
-                        ..Default::default()
-                    });
+                    let key = TextureSamplerKey::for_map(map);
+                    let sampler = self.samplers.borrow_mut().entry(key)
+                        .or_insert_with(|| device.create_sampler(&key.descriptor())).clone();
                     return (view, sampler, true);
                 }
             }
@@ -835,6 +861,9 @@ pub(crate) struct FocusBlur {
 
 #[path = "viewport_bloom.rs"]
 mod viewport_bloom;
+#[path = "viewport_velocity_blur.rs"]
+mod viewport_velocity_blur;
+pub(crate) use viewport_velocity_blur::Motion as VelocityMotion;
 
 const DISPLAY_SHADER: &str = r#"
 @group(0) @binding(0) var scene: texture_2d<f32>;
@@ -1407,6 +1436,7 @@ impl Target {
             label: Some("linear HDR scene"),
             format: HDR_FORMAT,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_DST
                 | if cfg!(test) { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
             ..desc
         });
@@ -1548,6 +1578,7 @@ struct SceneEffects {
     season_ground: [f32; 4],
 }
 
+#[derive(Clone)]
 struct LakePass {
     depth_layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
@@ -1857,21 +1888,16 @@ fn live_sun_projection(basis: &ViewBasis, distance: f32, toward_sun: Vec3, edge:
         * light_view
 }
 
-struct LiveDepthShadow {
-    view: wgpu::TextureView,
-    buffer: wgpu::Buffer,
-    group: wgpu::BindGroup,
+#[derive(Clone)]
+struct DepthPrograms {
+    layout: wgpu::BindGroupLayout,
     opaque: wgpu::RenderPipeline,
     masked: wgpu::RenderPipeline,
-    previous: Option<Mat4>,
-    casters: Vec<(u64, Mat4)>,
 }
 
-impl LiveDepthShadow {
+impl DepthPrograms {
     fn new(
         device: &wgpu::Device,
-        view: wgpu::TextureView,
-        buffer: wgpu::Buffer,
         shader: &wgpu::ShaderModule,
         materials: &wgpu::BindGroupLayout,
     ) -> Self {
@@ -1886,14 +1912,6 @@ impl LiveDepthShadow {
                     min_binding_size: wgpu::BufferSize::new(144),
                 },
                 count: None,
-            }],
-        });
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("live shadow depth draw"),
-            layout: &layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: buffer.as_entire_binding(),
             }],
         });
         let make = |textured| {
@@ -1955,12 +1973,41 @@ impl LiveDepthShadow {
                 cache: None,
             })
         };
+        let opaque = make(false);
+        let masked = make(true);
+        Self { layout, opaque, masked }
+    }
+}
+
+struct LiveDepthShadow {
+    view: wgpu::TextureView,
+    buffer: wgpu::Buffer,
+    group: wgpu::BindGroup,
+    programs: DepthPrograms,
+    previous: Option<Mat4>,
+    casters: Vec<(u64, Mat4)>,
+}
+
+impl LiveDepthShadow {
+    fn new(
+        device: &wgpu::Device,
+        view: wgpu::TextureView,
+        buffer: wgpu::Buffer,
+        programs: &DepthPrograms,
+    ) -> Self {
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("live shadow depth draw"),
+            layout: &programs.layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }],
+        });
         Self {
             view,
             buffer,
             group,
-            opaque: make(false),
-            masked: make(true),
+            programs: programs.clone(),
             previous: None,
             casters: Vec::new(),
         }
@@ -2016,7 +2063,7 @@ impl LiveDepthShadow {
             let idx = idx as u32 + 1;
             pass.set_vertex_buffer(0, item.mesh.vertices.slice(..));
             if let Some(mesh) = &item.mesh.textured {
-                pass.set_pipeline(&self.masked);
+                pass.set_pipeline(&self.programs.masked);
                 pass.set_vertex_buffer(2, mesh.uv.slice(..));
                 for (prim, alpha) in mesh.primitives.iter().zip(&mesh.blend_centers) {
                     if alpha.is_some() {
@@ -2028,7 +2075,7 @@ impl LiveDepthShadow {
                     }
                 }
             } else {
-                pass.set_pipeline(&self.opaque);
+                pass.set_pipeline(&self.programs.opaque);
                 if item.mesh.draw_sections.is_empty() {
                     pass.draw(0..item.mesh.count, idx..idx + 1);
                 } else {
@@ -2059,6 +2106,30 @@ impl ViewportWork {
         self.mesh_draws += 1;
         self.triangles += u64::from(vertices / 3);
     }
+}
+
+/// Job-local graphics context and immutable program handles. The seed
+/// carries no viewport targets, shadow maps, material caches or frame history.
+pub(crate) struct CapturePipelineSeed {
+    state: egui_wgpu::RenderState,
+    meshes: wgpu::RenderPipeline,
+    unlit_meshes: wgpu::RenderPipeline,
+    textured_meshes: wgpu::RenderPipeline,
+    textured_unlit: wgpu::RenderPipeline,
+    blended_meshes: wgpu::RenderPipeline,
+    blended_unlit: wgpu::RenderPipeline,
+    sky: wgpu::RenderPipeline,
+    grid: wgpu::RenderPipeline,
+    camera_layout: wgpu::BindGroupLayout,
+    material_layout: wgpu::BindGroupLayout,
+    depth: DepthPrograms,
+    grade_layout: wgpu::BindGroupLayout,
+    aces_lut_group: wgpu::BindGroup,
+    grade_pipeline: wgpu::RenderPipeline,
+    accumulation_pipeline: wgpu::RenderPipeline,
+    resolve_motion_pipeline: wgpu::RenderPipeline,
+    bloom_filter: viewport_bloom::Bloom,
+    lake_pass: Option<LakePass>,
 }
 
 pub struct Viewport {
@@ -2101,6 +2172,8 @@ pub struct Viewport {
     accumulation_pipeline: wgpu::RenderPipeline,
     resolve_motion_pipeline: wgpu::RenderPipeline,
     temporal_target: Option<TemporalTarget>,
+    velocity_blur: Option<viewport_velocity_blur::VelocityBlur>,
+    last_used_velocity_blur: bool,
     last_grade: Option<DisplayGrade>,
     pub(crate) finish_frame: u32,
     last_finish_frame: u32,
@@ -2164,6 +2237,45 @@ impl Viewport {
         Self::with_target(state, false)
     }
 
+    pub(crate) fn capture_pipeline_seed(&self) -> CapturePipelineSeed {
+        CapturePipelineSeed {
+            state: self.state.clone(),
+            meshes: self.meshes.clone(),
+            unlit_meshes: self.unlit_meshes.clone(),
+            textured_meshes: self.textured_meshes.clone(),
+            textured_unlit: self.textured_unlit.clone(),
+            blended_meshes: self.blended_meshes.clone(),
+            blended_unlit: self.blended_unlit.clone(),
+            sky: self.sky.clone(),
+            grid: self.grid.clone(),
+            camera_layout: self.lake_camera_layout.clone(),
+            material_layout: self.materials.layout.clone(),
+            depth: self.live_sun.programs.clone(),
+            grade_layout: self.grade_layout.clone(),
+            aces_lut_group: self.aces_lut_group.clone(),
+            grade_pipeline: self.grade_pipeline.clone(),
+            accumulation_pipeline: self.accumulation_pipeline.clone(),
+            resolve_motion_pipeline: self.resolve_motion_pipeline.clone(),
+            bloom_filter: self.bloom_filter.without_targets(),
+            lake_pass: self.lake_pass.clone(),
+        }
+    }
+
+    pub(crate) fn new_capture_with_seed(
+        state: &egui_wgpu::RenderState,
+        seed: &CapturePipelineSeed,
+    ) -> Option<Self> {
+        // Native wgpu compares context-local IDs. Require this editor's
+        // renderer origin too, and use the seed's own device and queue even
+        // though the caller's state should be another clone of them.
+        let compatible = std::sync::Arc::ptr_eq(&state.renderer, &seed.state.renderer)
+            && state.device == seed.state.device
+            && state.queue == seed.state.queue;
+        compatible.then(|| Self::with_scene_shader_progress(
+            &seed.state, false, include_str!("shaders/viewport.wgsl"), Some(seed), |_| {},
+        ))
+    }
+
     pub(crate) fn supports_lakes(&self) -> bool {
         crate::water::supported(self.state.adapter.get_info().backend)
     }
@@ -2182,24 +2294,25 @@ impl Viewport {
     }
 
     fn with_scene_shader(state: &egui_wgpu::RenderState, display: bool, scene_shader: &str) -> Self {
-        Self::with_scene_shader_progress(state, display, scene_shader, |_| {})
+        Self::with_scene_shader_progress(state, display, scene_shader, None, |_| {})
     }
 
     pub(crate) fn new_with_progress(state: &egui_wgpu::RenderState, progress: impl Fn(u8)) -> Self {
-        Self::with_scene_shader_progress(state, true, include_str!("shaders/viewport.wgsl"), progress)
+        Self::with_scene_shader_progress(state, true, include_str!("shaders/viewport.wgsl"), None, progress)
     }
 
     fn with_scene_shader_progress(
         state: &egui_wgpu::RenderState,
         display: bool,
         scene_shader: &str,
+        seed: Option<&CapturePipelineSeed>,
         progress: impl Fn(u8),
     ) -> Self {
         let device = &state.device;
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = seed.is_none().then(|| device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("viewport"),
             source: wgpu::ShaderSource::Wgsl(scene_shader.into()),
-        });
+        }));
         progress(10);
         let camera = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewport camera"),
@@ -2289,105 +2402,107 @@ impl Viewport {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let mut camera_entries = vec![
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(144),
+        let camera_layout = seed.map(|s| s.camera_layout.clone()).unwrap_or_else(|| {
+            let mut camera_entries = vec![
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(144),
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(
-                            std::mem::size_of::<SceneEffects>() as u64,
-                        ),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(
+                                std::mem::size_of::<SceneEffects>() as u64,
+                            ),
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(80),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(80),
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(80),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(80),
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 6,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(80),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 6,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(80),
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 7,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 7,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 8,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 8,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-        ];
-        camera_entries.extend(crate::room_light::gpu::Gpu::entries());
-        camera_entries.extend(crate::environment_probe::Gpu::entries());
-        let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("viewport camera and effects"),
-            entries: &camera_entries,
+            ];
+            camera_entries.extend(crate::room_light::gpu::Gpu::entries());
+            camera_entries.extend(crate::environment_probe::Gpu::entries());
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("viewport camera and effects"),
+                entries: &camera_entries,
+            })
         });
         let room_light = crate::room_light::gpu::Gpu::new(device);
         let environment = crate::environment_probe::Gpu::new(device, &state.queue);
@@ -2398,23 +2513,26 @@ impl Viewport {
             spot_buffer.as_entire_binding(), wgpu::BindingResource::TextureView(&spot_view),
             wgpu::BindingResource::TextureView(&contact_view),
         ].into_iter().chain(room_light.resources()).chain(environment.bindings()));
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let layout = seed.is_none().then(|| device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("viewport pipeline layout"),
             bind_group_layouts: &[&camera_layout],
             push_constant_ranges: &[],
+        }));
+        let mut materials = MaterialResources::new(device, &state.queue);
+        if let Some(s) = seed {
+            materials.layout = s.material_layout.clone();
+        }
+        let depth = seed.map(|s| s.depth.clone()).unwrap_or_else(|| {
+            DepthPrograms::new(device, shader.as_ref().unwrap(), &materials.layout)
         });
-        let materials = MaterialResources::new(device, &state.queue);
-        let live_sun =
-            LiveDepthShadow::new(device, live_view, live_buffer, &shader, &materials.layout);
-        let live_spot =
-            LiveDepthShadow::new(device, spot_view, spot_buffer, &shader, &materials.layout);
-        let contact_depth =
-            LiveDepthShadow::new(device, contact_view, contact_buffer, &shader, &materials.layout);
-        let textured_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let live_sun = LiveDepthShadow::new(device, live_view, live_buffer, &depth);
+        let live_spot = LiveDepthShadow::new(device, spot_view, spot_buffer, &depth);
+        let contact_depth = LiveDepthShadow::new(device, contact_view, contact_buffer, &depth);
+        let textured_layout = seed.is_none().then(|| device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("textured viewport pipeline layout"),
             bind_group_layouts: &[&camera_layout, &materials.layout],
             push_constant_ranges: &[],
-        });
+        }));
         progress(20);
         // The driver does not report progress inside one pipeline compile. Advance
         // only after a pipeline (or an earlier resource group) actually completes.
@@ -2445,9 +2563,9 @@ impl Viewport {
             }
             let result = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
-                layout: Some(if textured { &textured_layout } else { &layout }),
+                layout: Some(if textured { textured_layout.as_ref().unwrap() } else { layout.as_ref().unwrap() }),
                 vertex: wgpu::VertexState {
-                    module: &shader,
+                    module: shader.as_ref().unwrap(),
                     entry_point: Some(if sky || grid {
                         "sky_vs"
                     } else if textured {
@@ -2475,7 +2593,7 @@ impl Viewport {
                 }),
                 multisample: Default::default(),
                 fragment: Some(wgpu::FragmentState {
-                    module: &shader,
+                    module: shader.as_ref().unwrap(),
                     entry_point: Some(fragment),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
@@ -2499,163 +2617,177 @@ impl Viewport {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let grade_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("linear HDR input"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
+        let (
+            grade_layout, aces_lut_group, bloom_filter, grade_pipeline,
+            accumulation_pipeline, resolve_motion_pipeline,
+        ) = if let Some(s) = seed {
+            (
+                s.grade_layout.clone(), s.aces_lut_group.clone(), s.bloom_filter.without_targets(),
+                s.grade_pipeline.clone(), s.accumulation_pipeline.clone(), s.resolve_motion_pipeline.clone(),
+            )
+        } else {
+            let grade_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("linear HDR input"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(96),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(96),
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-            ],
-        });
-        let aces_lut_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ACES 1.3 display LUT"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D3,
-                        multisampled: false,
+                ],
+            });
+            let aces_lut_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("ACES 1.3 display LUT"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D3,
+                            multisampled: false,
+                        },
+                        count: None,
                     },
-                    count: None,
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+            const ACES_SIZE: u32 = 49;
+            const ACES_LUT: &[u8; (ACES_SIZE as usize).pow(3) * 8] =
+                include_bytes!("shaders/luts/aces13_srgb_49_rgba16f.bin");
+            let aces_lut = device.create_texture_with_data(
+                &state.queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("ACES 1.3 / sRGB SDR LUT"),
+                    size: wgpu::Extent3d {
+                        width: ACES_SIZE,
+                        height: ACES_SIZE,
+                        depth_or_array_layers: ACES_SIZE,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D3,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        const ACES_SIZE: u32 = 49;
-        const ACES_LUT: &[u8; (ACES_SIZE as usize).pow(3) * 8] =
-            include_bytes!("shaders/luts/aces13_srgb_49_rgba16f.bin");
-        let aces_lut = device.create_texture_with_data(
-            &state.queue,
-            &wgpu::TextureDescriptor {
-                label: Some("ACES 1.3 / sRGB SDR LUT"),
-                size: wgpu::Extent3d {
-                    width: ACES_SIZE,
-                    height: ACES_SIZE,
-                    depth_or_array_layers: ACES_SIZE,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D3,
-                format: wgpu::TextureFormat::Rgba16Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
-            ACES_LUT,
-        );
-        let aces_lut_view = aces_lut.create_view(&Default::default());
-        let aces_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("ACES 1.3 trilinear sampler"),
-            min_filter: wgpu::FilterMode::Linear,
-            mag_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        let aces_lut_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ACES 1.3 display LUT and sampler"),
-            layout: &aces_lut_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&aces_lut_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&aces_sampler),
-                },
-            ],
-        });
-        let grade_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("display grade"),
-            source: wgpu::ShaderSource::Wgsl(DISPLAY_SHADER.into()),
-        });
-        let bloom_filter = viewport_bloom::Bloom::new(device);
-        let grade_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                wgpu::util::TextureDataOrder::LayerMajor,
+                ACES_LUT,
+            );
+            let aces_lut_view = aces_lut.create_view(&Default::default());
+            let aces_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("ACES 1.3 trilinear sampler"),
+                min_filter: wgpu::FilterMode::Linear,
+                mag_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            });
+            let aces_lut_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ACES 1.3 display LUT and sampler"),
+                layout: &aces_lut_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&aces_lut_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&aces_sampler),
+                    },
+                ],
+            });
+            let grade_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("display grade"),
-                bind_group_layouts: &[&grade_layout, &aces_lut_layout, &bloom_filter.layout],
+                source: wgpu::ShaderSource::Wgsl(DISPLAY_SHADER.into()),
+            });
+            let bloom_filter = viewport_bloom::Bloom::new(device);
+            let grade_pipeline_layout =
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("display grade"),
+                    bind_group_layouts: &[&grade_layout, &aces_lut_layout, &bloom_filter.layout],
+                    push_constant_ranges: &[],
+                });
+            let resolve_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("shutter resolve output"),
+                bind_group_layouts: &[&grade_layout, &aces_lut_layout],
                 push_constant_ranges: &[],
             });
-        let resolve_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("shutter resolve output"),
-            bind_group_layouts: &[&grade_layout, &aces_lut_layout],
-            push_constant_ranges: &[],
-        });
-        let make_display_pass = |entry, format, blend| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("filmic output transform"),
-                layout: Some(if entry == "resolve_motion" { &resolve_layout } else { &grade_pipeline_layout }),
-                vertex: wgpu::VertexState {
-                    module: &grade_shader,
-                    entry_point: Some("vs"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &grade_shader,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
+            let make_display_pass = |entry, format, blend| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("filmic output transform"),
+                    layout: Some(if entry == "resolve_motion" { &resolve_layout } else { &grade_pipeline_layout }),
+                    vertex: wgpu::VertexState {
+                        module: &grade_shader,
+                        entry_point: Some("vs"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &grade_shader,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview: None,
+                    cache: None,
+                })
+            };
+            let add = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            };
+            let grade_pipeline = make_display_pass("fs", FORMAT, None);
+            let accumulation_pipeline = make_display_pass(
+                "accumulate",
+                HDR_FORMAT,
+                Some(wgpu::BlendState {
+                    color: add,
+                    alpha: add,
                 }),
-                multiview: None,
-                cache: None,
-            })
+            );
+            let resolve_motion_pipeline = make_display_pass("resolve_motion", FORMAT, None);
+            (
+                grade_layout, aces_lut_group, bloom_filter, grade_pipeline,
+                accumulation_pipeline, resolve_motion_pipeline,
+            )
         };
-        let add = wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::One,
-            dst_factor: wgpu::BlendFactor::One,
-            operation: wgpu::BlendOperation::Add,
-        };
-        let grade_pipeline = make_display_pass("fs", FORMAT, None);
-        let accumulation_pipeline = make_display_pass(
-            "accumulate",
-            HDR_FORMAT,
-            Some(wgpu::BlendState {
-                color: add,
-                alpha: add,
-            }),
-        );
-        let resolve_motion_pipeline = make_display_pass("resolve_motion", FORMAT, None);
         let target = Target::new(device, [1, 1], &grade_layout, &grade_buffer);
         let texture = display.then(|| {
             state.renderer.write().register_native_texture(
@@ -2667,70 +2799,70 @@ impl Viewport {
         progress(35);
         let viewport = Self {
             state: state.clone(),
-            meshes: pipeline(
+            meshes: seed.map(|s| s.meshes.clone()).unwrap_or_else(|| pipeline(
                 "viewport meshes",
                 wgpu::PrimitiveTopology::TriangleList,
                 "mesh",
                 true,
                 false,
                 false,
-            ),
-            unlit_meshes: pipeline(
+            )),
+            unlit_meshes: seed.map(|s| s.unlit_meshes.clone()).unwrap_or_else(|| pipeline(
                 "viewport unlit meshes",
                 wgpu::PrimitiveTopology::TriangleList,
                 "mesh_unlit",
                 true,
                 false,
                 false,
-            ),
-            textured_meshes: pipeline(
+            )),
+            textured_meshes: seed.map(|s| s.textured_meshes.clone()).unwrap_or_else(|| pipeline(
                 "viewport materials",
                 wgpu::PrimitiveTopology::TriangleList,
                 "mesh_textured",
                 true,
                 false,
                 true,
-            ),
-            textured_unlit: pipeline(
+            )),
+            textured_unlit: seed.map(|s| s.textured_unlit.clone()).unwrap_or_else(|| pipeline(
                 "viewport unlit materials",
                 wgpu::PrimitiveTopology::TriangleList,
                 "mesh_textured_unlit",
                 true,
                 false,
                 true,
-            ),
-            blended_meshes: pipeline(
+            )),
+            blended_meshes: seed.map(|s| s.blended_meshes.clone()).unwrap_or_else(|| pipeline(
                 "viewport translucent",
                 wgpu::PrimitiveTopology::TriangleList,
                 "mesh_textured",
                 false,
                 false,
                 true,
-            ),
-            blended_unlit: pipeline(
+            )),
+            blended_unlit: seed.map(|s| s.blended_unlit.clone()).unwrap_or_else(|| pipeline(
                 "viewport translucent unlit",
                 wgpu::PrimitiveTopology::TriangleList,
                 "mesh_textured_unlit",
                 false,
                 false,
                 true,
-            ),
-            sky: pipeline(
+            )),
+            sky: seed.map(|s| s.sky.clone()).unwrap_or_else(|| pipeline(
                 "viewport sky",
                 wgpu::PrimitiveTopology::TriangleList,
                 "sky_fs",
                 false,
                 true,
                 false,
-            ),
-            grid: pipeline(
+            )),
+            grid: seed.map(|s| s.grid.clone()).unwrap_or_else(|| pipeline(
                 "viewport grid",
                 wgpu::PrimitiveTopology::TriangleList,
                 "grid_fs",
                 false,
                 false,
                 false,
-            ),
+            )),
             unlit: false,
             view_mode: ViewMode::default(),
             realtime: false,
@@ -2761,6 +2893,8 @@ impl Viewport {
             accumulation_pipeline,
             resolve_motion_pipeline,
             temporal_target: None,
+            velocity_blur: None,
+            last_used_velocity_blur: false,
             last_grade: None,
             finish_frame: 0,
             last_finish_frame: 0,
@@ -2782,7 +2916,7 @@ impl Viewport {
             baked_shadow: None,
             scene_effects: SceneEffects::zeroed(),
             lake_camera_layout: camera_layout,
-            lake_pass: None,
+            lake_pass: seed.and_then(|s| s.lake_pass.clone()),
             particle_time: 0.,
             cloud_time: 0.,
             emitters: Vec::new(),
@@ -3190,7 +3324,7 @@ impl Viewport {
         instances: &[Instance<'_>],
         temporal: Option<(usize, usize)>,
     ) {
-        self.render_sample(size, camera, instances, temporal, false);
+        self.render_sample(size, camera, instances, temporal, false, None);
     }
 
     pub(crate) fn render_movie_sample(
@@ -3200,7 +3334,17 @@ impl Viewport {
         instances: &[Instance<'_>],
         temporal: Option<(usize, usize)>,
     ) {
-        self.render_sample(size, camera, instances, temporal, true);
+        self.render_sample(size, camera, instances, temporal, true, None);
+    }
+
+    pub(crate) fn render_movie_velocity(
+        &mut self,
+        size: [u32; 2],
+        camera: &OrbitCamera,
+        instances: &[Instance<'_>],
+        motion: &VelocityMotion,
+    ) {
+        self.render_sample(size, camera, instances, None, true, Some(motion));
     }
 
     fn render_sample(
@@ -3210,6 +3354,7 @@ impl Viewport {
         instances: &[Instance<'_>],
         temporal: Option<(usize, usize)>,
         movie_jitter: bool,
+        motion: Option<&VelocityMotion>,
     ) {
         debug_assert!(temporal.is_none_or(|(i, count)| count >= 2 && i < count));
         let size = self.drawable_size(size);
@@ -3308,7 +3453,8 @@ impl Viewport {
                 previous.cloud_motion[2] = self.scene_effects.cloud_motion[2];
                 previous == self.scene_effects
             });
-        let taa = self.temporal_aa && self.texture.is_some() && temporal.is_none();
+        let motion = motion.filter(|_| temporal.is_none() && !mode.diagnostic());
+        let taa = motion.is_none() && self.temporal_aa && self.texture.is_some() && temporal.is_none();
         let use_occlusion = self.occlusion_enabled
             && !taa
             && temporal.is_none()
@@ -3338,6 +3484,8 @@ impl Viewport {
                 // material state changes. Static UI repaints can reuse color.
                 && (self.texture.is_some() || !self.realtime)
                 && unchanged
+                && motion.is_none()
+                && !self.last_used_velocity_blur
                 && !reduce_depth
         {
             self.work.reused = true;
@@ -3673,6 +3821,22 @@ impl Viewport {
             pass.set_bind_group(1, &group, &[]);
             pass.draw(0..6, 0..lake_count as u32);
         }
+        // A cheap motion-vector pass runs once over the current depth/HDR.
+        // Feed the blurred linear image to the normal bloom and display paths.
+        self.last_used_velocity_blur = false;
+        if let Some(motion) = motion {
+            let blur = self.velocity_blur.get_or_insert_with(|| viewport_velocity_blur::VelocityBlur::new(device));
+            if let Some(blurred) = blur.encode(
+                device, queue, &mut encoder, size, gate, view_projection, basis.near, basis.far,
+                ortho, &self.target.depth_view, &self.target.hdr_view, instances, motion,
+            ) {
+                encoder.copy_texture_to_texture(
+                    blurred.as_image_copy(), self.target._hdr.as_image_copy(),
+                    wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                );
+                self.last_used_velocity_blur = true;
+            }
+        }
         let focus = self.focus_blur.filter(|_| !ortho && !mode.diagnostic());
         let display_values = [
             [
@@ -3932,8 +4096,50 @@ mod shadow_motion_tests;
 mod environment_tests;
 
 #[cfg(test)]
+#[path = "viewport_capture_seed_tests.rs"]
+mod capture_seed_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sampler_cache_key_preserves_every_supported_filter_and_wrap() {
+        let image = std::sync::Arc::new(ImportedImage {
+            name: "cache fixture".into(), width: 1, height: 1, rgba: vec![255; 4],
+        });
+        let wraps = [
+            (Wrap::Clamp, wgpu::AddressMode::ClampToEdge),
+            (Wrap::Repeat, wgpu::AddressMode::Repeat),
+            (Wrap::Mirror, wgpu::AddressMode::MirrorRepeat),
+        ];
+        let filters = [(false, wgpu::FilterMode::Nearest), (true, wgpu::FilterMode::Linear)];
+        let mut keys = std::collections::HashSet::new();
+        for (wrap_u, address_u) in wraps {
+            for (wrap_v, address_v) in wraps {
+                for (min_linear, min) in filters {
+                    for (mag_linear, mag) in filters {
+                        for (linear, mip) in filters {
+                            let mut map = TextureMap {
+                                image: image.clone(), tex_coord: 0, uv_transform: glam::Affine2::IDENTITY,
+                                wrap_u, wrap_v, min_linear, mag_linear, mip_linear: Some(linear),
+                            };
+                            let key = TextureSamplerKey::for_map(&map);
+                            let desc = key.descriptor();
+                            assert!(keys.insert(key));
+                            assert_eq!((desc.address_mode_u, desc.address_mode_v), (address_u, address_v));
+                            assert_eq!((desc.min_filter, desc.mag_filter, desc.mipmap_filter), (min, mag, mip));
+                            if !linear {
+                                map.mip_linear = None;
+                                assert_eq!(key, TextureSamplerKey::for_map(&map));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(keys.len(), 72);
+    }
 
     #[test]
     #[ignore = "native wgpu adapter; checks shared particle GPU sampler bindings"]

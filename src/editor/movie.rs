@@ -1620,6 +1620,39 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "native wgpu adapter; exercises the on-disk movie export path"]
+    fn rain_survives_reopen_and_renders_repeatable_png_frames() -> Result<()> {
+        let gpu = super::super::tests::offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;
+        eprintln!("Rain export adapter: {:?}", gpu.adapter.get_info());
+        let dir = tempfile::tempdir()?;
+        let project = Project::create_with_starter(dir.path(), "Rain Export", Starter::Basic)?;
+        let mut editor = Editor::from_project(Viewport::new(&gpu), project)?;
+        let ctx = egui::Context::default();
+        editor.project.sequence.weather.mode = crate::weather::Mode::Manual;
+        let render = |app: &mut Editor, name| -> Result<Vec<image::RgbaImage>> {
+            let opts = Options::for_format(dir.path(), name, [320, 180], 20, 21, ExportFormat::PngSequence)?;
+            app.start_movie(opts, &ctx)?;
+            let job = app.movie.job.take().context("missing export worker")?;
+            let output = job.finished.recv_timeout(Duration::from_secs(180))??;
+            (20..=21).map(|i| Ok(image::open(output.join(format!("frame_{i:04}.png")))?.into_rgba8())).collect()
+        };
+        let dry = render(&mut editor, "dry")?;
+        editor.project.sequence.weather.start.rain_intensity = 0.9;
+        editor.project.sequence.weather.start.rain_drop_size = 1.5;
+        assert!(editor.save());
+        let saved = editor.project.root.clone();
+        let rain = render(&mut editor, "rain")?;
+        let mut reopened = Editor::from_project(Viewport::new(&gpu), Project::open_existing(&saved)?)?;
+        let repeated = render(&mut reopened, "repeat")?;
+        let diff = dry[0].pixels().zip(rain[0].pixels()).filter(|(a,b)| a != b).count();
+        eprintln!("Rain changed {diff} pixels in the exported image.");
+        assert!(diff > 20, "Rain should visibly reach exported frames");
+        assert_ne!(rain[0], rain[1], "Rain should move across consecutive frames");
+        assert!(rain == repeated, "Export from a reopened project must reproduce the same rain");
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "native wgpu adapter; exercises the camera monitors and PNG worker"]
     fn cinematic_sun_shadows_match_monitors_and_reach_export() -> Result<()> {
         let gpu = super::super::tests::offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;

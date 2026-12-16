@@ -140,7 +140,11 @@ use crate::weather::{Conditions, Mode as WeatherMode};
 
 impl Editor {
     pub(super) fn tick_weather(&mut self, ctx: &egui::Context) {
-        self.weather_live_seconds = if self.project.sequence.weather.mode == WeatherMode::Live {
+        let weather = self.project.sequence.weather;
+        let preview_manual = weather.mode == WeatherMode::Manual
+            && !self.show_sequencer
+            && (weather.start.rain_intensity > 0. || weather.start.lightning > 0.);
+        self.weather_live_seconds = if weather.mode == WeatherMode::Live || preview_manual {
             let now = ctx.input(|i| i.time);
             let origin = self.weather_epoch.get_or_insert(now);
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
@@ -227,14 +231,17 @@ fn conditions_controls(ui: &mut egui::Ui, label: &str, c: &mut Conditions, gestu
             for (name, preset) in Conditions::PRESETS {
                 let button = ui.small_button(name);
                 #[cfg(test)]
-                if label == "Manual settings" && name == "Foggy" {
-                    record(ui, "test-weather-foggy", &button);
+                if label == "Manual settings" && name == "Thunderstorm" {
+                    record(ui, "test-weather-thunderstorm", &button);
                 }
                 if button.clicked() { *c = preset; }
             }
         });
         weather_drag(ui, "Cloud coverage", &mut c.cloud_cover, 0. ..=1., "", 0.01, gesture);
         weather_drag(ui, "Fog density", &mut c.fog_density, 0. ..=0.15, "", 0.0005, gesture);
+        weather_drag(ui, "Rain intensity", &mut c.rain_intensity, 0. ..=1., "", 0.01, gesture);
+        weather_drag(ui, "Raindrop size", &mut c.rain_drop_size, 0.5..=2., "x", 0.01, gesture);
+        weather_drag(ui, "Lightning strength", &mut c.lightning, 0. ..=1., "", 0.01, gesture);
         weather_drag(ui, "Sunlight multiplier", &mut c.sunlight, 0. ..=1., "×", 0.01, gesture);
     });
 }
@@ -286,10 +293,10 @@ fn weather_mixer_changes_manual_conditions_and_reopens_without_overwriting_actor
     click(&mut app, "test-weather-header");
     click(&mut app, "test-weather-mode");
     click(&mut app, "test-weather-manual");
-    click(&mut app, "test-weather-foggy");
+    click(&mut app, "test-weather-thunderstorm");
     let expected = app.project.sequence.weather;
     assert_eq!(expected.mode, WeatherMode::Manual);
-    assert_eq!(expected.start, Conditions::PRESETS[3].1);
+    assert_eq!(expected.start, Conditions::PRESETS[5].1);
     assert_eq!(app.project.actors[fog].scene, authored);
     app.run_command(&ctx, commands::Action::Undo);
     assert_ne!(app.project.sequence.weather.start, expected.start);

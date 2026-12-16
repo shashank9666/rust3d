@@ -2797,6 +2797,7 @@ impl Editor {
                 self.gpu.set_timeline_scene_effects(
                     effects.iter().copied(), &self.project.sequence, &self.project.blueprint, self.show_sequencer, self.weather_live_seconds,
                 );
+                if !self.chrome.show.particles { self.gpu.hide_precipitation(); }
                 self.gpu.apply_editor_show_flags(
                     self.chrome.show.atmosphere,
                     self.chrome.show.cloud,
@@ -3050,6 +3051,7 @@ impl Editor {
                     preview.set_timeline_scene_effects(
                         effects.iter().copied(), &self.project.sequence, &self.project.blueprint, self.show_sequencer, self.weather_live_seconds,
                     );
+                    if !self.chrome.show.particles { preview.hide_precipitation(); }
                     preview.apply_shadow_tier(performance.shadow_tier);
                     preview.set_baked_shadow(shadow);
                     let clean: Vec<_> = instances

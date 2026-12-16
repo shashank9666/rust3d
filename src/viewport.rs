@@ -1,4 +1,7 @@
 //! Native GPU viewport. The editor presents a registered texture without a CPU readback.
+#[path = "storm_render.rs"]
+mod storm_render;
+
 use crate::material_mips::MipKind;
 use crate::mesh::{ImportedImage, Material, Mesh, Primitive, TexCoords, TextureMap, Vertex, Wrap};
 use bytemuck::{Pod, Zeroable};
@@ -1473,7 +1476,7 @@ struct SceneEffects {
     lights: [PreviewLight; MAX_PREVIEW_LIGHTS],
     lake_frame: [f32; 4],
     lakes: [crate::water::LakeGpu; crate::water::MAX_LAKES],
-    // Aerial haze scale and start in metres; visible height fog marker in Z.
+    // Aerial haze scale and start in metres, visible height fog marker, storm flash.
     aerial: [f32; 4],
 }
 
@@ -1547,6 +1550,7 @@ impl LakePass {
 
 impl SceneEffects {
     fn apply_weather(&mut self, weather: crate::weather::Sample) {
+        self.aerial[3] = weather.flash;
         if self.aerial[2] > 0. {
             self.fog[3] = weather.conditions.fog_density;
         }
@@ -2056,6 +2060,9 @@ pub struct Viewport {
     particle_inputs: Vec<crate::particles::RenderInput>,
     particle_view: Option<(f32, Vec3)>,
     particle_meshes: Vec<GpuMesh>,
+    rain_sample: Option<crate::weather::Sample>,
+    rain_view: Option<(crate::weather::Sample, Vec3)>,
+    rain_mesh: Option<GpuMesh>,
     last_scene_effects: Option<SceneEffects>,
     instance_buffer: wgpu::Buffer,
     instances_allocated: usize,
@@ -2696,6 +2703,9 @@ impl Viewport {
             particle_inputs: Vec::new(),
             particle_view: None,
             particle_meshes: Vec::new(),
+            rain_sample: None,
+            rain_view: None,
+            rain_mesh: None,
             last_scene_effects: None,
             instance_buffer: make_instance_buffer(device, 32),
             instances_allocated: 32,
@@ -2813,6 +2823,9 @@ impl Viewport {
         );
         if let Some(weather) = sequence.weather.sample(self.particle_time, preview_live_seconds) {
             self.scene_effects.apply_weather(weather);
+            if weather.conditions.rain_intensity > 0. {
+                self.rain_sample = Some(weather);
+            }
             if let Some(time) = weather.dynamic_time {
                 self.cloud_time = time;
             }
@@ -2825,6 +2838,7 @@ impl Viewport {
         mut trace: impl FnMut(K, crate::particles::Emitter, f32, Mat4) -> crate::particles::RenderInput,
     ) {
         self.emitters.clear();
+        self.rain_sample = None;
         let time = self.particle_time;
         self.scene_effects = SceneEffects::from_actors(actors.into_iter().map(|(key, scene, world)| {
             if let crate::project::SceneActor::ParticleEmitter(settings) = scene {
@@ -2872,6 +2886,21 @@ impl Viewport {
     #[cfg(test)]
     pub(crate) fn active_particle_meshes(&self) -> usize {
         self.particle_meshes.len()
+    }
+
+    pub(crate) fn hide_precipitation(&mut self) {
+        self.rain_sample = None;
+    }
+
+    fn prepare_rain(&mut self, eye: Vec3, visible: bool) {
+        let sample = self.rain_sample.filter(|_| visible).map(|sample| (sample, eye));
+        if self.rain_view != sample {
+            self.rain_mesh = sample.and_then(|(sample, eye)| {
+                let mesh = storm_render::rain_mesh(sample, eye);
+                (!mesh.vertices.is_empty()).then(|| self.upload(&mesh))
+            });
+            self.rain_view = sample;
+        }
     }
 
     fn prepare_particles(&mut self, eye: Vec3) {
@@ -3071,6 +3100,7 @@ impl Viewport {
                 .sort_by(|a, b| distance(b).total_cmp(&distance(a)));
         }
         self.prepare_particles(camera_basis.eye);
+        self.prepare_rain(camera_basis.eye, !mode.diagnostic() && !self.unlit);
         let moving_clouds = if self.scene_effects.cloud_motion[3] > 0. {
             self.scene_effects.clouds[0] > 0.
                 && self.scene_effects.clouds[1] > 0.
@@ -3086,13 +3116,13 @@ impl Viewport {
                 0.
             };
         let combined;
-        let instances = if self.particle_meshes.is_empty() {
+        let instances = if self.particle_meshes.is_empty() && self.rain_mesh.is_none() {
             instances
         } else {
             combined = instances
                 .iter()
                 .copied()
-                .chain(self.particle_meshes.iter().map(|mesh| Instance {
+                .chain(self.particle_meshes.iter().chain(self.rain_mesh.iter()).map(|mesh| Instance {
                     mesh,
                     transform: Mat4::IDENTITY,
                     selected: false,
@@ -3866,6 +3896,59 @@ mod tests {
         absent.apply_weather(weather.sample(30., None).unwrap());
         assert_eq!(absent.fog[3], 0.);
         assert_eq!(absent.cloud_motion[3], 0.);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a native wgpu adapter; reads storm render pixels"]
+    fn rain_is_depth_tested_and_lightning_changes_hdr() -> anyhow::Result<()> {
+        let state = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        eprintln!("Storm adapter: {:?}", state.adapter.get_info());
+        let mut view = Viewport::new_capture(&state);
+        view.outdoor = false;
+        view.show_grid = false;
+        view.temporal_aa = false;
+        let camera = OrbitCamera { target: Vec3::ZERO, distance: 8., yaw: 0., pitch: 0. };
+        let eye = camera.basis(view.view_config()).eye;
+        let wall = view.upload(&Mesh {
+            vertices: [[-20., -20., 0.], [20., -20., 0.], [0., 20., 0.]]
+                .into_iter().map(|position| Vertex { position, normal: [0., 0., 1.], color: [0.25; 3] }).collect(),
+            ..Mesh::default()
+        });
+        let settings = crate::weather::Settings {
+            mode: crate::weather::Mode::Manual,
+            ..Default::default()
+        };
+        let dry = settings.sample(0.25, None).unwrap();
+        let wet = crate::weather::Sample {
+            conditions: crate::weather::Conditions {
+                rain_intensity: 1., rain_drop_size: 1.4, ..dry.conditions
+            },
+            precipitation_time: 0.25,
+            ..dry
+        };
+        let draw = |view: &mut Viewport, sample: crate::weather::Sample, close: bool| {
+            view.scene_effects = SceneEffects::zeroed();
+            view.scene_effects.apply_weather(sample);
+            view.rain_sample = (sample.conditions.rain_intensity > 0.).then_some(sample);
+            let z = if close { eye.z - 0.35 } else { -16. };
+            view.render([64, 64], &camera, &[Instance {
+                mesh: &wall, transform: Mat4::from_translation(Vec3::Z * z), selected: false,
+            }]);
+            read64(&state, view)
+        };
+        let dry_far = draw(&mut view, dry, false);
+        let wet_far = draw(&mut view, wet, false);
+        let altered = dry_far.chunks_exact(4).zip(wet_far.chunks_exact(4))
+            .filter(|(a,b)| a[0].abs_diff(b[0]) > 4).count();
+        assert!(altered >= 8, "rain must reach the image; changed {altered} pixels");
+        let _ = draw(&mut view, crate::weather::Sample { precipitation_time: 3.5, ..wet }, false);
+        assert_eq!(draw(&mut view, wet, false), wet_far, "seeking restores identical precipitation");
+        assert_eq!(draw(&mut view, dry, true), draw(&mut view, wet, true), "opaque wall must occlude rain");
+        let flash = draw(&mut view, crate::weather::Sample { flash: 1., ..dry }, true);
+        let unflashed = draw(&mut view, dry, true);
+        assert!(flash[(32 * 64 + 32) * 4] > unflashed[(32 * 64 + 32) * 4] + 12,
+            "lightning must illuminate opaque geometry");
         Ok(())
     }
 

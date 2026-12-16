@@ -65,5 +65,11 @@ the visible actors' render values without overwriting their authored settings.
 of Sequencer. Set the time to reach the target and optionally loop back to the
 start. **Dynamic (real time)** runs independently of playback in the viewport;
 exports use sequence time instead of the live clock so rerenders are repeatable.
-The system covers clouds, fog, sunlight and wind, not precipitation or location
-weather feeds. It leaves fog height/falloff, aerial haze, and local lights alone.
+The **Rain** and **Thunderstorm** presets add falling, wind-tilted rain.
+Adjust **Rain intensity**, **Raindrop size**, and **Lightning strength**
+independently. In Manual mode rain animates in the regular viewport; opening
+Sequencer uses its playhead so you can preview the exact shot time. In Dynamic
+modes rain blends between the start and target. Lightning is a distant flash,
+not a bolt or sound effect. Rain is depth-tested against scene geometry but
+does not simulate collisions, splashes, or puddles. Weather does not use a
+location feed and does not edit fog height/falloff, aerial haze, or local lights.

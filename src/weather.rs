@@ -33,20 +33,40 @@ pub(crate) struct Conditions {
     pub cloud_cover: f32,
     pub fog_density: f32,
     pub sunlight: f32,
+    #[serde(default)]
+    pub rain_intensity: f32,
+    #[serde(default = "normal_drop_size")]
+    pub rain_drop_size: f32,
+    #[serde(default)]
+    pub lightning: f32,
 }
 
+fn normal_drop_size() -> f32 { 1. }
+
 impl Conditions {
-    pub const PRESETS: [(&'static str, Self); 4] = [
-        ("Clear", Self { cloud_cover: 0., fog_density: 0., sunlight: 1. }),
-        ("Partly cloudy", Self { cloud_cover: 0.55, fog_density: 0.001, sunlight: 0.92 }),
-        ("Overcast", Self { cloud_cover: 0.9, fog_density: 0.006, sunlight: 0.45 }),
-        ("Foggy", Self { cloud_cover: 0.68, fog_density: 0.035, sunlight: 0.62 }),
+    const fn dry(cloud_cover: f32, fog_density: f32, sunlight: f32) -> Self {
+        Self { cloud_cover, fog_density, sunlight, rain_intensity: 0., rain_drop_size: 1., lightning: 0. }
+    }
+
+    pub const PRESETS: [(&'static str, Self); 6] = [
+        ("Clear", Self::dry(0., 0., 1.)),
+        ("Partly cloudy", Self::dry(0.55, 0.001, 0.92)),
+        ("Overcast", Self::dry(0.9, 0.006, 0.45)),
+        ("Foggy", Self::dry(0.68, 0.035, 0.62)),
+        ("Rain", Self { rain_intensity: 0.55, ..Self::dry(0.92, 0.009, 0.35) }),
+        ("Thunderstorm", Self {
+            rain_intensity: 0.9, rain_drop_size: 1.25, lightning: 0.8,
+            ..Self::dry(0.98, 0.014, 0.2)
+        }),
     ];
 
     fn valid(self) -> bool {
         (0. ..=1.).contains(&self.cloud_cover)
             && (0. ..=0.15).contains(&self.fog_density)
             && (0. ..=1.).contains(&self.sunlight)
+            && (0. ..=1.).contains(&self.rain_intensity)
+            && (0.5..=2.).contains(&self.rain_drop_size)
+            && (0. ..=1.).contains(&self.lightning)
     }
 
     fn blend(self, target: Self, t: f32) -> Self {
@@ -55,6 +75,9 @@ impl Conditions {
             cloud_cover: mix(self.cloud_cover, target.cloud_cover),
             fog_density: mix(self.fog_density, target.fog_density),
             sunlight: mix(self.sunlight, target.sunlight),
+            rain_intensity: mix(self.rain_intensity, target.rain_intensity),
+            rain_drop_size: mix(self.rain_drop_size, target.rain_drop_size),
+            lightning: mix(self.lightning, target.lightning),
         }
     }
 }
@@ -90,6 +113,8 @@ pub(crate) struct Sample {
     pub conditions: Conditions,
     pub wind_xz: [f32; 2],
     pub dynamic_time: Option<f32>,
+    pub precipitation_time: f32,
+    pub flash: f32,
 }
 
 impl Settings {
@@ -133,13 +158,38 @@ impl Settings {
         } else {
             self.start
         };
+        let preview_time = live_seconds
+            .filter(|seconds| seconds.is_finite())
+            .map(|seconds| seconds.max(0.));
+        let precipitation_time = if conditions.rain_intensity > 0. || conditions.lightning > 0. {
+            if self.mode == Mode::Manual { preview_time.unwrap_or(time) } else { time }
+        } else { 0. };
         let (y, x) = self.wind_heading.to_radians().sin_cos();
         Some(Sample {
             conditions,
             wind_xz: [self.wind_speed * x, self.wind_speed * y],
             dynamic_time: dynamic.then_some(time),
+            precipitation_time,
+            flash: lightning_flash(precipitation_time, conditions.lightning),
         })
     }
+}
+
+/// A two-pulse distant lightning flash. Evaluate by absolute sample time, not
+/// by playback history, so scrubbing and offline shutter samples agree.
+fn lightning_flash(seconds: f32, strength: f32) -> f32 {
+    if strength <= 0. { return 0.; }
+    let cycle_seconds = 6.;
+    let cycle = (seconds / cycle_seconds) as u32;
+    let hash = cycle.wrapping_mul(0x9e3779b9).rotate_left(13);
+    let offset = 2.2 + (hash >> 24) as f32 * (2.1 / 255.);
+    let age = seconds.rem_euclid(cycle_seconds) - offset;
+    let pulse = |start: f32, peak: f32, end: f32| {
+        let attack = ((age - start) / (peak - start)).clamp(0., 1.);
+        let decay = ((end - age) / (end - peak)).clamp(0., 1.);
+        attack * decay * decay
+    };
+    strength * (pulse(0., 0.035, 0.24) + 0.55 * pulse(0.24, 0.275, 0.55))
 }
 
 #[cfg(test)]
@@ -164,6 +214,34 @@ mod tests {
         assert_eq!(s.sample(30., None).unwrap().conditions, s.sample(240., None).unwrap().conditions);
         s.wind_speed = -1.;
         assert_eq!(s.sample(15., None), None);
+    }
+
+    #[test]
+    fn precipitation_is_editable_backwards_compatible_and_seekable() -> anyhow::Result<()> {
+        let old: Conditions = serde_json::from_str(
+            r#"{"cloud_cover":0.55,"fog_density":0.001,"sunlight":0.92}"#,
+        )?;
+        assert_eq!(old, Conditions::PRESETS[1].1);
+        let mut settings = Settings {
+            mode: Mode::Manual,
+            start: Conditions::PRESETS[5].1,
+            ..Settings::default()
+        };
+        let lit = settings.sample(2.235, None).unwrap();
+        assert!(lit.flash > 0.7 && lit.flash <= 1.);
+        assert_eq!(settings.sample(1., None).unwrap().flash, 0.);
+        assert_eq!(settings.sample(99., Some(2.235)), Some(lit));
+        assert_eq!(settings.sample(2.235, None), Some(lit));
+        assert_eq!(settings.sample(0., Some(f32::INFINITY)).unwrap().precipitation_time, 0.);
+        settings.mode = Mode::Timeline;
+        settings.target = Conditions::PRESETS[0].1;
+        let half = settings.sample(15., Some(200.)).unwrap();
+        assert_eq!(half.conditions.rain_intensity, settings.start.rain_intensity * 0.5);
+        assert_eq!(half.precipitation_time, 15.);
+        assert_eq!(settings.sample(15., None), Some(half));
+        settings.start.rain_drop_size = f32::NAN;
+        assert!(settings.sample(0., None).is_none());
+        Ok(())
     }
 
     #[test]

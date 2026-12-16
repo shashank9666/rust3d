@@ -639,10 +639,14 @@ fn screen_ambient_visibility(world: vec3<f32>, normal: vec3<f32>) -> f32 {
     return 1.0 - 0.65 * total / 8.0;
 }
 
+fn storm_fill(normal: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(0.82, 0.92, 1.12) * scene.aerial.w * (0.38 + 0.65 * max(normal.y, 0.));
+}
+
 fn authored_ambient(normal: vec3<f32>) -> vec3<f32> {
     let ambient = mix(vec3<f32>(0.56, 0.37, 0.55), vec3<f32>(1.0), sky_daylight());
     let sky = select(scene.sky_ambient.rgb,vec3<f32>(0.16,0.21,0.31),legacy_sun() && scene.sky_ambient.w < 0.5);
-    return vec3<f32>(0.035) + sky * ambient * (0.55 + 0.45 * max(normal.y, 0.0));
+    return vec3<f32>(0.035) + sky * ambient * (0.55 + 0.45 * max(normal.y, 0.0)) + storm_fill(normal);
 }
 
 fn authored_light_on_plane(normal: vec3<f32>, world: vec3<f32>, occlusion: f32, receiver_plane: vec3<f32>) -> vec3<f32> {
@@ -902,7 +906,7 @@ fn mesh_textured(in: Projected, @builtin(front_facing) facing: bool) -> @locatio
     let ambient = base * mix(0.36, 0.20, metal);
     var ambient_visibility = 1.0;
     if material.flags.z <= 0.5 { ambient_visibility = screen_ambient_visibility(in.world, contact_plane_normal(geometry_normal, receiver_plane)); }
-    var shaded = ambient * ao * ambient_visibility + (diffuse + specular) * nl * 1.55 + glow;
+    var shaded = (ambient + base * storm_fill(n)) * ao * ambient_visibility + (diffuse + specular) * nl * 1.55 + glow;
     if material.clearcoat.x > 0.0 {
         let weight = coat_weight(geometry_normal, v, material.clearcoat.x);
         let highlight = coat_brdf_pi(geometry_normal, v, l, material.clearcoat.y) *
@@ -1034,14 +1038,14 @@ fn mesh(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4
         let fallback = mix(vec3<f32>(0.095,0.115,0.17),vec3<f32>(0.115,0.145,0.24),clamp(n.y,0.0,1.0));
         let hemi = select(fallback,scene.sky_ambient.rgb*(0.55 + 0.45*max(n.y,0.)),scene.sky_ambient.w > 0.5);
         let base = land_base(in);
-        let lit = base*(hemi * screen_ambient_visibility(in.world,contact_plane_normal(n,receiver)) +vec3<f32>(1.96,1.77,1.57)*diffuse+direct_lighting(n,in.world,receiver));
+        let lit = base*((hemi + storm_fill(n)) * screen_ambient_visibility(in.world,contact_plane_normal(n,receiver)) +vec3<f32>(1.96,1.77,1.57)*diffuse+direct_lighting(n,in.world,receiver));
         let shaded = authored_fog(mix(lit,vec3<f32>(0.18,0.55,1.0),in.selection*0.28), in.world);
         return exposed(terrain_border(in, shaded));
     }
     let key = max(dot(n, normalize(vec3<f32>(0.50, 0.90, 0.65))), 0.0);
     let fill = max(dot(n, normalize(vec3<f32>(-0.7, 0.45, -0.5))), 0.0);
     let base = mix(in.color, vec3<f32>(0.18, 0.55, 1.0), in.selection * 0.28);
-    return exposed(authored_fog(base * (0.26 + key * 0.70 + fill * 0.18), in.world));
+    return exposed(authored_fog(base * (vec3<f32>(0.26 + key * 0.70 + fill * 0.18) + storm_fill(n)), in.world));
 }
 
 @fragment
@@ -1297,7 +1301,8 @@ fn sky_radiance(d: vec3<f32>) -> vec3<f32> {
         // changing sun power or temperature does not recolor all shadow fill.
         let lit_cloud = sky_fill * (0.57 + 0.26*shade)
             + direct * (0.11 + 0.63*shade + 0.17*sunward) * direct_visibility * phase_gain;
-        let cloud_light = mix(select(legacy_cloud,lit_cloud,authored_sun),air,distance_haze);
+        let flash_light = vec3<f32>(0.72, 0.82, 1.05) * scene.aerial.w * (0.38 + 0.34 * shade);
+        let cloud_light = mix(select(legacy_cloud,lit_cloud,authored_sun) + flash_light,air,distance_haze);
         light += cloud_light*scatter*transmittance;
         transmittance *= 1.-scatter;
         if transmittance < 0.018 { break; }
@@ -1307,5 +1312,7 @@ fn sky_radiance(d: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn sky_fs(in: SkyVarying) -> @location(0) vec4<f32> {
-    return exposed(sky_radiance(normalize(in.ray)));
+    let ray = normalize(in.ray);
+    let flash_glow = vec3<f32>(0.33, 0.42, 0.65) * scene.aerial.w * (0.5 + 0.5 * max(ray.y, 0.));
+    return exposed(sky_radiance(ray) + flash_glow);
 }

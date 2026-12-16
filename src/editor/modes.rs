@@ -311,9 +311,16 @@ struct ModelingPreview {
     revision: u64,
     actor_state: Vec<u8>,
     tool: crate::modeling::Tool,
+    cut: Option<CutAdjustment>,
     mesh: crate::mesh::Mesh,
     gpu: crate::viewport::GpuMesh,
     delta: Vec3,
+}
+
+struct CutAdjustment {
+    position: f32,
+    range: [f32; 2],
+    error: Option<String>,
 }
 
 struct ModelForm {
@@ -537,7 +544,33 @@ impl Editor {
         self.refresh_modeling_preview();
         if let Some(preview) = &self.modes.preview {
             ui.strong(preview.tool.label());
-            ui.label(format!("{} triangles in preview", preview.mesh.vertices.len() / 3));
+            if let Some(cut) = &preview.cut {
+                let mut position = cut.position;
+                let [lo, hi] = cut.range;
+                let speed = ((f64::from(hi) - f64::from(lo)) / 160.).max(0.000001);
+                ui.label("Local plane position");
+                let field = ui.add(
+                    egui::DragValue::new(&mut position)
+                        .range(lo..=hi)
+                        .speed(speed)
+                        .max_decimals(6)
+                        .suffix(" m"),
+                ).on_hover_text("Drag to move the cut plane or click to type a position");
+                mode_test_rect(ui, "test-model-cut-position", &field);
+                if field.changed() {
+                    self.set_modeling_cut_position(position);
+                }
+                if let Some(error) = self.modes.preview.as_ref()
+                    .and_then(|preview| preview.cut.as_ref())
+                    .and_then(|cut| cut.error.as_ref())
+                {
+                    ui.colored_label(ERROR, error);
+                    ui.weak("Showing the last valid preview. Move the plane to accept.");
+                }
+            }
+            if let Some(preview) = &self.modes.preview {
+                ui.label(format!("{} triangles in preview", preview.mesh.vertices.len() / 3));
+            }
             ui.weak("Accept creates a mesh copy. Cancel leaves the project unchanged.");
             self.modeling_preview_actions(ui, false);
             return;
@@ -579,7 +612,7 @@ impl Editor {
                         | crate::modeling::Tool::PlaneCutY
                         | crate::modeling::Tool::PlaneCutZ
                 ) {
-                    ui.weak("Keeps the positive half. The cut surface is left open.");
+                    ui.weak("Keeps geometry on the positive side of a movable local plane; the cut surface stays open.");
                 }
                 let preview = ui.button("Preview");
                 mode_test_rect(ui, "test-model-preview", &preview);
@@ -644,7 +677,17 @@ impl Editor {
                 "Built-in meshes cannot be modified"
             );
             anyhow::ensure!(asset.mesh.rig.is_none(), "Modeling preview supports static meshes only");
-            let derived = crate::modeling::apply(&asset.mesh, tool)?;
+            let cut = crate::modeling::cut_position_range(&asset.mesh, tool).map(|range| {
+                let [lo, hi] = range;
+                let midpoint = lo * 0.5 + hi * 0.5;
+                let position = if lo <= 0. && 0. < hi { 0. } else { midpoint };
+                CutAdjustment { position, range, error: None }
+            });
+            let derived = if let Some(cut) = &cut {
+                crate::modeling::apply_with_cut_offset(&asset.mesh, tool, cut.position)?
+            } else {
+                crate::modeling::apply(&asset.mesh, tool)?
+            };
             let delta = if matches!(
                 tool,
                 crate::modeling::Tool::CenterPivot | crate::modeling::Tool::GroundPivot
@@ -669,6 +712,7 @@ impl Editor {
                 revision: self.meshes[actor.asset].revision(),
                 actor_state: serde_json::to_vec(actor)?,
                 tool,
+                cut,
                 mesh: derived,
                 gpu,
                 delta,
@@ -681,6 +725,28 @@ impl Editor {
             }
             Err(e) => self.status = (false, format!("Modeling preview failed: {e:#}")),
         }
+    }
+
+    fn set_modeling_cut_position(&mut self, position: f32) {
+        self.refresh_modeling_preview();
+        let Some(preview) = &mut self.modes.preview else { return; };
+        let Some(cut) = &mut preview.cut else { return; };
+        if !position.is_finite() || cut.position == position { return; }
+        cut.position = position;
+        let source = &self.project.assets[preview.asset].mesh;
+        match crate::modeling::apply_with_cut_offset(source, preview.tool, position) {
+            Ok(mesh) => {
+                preview.gpu = self.gpu.upload(&mesh);
+                preview.mesh = mesh;
+                cut.error = None;
+            }
+            Err(error) => cut.error = Some(error.to_string()),
+        }
+    }
+
+    fn modeling_preview_can_accept(&self) -> bool {
+        self.modes.preview.as_ref().is_some_and(|preview|
+            preview.cut.as_ref().is_none_or(|cut| cut.error.is_none()))
     }
 
     pub(super) fn refresh_modeling_preview(&mut self) {
@@ -704,6 +770,7 @@ impl Editor {
 
     pub(super) fn accept_modeling_preview(&mut self) {
         self.refresh_modeling_preview();
+        if !self.modeling_preview_can_accept() { return; }
         let Some(preview) = self.modes.preview.take() else { return; };
         let index = preview.actor;
         let tool = preview.tool;
@@ -764,7 +831,7 @@ impl Editor {
 
     fn modeling_preview_actions(&mut self, ui: &mut egui::Ui, canvas: bool) {
         ui.horizontal(|ui| {
-            let accept = ui.add(egui::Button::new("Accept").fill(BLUE))
+            let accept = ui.add_enabled(self.modeling_preview_can_accept(), egui::Button::new("Accept").fill(BLUE))
                 .on_hover_text("Create an edited copy (Enter)");
             let cancel = ui.button("Cancel").on_hover_text("Discard the preview (Esc)");
             mode_test_rect(ui, ("test-model-accept", canvas), &accept);
@@ -1383,6 +1450,49 @@ mod tests {
         let result = &project.assets[project.actors[actor].asset].mesh;
         assert_eq!(result.vertices.len(), count * 4);
         assert_eq!(result.materials.len(), slots);
+
+        click(&mut app, egui::Id::new(("test-model-category", "Model")));
+        click(&mut app, egui::Id::new(("test-model-tool", "Plane Cut +X")));
+        begin(&mut app);
+        let axis_min = |mesh: &crate::mesh::Mesh| mesh.vertices.iter()
+            .map(|v| v.position[0]).fold(f32::INFINITY, f32::min);
+        let start = axis_min(&app.modes.preview.as_ref().unwrap().mesh);
+        let [lo, hi] = app.modes.preview.as_ref().unwrap().cut.as_ref().unwrap().range;
+        let pos = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new("test-model-cut-position")))
+            .expect("visible position control").center();
+        let event = |pos, pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        let drag = pos + egui::vec2(20., 0.);
+        frame(&mut app, vec![egui::Event::PointerMoved(pos), event(pos, true)]);
+        frame(&mut app, vec![egui::Event::PointerMoved(drag)]);
+        frame(&mut app, vec![egui::Event::PointerMoved(drag), event(drag, false)]);
+        let adjusted = axis_min(&app.modes.preview.as_ref().unwrap().mesh);
+        assert!(adjusted > start, "dragging the displayed field should move the actual cut");
+        assert!(!app.dirty);
+        assert_eq!(app.project.actors[actor].asset, edited);
+        key(&mut app, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(app.modes.preview.is_none());
+
+        frame(&mut app, vec![]);
+        begin(&mut app);
+        let cut_at = lo + (hi - lo) * 0.68;
+        app.set_modeling_cut_position(cut_at);
+        assert!(app.modeling_preview_can_accept(), "{}", app.status.1);
+        assert!((axis_min(&app.modes.preview.as_ref().unwrap().mesh) - cut_at).abs() < 1e-5);
+        click(&mut app, egui::Id::new(("test-model-accept", true)));
+        assert!(app.status.0, "{}", app.status.1);
+        let cut_asset = app.project.actors[actor].asset;
+        assert_ne!(cut_asset, edited);
+        assert_eq!(app.project.actors[0].asset, original);
+        key(&mut app, egui::Key::Z, egui::Modifiers::CTRL | egui::Modifiers::COMMAND);
+        assert_eq!(app.project.actors[actor].asset, edited);
+        key(&mut app, egui::Key::Y, egui::Modifiers::CTRL | egui::Modifiers::COMMAND);
+        assert_eq!(app.project.actors[actor].asset, cut_asset);
+        assert!(app.save());
+        let project = Project::open(&app.project.root)?;
+        assert!((axis_min(&project.assets[project.actors[actor].asset].mesh) - cut_at).abs() < 1e-5);
+        assert_eq!(std::fs::read(&source_file)?, source_bytes);
         Ok(())
     }
 

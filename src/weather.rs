@@ -39,13 +39,15 @@ pub(crate) struct Conditions {
     pub rain_drop_size: f32,
     #[serde(default)]
     pub lightning: f32,
+    #[serde(default)]
+    pub wetness: f32,
 }
 
 fn normal_drop_size() -> f32 { 1. }
 
 impl Conditions {
     const fn dry(cloud_cover: f32, fog_density: f32, sunlight: f32) -> Self {
-        Self { cloud_cover, fog_density, sunlight, rain_intensity: 0., rain_drop_size: 1., lightning: 0. }
+        Self { cloud_cover, fog_density, sunlight, rain_intensity: 0., rain_drop_size: 1., lightning: 0., wetness: 0. }
     }
 
     pub const PRESETS: [(&'static str, Self); 6] = [
@@ -53,9 +55,9 @@ impl Conditions {
         ("Partly cloudy", Self::dry(0.55, 0.001, 0.92)),
         ("Overcast", Self::dry(0.9, 0.006, 0.45)),
         ("Foggy", Self::dry(0.68, 0.035, 0.62)),
-        ("Rain", Self { rain_intensity: 0.55, ..Self::dry(0.92, 0.009, 0.35) }),
+        ("Rain", Self { rain_intensity: 0.55, wetness: 0.48, ..Self::dry(0.92, 0.009, 0.35) }),
         ("Thunderstorm", Self {
-            rain_intensity: 0.9, rain_drop_size: 1.25, lightning: 0.8,
+            rain_intensity: 0.9, rain_drop_size: 1.25, lightning: 0.8, wetness: 0.82,
             ..Self::dry(0.98, 0.014, 0.2)
         }),
     ];
@@ -67,6 +69,7 @@ impl Conditions {
             && (0. ..=1.).contains(&self.rain_intensity)
             && (0.5..=2.).contains(&self.rain_drop_size)
             && (0. ..=1.).contains(&self.lightning)
+            && (0. ..=1.).contains(&self.wetness)
     }
 
     fn blend(self, target: Self, t: f32) -> Self {
@@ -78,6 +81,7 @@ impl Conditions {
             rain_intensity: mix(self.rain_intensity, target.rain_intensity),
             rain_drop_size: mix(self.rain_drop_size, target.rain_drop_size),
             lightning: mix(self.lightning, target.lightning),
+            wetness: mix(self.wetness, target.wetness),
         }
     }
 }
@@ -92,6 +96,8 @@ pub(crate) struct Settings {
     pub loop_transition: bool,
     pub wind_speed: f32,
     pub wind_heading: f32,
+    pub ground_height_m: f32,
+    pub ground_splashes: bool,
 }
 
 impl Default for Settings {
@@ -104,6 +110,8 @@ impl Default for Settings {
             loop_transition: true,
             wind_speed: 9.,
             wind_heading: 32.,
+            ground_height_m: 0.,
+            ground_splashes: false,
         }
     }
 }
@@ -115,6 +123,8 @@ pub(crate) struct Sample {
     pub dynamic_time: Option<f32>,
     pub precipitation_time: f32,
     pub flash: f32,
+    pub ground_height_m: f32,
+    pub splash_height: Option<f32>,
 }
 
 impl Settings {
@@ -127,6 +137,7 @@ impl Settings {
             && (1. ..=3600.).contains(&self.transition_seconds)
             && (0. ..=80.).contains(&self.wind_speed)
             && (0. ..=360.).contains(&self.wind_heading)
+            && (-100_000. ..=100_000.).contains(&self.ground_height_m)
     }
 
     /// No wall-clock state is needed to sample a saved timeline or export.
@@ -171,6 +182,8 @@ impl Settings {
             dynamic_time: dynamic.then_some(time),
             precipitation_time,
             flash: lightning_flash(precipitation_time, conditions.lightning),
+            ground_height_m: self.ground_height_m,
+            splash_height: self.ground_splashes.then_some(self.ground_height_m),
         })
     }
 }
@@ -238,6 +251,8 @@ mod tests {
         let half = settings.sample(15., Some(200.)).unwrap();
         assert_eq!(half.conditions.rain_intensity, settings.start.rain_intensity * 0.5);
         assert_eq!(half.precipitation_time, 15.);
+        assert!((half.conditions.wetness - 0.41).abs() < 1e-6);
+        assert_eq!(half.splash_height, None);
         assert_eq!(settings.sample(15., None), Some(half));
         settings.start.rain_drop_size = f32::NAN;
         assert!(settings.sample(0., None).is_none());
@@ -252,6 +267,12 @@ mod tests {
         assert!(serde_json::to_value(&sequence)?.get("weather").is_none());
         sequence.weather.mode = Mode::Timeline;
         sequence.weather.wind_heading = 180.;
+        sequence.weather.ground_height_m = 0.212;
+        sequence.weather.ground_splashes = true;
+        sequence.weather.start.wetness = 0.6;
+        let contact = sequence.weather.sample(0., None).unwrap();
+        assert_eq!(contact.splash_height, Some(0.212));
+        assert_eq!(contact.conditions.wetness, 0.6);
         sequence.weather.transition_seconds = 12.;
         sequence.validate(&[])?;
         let loaded: crate::sequence::Sequence = serde_json::from_slice(&serde_json::to_vec(&sequence)?)?;

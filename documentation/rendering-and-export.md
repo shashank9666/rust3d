@@ -69,7 +69,10 @@ The **Rain** and **Thunderstorm** presets add falling, wind-tilted rain.
 Adjust **Rain intensity**, **Raindrop size**, and **Lightning strength**
 independently. In Manual mode rain animates in the regular viewport; opening
 Sequencer uses its playhead so you can preview the exact shot time. In Dynamic
-modes rain blends between the start and target. Lightning is a distant flash,
-not a bolt or sound effect. Rain is depth-tested against scene geometry but
-does not simulate collisions, splashes, or puddles. Weather does not use a
-location feed and does not edit fog height/falloff, aerial haze, or local lights.
+modes rain blends between the start and target. Lightning is a distant flash, not a bolt or sound effect.
+Set **Ground height** to the elevation of a flat outdoor receiver such as a road or courtyard.
+**Ground wetness** darkens and smooths lit ground near that height; in Dynamic modes
+it blends between the start and target. **Rain impacts on this plane** adds rings
+and small sprays where falling drops meet the receiver. This is not puddle accumulation
+or arbitrary mesh collision: sloped terrain, roofs and indoor rain exclusion are separate work.
+Weather does not use a location feed or change the authored fog shape or local lights.

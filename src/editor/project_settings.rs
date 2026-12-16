@@ -38,11 +38,16 @@ struct Defaults {
     bloom: f32,
     #[serde(default = "default_bloom_threshold")]
     bloom_threshold: f32,
+    #[serde(default)]
+    lens_flare: f32,
+    #[serde(default = "default_lens_flare_threshold")]
+    lens_flare_threshold: f32,
 }
 
 fn disabled(value: &bool) -> bool { !*value }
 
 fn default_bloom_threshold() -> f32 { 1. }
+fn default_lens_flare_threshold() -> f32 { 2. }
 
 impl Default for Defaults {
     fn default() -> Self {
@@ -64,6 +69,8 @@ impl Default for Defaults {
             film_grain: 0.,
             bloom: 0.,
             bloom_threshold: default_bloom_threshold(),
+            lens_flare: 0.,
+            lens_flare_threshold: default_lens_flare_threshold(),
         }
     }
 }
@@ -91,7 +98,9 @@ impl Defaults {
                 && (0. ..=1.).contains(&self.vignette)
                 && (0. ..=1.).contains(&self.film_grain)
                 && (0. ..=2.).contains(&self.bloom)
-                && (0. ..=16.).contains(&self.bloom_threshold),
+                && (0. ..=16.).contains(&self.bloom_threshold)
+                && (0. ..=1.).contains(&self.lens_flare)
+                && (0. ..=16.).contains(&self.lens_flare_threshold),
             "Invalid exposure or color grade"
         );
         Ok(())
@@ -236,6 +245,8 @@ impl Editor {
                 film_grain: values.film_grain,
                 bloom: values.bloom,
                 bloom_threshold: values.bloom_threshold,
+                lens_flare: values.lens_flare,
+                lens_flare_threshold: values.lens_flare_threshold,
                 ..Default::default()
             },
         );
@@ -744,7 +755,9 @@ fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
                     "Vignette",
                     "Film Grain",
                     "Bloom Intensity",
-                    "Bloom Threshold"
+                    "Bloom Threshold",
+                    "Lens Flare Intensity",
+                    "Lens Flare Threshold"
                 ],
                 |ui: &mut egui::Ui| {
                     field!(
@@ -845,6 +858,18 @@ fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
                                 .on_hover_text("Minimum scene brightness for bloom, after exposure and before tonemapping.");
                         }
                     );
+                    field!(ui, "Default Postprocessing", "Lens Flare Intensity", "lens_flare",
+                        |ui: &mut egui::Ui| {
+                            ui.add(egui::DragValue::new(&mut v.lens_flare).range(0. ..=1.).speed(0.01))
+                                .on_hover_text("Screen-space lens ghosts from bright highlights. Zero turns the effect off.");
+                        }
+                    );
+                    field!(ui, "Default Postprocessing", "Lens Flare Threshold", "lens_flare_threshold",
+                        |ui: &mut egui::Ui| {
+                            ui.add(egui::DragValue::new(&mut v.lens_flare_threshold).range(0. ..=16.).speed(0.05))
+                                .on_hover_text("Minimum exposed HDR luminance for lens ghosts.");
+                        }
+                    );
                 }
             );
         }
@@ -865,6 +890,8 @@ fn settings_file_validation_and_section_merge_do_not_clobber_other_defaults() ->
         film_grain: 0.2,
         bloom: 0.65,
         bloom_threshold: 1.6,
+        lens_flare: 0.35,
+        lens_flare_threshold: 3.1,
         draw_distance: Some(250.),
         ..Defaults::default()
     };
@@ -880,16 +907,20 @@ fn settings_file_validation_and_section_merge_do_not_clobber_other_defaults() ->
     assert!(state.filmic && state.aces_sdr);
     assert_eq!((state.vignette, state.film_grain), (0.5, 0.2));
     assert_eq!((state.bloom, state.bloom_threshold), (0.65, 1.6));
+    assert_eq!((state.lens_flare, state.lens_flare_threshold), (0.35, 3.1));
     let mut legacy = serde_json::to_value(values)?;
     legacy.as_object_mut().unwrap().remove("aces_sdr");
     legacy.as_object_mut().unwrap().remove("vignette");
     legacy.as_object_mut().unwrap().remove("film_grain");
     legacy.as_object_mut().unwrap().remove("bloom");
     legacy.as_object_mut().unwrap().remove("bloom_threshold");
+    legacy.as_object_mut().unwrap().remove("lens_flare");
+    legacy.as_object_mut().unwrap().remove("lens_flare_threshold");
     let legacy: Defaults = serde_json::from_value(legacy)?;
     assert!(legacy.filmic && !legacy.aces_sdr);
     assert_eq!((legacy.vignette, legacy.film_grain), (0., 0.));
     assert_eq!((legacy.bloom, legacy.bloom_threshold), (0., 1.));
+    assert_eq!((legacy.lens_flare, legacy.lens_flare_threshold), (0., 2.));
     assert_eq!(state.draw_distance, Some(99.));
     assert!(!state.realtime);
     state.temporal_aa = true;

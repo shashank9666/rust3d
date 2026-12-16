@@ -200,6 +200,15 @@ impl Editor {
                 weather_drag(ui, "Transition time", &mut settings.transition_seconds, 1. ..=3600., " s", 0.5, &mut gesture);
                 ui.checkbox(&mut settings.loop_transition, "Loop back to start");
             }
+            ui.separator();
+            ui.strong("Ground Contact");
+            weather_drag(ui, "Ground height", &mut settings.ground_height_m, -100_000. ..=100_000., " m", 0.05, &mut gesture);
+            let splash = ui.checkbox(&mut settings.ground_splashes, "Rain impacts on this plane")
+                .on_hover_text("A flat outdoor receiver plane. Does not collide with roofs or uneven terrain.");
+            #[cfg(test)]
+            record(ui, "test-weather-splashes", &splash);
+            #[cfg(not(test))]
+            let _ = splash;
             weather_drag(ui, "Wind speed", &mut settings.wind_speed, 0. ..=80., " m/s", 0.1, &mut gesture);
             weather_drag(ui, "Wind heading", &mut settings.wind_heading, 0. ..=360., "°", 1., &mut gesture);
         });
@@ -240,6 +249,7 @@ fn conditions_controls(ui: &mut egui::Ui, label: &str, c: &mut Conditions, gestu
         weather_drag(ui, "Cloud coverage", &mut c.cloud_cover, 0. ..=1., "", 0.01, gesture);
         weather_drag(ui, "Fog density", &mut c.fog_density, 0. ..=0.15, "", 0.0005, gesture);
         weather_drag(ui, "Rain intensity", &mut c.rain_intensity, 0. ..=1., "", 0.01, gesture);
+        weather_drag(ui, "Ground wetness", &mut c.wetness, 0. ..=1., "", 0.01, gesture);
         weather_drag(ui, "Raindrop size", &mut c.rain_drop_size, 0.5..=2., "x", 0.01, gesture);
         weather_drag(ui, "Lightning strength", &mut c.lightning, 0. ..=1., "", 0.01, gesture);
         weather_drag(ui, "Sunlight multiplier", &mut c.sunlight, 0. ..=1., "×", 0.01, gesture);
@@ -306,5 +316,11 @@ fn weather_mixer_changes_manual_conditions_and_reopens_without_overwriting_actor
     let reopened = Project::open_existing(&app.project.root)?;
     assert_eq!(reopened.sequence.weather, expected);
     assert_eq!(reopened.actors[fog].scene, authored);
+    click(&mut app, "test-weather-splashes");
+    assert!(app.project.sequence.weather.ground_splashes);
+    assert!(app.save());
+    let reopened = Project::open_existing(&app.project.root)?;
+    assert!(reopened.sequence.weather.ground_splashes);
+    assert_eq!(reopened.sequence.weather.start.wetness, expected.start.wetness);
     Ok(())
 }

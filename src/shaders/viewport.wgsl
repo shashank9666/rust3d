@@ -31,6 +31,7 @@ struct SceneEffects {
     lake_frame: vec4<f32>,
     lakes: array<Lake,8>,
     aerial: vec4<f32>,
+    weather_ground: vec4<f32>,
 };
 @group(0) @binding(1) var<uniform> scene: SceneEffects;
 struct BakedShadow { world_to_atlas: mat4x4<f32>, params: vec4<f32> };
@@ -639,6 +640,15 @@ fn screen_ambient_visibility(world: vec3<f32>, normal: vec3<f32>) -> f32 {
     return 1.0 - 0.65 * total / 8.0;
 }
 
+// Artistic thin water film, limited to upward-facing ground within 22 cm
+// of the authored plane. No indoor exposure or fluid simulation is implied.
+fn ground_wetness(world: vec3<f32>, geometric_normal: vec3<f32>) -> f32 {
+    if scene.weather_ground.x <= 0.0 { return 0.0; }
+    let slope = smoothstep(0.68, 0.93, geometric_normal.y);
+    let elevation = 1.0 - smoothstep(0.035, 0.22, abs(world.y - scene.weather_ground.y));
+    return scene.weather_ground.x * slope * elevation;
+}
+
 fn storm_fill(normal: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(0.82, 0.92, 1.12) * scene.aerial.w * (0.38 + 0.65 * max(normal.y, 0.));
 }
@@ -831,7 +841,7 @@ fn mesh_textured(in: Projected, @builtin(front_facing) facing: bool) -> @locatio
     if quality < 0.5 || mode == 3u || mode == 5u || mode == 11u { surface = mapped_normal(in, geometry_normal); }
     let n = surface.xyz;
     if mode != 14u && material.flags.x >= 0.0 && rgba.a < material.flags.x { discard; }
-    let base = rgba.rgb * in.color;
+    let authored_base = rgba.rgb * in.color;
     var ao = 1.0;
     if material.flags.w > 0.0 && (quality < 2.5 || mode == 12u) {
         ao = mix(1.0, textureSample(occlusion_map, occlusion_sampler, in.uv_occlusion).r, material.flags.w);
@@ -839,18 +849,22 @@ fn mesh_textured(in: Projected, @builtin(front_facing) facing: bool) -> @locatio
     if mode == 3u || mode == 4u { return neutral_lighting(in,select(n,geometry_normal,mode==4u)); }
     if mode == 5u { return environment_reflection(in,n); }
     if mode >= 6u {
-        return diagnostic(in,mode,base,n,clamp(material.params.x*mr.b,0.,1.),
+        return diagnostic(in,mode,authored_base,n,clamp(material.params.x*mr.b,0.,1.),
             clamp(material.params.y*mr.g,0.,1.),ao,rgba.a,material.flags.y>0.5);
     }
     let glow = emission(in);
-    if material.flags.y > 0.5 { return material_output(authored_fog(select_color(base + glow, in.selection), in.world), rgba.a); }
+    if material.flags.y > 0.5 { return material_output(authored_fog(select_color(authored_base + glow, in.selection), in.world), rgba.a); }
+    let opaque_ground = material.flags.z <= 0.5 && material.flags.x < 0.0;
+    let wet = select(0.0, ground_wetness(in.world, geometry_normal), opaque_ground);
+    let base = authored_base * mix(1.0, 0.72, wet);
     if quality > 2.5 {
         var light = vec3<f32>(0.34 + 0.82 * max(dot(n, normalize(vec3<f32>(0.5, 0.9, 0.65))), 0.0));
         if scene.control.y > 0.5 || legacy_sun() { light = authored_light_on_plane(n, in.world, ao, receiver_plane); }
         return material_output(authored_fog(select_color(base * light + glow, in.selection), in.world), rgba.a);
     }
     let metal = clamp(material.params.x * mr.b, 0.0, 1.0);
-    let rough = clamp(material.params.y * mr.g, 0.07, 1.0);
+    let rough_dry = clamp(material.params.y * mr.g, 0.07, 1.0);
+    let rough = mix(rough_dry, min(rough_dry, 0.18), wet * 0.72);
     if scene.control.y > 0.5 || legacy_sun() {
         // Filter in GGX alpha-squared space (alpha = perceptual roughness²).
         let rough = select(rough, sqrt(sqrt(min(1.0, rough * rough * rough * rough + surface.w))), surface.w > 0.0);
@@ -1019,8 +1033,11 @@ fn mesh(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4
         if scene.control.y > 0.5 || legacy_sun() {
             let delta = camera.eye.xyz - in.world;
             let view = delta * inverseSqrt(max(dot(delta, delta), 1e-8));
-            let direct = authored_direct_pbr(base, vec3<f32>(0.04), 0., swatch.y, n, n, view, in.world, receiver, vec2<f32>(0.0));
-            let shaded = direct + base * 0.96 * authored_ambient(n) * screen_ambient_visibility(in.world, n);
+            let wet = ground_wetness(in.world, n);
+            let wet_base = base * mix(1.0, 0.72, wet);
+            let rough = mix(swatch.y, 0.18, wet * 0.72);
+            let direct = authored_direct_pbr(wet_base, vec3<f32>(0.04), 0., rough, n, n, view, in.world, receiver, vec2<f32>(0.0));
+            let shaded = direct + wet_base * 0.96 * authored_ambient(n) * screen_ambient_visibility(in.world, n);
             return exposed(terrain_border(in, authored_fog(select_color(shaded, in.selection), in.world)));
         }
     }
@@ -1028,7 +1045,7 @@ fn mesh(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4
     if (scene.control.y > 0.5 || legacy_sun()) && !(legacy_sun() && in.surface > 0.5) {
         let base = select_color(select(in.color, land_base(in), in.surface > 0.5), in.selection);
 
-        let shaded = base * authored_light_on_plane(n, in.world, 1.0, receiver);
+        let shaded = base * mix(1.0, 0.72, ground_wetness(in.world, n)) * authored_light_on_plane(n, in.world, 1.0, receiver);
         return exposed(terrain_border(in, authored_fog(shaded, in.world)));
     }
     if in.surface > 0.5 {
@@ -1037,7 +1054,7 @@ fn mesh(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4
         let diffuse = max(dot(n,sun),0.0) * visibility;
         let fallback = mix(vec3<f32>(0.095,0.115,0.17),vec3<f32>(0.115,0.145,0.24),clamp(n.y,0.0,1.0));
         let hemi = select(fallback,scene.sky_ambient.rgb*(0.55 + 0.45*max(n.y,0.)),scene.sky_ambient.w > 0.5);
-        let base = land_base(in);
+        let base = land_base(in) * mix(1.0, 0.72, ground_wetness(in.world, n));
         let lit = base*((hemi + storm_fill(n)) * screen_ambient_visibility(in.world,contact_plane_normal(n,receiver)) +vec3<f32>(1.96,1.77,1.57)*diffuse+direct_lighting(n,in.world,receiver));
         let shaded = authored_fog(mix(lit,vec3<f32>(0.18,0.55,1.0),in.selection*0.28), in.world);
         return exposed(terrain_border(in, shaded));
@@ -1045,7 +1062,7 @@ fn mesh(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4
     let key = max(dot(n, normalize(vec3<f32>(0.50, 0.90, 0.65))), 0.0);
     let fill = max(dot(n, normalize(vec3<f32>(-0.7, 0.45, -0.5))), 0.0);
     let base = mix(in.color, vec3<f32>(0.18, 0.55, 1.0), in.selection * 0.28);
-    return exposed(authored_fog(base * (vec3<f32>(0.26 + key * 0.70 + fill * 0.18) + storm_fill(n)), in.world));
+    return exposed(authored_fog(base * mix(1.0, 0.72, ground_wetness(in.world, n)) * (vec3<f32>(0.26 + key * 0.70 + fill * 0.18) + storm_fill(n)), in.world));
 }
 
 @fragment

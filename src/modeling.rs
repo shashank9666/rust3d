@@ -30,6 +30,15 @@ pub enum Tool {
 }
 
 impl Tool {
+    pub(crate) fn cut_axis(self) -> Option<usize> {
+        match self {
+            Self::PlaneCutX => Some(0),
+            Self::PlaneCutY => Some(1),
+            Self::PlaneCutZ => Some(2),
+            _ => None,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Subdivide => "Subdivide",
@@ -243,13 +252,19 @@ fn clip_edge(
     a: (Vertex, TexCoords),
     b: (Vertex, TexCoords),
     axis: usize,
+    offset: f32,
     fallback: Vec3,
 ) -> (Vertex, TexCoords) {
-    let t = (f64::from(a.0.position[axis])
-        / (f64::from(a.0.position[axis]) - f64::from(b.0.position[axis]))) as f32;
+    // Neighboring triangles can traverse a shared edge in opposite directions.
+    // Sort endpoints before interpolation so their boundary positions match.
+    let (a, b) = if a.0.position[axis] <= b.0.position[axis] { (a, b) } else { (b, a) };
+    let t = ((f64::from(offset) - f64::from(a.0.position[axis]))
+        / (f64::from(b.0.position[axis]) - f64::from(a.0.position[axis]))) as f32;
     let lerp = |x, y| Vec3::from_array(x).lerp(Vec3::from_array(y), t);
-    let mut position = lerp(a.0.position, b.0.position).to_array();
-    position[axis] = 0.;
+    let mut position = DVec3::from_array(a.0.position.map(f64::from))
+        .lerp(DVec3::from_array(b.0.position.map(f64::from)), f64::from(t))
+        .as_vec3().to_array();
+    position[axis] = offset;
     (
         Vertex {
             position,
@@ -265,7 +280,8 @@ fn clip_edge(
 
 /// Keep the positive side of the selected local coordinate plane. This is a
 /// surface cut, not a solid boolean: the new boundary is deliberately open.
-fn plane_cut(source: &Mesh, dest: &mut Mesh, axis: usize) -> Result<()> {
+fn plane_cut(source: &Mesh, dest: &mut Mesh, axis: usize, offset: f32) -> Result<()> {
+    ensure!(offset.is_finite(), "Plane position must be finite");
     dest.vertices.clear();
     dest.uvs.clear();
     let has_uv = !source.uvs.is_empty();
@@ -289,12 +305,12 @@ fn plane_cut(source: &Mesh, dest: &mut Mesh, axis: usize) -> Result<()> {
             let b = corners[(edge + 1) % 3];
             let pa = a.0.position[axis];
             let pb = b.0.position[axis];
-            if pa >= 0. {
+            if pa >= offset {
                 clipped[count] = a;
                 count += 1;
             }
-            if (pa < 0. && pb > 0.) || (pa > 0. && pb < 0.) {
-                clipped[count] = clip_edge(a, b, axis, fallback);
+            if (pa < offset && pb > offset) || (pa > offset && pb < offset) {
+                clipped[count] = clip_edge(a, b, axis, offset, fallback);
                 count += 1;
             }
         }
@@ -372,6 +388,16 @@ fn planar_uv(mesh: &mut Mesh, axis: usize) {
 }
 
 pub fn apply(source: &Mesh, tool: Tool) -> Result<Mesh> {
+    apply_with_cut_offset(source, tool, 0.)
+}
+
+pub(crate) fn cut_position_range(source: &Mesh, tool: Tool) -> Option<[f32; 2]> {
+    let axis = tool.cut_axis()?;
+    let (lo, hi) = bounds(source);
+    Some([lo[axis], hi[axis]])
+}
+
+pub(crate) fn apply_with_cut_offset(source: &Mesh, tool: Tool, offset: f32) -> Result<Mesh> {
     validate(source)?;
     if tool == Tool::Subdivide {
         ensure!(
@@ -437,9 +463,9 @@ pub fn apply(source: &Mesh, tool: Tool) -> Result<Mesh> {
         PlanarUvX => planar_uv(&mut mesh, 0),
         PlanarUvY => planar_uv(&mut mesh, 1),
         PlanarUvZ => planar_uv(&mut mesh, 2),
-        PlaneCutX => plane_cut(source, &mut mesh, 0)?,
-        PlaneCutY => plane_cut(source, &mut mesh, 1)?,
-        PlaneCutZ => plane_cut(source, &mut mesh, 2)?,
+        PlaneCutX | PlaneCutY | PlaneCutZ => {
+            plane_cut(source, &mut mesh, tool.cut_axis().unwrap(), offset)?
+        }
     }
     validate(&mesh)?;
     Ok(mesh)
@@ -578,6 +604,24 @@ mod tests {
             .1;
         assert_eq!(edge.base, [0.05, 0.06]);
         assert_eq!(edge.emissive, [0.1, 0.07]);
+        Ok(())
+    }
+
+    #[test]
+    fn offset_plane_cut_tracks_boundary_and_rejects_empty_or_nonfinite_cuts() -> Result<()> {
+        let original = test_mesh();
+        for offset in [0.25, 1.25] {
+            let cut = apply_with_cut_offset(&original, Tool::PlaneCutX, offset)?;
+            assert_eq!(cut.vertices.len(), 6);
+            assert!(cut.vertices.iter().all(|v| v.position[0] >= offset));
+            assert_eq!(cut.vertices.iter().filter(|v| v.position[0] == offset).count(), 4);
+            assert_eq!(cut.primitives[1].material, original.primitives[1].material);
+            assert_eq!(cut.draw_sections, vec![0..3, 3..6]);
+            assert!(cut.vertices.chunks_exact(3).all(|tri| !degenerate(tri)));
+        }
+        assert!(apply_with_cut_offset(&original, Tool::PlaneCutX, 2.).is_err());
+        assert!(apply_with_cut_offset(&original, Tool::PlaneCutX, f32::NAN).is_err());
+        assert_eq!(original.vertices.len(), 6);
         Ok(())
     }
 

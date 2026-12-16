@@ -357,6 +357,8 @@ pub struct GpuMesh {
     shadow_geometry_key: u64,
     draw_bounds: Option<DrawBounds>,
     draw_sections: Vec<(std::ops::Range<u32>, DrawBounds)>,
+    // Matches textured primitive order. Never retained for deformed variants.
+    opaque_section_bounds: Vec<Option<DrawBounds>>,
     surface: f32,
     terrain_half_extent: [f32; 2],
     vertices: wgpu::Buffer,
@@ -772,6 +774,8 @@ pub struct DisplayGrade {
     pub bloom: f32,
     pub bloom_threshold: f32,
     pub bloom_taps: u8,
+    pub lens_flare: f32,
+    pub lens_flare_threshold: f32,
     pub edge_aa: bool,
     pub fxaa: bool,
 }
@@ -788,6 +792,8 @@ impl Default for DisplayGrade {
             bloom: 0.,
             bloom_threshold: 1.,
             bloom_taps: 16,
+            lens_flare: 0.,
+            lens_flare_threshold: 2.,
             edge_aa: false,
             fxaa: false,
         }
@@ -803,7 +809,7 @@ pub(crate) struct FocusBlur {
 
 const DISPLAY_SHADER: &str = r#"
 @group(0) @binding(0) var scene: texture_2d<f32>;
-struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec4<f32>, bloom: vec4<f32> };
+struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec4<f32>, bloom: vec4<f32>, flare: vec4<f32> };
 @group(0) @binding(1) var<uniform> display: Display;
 @group(0) @binding(2) var scene_depth: texture_depth_2d;
 @group(1) @binding(0) var aces_lut: texture_3d<f32>;
@@ -897,6 +903,48 @@ fn bloom_light(pixel: vec2<i32>) -> vec3<f32> {
         }
     }
     return total * (display.bloom.x / (f32(directions) * normalize));
+}
+
+// Three small screen-space lens ghosts. Inverse mapping samples the original
+// HDR image around each ghost's source; out-of-gate samples contribute zero.
+fn flare_source(p: vec2<i32>, lo: vec2<i32>, hi: vec2<i32>) -> vec3<f32> {
+    if any(p < lo) || any(p > hi) { return vec3<f32>(0.); }
+    let rgb = max(textureLoad(scene, p, 0).rgb, vec3<f32>(0.));
+    let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let excess = max(luma - display.flare.y, 0.);
+    let knee = smoothstep(0., max(0.15, display.flare.y * 0.4), excess);
+    return rgb * (min(excess, 8.) / max(luma, 0.00001)) * knee;
+}
+
+fn lens_ghosts(pixel: vec2<i32>) -> vec3<f32> {
+    if display.flare.x <= 0. { return vec3<f32>(0.); }
+    let gate_size = max(display.gate.zw, vec2<f32>(1.));
+    let lo = vec2<i32>(display.gate.xy);
+    let hi = lo + vec2<i32>(gate_size) - 1;
+    if any(pixel < lo) || any(pixel > hi) { return vec3<f32>(0.); }
+    let center = vec2<f32>(lo) + (gate_size - 1.) * 0.5;
+    let axes = array<f32, 3>(-0.75, -0.38, 0.54);
+    let tints = array<vec3<f32>, 3>(
+        vec3<f32>(0.58, 0.84, 1.), vec3<f32>(1., 0.52, 0.28), vec3<f32>(0.45, 1., 0.71));
+    let weights = array<f32, 3>(0.055, 0.035, 0.018);
+    let widths = array<f32, 3>(0.007, 0.015, 0.011);
+    var ghost = vec3<f32>(0.);
+    for (var i = 0u; i < 3u; i += 1u) {
+        let source = center + (vec2<f32>(pixel) - center) / axes[i];
+        let centered = (source - center) / gate_size;
+        // Fade cropped sources at the edge instead of sampling the letterbox.
+        let edge = 1. - smoothstep(0.42, 0.5, max(abs(centered.x), abs(centered.y)));
+        if edge <= 0. { continue; }
+        let delta = i32(clamp(round(gate_size.y * widths[i]), 1., 20.));
+        let p = vec2<i32>(round(source));
+        let x = vec2<i32>(delta, 0);
+        let y = vec2<i32>(0, delta);
+        let rgb = 0.36 * flare_source(p, lo, hi) + 0.16 * (
+            flare_source(p + x, lo, hi) + flare_source(p - x, lo, hi) +
+            flare_source(p + y, lo, hi) + flare_source(p - y, lo, hi));
+        ghost += rgb * weights[i] * edge * tints[i];
+    }
+    return ghost * display.flare.x;
 }
 
 // An edge-directed spatial filter, independent of the temporal history.
@@ -1023,7 +1071,7 @@ fn apply_grade(source: vec3<f32>, pixel: vec2<f32>) -> vec4<f32> {
 @fragment
 fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(p.xy);
-    return apply_grade(spatial_edge(pixel, scene_with_focus(pixel)) + bloom_light(pixel), p.xy);
+    return apply_grade(spatial_edge(pixel, scene_with_focus(pixel)) + bloom_light(pixel) + lens_ghosts(pixel), p.xy);
 }
 
 @fragment
@@ -1031,7 +1079,7 @@ fn accumulate(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(p.xy);
     // Bloom extraction includes a threshold, so filtering the resolved exposure
     // would erase a highlight that crosses the threshold for only part of the shutter.
-    let rgb = scene_with_focus(pixel) + bloom_light(pixel);
+    let rgb = scene_with_focus(pixel) + bloom_light(pixel) + lens_ghosts(pixel);
     return vec4<f32>(rgb * display.grade.w, display.grade.w);
 }
 
@@ -1478,6 +1526,8 @@ struct SceneEffects {
     lakes: [crate::water::LakeGpu; crate::water::MAX_LAKES],
     // Aerial haze scale and start in metres, visible height fog marker, storm flash.
     aerial: [f32; 4],
+    // Wetness, receiver height in metres, reserved, reserved.
+    weather_ground: [f32; 4],
 }
 
 struct LakePass {
@@ -1551,6 +1601,7 @@ impl LakePass {
 impl SceneEffects {
     fn apply_weather(&mut self, weather: crate::weather::Sample) {
         self.aerial[3] = weather.flash;
+        self.weather_ground = [weather.conditions.wetness, weather.ground_height_m, 0., 0.];
         if self.aerial[2] > 0. {
             self.fog[3] = weather.conditions.fog_density;
         }
@@ -2419,7 +2470,7 @@ impl Viewport {
         };
         let grade_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("display grade"),
-            size: 80,
+            size: 96,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -2442,7 +2493,7 @@ impl Viewport {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(80),
+                        min_binding_size: wgpu::BufferSize::new(96),
                     },
                     count: None,
                 },
@@ -2745,6 +2796,15 @@ impl Viewport {
         gpu.textured = self
             .materials
             .upload(&self.state.device, &self.state.queue, mesh);
+        if gpu.textured.is_some() && mesh.rig.is_none() && mesh.primitives.len() > 1 {
+            gpu.opaque_section_bounds = mesh.primitives.iter().map(|prim| {
+                if mesh.materials.get(prim.material)?.alpha_blend {
+                    return None;
+                }
+                let end = prim.first.checked_add(prim.count)?;
+                DrawBounds::new(mesh.vertices.get(prim.first as usize..end as usize)?)
+            }).collect();
+        }
         gpu
     }
 
@@ -3426,11 +3486,17 @@ impl Viewport {
                         &self.textured_meshes
                     });
                     pass.set_vertex_buffer(2, mesh.uv.slice(..));
-                    for (prim, center) in mesh.primitives.iter().zip(&mesh.blend_centers) {
+                    for (section, (prim, center)) in mesh.primitives.iter().zip(&mesh.blend_centers).enumerate() {
                         if let Some(center) = center {
                             let depth = (item.transform.transform_point3(*center) - basis.eye)
                                 .dot(-basis.back);
                             transparent.push((depth, instance_id, item, mesh, prim));
+                            continue;
+                        }
+                        // Camera frustum only: an offscreen section may still cast a visible shadow.
+                        if item.mesh.opaque_section_bounds.get(section).copied().flatten()
+                            .is_some_and(|bounds| !bounds.visible(&planes))
+                        {
                             continue;
                         }
                         if let Some(material) = mesh.materials.get(prim.material) {
@@ -3549,6 +3615,7 @@ impl Viewport {
                 if grade.fxaa { 2. } else { f32::from(grade.edge_aa) },
             ],
             [grade.bloom, grade.bloom_threshold, f32::from(grade.bloom_taps), 0.],
+            [grade.lens_flare, grade.lens_flare_threshold, 0., 0.],
         ];
         queue.write_buffer(&self.grade_buffer, 0, bytemuck::cast_slice(&display_values));
         if let Some((i, _)) = temporal {
@@ -3756,6 +3823,7 @@ fn upload_vertices(device: &wgpu::Device, vertices: &[Vertex], label: &str) -> G
         shadow_geometry_key: shadow_key.finish(),
         draw_bounds: DrawBounds::new(vertices),
         draw_sections: Vec::new(),
+        opaque_section_bounds: Vec::new(),
         surface: 0.0,
         terrain_half_extent: [0.; 2],
         textured: None,
@@ -3898,6 +3966,52 @@ mod tests {
         assert_eq!(absent.cloud_motion[3], 0.);
         Ok(())
     }
+
+    #[test]
+    #[ignore = "requires a native wgpu adapter; compares ground and wall pixels"]
+    fn wet_film_preserves_off_plane_and_vertical_materials() -> anyhow::Result<()> {
+        let state = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        eprintln!("Wet pavement adapter: {:?}", state.adapter.get_info());
+        let mut view = Viewport::new_capture(&state);
+        view.show_grid = false;
+        view.outdoor = false;
+        let camera = OrbitCamera {target:Vec3::ZERO,distance:8.,yaw:0.,pitch:0.35};
+        let mut material=crate::import::load(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/material-panels.glb"),
+        )?.materials[0].clone();
+        material.base_color=[0.46,0.46,0.46,1.];
+        material.base_color_texture=None; material.metal_rough_texture=None;
+        material.normal_texture=None; material.occlusion_texture=None;
+        material.emissive_texture=None; material.emissive=[0.;3]; material.metallic=0.; material.roughness=0.72;
+        material.alpha_cutoff=None; material.alpha_blend=false; material.unlit=false;
+        let quad=|positions:[[f32;3];4],normal| view.upload(&Mesh {
+            vertices:[0,1,2,0,2,3].into_iter().map(|i|Vertex{position:positions[i],normal,color:[1.;3]}).collect(),
+            uvs:vec![TexCoords::default();6], primitives:vec![Primitive{first:0,count:6,material:0}],
+            materials:vec![material.clone()], ..Mesh::default()
+        });
+        let ground=quad([[-9.,0.,9.],[9.,0.,9.],[9.,0.,-9.],[-9.,0.,-9.]],[0.,1.,0.]);
+        let wall=quad([[-9.,-5.,0.],[9.,-5.,0.],[9.,9.,0.],[-9.,9.,0.]],[0.,0.,1.]);
+        let mut weather=crate::weather::Settings {mode:crate::weather::Mode::Manual,..Default::default()};
+        let draw=|v:&mut Viewport, mesh, settings:crate::weather::Settings| {
+            v.scene_effects=SceneEffects::zeroed();
+            v.scene_effects.apply_weather(settings.sample(0.,None).unwrap());
+            v.render([64,64],&camera,&[Instance{mesh,transform:Mat4::IDENTITY,selected:false}]);
+            read64(&state,v)
+        };
+        let floor_dry=draw(&mut view,&ground,weather);
+        let wall_dry=draw(&mut view,&wall,weather);
+        weather.start.wetness=0.9;
+        let floor_wet=draw(&mut view,&ground,weather);
+        let changed=floor_dry.chunks_exact(4).zip(floor_wet.chunks_exact(4))
+            .filter(|(a,b)| a[0].abs_diff(b[0])>4).count();
+        eprintln!("Wetness changed {changed} floor pixels");
+        assert!(changed>200,"Wet film must visibly change pavement");
+        assert_eq!(wall_dry,draw(&mut view,&wall,weather),"vertical walls must stay unchanged");
+        weather.ground_height_m=3.;
+        assert_eq!(floor_dry,draw(&mut view,&ground,weather),"off-plane surfaces must stay dry");
+        Ok(())
+    }
+
 
     #[test]
     #[ignore = "requires a native wgpu adapter; reads storm render pixels"]
@@ -6028,6 +6142,56 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a native wgpu adapter; compares rendered pixels and submitted geometry"]
+    fn static_textured_sections_cull_offscreen_without_changing_pixels() {
+        let state = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        eprintln!("Textured section culling adapter: {:?}", state.adapter.get_info());
+        let mut view = Viewport::new_capture(&state);
+        view.show_grid = false;
+        view.temporal_aa = false;
+        let opaque = Material {
+            name: "opaque".into(), base_color: [0.85, 0.2, 0.1, 1.], metallic: 0.,
+            roughness: 1., clearcoat: [0.; 2], base_color_texture: None,
+            metal_rough_texture: None, normal_texture: None, normal_scale: 1., uv_tiling: [1.; 2],
+            alpha_cutoff: None, alpha_blend: false, emissive: [0.; 3], emissive_texture: None,
+            occlusion_strength: 0., occlusion_texture: None, unlit: true,
+        };
+        let masked = Material { name: "masked".into(), base_color: [0.15, 0.9, 0.2, 1.],
+            alpha_cutoff: Some(0.5), ..opaque.clone() };
+        let blended = Material { name: "blended".into(), base_color: [0.1, 0.25, 1., 0.5],
+            alpha_blend: true, ..opaque.clone() };
+        let mut mesh = Mesh { name: "Five sections".into(), materials: vec![opaque, masked, blended],
+            ..Mesh::default() };
+        for (x, material) in [(0., 0), (1.8, 0), (20., 1), (32., 0), (40., 2)] {
+            let first = mesh.vertices.len() as u32;
+            mesh.vertices.extend([[-0.9, -1., 0.], [0.9, -1., 0.], [0., 1., 0.]]
+                .into_iter().map(|p| Vertex { position: [p[0] + x, p[1], p[2]],
+                    normal: [0., 0., 1.], color: [1.; 3] }));
+            mesh.uvs.extend([TexCoords::default(); 3]);
+            mesh.primitives.push(Primitive { first, count: 3, material });
+        }
+        let optimized = view.upload(&mesh);
+        let mut baseline = view.upload(&mesh);
+        baseline.opaque_section_bounds.clear();
+        assert_eq!(optimized.opaque_section_bounds.iter().filter(|s| s.is_some()).count(), 4);
+        let posed = view.upload_variant(&optimized, &mesh.vertices, "unchecked variants draw normally");
+        assert!(posed.opaque_section_bounds.is_empty());
+        let draw = |view: &mut Viewport, mesh: &GpuMesh, x| {
+            let cam = OrbitCamera { target: Vec3::X * x, distance: 4., yaw: 0., pitch: 0. };
+            view.render([64, 64], &cam, &[Instance { mesh, transform: Mat4::IDENTITY, selected: false }]);
+            (read64(&state, view), view.work.mesh_draws, view.work.triangles)
+        };
+        for (x, expected) in [(0., 3), (20., 2)] {
+            let (a, all_draws, all_triangles) = draw(&mut view, &baseline, x);
+            let (b, culled_draws, culled_triangles) = draw(&mut view, &optimized, x);
+            assert_eq!(a, b, "Culling changed pixels at camera x={x}");
+            assert_eq!((all_draws, all_triangles), (5, 5));
+            assert_eq!((culled_draws, culled_triangles), (expected, u64::from(expected)));
+            eprintln!("Section culling x={x}: {all_draws} -> {culled_draws} draws, identical pixels.");
+        }
+    }
+
+    #[test]
     #[ignore = "requires a wgpu adapter"]
     fn stationary_temporal_history_and_draw_distance_are_viewport_only() {
         let state = gpu_fixture();
@@ -6343,6 +6507,50 @@ mod tests {
         }
     }
 
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn hdr_lens_flare_follows_bright_source_and_matches_shutter() {
+        let state = gpu_fixture();
+        let mut v = Viewport::new_capture(&state);
+        v.show_grid = false;
+        v.unlit = true;
+        v.exposure_ev = 3.;
+        let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0. };
+        let mesh = v.upload(&Mesh {
+            vertices: [
+                [-1.6,-0.14,0.], [-0.95,-0.14,0.], [-0.95,0.14,0.],
+                [-1.6,-0.14,0.], [-0.95,0.14,0.], [-1.6,0.14,0.],
+            ].into_iter().map(|position| Vertex {
+                position, normal: [0.,0.,1.], color: [1.;3],
+            }).collect(),
+            ..Mesh::default()
+        });
+        let draw = |v: &mut Viewport, temporal| {
+            v.render_temporal([64,64], &camera, &[Instance {
+                mesh: &mesh, transform: Mat4::IDENTITY, selected: false,
+            }], temporal);
+        };
+        draw(&mut v, None);
+        let off = read64(&state, &v);
+        v.display_grade.lens_flare = 0.6;
+        draw(&mut v, None);
+        let on = read64(&state, &v);
+        let center_byte = |x: usize| (32 * 64 + x) * 4 + 2;
+        let peak = (38..55).map(|x| {
+            on[center_byte(x)].saturating_sub(off[center_byte(x)])
+        }).max().unwrap();
+        assert!(peak >= 12, "bright source did not produce an opposite-side ghost: {peak}");
+        draw(&mut v, Some((0,2)));
+        draw(&mut v, Some((1,2)));
+        let parity = read64(&state, &v).iter().zip(&on)
+            .map(|(a,b)| a.abs_diff(*b)).max().unwrap();
+        assert!(parity <= 1, "stationary HDR preview vs shutter delta: {parity}");
+        v.display_grade.lens_flare_threshold = 16.;
+        draw(&mut v, None);
+        assert!(read64(&state, &v) == off, "sub-threshold input should match disabled flare");
+        eprintln!("lens ghost peak +{peak} sRGB codes; shutter delta {parity}");
+    }
 
     #[test]
     #[ignore = "requires a wgpu adapter"]

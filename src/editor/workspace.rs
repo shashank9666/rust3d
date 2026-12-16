@@ -2648,7 +2648,12 @@ fn scalability_panel(ui: &mut egui::Ui, settings: &mut Performance, ao: &mut boo
                         button.clone().on_hover_text(if variant.bloom_taps() == 0 {
                             "Disable viewport post effects, without changing MP4.".to_owned()
                         } else {
-                            format!("{} bloom samples per pixel when enabled. MP4 stays unchanged.", variant.bloom_taps())
+                            match variant.bloom_taps() {
+                                4 => "Compact bloom halo.",
+                                8 => "Two bloom scales with a moderate halo.",
+                                16 => "Two bloom scales with a wider halo.",
+                                _ => "Three bloom scales for the widest halo.",
+                            }.to_owned() + " MP4 stays unchanged."
                         });
                     }
                     if button.clicked() {

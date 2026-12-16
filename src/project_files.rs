@@ -47,7 +47,10 @@ impl Project {
     pub(crate) fn level_name(&self) -> &str { self.level.label() }
 
     pub(crate) fn level_bake_path(&self) -> PathBuf {
-        let suffix = crate::light_bake::CACHE_NAME;
+        self.level_cache_path(crate::light_bake::CACHE_NAME)
+    }
+
+    pub(crate) fn level_cache_path(&self, suffix: &str) -> PathBuf {
         match &self.level {
             Level::Main => self.root.join(suffix),
             Level::Named(name) => self.root.join(LEVELS).join(format!("{name}.{suffix}")),

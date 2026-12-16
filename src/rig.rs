@@ -621,6 +621,9 @@ pub struct Playback {
     pub clip: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) walk: Option<walk_fit::WalkFit>,
+    /// Its translation moved to the actor Transform track via Bake Hip Motion.
+    #[serde(default, skip_serializing_if = "bool_is_false")]
+    pub(crate) hips_in_place: bool,
     pub start_frame: u32,
     pub speed: f32,
     pub repeat: bool,
@@ -632,6 +635,8 @@ pub struct Playback {
     #[serde(default, skip_serializing_if = "phase_is_zero")]
     pub phase_frames: u32,
 }
+
+fn bool_is_false(value: &bool) -> bool { !value }
 
 fn phase_is_zero(frames: &u32) -> bool {
     *frames == 0
@@ -646,6 +651,7 @@ impl Playback {
         Self {
             clip,
             walk: None,
+            hips_in_place: false,
             start_frame: 0,
             speed: 1.,
             repeat: true,
@@ -699,6 +705,7 @@ impl Section {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Moment {
+    hips_in_place: bool,
     walk: Option<walk_fit::WalkFit>,
     clip: usize,
     time: f32,
@@ -711,6 +718,7 @@ pub(crate) struct Sample {
     pub(crate) mouth: [f32; 5],
     pub(crate) face: [f32; crate::mouth::Face::ALL.len()],
     pub(crate) face_angles: [f32; face_bones::Channel::ALL.len()],
+    pub(crate) body_offsets: [Vec3; body_pose::Channel::ALL.len()],
     pub(crate) left_hand: Option<Vec3>,
     pub(crate) foot_targets: [Option<crate::pose_ik::FootContact>; 2],
 }
@@ -798,6 +806,8 @@ pub struct Span {
 
 #[path = "face_bones.rs"]
 pub(crate) mod face_bones;
+#[path = "body_pose.rs"]
+pub(crate) mod body_pose;
 
 #[path = "walk_fit.rs"]
 mod walk_fit;
@@ -805,6 +815,9 @@ mod walk_fit;
 #[cfg(test)]
 #[path = "clip_continuity.rs"]
 mod clip_continuity;
+
+#[path = "grounded_feet.rs"]
+mod grounded_feet;
 
 #[path = "vrm_constraints.rs"]
 mod vrm_constraints;
@@ -822,6 +835,7 @@ pub struct Rig {
     pub binary_morphs: [bool; crate::mouth::MORPH_COUNT],
     pub(crate) blink_rules: crate::mouth::BlinkRules,
     pub(crate) face_bones: face_bones::Controls,
+    pub(crate) body_pose: body_pose::Controls,
     left_arm: Option<[usize; 3]>,
     legs: [Option<[usize; 3]>; 2],
     humanoid: Bindings,
@@ -1052,6 +1066,7 @@ impl Rig {
             binary_morphs: [false; crate::mouth::MORPH_COUNT],
             blink_rules: Default::default(),
             face_bones: Default::default(),
+            body_pose: Default::default(),
             left_arm: None,
             legs: [None; 2],
         }))
@@ -1093,9 +1108,25 @@ impl Rig {
                 Some([upper, lower, foot])
             });
         }
+        let global = self.global_poses(&self.local);
+        self.body_pose = body_pose::Controls::read(self, document, &global, &value);
     }
 
-    pub(crate) fn retarget_destination(&self) -> bool { self.vrm_humanoid }
+    pub(crate) fn joint_position(&self, sample: Sample, node: usize) -> Option<Vec3> {
+        let (_, global) = self.solved_pose(sample);
+        let position = global.get(node)?.w_axis.truncate();
+        position.is_finite().then_some(position)
+    }
+
+    pub(crate) fn retarget_destination(&self) -> bool {
+        if self.vrm_humanoid { return true; }
+        // A complete named humanoid can be a target too. Do not extrapolate a
+        // biped from a partial binding on miscellaneous skinned GLB assets.
+        ["hips", "spine", "head",
+         "leftUpperArm", "leftLowerArm", "leftHand", "rightUpperArm", "rightLowerArm", "rightHand",
+         "leftUpperLeg", "leftLowerLeg", "leftFoot", "rightUpperLeg", "rightLowerLeg", "rightFoot"]
+            .into_iter().all(|joint| self.humanoid.contains_key(joint))
+    }
 
     pub(crate) fn retarget_sources(&self) -> &[Clip] {
         if self.humanoid.is_empty() { &[] } else { &self.clips[..self.embedded_count] }
@@ -1157,7 +1188,7 @@ impl Rig {
     }
 
     pub(crate) fn retarget_clip(&self, source: &Rig, index: usize, hip_motion: bool) -> Result<Clip> {
-        ensure!(self.retarget_destination(), "Choose a VRM with humanoid joint bindings");
+        ensure!(self.retarget_destination(), "Choose a VRM or GLB with humanoid joint bindings");
         let clip = source.retarget_sources().get(index).context("No compatible embedded source clip")?;
         let mut rest = self.retarget_rest_pose();
         self.align_arm_rest(source, clip, &mut rest);
@@ -1438,10 +1469,43 @@ impl Rig {
             elapsed.min(duration)
         };
         Some(Moment {
+            hips_in_place: play.hips_in_place,
             walk: play.walk,
             clip: play.clip,
             time: source_in + time,
         })
+    }
+
+    pub(crate) fn has_hip_translation(&self, clip: usize) -> bool {
+        self.humanoid.get("hips").is_some_and(|&hip| self.clips.get(clip).is_some_and(|clip|
+            clip.channels.iter().any(|c| c.node == hip && c.kind == Property::Translation)))
+    }
+
+    /// Translate the mapped hip channel into mesh axes using its fixed parent basis.
+    /// This is the same sampled translation stripped from the skin once baked.
+    pub(crate) fn hip_motion_track(&self, play: Playback, last: u32, fps: u32) -> Result<Vec<Vec3>> {
+        ensure!(play.valid(self) && !play.repeat && !play.hips_in_place && play.walk.is_none()
+            && play.start_frame < last && last <= crate::sequence::MAX_LAST_FRAME,
+            "Select a non-looping hip-motion clip of at least two frames");
+        let hip = *self.humanoid.get("hips").context("This rig has no mapped hips")?;
+        let clip = &self.clips[play.clip];
+        let channel = clip.channels.iter().find(|c| c.node == hip && c.kind == Property::Translation)
+            .context("This clip has no hips translation. Retarget with Include Hip Motion.")?;
+        let mut ancestor = self.parents[hip];
+        while let Some(i) = ancestor {
+            ensure!(!clip.channels.iter().any(|c| c.node == i), "Baking needs a static hips parent");
+            ancestor = self.parents[i];
+        }
+        let globals = self.global_poses(&self.local);
+        let basis = self.parents[hip].map_or(Mat4::IDENTITY, |i| globals[i]);
+        let motion: Vec<Vec3> = (play.start_frame..=last).map(|frame| {
+            let moment = self.moment(play, frame as f32, fps).expect("validated playback");
+            basis.transform_vector3(channel.sample(moment.time).truncate())
+        }).collect();
+        ensure!(motion.iter().all(|v| v.is_finite()), "Non-finite hip translation");
+        ensure!(motion.iter().any(|v| v.with_y(0.).distance_squared(motion[0].with_y(0.)) > 1e-6),
+            "This section has no horizontal hip travel to bake");
+        Ok(motion)
     }
 
     pub(crate) fn source_time(&self, playback: Playback, frame: u32, fps: u32) -> Option<f32> {
@@ -1486,8 +1550,10 @@ impl Rig {
 
     fn sample_local(&self, moment: Option<Moment>) -> Vec<Pose> {
         let mut local = self.local.clone();
-        if let Some(Moment { clip, time, walk }) = moment {
+        if let Some(Moment { clip, time, walk, hips_in_place }) = moment {
+            let in_place = hips_in_place.then(|| self.humanoid.get("hips")).flatten().copied();
             for c in &self.clips[clip].channels {
+                if c.kind == Property::Translation && Some(c.node) == in_place { continue; }
                 let value = c.sample(time);
                 let node = &mut local[c.node];
                 match c.kind {
@@ -1555,7 +1621,9 @@ impl Rig {
 
     pub(crate) fn left_hand_position(&self, sample: Sample) -> Option<Vec3> {
         let [_, _, hand] = self.left_arm?;
-        let global = self.global_poses(&self.blended_pose(sample));
+        let mut local = self.blended_pose(sample);
+        self.body_pose.apply(&mut local, sample.body_offsets);
+        let global = self.global_poses(&local);
         let position = global[hand].w_axis.truncate();
         crate::pose_ik::valid_target(position).then_some(position)
     }
@@ -1618,6 +1686,7 @@ impl Rig {
 
     fn solved_pose(&self, sample: Sample) -> (Vec<Pose>, Vec<Mat4>) {
         let mut local = self.blended_pose(sample);
+        self.body_pose.apply(&mut local, sample.body_offsets);
         self.face_bones.apply(&mut local, sample.face_angles);
         let mut global = self.global_poses(&local);
         if let Some(target) = sample
@@ -1628,7 +1697,8 @@ impl Rig {
                 global = self.global_poses(&local);
             }
         }
-        for (chain, contact) in self.legs.into_iter().zip(sample.foot_targets) {
+        for (foot, (chain, contact)) in crate::pose_ik::Foot::ALL
+            .into_iter().zip(self.legs.into_iter().zip(sample.foot_targets)) {
             let (Some(chain), Some(contact)) = (chain, contact) else { continue; };
             if !crate::pose_ik::valid_target(contact.position) || !contact.weight.is_finite() {
                 continue;
@@ -1637,7 +1707,28 @@ impl Rig {
             let point = |i: usize| global[i].w_axis.truncate();
             let original = point(ankle);
             let mut weight = contact.weight.clamp(0., 1.);
-            if contact.rotation.is_some() {
+            let mut goal = contact.position;
+            if contact.toe_local.is_some() {
+                // Ease out near joint extension. Blending a goal beyond full
+                // extension can snap the knee straight before the fade begins.
+                let root = point(upper);
+                let a = root.distance(point(lower));
+                let b = point(lower).distance(original);
+                let reach = a + b;
+                if !reach.is_finite() || a.min(b) < 1e-6 { continue; }
+                let limit = reach - a.min(b) * 0.01;
+                let inner = (a - b).abs() + a.min(b) * 0.01;
+                let delta = goal - root;
+                let distance = delta.length();
+                if let Some(direction) = delta.try_normalize() {
+                    let preferred = distance.clamp(inner, limit);
+                    let fade = if distance < inner { (0.12 * reach).min(inner) } else { 0.12 * reach };
+                    weight *= crate::pose_ik::smooth_fade((distance - preferred).abs() / fade.max(1e-6));
+                    goal = root + direction * preferred;
+                } else {
+                    continue;
+                }
+            } else if contact.rotation.is_some() {
                 // Outside the reachable shell, fade the contact instead of
                 // holding a leg at full extension until a discontinuous release.
                 let a = point(upper).distance(point(lower));
@@ -1648,7 +1739,7 @@ impl Rig {
                 weight *= crate::pose_ik::smooth_fade(excess / (0.18 * reach).max(1e-6));
             }
             if weight <= 0. { continue; }
-            let target = original.lerp(contact.position, weight);
+            let target = original.lerp(goal, weight);
             let pole = planted_knee_pole(point(upper), point(lower), original, target);
             if self.apply_limb_with_pole(chain, &mut local, &global, target, pole).is_some() {
                 global = self.global_poses(&local);
@@ -1662,6 +1753,10 @@ impl Rig {
                     local[ankle].rotation = local[ankle].rotation.slerp(desired, weight).normalize();
                     global = self.global_poses(&local);
                 }
+            }
+            if let Some(toe_rotation) = contact.toe_local {
+                self.hold_toe(foot, &mut local, toe_rotation, weight);
+                global = self.global_poses(&local);
             }
         }
         self.constraints.apply(&self.parents, &self.local, &mut local, &mut global);

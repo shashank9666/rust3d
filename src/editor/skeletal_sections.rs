@@ -158,12 +158,23 @@ impl Editor {
 
         let mut add = None;
         let mut retarget = None;
+        let mut smooth_motion = false;
         let picker = ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(left.shrink2(egui::vec2(3., 2.)))
                 .layout(egui::Layout::right_to_left(egui::Align::Center)),
             |ui| {
                 ui.menu_button("+", |ui| {
+                    if self.project.sequence.tracks.get(&actor).is_some_and(|k| k.len() > 1) {
+                        let smooth = ui.button("Smooth Actor Motion").on_hover_text(
+                            "Smooth position and rotation between existing transform keys. Keeps Hold keys and animation clip timing.",
+                        );
+                        if smooth.clicked() {
+                            smooth_motion = true;
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                    }
                     ui.strong("Add Animation at Playhead");
                     for (clip, info) in rig.clips.iter().enumerate() {
                         let entry = ui.button(&info.name);
@@ -252,6 +263,7 @@ impl Editor {
         let mut seek = None;
         let mut split = None;
         let mut transition = None;
+        let mut bake_hips = None;
         let mut select = None;
         for (i, section) in sections.iter().copied().enumerate() {
             let clip = &rig.clips[section.playback.clip];
@@ -362,6 +374,16 @@ impl Editor {
                             ui.close_menu();
                         }
                     }
+                }
+                if section.playback.hips_in_place {
+                    ui.weak("Hip motion is on the Transform track. Retime both tracks together.");
+                } else if rig.has_hip_translation(section.playback.clip)
+                    && ui.button("Bake Hip Motion to Transform").on_hover_text(
+                        "Convert a single non-looping section to an in-place pose plus editable actor travel. Requires an empty Transform track.",
+                    ).clicked()
+                {
+                    bake_hips = Some(i);
+                    ui.close_menu();
                 }
                 if let Some(range) = transition_range(&sections, i) {
                     ui.separator();
@@ -508,7 +530,28 @@ impl Editor {
         if let Some(section) = add {
             self.set_skeletal_section(actor, None, Some(section), false);
         }
-        if let Some((updated, selected)) = split {
+        if smooth_motion {
+            let before = self.history_snapshot();
+            if self.project.sequence.smooth_actor_motion(actor) {
+                self.transport.pause();
+                self.dirty = true;
+                self.record_edit("Smooth Actor Motion", before);
+                self.status = (true, "Smoothed actor position and rotation; clip timing unchanged".into());
+            }
+        }
+        if let Some(i) = bake_hips {
+            let before = self.history_snapshot();
+            match self.project.bake_hip_motion(actor, i) {
+                Ok(section) => {
+                    self.selected_animation_section = Some((actor, section));
+                    self.transport.pause();
+                    self.dirty = true;
+                    self.status = (true, "Baked hip motion to Transform keys".into());
+                    self.record_edit("Bake Hip Motion", before);
+                }
+                Err(err) => self.status = (false, err.to_string()),
+            }
+        } else if let Some((updated, selected)) = split {
             self.apply_skeletal_sections(actor, updated, "Split animation at playhead", false);
             self.selected_animation_section = Some((actor, selected));
         } else if let Some((updated, gesture)) = transition {

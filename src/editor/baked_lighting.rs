@@ -211,6 +211,7 @@ impl Editor {
     }
 
     pub(super) fn build_lighting_menu(&mut self, ui: &mut egui::Ui) {
+        self.poll_room_lighting();
         let menu = ui.menu_button("Build", |ui| {
             use super::menu_catalog::{matches, reference, search};
             let q = search(ui, "build-search");
@@ -277,7 +278,7 @@ impl Editor {
                     }
                 }
                 reference(ui, &q, "LEVEL", &["Build All Levels"]);
-                reference(ui, &q, "REFLECTIONS", &["Build Reflection Captures"]);
+                self.room_lighting_menu(ui, &q);
                 reference(ui, &q, "VISIBILITY", &["Precompute Static Visibility"]);
                 reference(ui, &q, "WORLD PARTITION", &["Build HLODs", "Build World Partition Editor Minimap"]);
                 reference(ui, &q, "TEXTURE STREAMING", &["Build Texture Streaming"]);

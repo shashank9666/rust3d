@@ -1,0 +1,160 @@
+use super::*;
+use crate::{environment_probe::{Data, Resolved, Settings},project::{LightSettings, SceneActor}};
+use anyhow::{Context, Result};
+use std::path::Path;
+use std::fs;
+
+fn render_linear(view:&mut Viewport,cam:&OrbitCamera,size:[u32;2],actors:&[Instance<'_>]) -> Result<Vec<u8>> {
+    view.render(size,cam,actors);
+    let stride=(size[0]*8).div_ceil(256)*256;
+    let buffer=view.state.device.create_buffer(&wgpu::BufferDescriptor {
+        label:Some("environment HDR readback"),size:u64::from(stride)*u64::from(size[1]),
+        usage:wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::MAP_READ,mapped_at_creation:false,
+    });
+    let mut cmd=view.state.device.create_command_encoder(&Default::default());
+    cmd.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo { texture:&view.target._hdr,mip_level:0,origin:wgpu::Origin3d::ZERO,aspect:wgpu::TextureAspect::All },
+        wgpu::TexelCopyBufferInfo { buffer:&buffer,layout:wgpu::TexelCopyBufferLayout {offset:0,bytes_per_row:Some(stride),rows_per_image:Some(size[1])} },
+        wgpu::Extent3d {width:size[0],height:size[1],depth_or_array_layers:1},
+    );
+    view.state.queue.submit([cmd.finish()]);
+    let (send, recv)=std::sync::mpsc::channel();
+    let slice=buffer.slice(..);
+    slice.map_async(wgpu::MapMode::Read,move |r| { let _=send.send(r); });
+    let _=view.state.device.poll(wgpu::Maintain::Wait);
+    recv.recv()??;
+    let view=slice.get_mapped_range();
+    let linear=view.chunks_exact(stride as usize).flat_map(|row|row[..size[0] as usize*8].iter().copied()).collect();
+    drop(view);buffer.unmap();
+    Ok(linear)
+}
+
+fn read_center(data:&[u8],size:[u32;2]) -> Vec3 {
+    let index=(size[0]*(size[1]/2)+size[0]/2) as usize*8;
+    // Convert IEEE half floats exactly for finite, nonnegative output.
+    let half = |i| {
+        let h=u16::from_le_bytes(data[i..i+2].try_into().unwrap());
+        let e=(h >> 10) & 31; let m=(h&1023) as f32 / 1024.;
+        if e==0 { m * 2f32.powi(-14) } else { (1.+m)*2f32.powi(e as i32 - 15) }
+    };
+    Vec3::new(half(index),half(index+2),half(index+4))
+}
+
+fn state() -> Result<egui_wgpu::RenderState> {
+    let state=crate::editor::tests::offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;
+    eprintln!("Environment probe adapter: {:?}",state.adapter.get_info());
+    Ok(state)
+}
+
+#[test]
+#[ignore = "requires a native render adapter"]
+fn hdri_native_yaw_strength_and_original_clear() -> Result<()> {
+    let dir=tempfile::tempdir()?;
+    let mut project=crate::project::Project::open(dir.path())?;
+    let path=dir.path().join("oriented.hdr");
+    let w=128;
+    let h=64;
+    let swatch=(0..h).flat_map(|_| (0..w).map(|x| {
+        let at=x as f32 / w as f32;
+        // Map center (-Z) is warm, longitude +90 (+X) is green.
+        image::Rgb(if (at-0.5).abs()<0.09 { [4.,0.125,0.05] }
+                   else if (at-0.75).abs()<0.09 { [0.12,3.,0.08] }
+                   else { [0.02,0.02,0.02] })
+    })).collect::<Vec<_>>();
+    image::codecs::hdr::HdrEncoder::new(fs::File::create(&path)?).encode(&swatch,w,h)?;
+    let (mut settings,data)=crate::environment_probe::import(&project.root,&path)?;
+    settings.background=true;
+    project.sequence.environment=Some(settings.clone());
+    project.save()?;
+    let reopened=crate::project::Project::open_existing(&project.root)?;
+    assert_eq!(reopened.sequence.environment.as_ref(),Some(&settings));
+    assert_eq!(fs::read(settings.resolve(&reopened.root)?)?,fs::read(&path)?);
+
+    let mut view=Viewport::new_capture(&state()?);
+    view.show_grid=false;
+    let cam=OrbitCamera { target:Vec3::ZERO,distance:4.,yaw:0.,pitch:0. };
+    let size=[64,64];
+    let initial=render_linear(&mut view,&cam,size,&[])?;
+    let mut input=Resolved {settings,data};
+    view.set_environment(Some(&input));
+    let a=read_center(&render_linear(&mut view,&cam,size,&[])?,size);
+    assert!(a.x>3.8 && a.y<0.2,"marker should be warm, found {a:?}");
+    input.settings.yaw_degrees=90.;
+    view.set_environment(Some(&input));
+    let b=read_center(&render_linear(&mut view,&cam,size,&[])?,size);
+    assert!(b.x<0.2 && b.y>2.8,"yaw should point to green, found {b:?}");
+    input.settings.strength=0.5;
+    view.set_environment(Some(&input));
+    let c=read_center(&render_linear(&mut view,&cam,size,&[])?,size);
+    assert!(c.abs_diff_eq(b*0.5,0.005),"gain should be linear, found {c:?} vs {b:?}");
+    eprintln!("HDRI center linear at 0Â°, 90Â°, then 0.5Ã—: {a:?}, {b:?}, {c:?}");
+    view.set_environment(None);
+    assert_eq!(initial,render_linear(&mut view,&cam,size,&[])?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an explicitly supplied private GLB/HDRI calibration case and native adapter"]
+fn matched_light_probe_native_fixture() -> Result<()> {
+    let folder=std::env::var_os("RUST3D_CALIBRATION_CASE")
+        .context("Set RUST3D_CALIBRATION_CASE to the prepared chart folder")?;
+    let root=Path::new(&folder);
+    let spec:serde_json::Value=serde_json::from_slice(&fs::read(root.join("spec.json"))?)?;
+    let out=root.join("frames");fs::create_dir_all(&out)?;
+    let size:[u32;2]=serde_json::from_value(spec["size"].clone())?;
+    // Calibration manifests may deliberately specify a measured gain
+    // conversion. Old fixtures stay at 1.0. Production defaults are untouched.
+    let gain = spec["probe_intensity"].as_f64().unwrap_or(1.) as f32;
+    anyhow::ensure!(gain > 0. && gain.is_finite() && gain <= 64., "Invalid test HDRI gain");
+    let eye:[f32;3]=serde_json::from_value(spec["eye"].clone())?;
+    let ray:[f32;3]=serde_json::from_value(spec["ray"].clone())?;
+    assert_eq!(eye[..2],[0.,0.]);
+    let cam=OrbitCamera {target:Vec3::ZERO,distance:eye[2],yaw:0.,pitch:0.};
+    let state=state()?;
+    let mut view=Viewport::new_capture(&state);
+    view.show_grid=false;
+    view.fov_deg=spec["vfov"].as_f64().unwrap() as f32;
+    let chart=crate::import::load(&root.join("Chart.glb"))?;
+    let mesh=view.upload(&chart);
+    let actors=[Instance {mesh:&mesh,transform:Mat4::IDENTITY,selected:false}];
+    let rot=Mat4::from_quat(glam::Quat::from_rotation_arc(-Vec3::Z,Vec3::from(ray).normalize()));
+    let model=spec["sha256"].clone();
+    let marker=Data::load(&root.join("Marker.hdr"))?;
+    let panorama=Data::load(&root.join("StudioLighting.hdr"))?;
+    let resolve=|file:&str,data:&std::sync::Arc<Data>,yaw| Resolved {
+        settings:Settings {asset:file.to_owned(),label:file.to_owned(),strength:gain,yaw_degrees:yaw,background:false},
+        data:data.clone(),
+    };
+    let mut passes=Vec::new();
+    for pass in spec["passes"].as_array().unwrap() {
+        let name=pass.as_str().unwrap();
+        let mode=match name {"BaseColor"=>ViewMode::BaseColor,"Roughness"=>ViewMode::Roughness,_=>ViewMode::Lit};
+        let power=spec["powers"][name].as_f64().unwrap_or(0.) as f32;
+        let sun=SceneActor::DirectionalLight(LightSettings {
+            intensity:power,color:[1.;3],range:10.,cone_deg:45.,width:5.,height:3.,
+            atmosphere_sun:false,live_shadows:Some(false),shadow_source_size:None,
+            contact_shadow_length:None,temperature_kelvin:None,inverse_square_falloff:false,
+        });
+        let env=match name {
+            "MarkerZero"=>Some(resolve("Marker.hdr",&marker,0.)),
+            "MarkerRight"=>Some(resolve("Marker.hdr",&marker,90.)),
+            "StudioZero"=>Some(resolve("StudioLighting.hdr",&panorama,0.)),
+            "StudioRight"=>Some(resolve("StudioLighting.hdr",&panorama,90.)),
+            _=>None,
+        };
+        view.set_scene_effects([(&sun,rot)]);
+        view.set_environment(env.as_ref());
+        view.set_view_mode(mode);
+        let data=render_linear(&mut view,&cam,size,&actors)?;
+        fs::write(out.join(format!("Rust3D-{name}.f16")),data)?;
+        passes.push(name);
+        eprintln!("Wrote {name} on {:?}",state.adapter.get_info().backend);
+    }
+    fs::write(out.join("Rust3D.json"),serde_json::to_vec_pretty(&serde_json::json!({
+        "adapter":format!("{:?}",state.adapter.get_info()),"mesh":model,"width":size[0],"height":size[1],
+        "version":fs::read_to_string(root.join("revision.txt"))?,"camera":eye,"vfov":view.fov_deg,
+        "ray":ray,"exposure_ev":0.,"atmosphere":false,"powers":spec["powers"],"passes":passes,
+        "probe_sha256":spec["probe_sha256"],"probe_intensity":gain,"mesh_triangles":chart.vertices.len()/3,
+    }))?)?;
+    Ok(())
+}

@@ -1,0 +1,411 @@
+use super::{cube::Cube, validate_bounds, Bounds, Probe, ProbeSet, EDGE};
+use crate::{
+    light_bake::Fingerprint,
+    mesh::{Material, Mesh, TextureMap, Wrap},
+    project::SceneActor,
+};
+use anyhow::{ensure, Result};
+use glam::{Mat4, Vec2, Vec3};
+
+const BIAS: f32 = 0.002;
+const FAR: f32 = 50_000.;
+
+pub(crate) struct MeshInput<'a> {
+    pub mesh: &'a Mesh,
+    pub world: Mat4,
+    pub tint: Vec3,
+}
+
+pub(crate) struct Light {
+    kind: u8,
+    position: Vec3,
+    forward: Vec3,
+    power: Vec3,
+    range: f32,
+    outer: f32,
+    area: f32,
+    inverse_square: bool,
+}
+
+impl Light {
+    pub(crate) fn from_actor(scene: SceneActor, world: Mat4) -> Option<Self> {
+        // Match the direct-light units of the Rust3D viewport. This bake is for
+        // stable room lights, not timeline sun/sky/weather.
+        let (kind, l) = match scene {
+            SceneActor::DirectionalLight(l) if !l.atmosphere_sun => (1, l),
+            SceneActor::PointLight(l) => (2, l),
+            SceneActor::SpotLight(l) => (3, l),
+            SceneActor::RectLight(l) => (4, l),
+            _ => return None,
+        };
+        Some(Self {
+            kind,
+            position: world.w_axis.truncate(),
+            forward: world.transform_vector3(-Vec3::Z).normalize_or_zero(),
+            power: Vec3::from_array(l.effective_color()) * l.intensity,
+            range: l.range.max(0.01),
+            outer: l.cone_deg.to_radians().cos(),
+            area: l.width * l.height * world.x_axis.truncate().length_squared() * 0.25,
+            inverse_square: l.inverse_square_falloff,
+        })
+    }
+
+    pub(crate) fn signature(&self, hash: &mut Fingerprint) {
+        hash.integer(u64::from(self.kind));
+        hash.integer(u64::from(self.inverse_square));
+        for f in self
+            .position
+            .to_array()
+            .into_iter()
+            .chain(self.forward.to_array())
+            .chain(self.power.to_array())
+            .chain([self.range, self.outer, self.area])
+        {
+            hash.float(f);
+        }
+    }
+
+    fn at(&self, p: Vec3) -> (Vec3, f32, Vec3) {
+        if self.kind == 1 {
+            return (-self.forward, FAR, self.power);
+        }
+        let delta = self.position - p;
+        let d2 = delta.length_squared();
+        let d = d2.sqrt();
+        let ray = delta / d.max(1e-4);
+        let ratio = d2 / (self.range * self.range);
+        let mut attenuation = if self.inverse_square {
+            (1. - ratio * ratio).max(0.).powi(2) / d2.max(0.0025)
+        } else {
+            (1. - ratio).max(0.).powi(2) / (1. + 0.10 * d2)
+        };
+        let face = (-ray).dot(self.forward);
+        if self.kind == 3 {
+            let t = ((face - self.outer) / (0.24 * (1. - self.outer)).max(0.0001)).clamp(0., 1.);
+            attenuation *= t * t * (3. - 2. * t);
+        }
+        if self.kind == 4 {
+            attenuation *= face.max(0.) * self.area / (self.area + 0.16 * d2 + 1e-4);
+        }
+        (ray, d, self.power * attenuation)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Face<'a> {
+    p: [Vec3; 3],
+    color: [Vec3; 3],
+    uv: [Vec2; 3],
+    emit_uv: [Vec2; 3],
+    material: Option<&'a Material>,
+}
+
+impl Face<'_> {
+    fn mean(self) -> Vec3 {
+        (self.p[0] + self.p[1] + self.p[2]) / 3.
+    }
+    fn normal(self) -> Vec3 {
+        (self.p[1] - self.p[0])
+            .cross(self.p[2] - self.p[0])
+            .normalize_or_zero()
+    }
+
+    fn intersect(self, o: Vec3, ray: Vec3, maximum: f32) -> Option<(f32, Vec3)> {
+        let a = self.p[1] - self.p[0];
+        let b = self.p[2] - self.p[0];
+        let cross = ray.cross(b);
+        let det = a.dot(cross);
+        if det.abs() < 1e-10 {
+            return None;
+        }
+        let h = o - self.p[0];
+        let u = h.dot(cross) / det;
+        if !(0.0..=1.0).contains(&u) {
+            return None;
+        }
+        let cross_h = h.cross(a);
+        let v = ray.dot(cross_h) / det;
+        if v < 0. || u + v > 1. {
+            return None;
+        }
+        let t = b.dot(cross_h) / det;
+        (t >= BIAS && t < maximum).then_some((t, Vec3::new(1. - u - v, u, v)))
+    }
+
+    fn optics(self, w: Vec3) -> Option<(Vec3, Vec3)> {
+        let color = self.color[0] * w.x + self.color[1] * w.y + self.color[2] * w.z;
+        let Some(m) = self.material else {
+            return Some((color.clamp(Vec3::ZERO, Vec3::ONE), Vec3::ZERO));
+        };
+        let tint = m.base_color;
+        let uv =
+            |v: [Vec2; 3]| (v[0] * w.x + v[1] * w.y + v[2] * w.z) * Vec2::from_array(m.uv_tiling);
+        let [r, g, b, a] = m
+            .base_color_texture
+            .as_ref()
+            .map_or([1.; 4], |map| texture(map, uv(self.uv)));
+        if m.alpha_cutoff.is_some_and(|cut| tint[3] * a < cut) {
+            return None;
+        }
+        let base =
+            (color * Vec3::new(tint[0] * r, tint[1] * g, tint[2] * b)).clamp(Vec3::ZERO, Vec3::ONE);
+        let [r, g, b, _] = m
+            .emissive_texture
+            .as_ref()
+            .map_or([1.; 4], |map| texture(map, uv(self.emit_uv)));
+        let glow = Vec3::new(r, g, b) * Vec3::from_array(m.emissive);
+        if m.unlit {
+            Some((Vec3::ZERO, glow + base))
+        } else {
+            Some((base * (1. - m.metallic.clamp(0., 1.)), glow))
+        }
+    }
+}
+
+fn texture(map: &TextureMap, uv: Vec2) -> [f32; 4] {
+    let img = &map.image;
+    if img.width == 0 || img.height == 0 || !uv.is_finite() {
+        return [1.; 4];
+    }
+    let index = |f: f32, n: u32, mode: Wrap| {
+        let p = (f * n as f32).floor() as i64;
+        let n = i64::from(n);
+        (match mode {
+            Wrap::Clamp => p.clamp(0, n - 1),
+            Wrap::Repeat => p.rem_euclid(n),
+            Wrap::Mirror => {
+                let i = p.rem_euclid(2 * n);
+                i.min(2 * n - 1 - i)
+            }
+        }) as usize
+    };
+    let x = index(uv.x, img.width, map.wrap_u);
+    let y = index(uv.y, img.height, map.wrap_v);
+    let at = 4 * (y * img.width as usize + x);
+    let Some(rgba) = img.rgba.get(at..at + 4) else {
+        return [1.; 4];
+    };
+    std::array::from_fn(|i| {
+        let x = f32::from(rgba[i]) / 255.;
+        if i == 3 {
+            x
+        } else if x <= 0.04045 {
+            x / 12.92
+        } else {
+            ((x + 0.055) / 1.055).powf(2.4)
+        }
+    })
+}
+
+struct Node {
+    min: Vec3,
+    max: Vec3,
+    start: usize,
+    count: usize,
+    children: [usize; 2],
+}
+
+struct Bvh<'a> {
+    nodes: Vec<Node>,
+    faces: Vec<Face<'a>>,
+}
+
+impl<'a> Bvh<'a> {
+    fn new(mut faces: Vec<Face<'a>>) -> Self {
+        fn build(nodes: &mut Vec<Node>, faces: &mut [Face<'_>], start: usize) -> usize {
+            let mut min = Vec3::splat(f32::INFINITY);
+            let mut max = -min;
+            for p in faces.iter().flat_map(|f| f.p) {
+                min = min.min(p);
+                max = max.max(p);
+            }
+            let at = nodes.len();
+            nodes.push(Node {
+                min: min - 1e-5,
+                max: max + 1e-5,
+                start,
+                count: faces.len(),
+                children: [0; 2],
+            });
+            if faces.len() > 8 {
+                let span = max - min;
+                let axis = if span.x >= span.y.max(span.z) {
+                    0
+                } else if span.y >= span.z {
+                    1
+                } else {
+                    2
+                };
+                let middle = faces.len() / 2;
+                faces.select_nth_unstable_by(middle, |a, b| {
+                    a.mean()[axis].total_cmp(&b.mean()[axis])
+                });
+                let (left, right) = faces.split_at_mut(middle);
+                nodes[at].children = [
+                    build(nodes, left, start),
+                    build(nodes, right, start + middle),
+                ];
+            }
+            at
+        }
+        let mut nodes = Vec::new();
+        if !faces.is_empty() {
+            build(&mut nodes, &mut faces, 0);
+        }
+        Self { nodes, faces }
+    }
+
+    fn trace(&self, o: Vec3, ray: Vec3, far: f32, any: bool) -> Option<(Face<'a>, f32, Vec3)> {
+        let inv = ray.map(|x| if x.abs() > 1e-20 { x.recip() } else { 1e20 });
+        let mut closest = far;
+        let mut hit = None;
+        let mut stack = [0usize; 64];
+        let mut size = usize::from(!self.nodes.is_empty());
+        while size > 0 {
+            size -= 1;
+            let n = &self.nodes[stack[size]];
+            let a = (n.min - o) * inv;
+            let b = (n.max - o) * inv;
+            if a.min(b).max_element().max(0.) > a.max(b).min_element().min(closest) {
+                continue;
+            }
+            if n.children[0] > 0 {
+                stack[size] = n.children[0];
+                stack[size + 1] = n.children[1];
+                size += 2;
+            } else {
+                for &f in &self.faces[n.start..n.start + n.count] {
+                    if let Some((t, w)) = f.intersect(o, ray, closest) {
+                        if f.material.is_some_and(|m| m.alpha_cutoff.is_some())
+                            && f.optics(w).is_none()
+                        {
+                            continue;
+                        }
+                        if any {
+                            return Some((f, t, w));
+                        }
+                        closest = t;
+                        hit = Some((f, t, w));
+                    }
+                }
+            }
+        }
+        hit
+    }
+}
+
+pub(crate) fn bake(
+    bounds: &[Bounds],
+    inputs: &[MeshInput<'_>],
+    lights: &[Light],
+) -> Result<ProbeSet> {
+    validate_bounds(bounds.iter())?;
+    let mut faces = Vec::new();
+    for input in inputs {
+        let mesh = input.mesh;
+        // Reuse the bounded static CPU work budget of the directional bake;
+        // this does not affect project or asset loading.
+        ensure!(
+            faces.len() + mesh.vertices.len() / 3 <= crate::light_bake::MAX_TRIANGLES,
+            "Room bake geometry is too dense; hide unrelated Static actors and retry"
+        );
+        let mut prims = mesh.primitives.iter().peekable();
+        for (i, v) in mesh.vertices.chunks_exact(3).enumerate() {
+            let first = i * 3;
+            while prims
+                .peek()
+                .is_some_and(|p| (p.first + p.count) as usize <= first)
+            {
+                prims.next();
+            }
+            let material = prims
+                .peek()
+                .filter(|p| p.first as usize <= first)
+                .and_then(|p| mesh.materials.get(p.material));
+            if material.is_some_and(|m| m.alpha_blend) {
+                continue;
+            }
+            let face = Face {
+                p: std::array::from_fn(|k| {
+                    input
+                        .world
+                        .transform_point3(Vec3::from_array(v[k].position))
+                }),
+                color: std::array::from_fn(|k| Vec3::from_array(v[k].color) * input.tint),
+                uv: std::array::from_fn(|k| {
+                    mesh.uvs
+                        .get(first + k)
+                        .map_or(Vec2::ZERO, |uv| Vec2::from_array(uv.base))
+                }),
+                emit_uv: std::array::from_fn(|k| {
+                    mesh.uvs
+                        .get(first + k)
+                        .map_or(Vec2::ZERO, |uv| Vec2::from_array(uv.emissive))
+                }),
+                material,
+            };
+            ensure!(
+                face.p.iter().all(|p| p.is_finite()),
+                "Invalid room-bake geometry"
+            );
+            if face.normal() != Vec3::ZERO {
+                faces.push(face);
+            }
+        }
+    }
+    ensure!(
+        !faces.is_empty(),
+        "Room Lighting needs visible Static geometry"
+    );
+    let bvh = Bvh::new(faces);
+    let probes = bounds
+        .iter()
+        .map(|&bounds| {
+            let cap = Cube::capture(EDGE, |ray| {
+                // Deliberately stop at the room box. Unenclosed rays do not bring
+                // skylight or lighting from an unrelated room into this local bake.
+                let axis = (bounds.half / ray.abs().max(Vec3::splat(1e-7))).min_element();
+                let limit = axis + 0.01; // include the wall surface on the boundary.
+                let Some((face, t, bary)) = bvh.trace(bounds.centre, ray, limit, false) else {
+                    return Vec3::ZERO;
+                };
+                let Some((color, glow)) = face.optics(bary) else {
+                    return Vec3::ZERO;
+                };
+                let p = bounds.centre + ray * t;
+                let normal = face.normal();
+                let n = if normal.dot(ray) > 0. {
+                    -normal
+                } else {
+                    normal
+                };
+                let irradiance = lights
+                    .iter()
+                    .map(|l| {
+                        let (direction, d, rgb) = l.at(p);
+                        let cosine = direction.dot(n).max(0.);
+                        if cosine == 0.
+                            || rgb == Vec3::ZERO
+                            || bvh
+                                .trace(p + n * BIAS, direction, (d - BIAS).max(0.), true)
+                                .is_some()
+                        {
+                            Vec3::ZERO
+                        } else {
+                            rgb * cosine
+                        }
+                    })
+                    .sum::<Vec3>();
+                glow + color * irradiance
+            });
+            Probe {
+                bounds,
+                sh: cap.diffuse(),
+                mips: cap.mips(),
+            }
+        })
+        .collect();
+    let set = ProbeSet { probes };
+    set.validate()?;
+    Ok(set)
+}

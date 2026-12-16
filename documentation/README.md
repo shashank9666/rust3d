@@ -5,6 +5,8 @@
 | [Install and run](getting-started.md) | Requirements, first scene, first export |
 | [Projects and files](projects-and-files.md) | Levels, imports, recovery, and archives |
 | [Editor and scene tools](editor-and-scene.md) | Viewport, Outliner, materials, modeling, terrain, lighting and effects |
+| [Landscape and environment](landscape-environment-editor.md) | Landscape, weather, seasons and HDRI |
+| [Baked room lighting](room-lighting.md) | Local diffuse bounce and rough reflections |
 | [Animation and cameras](animation-and-cameras.md) | Timeline, rigged characters, dialogue, lenses and cuts |
 | [Rendering and export](rendering-and-export.md) | Preview settings, image sequences, movies and troubleshooting |
 | [Renderer Preview](renderer-preview.md) | Custom shaders, MCP, and experimental rendering |

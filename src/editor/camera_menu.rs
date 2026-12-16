@@ -466,7 +466,7 @@ impl Editor {
                                 egui::Slider::new(&mut self.camera_menu.exposure_ev, -8.0..=8.0)
                                     .text("EV"),
                             );
-                            ui.small("The same grade is used for MP4 export.");
+                            ui.small("Export uses this exposure unless its camera overrides it. The same grade applies to preview and export.");
                             let grade = &mut self.camera_menu.display_grade;
                             ui.checkbox(&mut grade.aces_sdr, "ACES 1.3 SDR (sRGB)");
                             ui.add_enabled(!grade.aces_sdr, egui::Checkbox::new(&mut grade.filmic, "Filmic Tonemapping"))

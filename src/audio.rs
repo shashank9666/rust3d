@@ -112,21 +112,61 @@ impl Dialogue {
         let clip_start = at(self.start);
         let clip_end = clip_start + self.samples as usize;
         let mut pcm = None;
-        for (start, shot) in sequence.shot_ranges() {
-            let master_in = start.max(first);
-            let master_out = (start + shot.len()).min(last + 1);
-            if master_in >= master_out { continue; }
-            let source_start = at(shot.first + master_in - start);
-            let destination = at(master_in) - at(first);
-            let span = (at(master_out) - at(master_in))
-                .min(at(shot.first + master_out - start) - source_start);
-            let lo = source_start.max(clip_start);
-            let hi = (source_start + span).min(clip_end);
-            if hi <= lo { continue; }
-            let offset = destination + lo - source_start;
-            let pcm = pcm.get_or_insert_with(|| vec![0; output_len]);
-            pcm[offset * align..(offset + hi - lo) * align]
-                .copy_from_slice(&audio.pcm[(lo - clip_start) * align..(hi - clip_start) * align]);
+        let map = sequence.shot_edit_map();
+        let samples_per_frame = f64::from(audio.rate) / f64::from(fps);
+        let begin = at(first);
+        let end = at(last + 1);
+        for span in map.spans() {
+            if span.speed == 0. {
+                continue; // fractional padding from rounding up a retimed clip
+            }
+            let position = |frame: f64| frame * samples_per_frame;
+            // Keep spans half-open so an output sample can belong to only one
+            // take. Whole-frame 1x cuts retain the legacy exact PCM copy.
+            if span.speed == 1. && span.start.fract() == 0. && span.end.fract() == 0.
+                && span.source_at(span.start).fract() == 0.
+            {
+                let master_in = at(span.start as u32).max(begin);
+                let master_out = at(span.end as u32).min(end);
+                if master_in >= master_out { continue; }
+                let origin = at(span.source_at(span.start) as u32);
+                let source_in = origin + master_in - at(span.start as u32);
+                let source_out = (source_in + master_out - master_in)
+                    .min(at(span.source_at(span.end) as u32));
+                let lo = source_in.max(clip_start);
+                let hi = source_out.min(clip_end);
+                if hi <= lo { continue; }
+                let dest = master_in - begin + lo - source_in;
+                let pcm = pcm.get_or_insert_with(|| vec![0; output_len]);
+                pcm[dest * align..(dest + hi - lo) * align]
+                    .copy_from_slice(&audio.pcm[(lo - clip_start) * align..(hi - clip_start) * align]);
+                continue;
+            }
+            // Fractional source positions use linear PCM resampling (pitch
+            // follows the speed). Never borrow samples outside this take.
+            let sample_at = |t: f64| (position(t) - 1e-7).ceil() as usize;
+            let first_sample = sample_at(span.start).max(begin);
+            let last_sample = sample_at(span.end).min(end);
+            let source_first = sample_at(span.source_at(span.start)).max(clip_start);
+            let source_end = sample_at(span.source_at(span.end)).min(clip_end);
+            if source_first >= source_end { continue; }
+            for dst in first_sample..last_sample {
+                let t = position(span.source_at(dst as f64 / samples_per_frame));
+                if t < clip_start as f64 || t >= clip_end as f64 { continue; }
+                let a = (t as usize).clamp(source_first, source_end - 1);
+                let b = (a + 1).min(source_end - 1);
+                let fraction = (t - a as f64).clamp(0., 1.);
+                let pcm = pcm.get_or_insert_with(|| vec![0; output_len]);
+                for channel in 0..usize::from(audio.channels) {
+                    let read = |s: usize| {
+                        let i = (s - clip_start) * align + channel * 2;
+                        f64::from(i16::from_le_bytes([audio.pcm[i], audio.pcm[i + 1]]))
+                    };
+                    let v = (read(a) + fraction * (read(b) - read(a))).round() as i16;
+                    let i = (dst - begin) * align + channel * 2;
+                    pcm[i..i + 2].copy_from_slice(&v.to_le_bytes());
+                }
+            }
         }
         Ok(pcm.map(|pcm| encode(audio.rate, audio.channels, &pcm)))
     }
@@ -295,6 +335,37 @@ pub(crate) fn fixture_wave() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_retimed_dialogue_is_sample_aligned_with_its_take() -> Result<()> {
+        use crate::sequence::{Sequence, Shot, ShotTake};
+        let dir = tempfile::tempdir()?;
+        let wave = dir.path().join("ramp.wav");
+        let ramp: Vec<u8> = (0i16..12000).flat_map(i16::to_le_bytes).collect();
+        std::fs::write(&wave, encode(48000, 1, &ramp))?;
+        let clip = Dialogue::import(dir.path(), &wave, 12)?;
+        let mut a = Shot::source("A", 0, 1);
+        a.speed = 50;
+        a.takes.push(ShotTake { name: "Actual take".into(), offset: 13, camera: None });
+        a.active_take = 1;
+        let nested = Shot::group("Child", vec![a, Shot::source("Cut", 16, 16)])?;
+        let mut sequence = Sequence::default();
+        sequence.set_shots(vec![nested])?;
+        let pcm = clip.render_shot_edit(dir.path(), &sequence, 0, 4)?.unwrap();
+        let isolated = clip.render_shot_edit(dir.path(), &sequence, 3, 4)?.unwrap();
+        let audio = Wave::parse(&pcm)?;
+        let solo = Wave::parse(&isolated)?;
+        let at = |index: usize| { let i = index * 2; i16::from_le_bytes([audio.pcm[i], audio.pcm[i+1]]) };
+        assert_eq!(audio.sample_count(), 10000);
+        assert_eq!(at(0), 2000);
+        assert_eq!(at(2000), 3000);
+        assert_eq!(at(6000), 5000);
+        assert_eq!(at(7999), 5999);
+        assert_eq!(at(8000), 8000);
+        assert_eq!(solo.pcm, &audio.pcm[12000..]);
+        Ok(())
+    }
+
     #[test]
     fn reordered_dialogue_and_isolated_shot_keep_pcm_relative_to_picture() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -303,7 +374,7 @@ mod tests {
         std::fs::write(&wave, &data)?;
         let mut seq = crate::sequence::Sequence::default();
         let clip = Dialogue::import(dir.path(), &wave, 13)?;
-        let shot = |name: &str, first, last| crate::sequence::Shot { name: name.into(), first, last };
+        let shot = |name: &str, first, last| crate::sequence::Shot::source(name, first, last);
         seq.set_shots(vec![shot("C", 22, 24), shot("B", 12, 15), shot("A", 4, 5)])?;
         let full = clip.render_shot_edit(dir.path(), &seq, 0, 8)?.unwrap();
         let solo = clip.render_shot_edit(dir.path(), &seq, 3, 6)?.unwrap();

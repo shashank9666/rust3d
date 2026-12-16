@@ -807,6 +807,9 @@ pub(crate) struct FocusBlur {
     pub normalized_radius: f32,
 }
 
+#[path = "viewport_bloom.rs"]
+mod viewport_bloom;
+
 const DISPLAY_SHADER: &str = r#"
 @group(0) @binding(0) var scene: texture_2d<f32>;
 struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec4<f32>, bloom: vec4<f32>, flare: vec4<f32> };
@@ -814,6 +817,8 @@ struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec
 @group(0) @binding(2) var scene_depth: texture_depth_2d;
 @group(1) @binding(0) var aces_lut: texture_3d<f32>;
 @group(1) @binding(1) var aces_sampler: sampler;
+@group(2) @binding(0) var bloom_pyramid: texture_2d<f32>;
+@group(2) @binding(1) var bloom_sampler: sampler;
 
 fn aces_sdr(rgb: vec3<f32>) -> vec3<f32> {
     // From scene-linear Rec.709 to display-linear sRGB. An sRGB attachment
@@ -867,42 +872,26 @@ fn scene_with_focus(pixel: vec2<i32>) -> vec3<f32> {
     return color_sum / weight_sum;
 }
 
-// A scalable ring filter gathers HDR highlights before tonemapping. Off costs no
-// extra texture reads; gate clamping keeps the filter out of black bars.
+fn bloom_band(uv: vec2<f32>, diameter: f32) -> vec3<f32> {
+    let lod = log2(max(2., display.gate.w * diameter) * 0.5);
+    return textureSampleLevel(bloom_pyramid, bloom_sampler, uv, lod).rgb;
+}
+
 fn bloom_light(pixel: vec2<i32>) -> vec3<f32> {
-    if display.bloom.x <= 0.0 || display.bloom.z <= 0.0 { return vec3<f32>(0.0); }
+    let budget = display.bloom.z;
+    if display.bloom.x <= 0. || budget <= 0. { return vec3<f32>(0.); }
     let lo = vec2<i32>(display.gate.xy);
-    let hi = lo + vec2<i32>(display.gate.zw) - 1;
-    if any(pixel < lo) || any(pixel > hi) { return vec3<f32>(0.0); }
-    let taps = array<vec2<f32>, 8>(
-        vec2<f32>(1., 0.), vec2<f32>(0.707, 0.707),
-        vec2<f32>(0., 1.), vec2<f32>(-0.707, 0.707),
-        vec2<f32>(-1., 0.), vec2<f32>(-0.707, -0.707),
-        vec2<f32>(0., -1.), vec2<f32>(0.707, -0.707)
-    );
-    var total = vec3<f32>(0.0);
-    let budget = u32(display.bloom.z);
-    let directions = select(8u, 4u, budget < 8u);
-    let stride = 8u / directions;
-    let rings = clamp(budget / 8u, 1u, 3u);
-    let widths = array<f32, 3>(0.032, 0.079, 0.126);
-    let weights = array<f32, 3>(0.72, 0.28, 0.12);
-    let normalize = select(select(1.0, 1.12, rings == 3u), 0.72, rings == 1u);
-    for (var ring = 0u; ring < rings; ring += 1u) {
-        let radius = clamp(display.gate.w * widths[ring], 2.0, 96.0);
-        let weight = weights[ring];
-        for (var i = 0u; i < directions; i += 1u) {
-            let q = clamp(pixel + vec2<i32>(round(taps[i * stride] * radius)), lo, hi);
-            let sample = textureLoad(scene, q, 0);
-            let rgb = max(sample.rgb, vec3<f32>(0.0));
-            let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-            let threshold = display.bloom.y;
-            let excess = max(luma - threshold, 0.0);
-            let softness = smoothstep(0.0, max(0.05, threshold * 0.5), excess);
-            total += rgb * (excess / max(luma, 0.00001)) * softness * weight;
-        }
-    }
-    return total * (display.bloom.x / (f32(directions) * normalize));
+    let hi = lo + vec2<i32>(display.gate.zw);
+    if any(pixel < lo) || any(pixel >= hi) { return vec3<f32>(0.); }
+    let uv = (vec2<f32>(pixel) + 0.5) / (2. * vec2<f32>(textureDimensions(bloom_pyramid)));
+    // Blend positive, filtered scales; a sparse highlight never produces the
+    // separate copies left by the old ring taps.
+    let core = bloom_band(uv, 0.030);
+    if budget < 8. { return core * display.bloom.x * 0.32; }
+    let medium = bloom_band(uv, select(0.048, 0.065, budget >= 16.));
+    var glow = 0.32 * core + 0.48 * medium;
+    if budget >= 24. { glow += 0.20 * bloom_band(uv, 0.14); }
+    return glow * display.bloom.x;
 }
 
 // Three small screen-space lens ghosts. Inverse mapping samples the original
@@ -1528,6 +1517,9 @@ struct SceneEffects {
     aerial: [f32; 4],
     // Wetness, receiver height in metres, reserved, reserved.
     weather_ground: [f32; 4],
+    // Leaf palette in linear RGB and enabled flag; ground tint and snow coverage.
+    season_leaf: [f32; 4],
+    season_ground: [f32; 4],
 }
 
 struct LakePass {
@@ -1773,14 +1765,11 @@ fn live_sun_depth_view(device: &wgpu::Device, edge: u32) -> wgpu::TextureView {
 
 fn bind_camera_effects<'a>(
     device: &wgpu::Device, layout: &wgpu::BindGroupLayout,
-    resources: [wgpu::BindingResource<'a>; 9],
+    resources: impl IntoIterator<Item = wgpu::BindingResource<'a>>,
 ) -> wgpu::BindGroup {
-    let mut index = 0;
-    let entries = resources.map(|resource| {
-        let entry = wgpu::BindGroupEntry { binding: index, resource };
-        index += 1;
-        entry
-    });
+    let entries: Vec<_> = resources.into_iter().enumerate().map(|(index, resource)|
+        wgpu::BindGroupEntry { binding: index as u32, resource }
+    ).collect();
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("viewport camera and effects"), layout, entries: &entries,
     })
@@ -2082,6 +2071,7 @@ pub struct Viewport {
     grade_layout: wgpu::BindGroupLayout,
     aces_lut_group: wgpu::BindGroup,
     grade_pipeline: wgpu::RenderPipeline,
+    bloom_filter: viewport_bloom::Bloom,
     accumulation_pipeline: wgpu::RenderPipeline,
     resolve_motion_pipeline: wgpu::RenderPipeline,
     temporal_target: Option<TemporalTarget>,
@@ -2094,6 +2084,9 @@ pub struct Viewport {
     pub grid_step: f32,
     camera: wgpu::Buffer,
     camera_group: wgpu::BindGroup,
+    camera_group_dirty: bool,
+    room_light: crate::room_light::gpu::Gpu,
+    environment: crate::environment_probe::Gpu,
     scene_buffer: wgpu::Buffer,
     shadow_buffer: wgpu::Buffer,
     shadow_texture: wgpu::Texture,
@@ -2269,9 +2262,7 @@ impl Viewport {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("viewport camera layout"),
-            entries: &[
+        let mut camera_entries = vec![
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -2364,15 +2355,22 @@ impl Viewport {
                     },
                     count: None,
                 },
-            ],
+        ];
+        camera_entries.extend(crate::room_light::gpu::Gpu::entries());
+        camera_entries.extend(crate::environment_probe::Gpu::entries());
+        let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("viewport camera and effects"),
+            entries: &camera_entries,
         });
+        let room_light = crate::room_light::gpu::Gpu::new(device);
+        let environment = crate::environment_probe::Gpu::new(device, &state.queue);
         let camera_group = bind_camera_effects(device, &camera_layout, [
             camera.as_entire_binding(), scene_buffer.as_entire_binding(),
             shadow_buffer.as_entire_binding(), wgpu::BindingResource::TextureView(&shadow_view),
             live_buffer.as_entire_binding(), wgpu::BindingResource::TextureView(&live_view),
             spot_buffer.as_entire_binding(), wgpu::BindingResource::TextureView(&spot_view),
             wgpu::BindingResource::TextureView(&contact_view),
-        ]);
+        ].into_iter().chain(room_light.resources()).chain(environment.bindings()));
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("viewport pipeline layout"),
             bind_group_layouts: &[&camera_layout],
@@ -2577,16 +2575,22 @@ impl Viewport {
             label: Some("display grade"),
             source: wgpu::ShaderSource::Wgsl(DISPLAY_SHADER.into()),
         });
+        let bloom_filter = viewport_bloom::Bloom::new(device);
         let grade_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("display grade"),
-                bind_group_layouts: &[&grade_layout, &aces_lut_layout],
+                bind_group_layouts: &[&grade_layout, &aces_lut_layout, &bloom_filter.layout],
                 push_constant_ranges: &[],
             });
+        let resolve_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shutter resolve output"),
+            bind_group_layouts: &[&grade_layout, &aces_lut_layout],
+            push_constant_ranges: &[],
+        });
         let make_display_pass = |entry, format, blend| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("filmic output transform"),
-                layout: Some(&grade_pipeline_layout),
+                layout: Some(if entry == "resolve_motion" { &resolve_layout } else { &grade_pipeline_layout }),
                 vertex: wgpu::VertexState {
                     module: &grade_shader,
                     entry_point: Some("vs"),
@@ -2726,6 +2730,7 @@ impl Viewport {
             grade_layout,
             aces_lut_group,
             grade_pipeline,
+            bloom_filter,
             accumulation_pipeline,
             resolve_motion_pipeline,
             temporal_target: None,
@@ -2737,6 +2742,9 @@ impl Viewport {
             grid_step: 0.1,
             camera,
             camera_group,
+            camera_group_dirty: false,
+            room_light,
+            environment,
             scene_buffer,
             shadow_buffer,
             shadow_texture,
@@ -2881,6 +2889,13 @@ impl Viewport {
                 settings, world, time, actor, index, sequence, blueprint, use_keys,
             ),
         );
+        let season = sequence.season;
+        if !season.is_off() {
+            let appearance = season.appearance();
+            self.scene_effects.season_leaf = appearance.foliage_tint.extend(1.).to_array();
+            self.scene_effects.season_ground =
+                appearance.ground_tint.extend(appearance.snow_coverage).to_array();
+        }
         if let Some(weather) = sequence.weather.sample(self.particle_time, preview_live_seconds) {
             self.scene_effects.apply_weather(weather);
             if weather.conditions.rain_intensity > 0. {
@@ -2986,6 +3001,30 @@ impl Viewport {
     }
 
     /// CPU bake data is uploaded only when the active bake changes, not every frame.
+    pub(crate) fn set_environment(&mut self, value: Option<&crate::environment_probe::Resolved>) {
+        let (changed,rebind) = self.environment.set(&self.state.device,&self.state.queue,value);
+        self.camera_group_dirty |= rebind;
+        if changed { self.last_view = None; }
+    }
+
+    pub(crate) fn set_room_lighting(&mut self, probes: Option<std::sync::Arc<crate::room_light::ProbeSet>>) {
+        if self.room_light.set(&self.state.device, &self.state.queue, probes) {
+            self.camera_group_dirty = true;
+            self.last_view = None;
+        }
+    }
+
+    fn rebuilt_camera_group(&self) -> wgpu::BindGroup {
+        let baked = self.shadow_texture.create_view(&Default::default());
+        bind_camera_effects(&self.state.device, &self.lake_camera_layout, [
+            self.camera.as_entire_binding(), self.scene_buffer.as_entire_binding(),
+            self.shadow_buffer.as_entire_binding(), wgpu::BindingResource::TextureView(&baked),
+            self.live_sun.buffer.as_entire_binding(), wgpu::BindingResource::TextureView(&self.live_sun.view),
+            self.live_spot.buffer.as_entire_binding(), wgpu::BindingResource::TextureView(&self.live_spot.view),
+            wgpu::BindingResource::TextureView(&self.contact_depth.view),
+                ].into_iter().chain(self.room_light.resources()).chain(self.environment.bindings()))
+    }
+
     pub(crate) fn set_baked_shadow(
         &mut self,
         next: Option<std::sync::Arc<crate::light_bake::Shadow>>,
@@ -3069,6 +3108,10 @@ impl Viewport {
             near_clip: self.near_clip,
             far_clip: self.far_clip,
         }
+    }
+
+    pub(crate) fn texture_id(&self) -> Option<TextureId> {
+        self.texture
     }
 
     pub fn draw(
@@ -3381,14 +3424,11 @@ impl Viewport {
             self.live_sun_edge = edge;
             self.live_sun.previous = None;
             self.live_sun.casters.clear();
-            let baked = self.shadow_texture.create_view(&Default::default());
-            self.camera_group = bind_camera_effects(device, &self.lake_camera_layout, [
-                self.camera.as_entire_binding(), self.scene_buffer.as_entire_binding(),
-                self.shadow_buffer.as_entire_binding(), wgpu::BindingResource::TextureView(&baked),
-                self.live_sun.buffer.as_entire_binding(), wgpu::BindingResource::TextureView(&self.live_sun.view),
-                self.live_spot.buffer.as_entire_binding(), wgpu::BindingResource::TextureView(&self.live_spot.view),
-                wgpu::BindingResource::TextureView(&self.contact_depth.view),
-            ]);
+            self.camera_group_dirty = true;
+        }
+        if self.camera_group_dirty {
+            self.camera_group = self.rebuilt_camera_group();
+            self.camera_group_dirty = false;
         }
         let live_projection = sun_slot.map(|slot| {
             let direction = self.scene_effects.lights[slot].direction_range;
@@ -3533,7 +3573,8 @@ impl Viewport {
                 && !mode.diagnostic()
                 && (self.outdoor
                     || self.scene_effects.atmosphere[3] > 0.0
-                    || self.scene_effects.cloud_motion[3] > 0.)
+                    || self.scene_effects.cloud_motion[3] > 0.
+                    || self.environment.show_background())
             {
                 pass.set_pipeline(&self.sky);
                 pass.draw(0..3, 0..1);
@@ -3618,6 +3659,10 @@ impl Viewport {
             [grade.lens_flare, grade.lens_flare_threshold, 0., 0.],
         ];
         queue.write_buffer(&self.grade_buffer, 0, bytemuck::cast_slice(&display_values));
+        let bloom_group = self.bloom_filter.encode(
+            device, &mut encoder, size, &self.target.hdr_view, &self.grade_buffer,
+            gate[3], work.bloom_taps,
+        );
         if let Some((i, _)) = temporal {
             let target = self.temporal_target.as_ref().expect("temporal target");
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3639,6 +3684,7 @@ impl Viewport {
                 occlusion_query_set: None,
             });
             pass.set_pipeline(&self.accumulation_pipeline);
+            pass.set_bind_group(2, bloom_group, &[]);
             pass.set_bind_group(0, &self.target.grade_group, &[]);
             pass.set_bind_group(1, &self.aces_lut_group, &[]);
             pass.draw(0..3, 0..1);
@@ -3671,6 +3717,7 @@ impl Viewport {
                 );
             } else {
                 pass.set_pipeline(&self.grade_pipeline);
+                pass.set_bind_group(2, bloom_group, &[]);
                 pass.set_bind_group(0, &self.target.grade_group, &[]);
             }
             pass.set_bind_group(1, &self.aces_lut_group, &[]);
@@ -3840,6 +3887,10 @@ fn upload_vertices(device: &wgpu::Device, vertices: &[Vertex], label: &str) -> G
 #[cfg(test)]
 #[path = "shadow_motion_tests.rs"]
 mod shadow_motion_tests;
+
+#[cfg(test)]
+#[path = "viewport_environment_tests.rs"]
+mod environment_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4067,6 +4118,98 @@ mod tests {
         let unflashed = draw(&mut view, dry, true);
         assert!(flash[(32 * 64 + 32) * 4] > unflashed[(32 * 64 + 32) * 4] + 12,
             "lightning must illuminate opaque geometry");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires native wgpu and compares seasonal materials in preview and shutter"]
+    fn seasonal_ground_and_foliage_render_without_changing_weather_or_opaque_props() -> anyhow::Result<()> {
+        use crate::{project::Project, season::Season};
+        let gpu = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        eprintln!("Season adapter: {:?}", gpu.adapter.get_info());
+        let mut v = Viewport::new_capture(&gpu);
+        v.show_grid = false;
+        v.temporal_aa = false;
+        let tmp = tempfile::tempdir()?;
+        let mut project = Project::open(tmp.path())?;
+        project.sequence.weather.mode = crate::weather::Mode::Manual;
+        let camera = OrbitCamera { target: Vec3::ZERO, distance: 8., yaw: 0., pitch: 0.48 };
+        let plane = Mesh {
+            vertices: [
+                [-6.,0.,6.], [6.,0.,6.], [6.,0.,-6.],
+                [-6.,0.,6.], [6.,0.,-6.], [-6.,0.,-6.],
+            ].into_iter().map(|position| Vertex {
+                position, normal: [0.,1.,0.], color: [0.49,0.54,0.41],
+            }).collect(),
+            ..Mesh::default()
+        };
+        let land = v.upload_landscape(&plane, false);
+        let prop = v.upload(&plane);
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/import/material-panels.glb");
+        let mut material = crate::import::load(&source)?.materials[0].clone();
+        material.unlit = false;
+        material.base_color = [0.07, 0.65, 0.04, 1.];
+        material.base_color_texture = None;
+        material.alpha_blend = false;
+        material.alpha_cutoff = Some(0.55);
+        material.emissive = [0.; 3];
+        let leaves = v.upload(&Mesh {
+            vertices: plane.vertices.clone().into_iter().map(|v| Vertex { color: [1.;3], ..v }).collect(),
+            uvs: vec![TexCoords::default(); 6],
+            primitives: vec![Primitive { first: 0, count: 6, material: 0 }],
+            materials: vec![material],
+            ..Mesh::default()
+        });
+        let mut weather = None;
+        let mut capture = |project: &mut Project, view: &mut Viewport, season, mesh, transform, shutter| {
+            project.sequence.season = season;
+            view.set_timeline_scene_effects(
+                project.actors.iter().enumerate().map(|(i, a)| (i, a, Mat4::IDENTITY)),
+                &project.sequence, &project.blueprint, true, None,
+            );
+            let state = (view.scene_effects.fog, view.scene_effects.weather_ground, view.rain_sample);
+            assert_eq!(state, *weather.get_or_insert(state), "season must not change weather");
+            let instance = Instance { mesh, transform, selected: false };
+            if shutter {
+                for i in 0..2 {
+                    view.render_temporal([64,64], &camera, &[instance], Some((i,2)));
+                }
+            } else {
+                view.render([64,64], &camera, &[instance]);
+            }
+            read64(&gpu, view)
+        };
+        let average = |pixels: &[u8]| -> [u8;3] {
+            let sample: Vec<_> = (29..35).flat_map(|y| (29..35).map(move |x| (y*64+x)*4)).collect();
+            std::array::from_fn(|c| (sample.iter().map(|&p| u32::from(pixels[p+c])).sum::<u32>()
+                / sample.len() as u32) as u8)
+        };
+        let mut colors = Vec::new();
+        for season in Season::ALL {
+            let result = capture(&mut project,&mut v,season,&land,Mat4::IDENTITY,false);
+            let rgb = average(&result);
+            assert!(!colors.contains(&rgb), "all presets must visibly differ: {season:?}: {rgb:?}");
+            colors.push(rgb);
+        }
+        let flat_gain = i32::from(colors[4][2]) - i32::from(colors[0][2]);
+        let tilt = Mat4::from_rotation_x(72_f32.to_radians());
+        let bare = capture(&mut project,&mut v,Season::Off,&land,tilt,false);
+        let steep = capture(&mut project,&mut v,Season::Winter,&land,tilt,false);
+        let steep_gain = i32::from(average(&steep)[2]) - i32::from(average(&bare)[2]);
+        assert!(flat_gain >= 24 && steep_gain < flat_gain / 3, "snow should settle on flat ground: {flat_gain}, {steep_gain}");
+        let leaf_off = average(&capture(&mut project,&mut v,Season::Off,&leaves,Mat4::IDENTITY,false));
+        let leaf_autumn = average(&capture(&mut project,&mut v,Season::Autumn,&leaves,Mat4::IDENTITY,false));
+        assert!(leaf_off[1] > leaf_off[0]+20 && leaf_autumn[0] > leaf_autumn[1]+20,
+            "green cutout leaves should become amber: {leaf_off:?} -> {leaf_autumn:?}");
+        let opaque = capture(&mut project,&mut v,Season::Off,&prop,Mat4::IDENTITY,false);
+        let untouched = capture(&mut project,&mut v,Season::Winter,&prop,Mat4::IDENTITY,false);
+        assert_eq!(opaque,untouched,"untagged opaque props must stay unchanged");
+        let preview = capture(&mut project,&mut v,Season::Winter,&land,Mat4::IDENTITY,false);
+        let shutter = capture(&mut project,&mut v,Season::Winter,&land,Mat4::IDENTITY,true);
+        let parity = preview.iter().zip(&shutter).map(|(a,b)| a.abs_diff(*b)).max().unwrap();
+        assert!(parity <= 1, "season must stick in shutter samples; delta {parity}");
+        eprintln!("Season terrain averages: {colors:?}; flat/steep snow gain {flat_gain}/{steep_gain}; foliage {leaf_off:?}->{leaf_autumn:?}; shutter delta {parity}");
         Ok(())
     }
 
@@ -6364,6 +6507,76 @@ mod tests {
         assert_eq!(read64(&state, &viewport), motion);
     }
 
+
+    #[test]
+    #[ignore = "requires a native wgpu adapter"]
+    fn bloom_small_emitter_resolution_and_phase_stability() -> anyhow::Result<()> {
+        let gpu = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        eprintln!("Bloom adapter: {:?}", gpu.adapter.get_info());
+        let mut v = Viewport::new_capture(&gpu);
+        v.show_grid = false;
+        v.unlit = true;
+        v.exposure_ev = 4.;
+        v.display_grade.bloom_taps = 24;
+        let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0. };
+        let panel = |value: f32| v.upload(&Mesh {
+            vertices: [
+                [-0.5, -0.5, 0.], [0.5, -0.5, 0.], [0.5, 0.5, 0.],
+                [-0.5, -0.5, 0.], [0.5, 0.5, 0.], [-0.5, 0.5, 0.],
+            ].into_iter().map(|position| Vertex {
+                position, normal: [0., 0., 1.], color: [value; 3],
+            }).collect(),
+            ..Mesh::default()
+        });
+        let emitter = panel(1.);
+        let matte = panel(0.02);
+        let unit = 2. * camera.distance * camera.basis(v.view_config()).vertical_half / 256.;
+        let mut template = vec![];
+        for (side, center_offset) in [(256u32, 0.), (512, 0.), (256, 1.)] {
+            let samples = [
+                Instance { mesh: &matte, transform:
+                    Mat4::from_translation(Vec3::new(0., 0., -0.5)) *
+                    Mat4::from_scale(Vec3::new(20., 20., 1.)), selected: false },
+                Instance { mesh: &emitter, transform:
+                    Mat4::from_translation(Vec3::new(center_offset * unit, 0., 0.)) *
+                    Mat4::from_scale(Vec3::new(4. * unit, 4. * unit, 1.)), selected: false },
+            ];
+            let mut staging = None;
+            let mut off = Vec::new();
+            let mut on = Vec::new();
+            v.display_grade.bloom = 0.;
+            v.render([side, side], &camera, &samples);
+            v.read_rgba([side, side], &mut staging, &mut off)?;
+            v.display_grade.bloom = 1.;
+            v.render([side, side], &camera, &samples);
+            v.read_rgba([side, side], &mut staging, &mut on)?;
+            let delta = |x: i32, y: i32| {
+                let center = side as i32 / 2;
+                let i = ((center + y) * side as i32 + center + x) as usize * 4;
+                on[i].saturating_sub(off[i]) as f32
+            };
+            let scale = side as i32 / 256;
+            let profile: Vec<_> = [4, 6, 8, 12, 16, 24, 32].into_iter().map(|r| {
+                let (x, y) = (r * scale, r * scale);
+                let c = center_offset as i32 * scale;
+                (delta(c + x, 0) + delta(c - x, 0) + delta(c, y) + delta(c, -y)) * 0.25
+            }).collect();
+            eprintln!("{side}px, center offset {center_offset}: {profile:?}");
+            assert!(profile[0] >= 8. && profile[3] > 0. && profile[6] <= 3.,
+                "a small emitter needs a local halo, not global glow: {profile:?}");
+            assert!(profile.windows(2).all(|pair| pair[1] <= pair[0] + 1.),
+                "halo should decay away from emitter without separated rings: {profile:?}");
+            assert_eq!(delta(-80 * scale, 45 * scale), 0., "matte midtone must not glow");
+            if template.is_empty() {
+                template = profile;
+            } else {
+                let differences = profile.iter().zip(&template).map(|(a, b)| (a - b).abs());
+                assert!(differences.clone().fold(0., f32::max) <= 6.,
+                    "resolution or pixel-phase shift changed normalized halo: {profile:?} vs {template:?}");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires a wgpu adapter"]

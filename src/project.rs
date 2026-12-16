@@ -1,5 +1,7 @@
 #[path = "project_files.rs"]
 mod project_files;
+#[path = "root_motion.rs"]
+mod root_motion;
 pub(crate) use project_files::Level;
 use crate::{blueprint::Blueprint, import, landscape, mesh::Mesh, sequence::Sequence};
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -74,6 +76,7 @@ impl SceneActorKind {
             look_at: None,
             focus_tracking: None,
             near_clip_m: None,
+            exposure_ev: None,
         };
         let light = LightSettings {
             intensity: 4.,
@@ -131,6 +134,7 @@ impl SceneActorKind {
             K::ParticleEmitter => SceneActor::ParticleEmitter(crate::particles::Emitter::default()),
             K::Volume => SceneActor::Volume(VolumeSettings {
                 size: Vec3::splat(6.),
+                room_lighting: false,
             }),
         }
     }
@@ -158,7 +162,12 @@ pub struct CameraSettings {
     /// Optional per-shot clipping distance for better depth precision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub near_clip_m: Option<f32>,
+    /// A fixed camera exposure, in stops. Unset inherits the viewport/export EV.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_ev: Option<f32>,
 }
+
+pub(crate) const CAMERA_EXPOSURE_RANGE: std::ops::RangeInclusive<f32> = -8. ..=8.;
 
 fn default_focus_blur_scale() -> f32 { 1. }
 fn is_default_focus_blur_scale(value: &f32) -> bool { *value == 1. }
@@ -570,6 +579,8 @@ fn atmosphere_aerial_controls_preserve_legacy_and_explicit_zero() -> Result<()> 
 pub struct VolumeSettings {
     /// Full local-space size (not a radius or half extent).
     pub size: Vec3,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) room_lighting: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -639,6 +650,7 @@ impl SceneActor {
                     && (0.01..=100_000.).contains(&c.focus_distance)
                     && (1. ..=24.).contains(&c.focus_blur_scale)
                     && c.near_clip_m.is_none_or(|near| (0.001..=10.).contains(&near))
+                    && c.exposure_ev.is_none_or(|ev| CAMERA_EXPOSURE_RANGE.contains(&ev))
                     && c.lens.is_none_or(CineLens::valid)
                     && [c.look_at, c.focus_tracking].into_iter().flatten().all(|track| {
                         track.offset.is_finite() && track.offset.abs().max_element() <= 10_000.
@@ -734,6 +746,8 @@ pub struct Actor {
     pub(crate) face_keys: crate::mouth::FaceKeys,
     #[serde(default, skip_serializing_if = "crate::rig::face_bones::Keys::is_empty")]
     pub(crate) face_bone_keys: crate::rig::face_bones::Keys,
+    #[serde(default, skip_serializing_if = "crate::rig::body_pose::Keys::is_empty")]
+    pub(crate) body_pose_keys: crate::rig::body_pose::Keys,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) smooth_face: bool,
     #[serde(default, skip_serializing_if = "crate::pose_ik::HandKeys::is_empty")]
@@ -815,6 +829,9 @@ impl Actor {
         for (&channel, keys) in &self.face_bone_keys {
             sample.face_angles[channel as usize] = crate::mouth::face_value(keys, frame, true);
         }
+        for channel in crate::rig::body_pose::Channel::ALL {
+            sample.body_offsets[channel as usize] = crate::rig::body_pose::sample(&self.body_pose_keys, channel, frame);
+        }
         sample.left_hand = crate::pose_ik::sample_hand(&self.left_hand_keys, frame);
         sample
     }
@@ -879,6 +896,7 @@ impl Actor {
             || !self.mouth_keys.is_empty()
             || !self.face_keys.is_empty()
             || !self.face_bone_keys.is_empty()
+            || !self.body_pose_keys.is_empty()
             || !self.left_hand_keys.is_empty()
             || !self.foot_keys.is_empty()
     }
@@ -1584,6 +1602,10 @@ impl Project {
                             frame <= crate::sequence::MAX_LAST_FRAME
                                 && crate::pose_ik::valid_target(target)
                         })))
+                && actor.body_pose_keys.iter().all(|(&channel, keys)| {
+                    !keys.is_empty() && asset.mesh.rig.as_ref().is_some_and(|rig| rig.body_pose.supports(channel))
+                        && keys.iter().all(|(&frame, &value)| frame <= crate::sequence::MAX_LAST_FRAME && channel.valid(value))
+                })
                 && actor.face_bone_keys.iter().all(|(&channel, keys)| {
                     !keys.is_empty() && asset.mesh.rig.as_ref()
                         .and_then(|rig| rig.face_bones.range(channel))
@@ -1705,6 +1727,7 @@ impl Project {
             mouth_keys: Default::default(),
             face_keys: Default::default(),
             face_bone_keys: Default::default(),
+            body_pose_keys: Default::default(),
             smooth_face: false,
             left_hand_keys: Default::default(),
             foot_keys: Default::default(),
@@ -1811,6 +1834,26 @@ impl Project {
 
     pub fn terrain_local_height(&self, x: f32, z: f32) -> Option<f32> {
         self.terrain.as_ref()?.surface_height(x, z)
+    }
+
+    /// A short downward ray and four local samples for an authored foot plant.
+    /// Returns no plant on holes, cliffs or where the ankle is too far away.
+    pub(crate) fn landscape_foot_patch(&self, ankle: Vec3, scale: f32) -> Option<(Vec3, Vec3)> {
+        let terrain = self.terrain_actor()?;
+        let radius = (0.045 * scale).clamp(0.015, 0.12);
+        let above = (0.25 * scale).clamp(0.07, 0.55);
+        let below = (0.45 * scale).clamp(0.12, 0.8);
+        let probe = |delta| {
+            let p = self.terrain_world_hit(terrain, ankle + Vec3::Y * above + delta, -Vec3::Y)?;
+            (p.y >= ankle.y - below).then_some(p)
+        };
+        let center = probe(Vec3::ZERO)?;
+        let [x0, x1, z0, z1] = [-Vec3::X, Vec3::X, -Vec3::Z, Vec3::Z].map(|direction|
+            probe(direction * radius));
+        let [x0,x1,z0,z1] = [x0?,x1?,z0?,z1?];
+        let up = (z1 - z0).cross(x1 - x0).try_normalize()?;
+        let coplanar = [x0,x1,z0,z1].iter().all(|p| (*p - center).dot(up).abs() < radius * 0.45);
+        (coplanar && up.y > 0.5).then_some((center, up))
     }
 
     pub fn terrain_world_hit(

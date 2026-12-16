@@ -45,7 +45,7 @@ impl Rig {
             .context("The rig needs mapped hips")?;
         let clip = &self.clips[play.clip];
         ensure!(
-            !clip
+            play.hips_in_place || !clip
                 .channels
                 .iter()
                 .any(|c| c.node == hip && c.kind == Property::Translation),
@@ -86,6 +86,7 @@ impl Rig {
         for i in 0..=96 {
             let pose = self.sample_local(Some(Moment {
                 clip: play.clip,
+                hips_in_place: play.hips_in_place,
                 time: from + i as f32 * dt,
                 walk: None,
             }));
@@ -242,6 +243,7 @@ mod tests {
             binary_morphs: [false; crate::mouth::MORPH_COUNT],
             blink_rules: Default::default(),
             face_bones: Default::default(),
+            body_pose: Default::default(),
             left_arm: None,
             vrm_humanoid: true,
             embedded_count: 1,
@@ -284,6 +286,7 @@ mod tests {
         keyed.foot_targets[0] = Some(crate::pose_ik::FootContact {
             position: anchor,
             rotation: None,
+            toe_local: None,
             weight: 1.,
         });
         assert!(

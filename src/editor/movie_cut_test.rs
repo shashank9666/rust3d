@@ -239,3 +239,6 @@ fn movie_cut_reopens_without_bleed_and_matches_locked_preview() -> Result<()> {
     eprintln!("TAA cold/warm identical, direct-to-TAA max channel difference: {max_diff}");
     Ok(())
 }
+
+#[path = "cine_camera_test.rs"]
+mod cine_camera_test;

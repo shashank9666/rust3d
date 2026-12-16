@@ -21,6 +21,7 @@ pub(crate) enum FootKey {
     // Keep the old externally tagged form readable by existing projects.
     Plant(Vec3),
     Oriented { position: Vec3, rotation: Quat },
+    Grounded { position: Vec3, rotation: Quat, toe_local: Quat },
     Release,
     BlendOut,
 }
@@ -30,18 +31,23 @@ impl FootKey {
         match self {
             Self::Plant(position) => valid_target(position),
             Self::Oriented { position, rotation } => valid_target(position) && rotation.is_normalized(),
+            Self::Grounded { position, rotation, toe_local } => valid_target(position)
+                && rotation.is_normalized() && toe_local.is_normalized(),
             Self::Release | Self::BlendOut => true,
         }
     }
 
     pub(crate) fn is_plant(self) -> bool {
-        matches!(self, Self::Plant(_) | Self::Oriented { .. })
+        matches!(self, Self::Plant(_) | Self::Oriented { .. } | Self::Grounded { .. })
     }
 
     fn contact(self) -> Option<FootContact> {
         match self {
-            Self::Plant(position) => Some(FootContact { position, rotation: None, weight: 1. }),
-            Self::Oriented { position, rotation } => Some(FootContact { position, rotation: Some(rotation), weight: 1. }),
+            Self::Plant(position) => Some(FootContact { position, rotation: None, toe_local: None, weight: 1. }),
+            Self::Oriented { position, rotation } => Some(FootContact { position, rotation: Some(rotation), toe_local: None, weight: 1. }),
+            Self::Grounded { position, rotation, toe_local } => Some(FootContact {
+                position, rotation: Some(rotation), toe_local: Some(toe_local), weight: 1.,
+            }),
             Self::Release | Self::BlendOut => None,
         }
     }
@@ -52,6 +58,7 @@ impl FootKey {
 pub(crate) struct FootContact {
     pub(crate) position: Vec3,
     pub(crate) rotation: Option<Quat>,
+    pub(crate) toe_local: Option<Quat>,
     pub(crate) weight: f32,
 }
 

@@ -607,6 +607,22 @@ impl Editor {
                         ui.weak("Higher values separate distant surfaces more precisely, but clip objects near the camera.");
                     }
                 }
+                egui::CollapsingHeader::new("Exposure")
+                    .show(ui, |ui| {
+                        let mut override_ev = camera.exposure_ev.is_some();
+                        if checkbox(ui, "Override Viewport Exposure", &mut override_ev, false) {
+                            camera.exposure_ev = override_ev.then(|| self.viewport_exposure_ev());
+                            changed = true;
+                        }
+                        if let Some(ev) = &mut camera.exposure_ev {
+                            changed |= number(ui, "Exposure (EV)", ev, crate::project::CAMERA_EXPOSURE_RANGE, 0.05, 0.);
+                        }
+                        if !self.project.actors[index].lens_keys.exposure.is_empty() {
+                            ui.weak("Sequencer exposure keys take priority over this setting.");
+                        } else {
+                            ui.weak("Used in preview and export. Positive EV brightens the shot.");
+                        }
+                    });
                 egui::CollapsingHeader::new("Focus Settings")
                     .default_open(true)
                     .show(ui, |ui| {
@@ -846,9 +862,12 @@ impl Editor {
                 ui.small("Native ray-marched cloud layer. Animate with Realtime Viewport or Sequencer time.");
             }
             (SceneActor::Volume(volume), SceneActor::Volume(defaults)) => {
-                ui.small("Editor bounds only. Does not affect physics or rendering.");
                 changed |= super::reset_vector_header(ui, "Bounds Size", &mut volume.size, defaults.size);
                 changed |= xyz(ui, &mut volume.size, 0.05..=1000., 0.1, None);
+                changed |= ui.checkbox(&mut volume.room_lighting, "Room Lighting").changed();
+                ui.small(if volume.room_lighting {
+                    "Fit to one room, leave rotation at zero, and separate rooms inside shared walls. Use Build > Bake Room Lighting."
+                } else { "Editor bounds only. Does not affect physics or rendering." });
             }
             (SceneActor::ParticleEmitter(emitter), SceneActor::ParticleEmitter(defaults)) => {
                 ui.strong("Emission");

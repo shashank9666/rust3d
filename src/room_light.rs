@@ -1,0 +1,243 @@
+//! Opt-in room-contained static lighting. Bakes are derived level caches, not
+//! part of project geometry. Probes add no render passes and sample no history.
+#[path = "room_cube.rs"]
+pub(crate) mod cube;
+#[path = "room_gpu.rs"]
+pub(crate) mod gpu;
+#[path = "room_trace.rs"]
+mod trace;
+
+use anyhow::{ensure, Context, Result};
+use glam::Vec3;
+use std::{
+    io::{Read, Write},
+    path::Path,
+};
+pub(crate) use trace::{bake, Light, MeshInput};
+
+pub(crate) const EDGE: u32 = 32;
+pub(crate) const MIPS: u32 = EDGE.ilog2() + 1;
+pub(crate) const MAX: usize = 4;
+const MAGIC: &[u8; 8] = b"R3DRL001";
+pub(crate) const BYTES_PER_CUBE: usize = (4 * EDGE as usize * EDGE as usize - 1) / 3 * 6 * 8;
+const PROBE_BYTES: usize = (6 + 9 * 4) * 4 + BYTES_PER_CUBE;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Bounds {
+    pub centre: Vec3,
+    pub half: Vec3,
+}
+
+impl Bounds {
+    fn valid(self) -> bool {
+        self.centre.is_finite()
+            && self.centre.abs().max_element() <= 1_000_000.
+            && self.half.is_finite()
+            && self.half.min_element() >= 0.025
+            && self.half.max_element() <= 10_000.
+    }
+
+    pub(crate) fn min(self) -> Vec3 {
+        self.centre - self.half
+    }
+    pub(crate) fn max(self) -> Vec3 {
+        self.centre + self.half
+    }
+}
+
+pub(crate) fn validate_bounds<'a>(bounds: impl IntoIterator<Item = &'a Bounds>) -> Result<()> {
+    let bounds = bounds.into_iter().copied().collect::<Vec<_>>();
+    ensure!(
+        !bounds.is_empty() && bounds.len() <= MAX,
+        "Enable Room Lighting on one to {MAX} visible, static Bounds Volumes"
+    );
+    for (i, a) in bounds.iter().copied().enumerate() {
+        ensure!(a.valid(), "Invalid room {i} centre or extent");
+        for b in bounds.iter().copied().take(i) {
+            ensure!(
+                (a.max() + 0.002).cmple(b.min()).any() || (b.max() + 0.002).cmple(a.min()).any(),
+                "Room volumes touch or overlap. Leave a small gap within the shared wall."
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct Probe {
+    pub bounds: Bounds,
+    pub sh: [[f32; 4]; 9],
+    pub mips: Vec<(u32, Vec<u16>)>,
+}
+
+pub(crate) struct ProbeSet {
+    pub probes: Vec<Probe>,
+}
+
+impl ProbeSet {
+    fn validate(&self) -> Result<()> {
+        validate_bounds(self.probes.iter().map(|p| &p.bounds))?;
+        ensure!(
+            self.probes.iter().all(|p| p
+                .sh
+                .iter()
+                .flatten()
+                .all(|x| x.is_finite() && x.abs() <= 300_000.)
+                && p.mips.len() == MIPS as usize
+                && p.mips
+                    .iter()
+                    .enumerate()
+                    .all(|(m, (edge, data))| *edge == EDGE >> m
+                        && data.len() == (*edge as usize).pow(2) * 6 * 4
+                        && data.iter().all(|&x| x <= 0x7bff))),
+            "Invalid room lighting cache data"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn save(&self, path: &Path, key: u64) -> Result<()> {
+        self.validate()?;
+        let mut bytes = Vec::with_capacity(24 + self.probes.len() * PROBE_BYTES);
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&key.to_le_bytes());
+        bytes.extend_from_slice(&(self.probes.len() as u32).to_le_bytes());
+        for p in &self.probes {
+            for x in p
+                .bounds
+                .centre
+                .to_array()
+                .into_iter()
+                .chain(p.bounds.half.to_array())
+                .chain(p.sh.into_iter().flatten())
+            {
+                bytes.extend_from_slice(&x.to_le_bytes());
+            }
+            for (_, data) in &p.mips {
+                for &x in data {
+                    bytes.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+        }
+        bytes.extend_from_slice(&crc32fast::hash(&bytes).to_le_bytes());
+        let mut file =
+            tempfile::NamedTempFile::new_in(path.parent().context("Missing cache parent")?)?;
+        file.write_all(&bytes)?;
+        file.as_file().sync_all()?;
+        file.persist(path)
+            .context("Replace disposable room-lighting cache")?;
+        Ok(())
+    }
+
+    pub(crate) fn load(path: &Path, key: u64) -> Result<Option<Self>> {
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(
+            metadata.file_type().is_file(),
+            "Room lighting cache is not a regular file"
+        );
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take((25 + MAX * PROBE_BYTES) as u64)
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() >= 24 && &bytes[..8] == MAGIC,
+            "Unsupported room lighting cache"
+        );
+        let read_u32 = |i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+        let count = read_u32(16) as usize;
+        ensure!(
+            (1..=MAX).contains(&count) && bytes.len() == 24 + count * PROBE_BYTES,
+            "Wrong room lighting cache size"
+        );
+        let end = bytes.len() - 4;
+        ensure!(
+            read_u32(end) == crc32fast::hash(&bytes[..end]),
+            "Damaged room lighting cache"
+        );
+        ensure!(
+            u64::from_le_bytes(bytes[8..16].try_into()?) == key,
+            "Scene changed since room lighting was baked"
+        );
+        let mut offset = 20;
+        let mut probes = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (bounds, sh) = {
+                let mut f = || {
+                    let v = f32::from_bits(read_u32(offset));
+                    offset += 4;
+                    v
+                };
+                (
+                    Bounds {
+                        centre: Vec3::new(f(), f(), f()),
+                        half: Vec3::new(f(), f(), f()),
+                    },
+                    std::array::from_fn(|_| std::array::from_fn(|_| f())),
+                )
+            };
+            let mips = (0..MIPS)
+                .map(|m| {
+                    let edge = EDGE >> m;
+                    let n = (edge as usize).pow(2) * 6 * 8;
+                    let data = bytes[offset..offset + n]
+                        .chunks_exact(2)
+                        .map(|x| u16::from_le_bytes([x[0], x[1]]))
+                        .collect();
+                    offset += n;
+                    (edge, data)
+                })
+                .collect();
+            probes.push(Probe { bounds, sh, mips });
+        }
+        let result = Self { probes };
+        result.validate()?;
+        Ok(Some(result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn room_cache_exact_round_trip_rejects_overlap_stale_and_damage() -> Result<()> {
+        let bounds = Bounds {
+            centre: Vec3::ZERO,
+            half: Vec3::ONE,
+        };
+        let second = Bounds {
+            centre: Vec3::X * 2.1,
+            ..bounds
+        };
+        assert!(validate_bounds([&bounds, &bounds]).is_err());
+        assert!(validate_bounds([&bounds, &second]).is_ok());
+        let raw = cube::Cube::capture(EDGE, |n| (n + 1.) * 0.25);
+        let set = ProbeSet {
+            probes: vec![Probe {
+                bounds,
+                sh: raw.diffuse(),
+                mips: raw.mips(),
+            }],
+        };
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("derived.re5cache");
+        assert!(ProbeSet::load(&file, 7)?.is_none());
+        set.save(&file, 7)?;
+        assert_eq!(std::fs::metadata(&file)?.len() as usize, 24 + PROBE_BYTES);
+        let loaded = ProbeSet::load(&file, 7)?.context("cache not loaded")?;
+        assert_eq!(loaded.probes[0].sh, set.probes[0].sh);
+        assert_eq!(loaded.probes[0].mips, set.probes[0].mips);
+        assert!(ProbeSet::load(&file, 8).is_err());
+        let mut bad = std::fs::read(&file)?;
+        bad[41] ^= 0x40;
+        std::fs::write(&file, bad)?;
+        assert!(ProbeSet::load(&file, 7).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "room_light_test.rs"]
+mod room_tests;

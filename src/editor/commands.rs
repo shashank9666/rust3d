@@ -401,6 +401,10 @@ impl Editor {
         self.record_scene_edit(WIDGET_EDIT, before, merge)
     }
 
+    pub(super) fn record_probe_edit(&mut self, before: Option<Snapshot>, merge: bool) {
+        self.record_scene_edit("Edit HDRI",before,merge);
+    }
+
     pub(super) fn record_weather_edit(&mut self, before: Option<Snapshot>, merge: bool) -> bool {
         self.record_scene_edit("Edit Weather", before, merge)
     }

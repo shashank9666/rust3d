@@ -15,6 +15,8 @@ fn track_matches(query: &str, labels: &[&str]) -> bool {
 }
 #[path = "face_controls.rs"]
 mod face_controls;
+#[path = "body_controls.rs"]
+mod body_controls;
 #[path = "skeletal_sections.rs"]
 mod skeletal_sections;
 #[path = "transform_curves.rs"]
@@ -105,6 +107,20 @@ impl Editor {
             self.record_edit("Convert Camera Track to Rail", before);
         }
         changed
+    }
+
+    fn fit_camera_rail_speed(&mut self, index: usize) {
+        if !self.project.actors.get(index).is_some_and(|actor| actor.is_camera()) {
+            return;
+        }
+        let before = self.history_snapshot();
+        if self.project.sequence.tracks.get_mut(&index).is_some_and(crate::sequence::retime_camera_rail) {
+            self.pose_draft = None;
+            self.transport.pause();
+            self.dirty = true;
+            self.record_edit("Retime Camera Rail by Distance", before);
+            self.status = (true, "Retimed camera rail. Cut and lens key times are unchanged.".into());
+        }
     }
 
     pub(super) fn animated_pose(&self, index: usize) -> Option<Pose> {
@@ -430,7 +446,6 @@ impl Editor {
     pub(super) fn sequencer(&mut self, ctx: &egui::Context) {
         if self.animation_workspace.detached {
             self.animation_editor(ctx);
-            self.transform_curve_window(ctx);
             return;
         }
         egui::TopBottomPanel::bottom("sequencer")
@@ -665,6 +680,7 @@ impl Editor {
     pub(super) fn lens_keys_menu(&mut self, ui: &mut egui::Ui, index: usize, frame: u32) {
         use crate::project::SceneActor;
         let before = self.history_snapshot();
+        let fallback_ev = self.viewport_exposure_ev();
         let actor = &mut self.project.actors[index];
         let Some(SceneActor::CineCamera(settings)) = actor.scene_at(frame as f32) else {
             ui.weak("Select a Cine Camera.");
@@ -675,9 +691,9 @@ impl Editor {
             .focal_length(settings.fov_deg)
             .clamp(lens.min_focal_mm, lens.max_focal_mm);
         let keys = &mut actor.lens_keys;
-        ui.strong(format!("Lens Keys at {frame:04}"));
+        ui.strong(format!("Lens and Exposure Keys at {frame:04}"));
         ui.weak(
-            "Drag a value or add a key. Enable Depth of Field to see focus and aperture changes.",
+            "Drag a value or add a key. For a manual rack focus, enable Depth of Field and turn off focus tracking.",
         );
         let mut changed = false;
         for (label, initial, limits, keys) in [
@@ -699,6 +715,12 @@ impl Editor {
                 0.7..=64.,
                 &mut keys.aperture,
             ),
+            (
+                "Exposure (EV)",
+                settings.exposure_ev.unwrap_or(fallback_ev),
+                crate::project::CAMERA_EXPOSURE_RANGE,
+                &mut keys.exposure,
+            ),
         ] {
             let mut value = keys.get(&frame).copied().unwrap_or(initial);
             ui.push_id(label, |ui| {
@@ -713,13 +735,15 @@ impl Editor {
                         )
                         .changed();
                     let keyed = keys.contains_key(&frame);
-                    let add = ui
-                        .button(if keyed { "Update Key" } else { "Add Key" })
-                        .clicked();
+                    let add = ui.button(if keyed { "Update Key" } else { "Add Key" });
+                    #[cfg(test)]
+                    if label == "Exposure (EV)" {
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-exposure-key"), add.rect));
+                    }
                     if ui.add_enabled(keyed, egui::Button::new("Delete")).clicked() {
                         keys.remove(&frame);
                         changed = true;
-                    } else if (edited || add) && limits.contains(&value) {
+                    } else if (edited || add.clicked()) && limits.contains(&value) {
                         changed |= keys.insert(frame, value) != Some(value);
                     }
                 });
@@ -778,77 +802,81 @@ impl Editor {
         self.selected_asset.context("Static pose was not selected")
     }
 
-    fn hand_target_menu(&mut self, ui: &mut egui::Ui, actor: usize, frame: u32) {
+    pub(super) fn hand_target_menu(&mut self, ui: &mut egui::Ui, actor: usize, frame: u32) {
         let item = &self.project.actors[actor];
-        let Some(rig) = self.project.assets[item.asset]
-            .mesh
-            .rig
-            .as_ref()
-            .filter(|r| r.supports_left_hand())
-        else {
-            ui.weak("Select a VRM with a supported left arm chain.");
+        let Some(rig) = self.project.assets[item.asset].mesh.rig.as_ref().filter(|r| r.supports_left_hand()) else {
+            ui.weak("Select a rig with a supported left arm chain.");
             return;
         };
-        let body = rig.sample(
-            item.playback,
-            &item.animation_sections,
-            frame as f32,
-            self.project.sequence.fps,
-        );
+        let mut body = item.rig_sample(rig, frame as f32, self.project.sequence.fps);
+        body.left_hand = None;
+        let original = rig.left_hand_position(body);
         let current = crate::pose_ik::sample_hand(&item.left_hand_keys, frame as f32);
-        let Some(mut target) = current.or_else(|| rig.left_hand_position(body)) else {
+        let Some(current) = current.or(original) else {
             ui.weak("The wrist position is invalid at this frame.");
             return;
         };
+        let draft_id = ui.id().with(("body-hand", &self.project.root, actor, frame, current.to_array().map(f32::to_bits)));
+        let mut target = ui.ctx().data(|d| d.get_temp::<Vec3>(draft_id)).unwrap_or(current);
         let keyed = item.left_hand_keys.contains_key(&frame);
-        ui.strong(format!("Left Hand IK · {frame:04}"));
-        ui.weak("Model-space position. Drag a value to key it.");
-        let mut changed = false;
+        let has_keys = !item.left_hand_keys.is_empty();
+        ui.strong(format!("Left Hand IK / {frame:04}"));
+        ui.weak("Model-space wrist position.");
         ui.horizontal(|ui| {
-            for (name, value) in [
-                ("X", &mut target.x),
-                ("Y", &mut target.y),
-                ("Z", &mut target.z),
-            ] {
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(value)
-                            .speed(0.003)
-                            .range(-100_000.0..=100_000.0)
-                            .max_decimals(4)
-                            .prefix(format!("{name} ")),
-                    )
-                    .changed();
+            for i in 0..3 {
+                ui.add(egui::DragValue::new(&mut target[i]).speed(0.003)
+                    .range(-100_000.0..=100_000.0).max_decimals(4).prefix(format!("{} ", ["X", "Y", "Z"][i])));
             }
         });
-        let set = ui
-            .button(if keyed { "Update Key" } else { "Set Key" })
-            .clicked();
-        let reset = ui
-            .button("Key Current Wrist")
-            .on_hover_text("Use the wrist from the original body clip")
-            .clicked();
-        let remove = ui
-            .add_enabled(keyed, egui::Button::new("Delete Key"))
-            .clicked();
-        let keys = &mut self.project.actors[actor].left_hand_keys;
-        let updated = if remove {
-            keys.remove(&frame).is_some()
-        } else if changed || set || reset {
-            let next = if reset {
-                rig.left_hand_position(body)
-            } else {
-                Some(target)
-            };
-            next.filter(|p| crate::pose_ik::valid_target(*p))
-                .is_some_and(|p| keys.insert(frame, p) != Some(p))
-        } else {
-            false
-        };
-        if updated {
-            self.transport.playing = false;
-            self.dirty = true;
+        ui.ctx().data_mut(|d| d.insert_temp(draft_id, target));
+        let mut edit = None;
+        let mut clear = false;
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(if keyed { "Update Key" } else { "Set Key" }).clicked() {
+                edit = Some(Some(target));
+            }
+            if ui.add_enabled(original.is_some(), egui::Button::new("Key Original Wrist"))
+                .on_hover_text("Use the wrist from the underlying body pose at this frame.").clicked() {
+                edit = Some(original);
+            }
+            if ui.add_enabled(keyed, egui::Button::new("Delete Key")).clicked() {
+                edit = Some(None);
+            }
+            if ui.add_enabled(has_keys, egui::Button::new("Clear Hand Track"))
+                .on_hover_text("Remove all hand IK keys and keep all original skeletal clip motion. Undo restores the track.").clicked() {
+                clear = true;
+            }
+        });
+        if clear || edit.is_some() {
+            if self.edit_hand_target(actor, frame, edit.flatten(), clear) {
+                ui.ctx().data_mut(|d| d.remove::<Vec3>(draft_id));
+            }
         }
+    }
+
+    pub(super) fn edit_hand_target(&mut self, index: usize, frame: u32, target: Option<Vec3>, clear: bool) -> bool {
+        if frame > self.project.sequence.last_frame()
+            || target.is_some_and(|v| !crate::pose_ik::valid_target(v))
+            || !self.project.actors.get(index).and_then(|a| self.project.assets.get(a.asset))
+                .and_then(|a| a.mesh.rig.as_ref()).is_some_and(|r| r.supports_left_hand())
+        { return false; }
+        let before = self.history_snapshot();
+        let keys = &mut self.project.actors[index].left_hand_keys;
+        let changed = if clear {
+            let changed = !keys.is_empty();
+            keys.clear();
+            changed
+        } else if let Some(target) = target {
+            keys.insert(frame, target) != Some(target)
+        } else {
+            keys.remove(&frame).is_some()
+        };
+        if changed {
+            self.transport.pause();
+            self.dirty = true;
+            self.record_edit("Edit Left Hand IK", before);
+        }
+        changed
     }
 
     pub(super) fn edit_foot_plant(&mut self, index: usize, foot: crate::pose_ik::Foot, frame: u32, key: Option<crate::pose_ik::FootKey>) -> bool {
@@ -874,13 +902,14 @@ impl Editor {
         changed
     }
 
-    fn foot_plants_menu(&mut self, ui: &mut egui::Ui, index: usize, frame: u32) {
+    pub(super) fn foot_plants_menu(&mut self, ui: &mut egui::Ui, index: usize, frame: u32, only: Option<crate::pose_ik::Foot>) {
         use crate::pose_ik::{Foot, FootKey, foot_contact};
         let actor = &self.project.actors[index];
         let Some(rig) = self.project.assets[actor.asset].mesh.rig.as_ref() else { return; };
         let world = self.widget_ui.actor_transform(index, self.actor_visual_transform(index, actor));
         let mut edit = None;
-        for foot in Foot::ALL.into_iter().filter(|&f| rig.supports_foot(f)) {
+        let mut missing_surface = false;
+        for foot in Foot::ALL.into_iter().filter(|&f| rig.supports_foot(f) && only.is_none_or(|wanted| f == wanted)) {
             ui.push_id(foot.slot(), |ui| {
                 ui.strong(foot.label());
                 let contact = foot_contact(&actor.foot_keys, foot, frame as f32);
@@ -911,9 +940,28 @@ impl Editor {
                         edit = Some((foot, None));
                     }
                 });
+                if ui.add_enabled(self.project.terrain_actor().is_some(), egui::Button::new("Plant on Landscape"))
+                    .on_hover_text("Align the sole to a nearby floor or slope. Needs mapped ankle and toe bones.").clicked()
+                {
+                    let sample = actor.evaluated_rig_sample(rig, frame as f32, self.project.sequence.fps, || world);
+                    let key = rig.foot_transform(sample, foot).and_then(|pose| {
+                        let pose = world * pose;
+                        let scale = world.y_axis.truncate().length();
+                        let (point, normal) = self.project.landscape_foot_patch(pose.w_axis.truncate(), scale)?;
+                        rig.surface_foot_plant(foot, pose, scale, point, normal)
+                    });
+                    if let Some(key) = key {
+                        edit = Some((foot, Some(key)));
+                    } else {
+                        missing_surface = true;
+                    }
+                }
             });
         }
         if let Some((foot, key)) = edit { self.edit_foot_plant(index, foot, frame, key); }
+        if missing_surface {
+            self.status = (false, "Need a visible Landscape within reach and a rig with a mapped ankle and toe.".into());
+        }
     }
 
     fn dialogue_menu(&mut self, ui: &mut egui::Ui, frame: u32) {
@@ -1018,11 +1066,13 @@ impl Editor {
                     for &at in actor.mouth_keys.keys()
                         .chain(actor.face_keys.values().flat_map(|keys| keys.keys()))
                         .chain(actor.face_bone_keys.values().flat_map(|keys| keys.keys()))
+                        .chain(actor.body_pose_keys.values().flat_map(|keys| keys.keys()))
                         .chain(actor.left_hand_keys.keys())
                         .chain(actor.foot_keys.values().flat_map(|keys| keys.keys()))
                         .chain(actor.lens_keys.focal.keys())
                         .chain(actor.lens_keys.focus.keys())
                         .chain(actor.lens_keys.aperture.keys())
+                        .chain(actor.lens_keys.exposure.keys())
                     { check(at); }
                     for section in &actor.animation_sections {
                         check(section.start());
@@ -1261,8 +1311,11 @@ impl Editor {
                         return;
                     }
                     ui.separator();
-                    self.hand_target_menu(ui, actor, frame);
-                    self.foot_plants_menu(ui, actor, frame);
+                    for channel in crate::rig::body_pose::Channel::ALL {
+                        ui.menu_button(channel.label(), |ui| self.body_control_menu(ui, actor, frame, channel));
+                    }
+                    ui.menu_button("Left Hand IK", |ui| self.hand_target_menu(ui, actor, frame));
+                    self.foot_plants_menu(ui, actor, frame, None);
                 } else {
                     ui.weak("Select a rigged actor.");
                 }
@@ -1281,10 +1334,10 @@ impl Editor {
                     ui.weak("Select a VRM actor");
                 }
             });
-            if ui
-                .selectable_label(self.show_transform_curves, "Curves")
-                .clicked()
-            {
+            let curves = ui.selectable_label(self.show_transform_curves, "Curves");
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-animation-curves"), curves.rect));
+            if curves.clicked() {
                 self.show_transform_curves = !self.show_transform_curves;
             }
             ui.menu_button("Track", |ui| {
@@ -1305,6 +1358,13 @@ impl Editor {
                         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-constant-speed-camera-rail"), steady.rect));
                         if steady.clicked() {
                             self.set_camera_rail_mode(actor, Interpolation::SplineConstantSpeed);
+                            ui.close_menu();
+                        }
+                        let can_retime = self.project.sequence.tracks.get(&actor).is_some_and(|keys| keys.len() >= 3);
+                        let fit = ui.add_enabled(can_retime, egui::Button::new("Retime Camera Rail by Distance"))
+                            .on_hover_text("Move intermediate Transform keys for a steadier move across knots. Keeps each moving run’s endpoints, holds, cuts, and lens key times.");
+                        if fit.clicked() {
+                            self.fit_camera_rail_speed(actor);
                             ui.close_menu();
                         }
                     }
@@ -1594,6 +1654,29 @@ impl Editor {
                                 .unwrap_or_else(|| to_frame(pos)));
                         }
                     }
+                    for (&channel, keys) in &item.body_pose_keys {
+                        if !track_matches(&search, &[&item.name, "Pose", channel.label()]) { continue; }
+                        shown = true;
+                        let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.), Sense::hover());
+                        ui.painter().rect_filled(row, 0., BG);
+                        ui.painter().text(row.left_center() + egui::vec2(6., 0.), egui::Align2::LEFT_CENTER,
+                            compact_track_label(&item.name, channel.label()), egui::FontId::proportional(12.), TEXT);
+                        let strip = Rect::from_min_max(Pos2::new(time.left(), row.top()), row.max);
+                        let painter = ui.painter().with_clip_rect(strip);
+                        painter.line_segment(
+                            [Pos2::new(x(frame), row.top()), Pos2::new(x(frame), row.bottom())],
+                            Stroke::new(1_f32, color));
+                        for &at in keys.keys().filter(|&&at| (strip.left()..=strip.right()).contains(&x(at))) {
+                            painter.circle_filled(Pos2::new(x(at), row.center().y), 4.,
+                                if at == frame { C::WHITE } else { C::from_rgb(110, 197, 175) });
+                        }
+                        let hit = ui.interact(strip, ui.id().with(("body-row", actor, channel)), Sense::click());
+                        if let Some(pos) = hit.interact_pointer_pos().filter(|_| hit.clicked()) {
+                            scrub = Some(keys.keys().copied().filter(|&at| (x(at) - pos.x).abs() <= 6.)
+                                .min_by(|&a, &b| (x(a)-pos.x).abs().total_cmp(&(x(b)-pos.x).abs()))
+                                .unwrap_or_else(|| to_frame(pos)));
+                        }
+                    }
                     if !item.left_hand_keys.is_empty() && track_matches(&search, &[&item.name, "Left Hand IK"])
                     {
                         shown = true;
@@ -1652,6 +1735,7 @@ impl Editor {
                             ("Focal Length", &item.lens_keys.focal),
                             ("Focus Distance", &item.lens_keys.focus),
                             ("Aperture", &item.lens_keys.aperture),
+                            ("Exposure", &item.lens_keys.exposure),
                         ] {
                             if keys.is_empty() || !track_matches(&search, &[&item.name, "Lens", label]) {
                                 continue;
@@ -1846,7 +1930,7 @@ impl Editor {
                                     match key.interpolation {
                                         Interpolation::Linear => DIM,
                                         Interpolation::Hold => C::from_rgb(223, 173, 79),
-                                        Interpolation::EaseInOut => C::from_rgb(92, 186, 235),
+                                        Interpolation::EaseInOut | Interpolation::SmoothMotion => C::from_rgb(92, 186, 235),
                                         Interpolation::Spline | Interpolation::SplineConstantSpeed => C::from_rgb(194, 150, 248),
                                     }
                                 },
@@ -1905,6 +1989,7 @@ impl Editor {
                                     (Interpolation::Linear, "Linear"),
                                     (Interpolation::Hold, "Hold"),
                                     (Interpolation::EaseInOut, "Ease In/Out"),
+                                    (Interpolation::SmoothMotion, "Smooth Motion"),
                                     (Interpolation::Spline, "Spline Position"),
                                     (Interpolation::SplineConstantSpeed, "Spline Position (Constant Speed)"),
                                 ] {

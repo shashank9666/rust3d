@@ -23,7 +23,9 @@ impl Editor {
             record(ui, "test-env-add-missing", &setup);
             if setup.clicked() { self.mixer_create(None); }
             ui.separator();
+            self.season_controls(ui);
             self.weather_controls(ui);
+            self.environment_probe_controls(ui);
             ui.separator();
             for (kind, label) in OUTDOOR_ACTORS {
                 let active = self.project.outdoor_role(kind);
@@ -153,6 +155,42 @@ impl Editor {
             self.weather_epoch = None;
             None
         };
+    }
+
+    fn season_controls(&mut self, ui: &mut egui::Ui) {
+        use crate::season::Season;
+        let current = self.project.sequence.season;
+        let mut selected = current;
+        ui.push_id("season-controls", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Season");
+                let picker = egui::ComboBox::from_id_salt("season-preset")
+                    .selected_text(current.label())
+                    .show_ui(ui, |ui| {
+                        for preset in Season::ALL {
+                            let item = ui.selectable_value(&mut selected, preset, preset.label());
+                            #[cfg(test)]
+                            record(ui, &format!("test-season-{}", preset.label()), &item);
+                            #[cfg(not(test))]
+                            let _ = item;
+                        }
+                    });
+                #[cfg(test)]
+                record(ui, "test-season-picker", &picker.response);
+                #[cfg(not(test))]
+                let _ = picker;
+            });
+            ui.weak(selected.description()).on_hover_text(
+                "Season changes the look of Landscape and compatible foliage, not Weather, lights, or geometry.",
+            );
+        });
+        if selected != current {
+            let before = self.history_snapshot();
+            self.project.sequence.season = selected;
+            self.dirty = true;
+            self.record_edit("Change Season", before);
+            ui.ctx().request_repaint();
+        }
     }
 
     fn weather_controls(&mut self, ui: &mut egui::Ui) {
@@ -322,5 +360,68 @@ fn weather_mixer_changes_manual_conditions_and_reopens_without_overwriting_actor
     let reopened = Project::open_existing(&app.project.root)?;
     assert!(reopened.sequence.weather.ground_splashes);
     assert_eq!(reopened.sequence.weather.start.wetness, expected.start.wetness);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a wgpu adapter for the Environment Light Mixer workflow"]
+fn season_mixer_preset_is_editable_undoable_and_saved() -> anyhow::Result<()> {
+    use crate::season::Season;
+    let gpu = super::tests::offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;
+    let dir = tempfile::tempdir()?;
+    let mut project = Project::create(dir.path(), "Season controls")?;
+    project.sequence.weather.mode = WeatherMode::Timeline;
+    project.sequence.weather.start = Conditions::PRESETS[5].1;
+    let weather = project.sequence.weather;
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    app.environment_mixer.open = true;
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440., 900.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx),
+        );
+    };
+    let click = |app: &mut Editor, id| {
+        for _ in 0..4 {
+            draw(app, vec![]);
+        }
+        let pos = ctx
+            .data(|data| data.get_temp::<Rect>(egui::Id::new(id)))
+            .expect(id)
+            .center();
+        for pressed in [true, false] {
+            draw(app, vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+    };
+    click(&mut app, "test-season-picker");
+    click(&mut app, "test-season-Autumn");
+    assert_eq!(app.project.sequence.season, Season::Autumn);
+    assert_eq!(app.project.sequence.weather, weather);
+    app.run_command(&ctx, commands::Action::Undo);
+    assert_eq!(app.project.sequence.season, Season::Off);
+    app.run_command(&ctx, commands::Action::Redo);
+    assert_eq!(app.project.sequence.season, Season::Autumn);
+    click(&mut app, "test-season-picker");
+    click(&mut app, "test-season-Winter");
+    assert_eq!(app.project.sequence.season, Season::Winter);
+    assert!(app.save());
+    let reopened = Project::open_existing(&app.project.root)?;
+    assert_eq!(reopened.sequence.season, Season::Winter);
+    assert_eq!(reopened.sequence.weather, weather);
     Ok(())
 }

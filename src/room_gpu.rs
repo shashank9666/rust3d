@@ -1,0 +1,167 @@
+use super::{ProbeSet, EDGE, MAX, MIPS};
+use bytemuck::{Pod, Zeroable};
+use std::sync::Arc;
+use wgpu::util::DeviceExt;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ProbeUniform {
+    low: [f32; 4],
+    high: [f32; 4],
+    diffuse_sh: [[f32; 4]; 9],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Uniform {
+    count: [u32; 4],
+    probes: [ProbeUniform; MAX],
+}
+
+pub(crate) struct Gpu {
+    uniform: wgpu::Buffer,
+    cube: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    active: Option<Arc<ProbeSet>>,
+}
+
+impl Gpu {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
+        Self {
+            uniform: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Room lighting bounds and diffuse SH"),
+                contents: bytemuck::bytes_of(&Uniform::zeroed()),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            }),
+            cube: make_cube_array(device, 1, 1, 1).create_view(&cube_descriptor()),
+            sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("Room lighting GGX mip sampling"),
+                min_filter: wgpu::FilterMode::Linear,
+                mag_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            }),
+            active: None,
+        }
+    }
+
+    pub(crate) fn entries() -> [wgpu::BindGroupLayoutEntry; 3] {
+        use wgpu::{BindGroupLayoutEntry as E, BindingType as B};
+        let add = |binding, ty| E {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty,
+            count: None,
+        };
+        [
+            add(
+                9,
+                B::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<Uniform>() as u64),
+                },
+            ),
+            add(
+                10,
+                B::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::CubeArray,
+                    multisampled: false,
+                },
+            ),
+            add(11, B::Sampler(wgpu::SamplerBindingType::Filtering)),
+        ]
+    }
+
+    pub(crate) fn resources(&self) -> [wgpu::BindingResource<'_>; 3] {
+        [
+            self.uniform.as_entire_binding(),
+            wgpu::BindingResource::TextureView(&self.cube),
+            wgpu::BindingResource::Sampler(&self.sampler),
+        ]
+    }
+
+    pub(crate) fn set(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        probes: Option<Arc<ProbeSet>>,
+    ) -> bool {
+        match (&self.active, &probes) {
+            (None, None) => return false,
+            (Some(current), Some(next)) if Arc::ptr_eq(current, next) => return false,
+            _ => {}
+        }
+        let mut data = Uniform::zeroed();
+        let texture = if let Some(set) = &probes {
+            let count = set.probes.len() as u32;
+            data.count[0] = count;
+            let texture = make_cube_array(device, EDGE, count, MIPS);
+            for (slot, probe) in set.probes.iter().enumerate() {
+                data.probes[slot] = ProbeUniform {
+                    low: probe.bounds.min().extend(0.).to_array(),
+                    high: probe.bounds.max().extend(0.).to_array(),
+                    diffuse_sh: probe.sh,
+                };
+                for (i, (edge, rgba)) in probe.mips.iter().enumerate() {
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &texture,
+                            mip_level: i as u32,
+                            origin: wgpu::Origin3d {
+                                x: 0,
+                                y: 0,
+                                z: slot as u32 * 6,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        bytemuck::cast_slice(rgba),
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(edge * 8),
+                            rows_per_image: Some(*edge),
+                        },
+                        wgpu::Extent3d {
+                            width: *edge,
+                            height: *edge,
+                            depth_or_array_layers: 6,
+                        },
+                    );
+                }
+            }
+            texture
+        } else {
+            make_cube_array(device, 1, 1, 1)
+        };
+        self.cube = texture.create_view(&cube_descriptor());
+        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&data));
+        self.active = probes;
+        true
+    }
+}
+
+fn cube_descriptor() -> wgpu::TextureViewDescriptor<'static> {
+    wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::CubeArray),
+        label: Some("Room lighting cube array"),
+        ..Default::default()
+    }
+}
+
+fn make_cube_array(device: &wgpu::Device, edge: u32, count: u32, mips: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Static room reflections"),
+        size: wgpu::Extent3d {
+            width: edge,
+            height: edge,
+            depth_or_array_layers: count * 6,
+        },
+        mip_level_count: mips,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}

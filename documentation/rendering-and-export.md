@@ -17,7 +17,13 @@ transform runs once before sRGB encoding in the viewport and export. It is an
 SDR display look, not HDR output or an interchange transform. See
 [the LUT recipe and caveats](../src/shaders/luts/README.md).
 
-### Viewport anti-aliasing
+#Bloom thresholds the linear HDR image before downsampling, so a small bright
+emitter can contribute even if a larger averaged pixel falls below threshold.
+Preview and export use the same filter. Preview scalability changes the number
+and width of the glow bands, not export settings. Bloom is independent of lens
+flare and does not affect pixels outside the camera gate.
+
+## Viewport anti-aliasing
 
 Open **Visibility & Anti-Aliasing** in the viewport performance menu and enable **Spatial Edge AA** to reduce stair-steps on angled, high-contrast edges on the first frame. It can be used independently of **Temporal AA (stationary)**. For a per-project default, use **Edit > Project Settings > Rendering > Default Viewport** and apply the setting.
 

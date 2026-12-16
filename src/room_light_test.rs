@@ -1,0 +1,316 @@
+use super::*;
+use crate::{
+    mesh::{Mesh, Primitive, TexCoords, Vertex},
+    project::{LightSettings, SceneActor},
+    viewport::{Instance, OrbitCamera, Viewport},
+};
+use glam::Mat4;
+use std::sync::Arc;
+const SIZE: [u32; 2] = [640, 360];
+const CENTRES: [Vec3; 2] = [Vec3::new(-2.15, 1.5, 0.), Vec3::new(2.15, 1.5, 0.)];
+
+fn quad(centre: Vec3, u: Vec3, v: Vec3, color: Vec3) -> impl Iterator<Item = Vertex> {
+    let normal = u.cross(v).normalize();
+    [-u - v, u - v, u + v, -u - v, u + v, -u + v]
+        .into_iter()
+        .map(move |p| Vertex {
+            position: (centre + p).to_array(),
+            normal: normal.to_array(),
+            color: color.to_array(),
+        })
+}
+
+fn shell() -> (Mesh, [Bounds; 2]) {
+    let mut shell = Mesh::default();
+    let neutral = Vec3::splat(0.20);
+    for c in CENTRES {
+        for (normal, u, v, d) in [
+            (Vec3::Y, Vec3::X * 2., -Vec3::Z * 2., 1.5),
+            (-Vec3::Y, Vec3::X * 2., Vec3::Z * 2., 1.5),
+            (Vec3::X, Vec3::Y * 1.5, Vec3::Z * 2., 2.),
+            (-Vec3::X, Vec3::Y * 1.5, -Vec3::Z * 2., 2.),
+            (Vec3::Z, Vec3::Y * 1.5, -Vec3::X * 2., 2.),
+            (-Vec3::Z, Vec3::Y * 1.5, Vec3::X * 2., 2.),
+        ] {
+            shell.vertices.extend(quad(c - normal * d, u, v, neutral));
+        }
+    }
+    shell.vertices.extend(quad(
+        Vec3::new(CENTRES[0].x + 0.50, 1.48, -1.985),
+        Vec3::X * 0.40,
+        Vec3::Y * 0.78,
+        Vec3::new(0.93, 0.01, 0.015),
+    ));
+    (
+        shell,
+        CENTRES.map(|centre| Bounds {
+            centre,
+            half: Vec3::new(2., 1.5, 2.),
+        }),
+    )
+}
+
+fn key() -> (LightSettings, Mat4) {
+    (
+        LightSettings {
+            intensity: 9.,
+            color: [1.; 3],
+            range: 12.,
+            cone_deg: 55.,
+            width: 1.,
+            height: 1.,
+            atmosphere_sun: false,
+            live_shadows: Some(false),
+            shadow_source_size: None,
+            contact_shadow_length: None,
+            temperature_kelvin: None,
+            inverse_square_falloff: false,
+        },
+        Mat4::from_translation(Vec3::new(CENTRES[0].x + 0.46, 1.6, -1.35)),
+    )
+}
+
+fn bake_fixture(shell: &Mesh, bounds: &[Bounds; 2]) -> Result<ProbeSet> {
+    let (l, m) = key();
+    let light = Light::from_actor(SceneActor::PointLight(l), m).unwrap();
+    let set = bake(
+        bounds,
+        &[MeshInput {
+            mesh: shell,
+            world: Mat4::IDENTITY,
+            tint: Vec3::ONE,
+        }],
+        &[light],
+    )?;
+    let [a, b] = set.probes.as_slice() else {
+        unreachable!()
+    };
+    assert!(
+        a.sh[0][0] > 0.2 && a.sh[0][0] > a.sh[0][1] * 1.05,
+        "lit room lost color bleed {:?}",
+        a.sh[0]
+    );
+    assert!(
+        b.sh.iter().flatten().all(|&f| f == 0.),
+        "direct rays leaked across a solid partition: {:?}",
+        b.sh[0]
+    );
+    assert!(b
+        .mips
+        .iter()
+        .flat_map(|(_, texels)| texels.chunks_exact(4))
+        .all(|rgba| rgba[..3] == [0, 0, 0]));
+    Ok(set)
+}
+
+#[test]
+fn static_aabb_bake_occludes_an_in_range_light_across_the_partition() -> Result<()> {
+    let (mesh, bounds) = shell();
+    bake_fixture(&mesh, &bounds)?;
+    Ok(())
+}
+
+fn pad(centre: Vec3, metal: f32, roughness: f32) -> Result<Mesh> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/material-panels.glb");
+    let mut m = crate::import::load(&path)?.materials.remove(0);
+    m.base_color = [0.74, 0.74, 0.74, 1.];
+    m.metallic = metal;
+    m.roughness = roughness;
+    m.clearcoat = [0., 0.];
+    m.base_color_texture = None;
+    m.metal_rough_texture = None;
+    m.normal_texture = None;
+    m.emissive = [0.; 3];
+    m.emissive_texture = None;
+    m.occlusion_texture = None;
+    m.alpha_blend = false;
+    m.alpha_cutoff = None;
+    m.unlit = false;
+    Ok(Mesh {
+        vertices: quad(centre, Vec3::X * 0.58, -Vec3::Z * 0.58, Vec3::ONE).collect(),
+        uvs: vec![TexCoords::default(); 6],
+        materials: vec![m],
+        primitives: vec![Primitive {
+            first: 0,
+            count: 6,
+            material: 0,
+        }],
+        ..Default::default()
+    })
+}
+
+fn camera(c: Vec3) -> OrbitCamera {
+    let target = Vec3::new(c.x + 0.44, 0.06, 0.22);
+    let eye = Vec3::new(c.x + 0.46, 1.57, 1.82);
+    let delta = eye - target;
+    OrbitCamera {
+        target,
+        distance: delta.length(),
+        yaw: delta.x.atan2(delta.z),
+        pitch: (delta.y / delta.length()).asin(),
+    }
+}
+
+fn region(rgba: &[u8], clip: Mat4, centre: Vec3) -> [f32; 4] {
+    let mut mean = [0.; 3];
+    let mut chroma = [f32::INFINITY, f32::NEG_INFINITY];
+    let [w, h] = SIZE;
+    for x in -9..=9 {
+        for z in -9..=9 {
+            let p = clip.project_point3(centre + Vec3::new(x as f32 * 0.045, 0., z as f32 * 0.045));
+            let x = ((p.x * 0.5 + 0.5) * w as f32) as usize;
+            let y = ((0.5 - p.y * 0.5) * h as f32) as usize;
+            assert!(x < w as usize && y < h as usize);
+            let pixel = &rgba[(y * w as usize + x) * 4..][..3];
+            for i in 0..3 {
+                mean[i] += f32::from(pixel[i]);
+            }
+            let signal = f32::from(pixel[0]) - f32::from(pixel[1]);
+            chroma[0] = chroma[0].min(signal);
+            chroma[1] = chroma[1].max(signal);
+        }
+    }
+    [
+        mean[0] / 361.,
+        mean[1] / 361.,
+        mean[2] / 361.,
+        chroma[1] - chroma[0],
+    ]
+}
+
+#[test]
+#[ignore = "requires a native adapter; validates CPU room bake and GPU diffuse/specular response"]
+fn two_room_native_bounce_and_rough_reflection() -> Result<()> {
+    let gpu =
+        crate::editor::tests::offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;
+    eprintln!("Room lighting adapter: {:?}", gpu.adapter.get_info());
+    let (shell, bounds) = shell();
+    let set = Arc::new(bake_fixture(&shell, &bounds)?);
+    let root = std::env::var_os("RUST3D_ROOM_LIGHT_QA").map(std::path::PathBuf::from);
+    if let Some(path) = &root {
+        std::fs::create_dir(path)?;
+    }
+    let mut view = Viewport::new_capture(&gpu);
+    view.show_grid = false;
+    view.near_clip = Some(0.05);
+    view.far_clip = Some(25.);
+    view.fov_deg = 50.;
+    // Isolate indirect illumination in the render; the CPU bake used a real
+    // source whose range reaches both rooms but is blocked by the partition.
+    let (key, pose) = key();
+    let runtime_key = SceneActor::PointLight(LightSettings {
+        intensity: 0.,
+        ..key
+    });
+    view.set_scene_effects([(&runtime_key, pose)]);
+    view.apply_editor_show_flags(false, false, false, 0, 1);
+    let shell = view.upload(&shell);
+    let centres = CENTRES.map(|p| Vec3::new(p.x + 0.44, 0.018, 0.22));
+    let mat = [
+        view.upload(&pad(centres[0], 0., 0.7)?),
+        view.upload(&pad(centres[1], 0., 0.7)?),
+    ];
+    let smooth = view.upload(&pad(centres[0], 1., 0.07)?);
+    let rough = view.upload(&pad(centres[0], 1., 0.78)?);
+    let instance = |mesh| Instance {
+        mesh,
+        transform: Mat4::IDENTITY,
+        selected: false,
+    };
+    let mut staging = None;
+    let mut capture =
+        |view: &mut Viewport, tag: &str, room: usize, object| -> Result<([f32; 4], usize)> {
+            let cam = camera(CENTRES[room]);
+            view.render(SIZE, &cam, &[instance(&shell), instance(object)]);
+            let mut rgba = Vec::new();
+            view.read_rgba(SIZE, &mut staging, &mut rgba)?;
+            if let Some(path) = &root {
+                image::save_buffer(
+                    path.join(format!("{tag}.png")),
+                    &rgba,
+                    SIZE[0],
+                    SIZE[1],
+                    image::ColorType::Rgba8,
+                )?;
+            }
+            let nonblack = rgba
+                .chunks_exact(4)
+                .filter(|px| px[..3].iter().any(|&v| v > 1))
+                .count();
+            Ok((
+                region(
+                    &rgba,
+                    cam.matrix_for(SIZE[0] as f32 / SIZE[1] as f32, view.view_config()),
+                    centres[room],
+                ),
+                nonblack,
+            ))
+        };
+    let (off, _) = capture(&mut view, "01 matte no room bake", 0, &mat[0])?;
+    let (closed_off, clear_pixels) = capture(&mut view, "04 closed no room bake", 1, &mat[1])?;
+    view.set_room_lighting(Some(set.clone()));
+    let (lit, _) = capture(&mut view, "02 matte color bounce", 0, &mat[0])?;
+    let (closed, boundary_pixels) = capture(&mut view, "05 closed room bake", 1, &mat[1])?;
+    let (mirror, _) = capture(&mut view, "03a smooth local reflection", 0, &smooth)?;
+    let (blurred, _) = capture(&mut view, "03b rough local reflection", 0, &rough)?;
+    eprintln!("Room RGB mean + red-green range: unbaked {off:?}, bounce {lit:?}, closed unbaked {closed_off:?}, closed baked {closed:?}, smooth {mirror:?}, rough {blurred:?}");
+    assert!(
+        lit[0] > off[0] + 10. && lit[0] > lit[1] + 5.,
+        "no colored diffuse bounce"
+    );
+    assert!(
+        closed[..3].iter().all(|&v| v <= 1.),
+        "closed room must not sample the lit probe"
+    );
+    assert!(
+        mirror[0] > mirror[1] + 5. && blurred[0] > blurred[1] + 1. && blurred[3] < mirror[3] * 0.8,
+        "room-colored reflection did not broaden with roughness"
+    );
+    // The camera is fully inside the closed box. All six walls are exactly
+    // coincident with its probe bounds, including walls seen at steep angles.
+    // Before allowing a small numerical tolerance, 8,055 of these pixels were
+    // incorrectly colored by the global ambient even though the pad passed.
+    assert_eq!(clear_pixels, (SIZE[0] * SIZE[1]) as usize);
+    eprintln!("Exact-boundary closed room: {boundary_pixels} unexpected lit pixels");
+    assert_eq!(
+        boundary_pixels, 0,
+        "world interpolation leaked fallback across room faces"
+    );
+
+    // Isolate the tolerance: an orthographic card crosses the closed room's
+    // min-X face. Just outside by 0.25 mm is intentionally covered, but 2 mm
+    // outside must still show the original global ambient.
+    let plane = Vec3::new(bounds[1].min().x, 1.5, 0.);
+    let card = view.upload(&Mesh {
+        vertices: quad(plane, Vec3::X * 0.12, Vec3::Y * 0.07, Vec3::splat(0.20)).collect(),
+        ..Default::default()
+    });
+    view.projection = crate::viewport::Projection::Front;
+    let cam = OrbitCamera {
+        target: plane,
+        distance: 0.12,
+        yaw: 0.,
+        pitch: 0.,
+    };
+    view.render(SIZE, &cam, &[instance(&card)]);
+    let mut rgba = Vec::new();
+    view.read_rgba(SIZE, &mut staging, &mut rgba)?;
+    let clip = cam.matrix_for(SIZE[0] as f32 / SIZE[1] as f32, view.view_config());
+    let check = |offset: f32| {
+        let p = clip.project_point3(plane + Vec3::X * offset);
+        let x = ((p.x * 0.5 + 0.5) * SIZE[0] as f32) as usize;
+        let y = ((0.5 - p.y * 0.5) * SIZE[1] as f32) as usize;
+        rgba[(y * SIZE[0] as usize + x) * 4 + 1]
+    };
+    let exterior = check(-0.002);
+    let margin = check(-0.00025);
+    let interior = check(0.002);
+    eprintln!("Probe-edge tolerance green codes (2 mm out, 0.25 mm out, 2 mm in): {exterior}/{margin}/{interior}");
+    assert!(
+        exterior > 10 && margin <= 1 && interior <= 1,
+        "probe tolerance did not retain the local/exterior split"
+    );
+    eprintln!("Room-only cube payload {} bytes; two resident probes, one filtered cube lookup per surface lobe.",
+        set.probes.len()*BYTES_PER_CUBE);
+    Ok(())
+}

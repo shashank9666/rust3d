@@ -1,0 +1,11 @@
+# Baked room lighting
+
+Use a **Bounds Volume** for each enclosed room that needs color bounce and local reflections. Enable **Room Lighting** in Details, leave rotation at zero, and fit the volume to the inside walls. A capture shoots rays from its center, so don't put the center inside a solid mesh. Neighboring volumes must not touch or overlap; leave a narrow gap at each dividing wall.
+
+Choose **Build > Bake Room Lighting**. The editor traces light in the background and reports when the bake is ready. Use visible **Static** mesh actors for the floor, walls and sources. An unanimated, visible Static point, spot, rectangular, or non-atmosphere directional light can contribute. Masked surfaces use their alpha cutoff; glass and other alpha-blended surfaces do not act as baffles in this bake.
+
+Move the camera and compare a matte surface with a rough metal surface. The matte surface receives directional diffuse bounce, while roughness blurs the local reflection. Close a room with real mesh walls, not the Bounds Volume itself. The volume defines where to sample the lighting; it does not collide, cast shadows, or physically block lights.
+
+Room lighting uses the same baked data in the main viewport, camera monitor, Animation Editor and movie rendering. It overrides ambient sky within the volume but does not disable separate direct lights. Existing projects stay unchanged until a room bake is authored. Static scene edits invalidate the current bake; choose **Bake Room Lighting** again. **Clear Room Lighting** removes the derived cache, not the volumes or scene. The cache is level-specific and reloads when the same scene is opened. Project ZIP files include the saved volumes and content, not derived probe data; rebake after extracting a ZIP.
+
+The first version supports four non-overlapping, axis-aligned rooms. It traces one diffuse bounce from static surfaces and approximates reflections with a box-projected, roughness-filtered 32×32 HDR cube per room. It does not bounce dynamic light, light through glass, or replace direct shadows. Textures are sampled into a small capture; very thin details may not appear. The nominal six-mip cube payload is 65,520 bytes per room before driver allocation overhead. There is no full-scene real-time GI pass.

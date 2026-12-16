@@ -32,6 +32,8 @@ struct SceneEffects {
     lakes: array<Lake,8>,
     aerial: vec4<f32>,
     weather_ground: vec4<f32>,
+    season_leaf: vec4<f32>,
+    season_ground: vec4<f32>,
 };
 @group(0) @binding(1) var<uniform> scene: SceneEffects;
 struct BakedShadow { world_to_atlas: mat4x4<f32>, params: vec4<f32> };
@@ -364,7 +366,7 @@ fn sky_daylight() -> f32 {
 }
 
 fn legacy_sun() -> bool {
-    return scene.display.y > 0.5 && scene.display.z < 0.5 && scene.sun.w < 0.5;
+    return !hdri_active() && scene.display.y > 0.5 && scene.display.z < 0.5 && scene.sun.w < 0.5;
 }
 
 // Perspective local map: bias the receiver in metres toward the light
@@ -658,6 +660,119 @@ fn storm_fill(normal: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(0.82, 0.92, 1.12) * scene.aerial.w * (0.38 + 0.65 * max(normal.y, 0.));
 }
 
+
+struct RoomLightProbe {
+    low: vec4<f32>,
+    high: vec4<f32>,
+    diffuse_sh: array<vec4<f32>, 9>,
+};
+struct RoomLights {
+    count: vec4<u32>,
+    probes: array<RoomLightProbe, 4>,
+};
+@group(0) @binding(9) var<uniform> room_lights: RoomLights;
+@group(0) @binding(10) var room_cube: texture_cube_array<f32>;
+@group(0) @binding(11) var room_sampler: sampler;
+
+fn room_index(world: vec3<f32>) -> i32 {
+    // A planar wall can lie exactly on a probe face; perspective interpolation
+    // may shift individual world coordinates a few ULPs either way. A 0.5 mm
+    // allowance stays below half of the validated 2 mm gap between probes.
+    let face_epsilon = vec3<f32>(0.0005);
+    for (var i = 0u; i < room_lights.count.x; i += 1u) {
+        if all(world >= room_lights.probes[i].low.xyz - face_epsilon) &&
+            all(world <= room_lights.probes[i].high.xyz + face_epsilon) {
+            return i32(i);
+        }
+    }
+    return -1;
+}
+
+fn environment_sh(n: vec3<f32>, coeff: array<vec4<f32>, 9>) -> vec3<f32> {
+    let basis = array<f32, 9>(
+        0.2820948, 0.48860252*n.y, 0.48860252*n.z, 0.48860252*n.x,
+        1.0925485*n.x*n.y, 1.0925485*n.y*n.z, 0.31539157*(3.*n.z*n.z - 1.),
+        1.0925485*n.x*n.z, 0.54627424*(n.x*n.x - n.y*n.y)
+    );
+    var result = vec3<f32>(0.);
+    for (var j = 0u; j < 9u; j += 1u) { result += coeff[j].rgb * basis[j]; }
+    return max(vec3<f32>(0.), result);
+}
+
+fn room_diffuse(world: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
+    let i = room_index(world);
+    if i < 0 { return vec4<f32>(0.); }
+    return vec4<f32>(environment_sh(n, room_lights.probes[i].diffuse_sh), 1.);
+}
+
+fn room_reflection(world: vec3<f32>, ray: vec3<f32>, roughness: f32) -> vec4<f32> {
+    let i = room_index(world);
+    if i < 0 { return vec4<f32>(0.); }
+    let low = room_lights.probes[i].low.xyz;
+    let high = room_lights.probes[i].high.xyz;
+    let start = clamp(world, low, high);
+    let boundary = select(low, high, ray >= vec3<f32>(0.));
+    let safe_direction = select(-vec3<f32>(1.), vec3<f32>(1.), ray >= vec3<f32>(0.)) * max(abs(ray), vec3<f32>(1e-6));
+    let times = select(vec3<f32>(1e20), (boundary - start) / safe_direction, abs(ray) > vec3<f32>(1e-6));
+    let d = min(times.x, min(times.y, times.z));
+    let look = start + ray * max(0., d) - (low + high) * 0.5;
+    let valid = dot(look, look) > 1e-8;
+    let mip = clamp(roughness, 0., 1.) * f32(textureNumLevels(room_cube) - 1u);
+    return vec4<f32>(textureSampleLevel(room_cube, room_sampler, select(ray, look, valid), i, mip).rgb, 1.);
+}
+
+struct HdriProbe {
+    controls: vec4<f32>,
+    diffuse_sh: array<vec4<f32>, 9>,
+};
+@group(0) @binding(12) var<uniform> hdri: HdriProbe;
+@group(0) @binding(13) var hdri_cube: texture_cube<f32>;
+@group(0) @binding(14) var hdri_sampler: sampler;
+@group(0) @binding(15) var hdri_dfg: texture_2d<f32>;
+
+fn hdri_active() -> bool { return hdri.controls.w > 0.5; }
+
+fn hdri_direction(n: vec3<f32>) -> vec3<f32> {
+    let s = hdri.controls.x;
+    let c = hdri.controls.y;
+    return vec3<f32>(c*n.x - s*n.z, n.y, s*n.x + c*n.z);
+}
+
+fn hdri_radiance(ray: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let levels = f32(textureNumLevels(hdri_cube) - 1u);
+    return hdri.controls.z * textureSampleLevel(hdri_cube, hdri_sampler, hdri_direction(ray), clamp(roughness,0.,1.) * levels).rgb;
+}
+
+fn has_authored_lighting(world: vec3<f32>) -> bool {
+    return scene.control.y > 0.5 || legacy_sun() || hdri_active() || room_index(world) >= 0;
+}
+
+fn probe_specular(world:vec3<f32>, ray:vec3<f32>, n_dot_v:f32, roughness:f32,
+                  f0:vec3<f32>, fallback:vec3<f32>, coat:bool) -> vec3<f32> {
+    let room = room_reflection(world, ray, roughness);
+    var global = fallback;
+    var coefficient = f0 + (max(vec3<f32>(1. - roughness),f0) - f0)*pow(1.-n_dot_v,5.);
+    if hdri_active() {
+        let dfg = textureSampleLevel(hdri_dfg, hdri_sampler, vec2<f32>(n_dot_v,roughness), 0.).rg;
+        coefficient = f0*dfg.x + dfg.y;
+        global = hdri_radiance(ray,roughness) * select(coefficient,vec3<f32>(1.),coat);
+    }
+    // The caller already applies Fresnel to clearcoat. Never apply it twice.
+    return mix(global, room.rgb * select(coefficient,vec3<f32>(1.),coat), room.a);
+}
+
+fn ambient_at(normal: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
+    let room = room_diffuse(world,normal);
+    if room.a >= 1.0 { return room.rgb + storm_fill(normal); }
+    if hdri_active() {
+        // Replacing (not stacking) implicit analytic fill is required for a
+        // zero-strength probe to produce no environment light.
+        let diffuse = environment_sh(hdri_direction(normal),hdri.diffuse_sh);
+        return mix(diffuse*hdri.controls.z,room.rgb,room.a) + storm_fill(normal);
+    }
+    return authored_ambient(normal);
+}
+
 fn authored_ambient(normal: vec3<f32>) -> vec3<f32> {
     let ambient = mix(vec3<f32>(0.56, 0.37, 0.55), vec3<f32>(1.0), sky_daylight());
     let sky = select(scene.sky_ambient.rgb,vec3<f32>(0.16,0.21,0.31),legacy_sun() && scene.sky_ambient.w < 0.5);
@@ -665,7 +780,7 @@ fn authored_ambient(normal: vec3<f32>) -> vec3<f32> {
 }
 
 fn authored_light_on_plane(normal: vec3<f32>, world: vec3<f32>, occlusion: f32, receiver_plane: vec3<f32>) -> vec3<f32> {
-    let base = authored_ambient(normal) * occlusion * screen_ambient_visibility(world, contact_plane_normal(normal, receiver_plane));
+    let base = ambient_at(normal,world) * occlusion * screen_ambient_visibility(world, contact_plane_normal(normal, receiver_plane));
     let sun = normalize(vec3<f32>(0.90,0.305,-0.435));
     let fallback = select(vec3<f32>(0.), vec3<f32>(1.18,1.10,0.99)*max(dot(normal,sun),0.), legacy_sun());
     return base + fallback + direct_lighting(normal, world, receiver_plane);
@@ -775,13 +890,17 @@ fn diagnostic(in: Projected, mode: u32, base: vec3<f32>, n: vec3<f32>, metallic:
 
 fn environment_reflection(in: Projected, n: vec3<f32>) -> vec4<f32> {
     let ray = normalize(in.world-camera.eye.xyz);
-    return exposed(sky_air(reflect(ray,n)));
+    let reflection = reflect(ray,n);
+    let room = room_reflection(in.world,reflection,0.);
+    if room.a >= 1. { return exposed(room.rgb); }
+    if hdri_active() { return exposed(hdri_radiance(reflection,0.)); }
+    return exposed(sky_air(reflection));
 }
 
 fn neutral_lighting(in: Projected, n: vec3<f32>) -> vec4<f32> {
     let key = max(dot(n,normalize(vec3<f32>(0.50,0.90,0.65))),0.);
     let value = select(vec3<f32>(0.22+0.9*key),authored_light(n,in.world,1.),
-        scene.control.y > 0.5 || legacy_sun());
+        has_authored_lighting(in.world));
     return exposed(select_color(vec3<f32>(0.46)*value,in.selection));
 }
 
@@ -830,6 +949,18 @@ fn mapped_normal(in: Projected, n: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(normalize(mat3x3<f32>(t, b, n) * value), spread);
 }
 
+fn seasonal_leaf_albedo(base: vec3<f32>, masked: bool, up: f32) -> vec3<f32> {
+    if scene.season_leaf.w <= 0. || !masked { return base; }
+    // Only strongly green pixels on cutout materials opt in. This preserves
+    // bark, neutral detail, opaque buildings and underlying opacity.
+    let green = (base.g - max(base.r, base.b)) / max(base.g, 0.05);
+    let strength = smoothstep(0.08, 0.30, green);
+    let brightness = dot(base, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let leaves = mix(base, brightness * scene.season_leaf.rgb, 0.84 * strength);
+    let frost = 0.38 * scene.season_ground.w * strength * smoothstep(0.18, 0.88, abs(up));
+    return mix(leaves, vec3<f32>(0.64, 0.71, 0.79), frost);
+}
+
 @fragment
 fn mesh_textured(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4<f32> {
     // Directional depth taps follow the actual triangle, never the normal map.
@@ -861,16 +992,16 @@ fn mesh_textured(in: Projected, @builtin(front_facing) facing: bool) -> @locatio
     if material.flags.y > 0.5 { return material_output(authored_fog(select_color(authored_base + glow, in.selection), in.world), rgba.a); }
     let opaque_ground = material.flags.z <= 0.5 && material.flags.x < 0.0;
     let wet = select(0.0, ground_wetness(in.world, geometry_normal), opaque_ground);
-    let base = authored_base * mix(1.0, 0.72, wet);
+    let base = seasonal_leaf_albedo(authored_base, material.flags.x >= 0.0, geometry_normal.y) * mix(1.0, 0.72, wet);
     if quality > 2.5 {
         var light = vec3<f32>(0.34 + 0.82 * max(dot(n, normalize(vec3<f32>(0.5, 0.9, 0.65))), 0.0));
-        if scene.control.y > 0.5 || legacy_sun() { light = authored_light_on_plane(n, in.world, ao, receiver_plane); }
+        if has_authored_lighting(in.world) { light = authored_light_on_plane(n, in.world, ao, receiver_plane); }
         return material_output(authored_fog(select_color(base * light + glow, in.selection), in.world), rgba.a);
     }
     let metal = clamp(material.params.x * mr.b, 0.0, 1.0);
     let rough_dry = clamp(material.params.y * mr.g, 0.07, 1.0);
     let rough = mix(rough_dry, min(rough_dry, 0.18), wet * 0.72);
-    if scene.control.y > 0.5 || legacy_sun() {
+    if has_authored_lighting(in.world) {
         // Filter in GGX alpha-squared space (alpha = perceptual roughness²).
         let rough = select(rough, sqrt(sqrt(min(1.0, rough * rough * rough * rough + surface.w))), surface.w > 0.0);
         let displacement = camera.eye.xyz - in.world;
@@ -891,7 +1022,10 @@ fn mesh_textured(in: Projected, @builtin(front_facing) facing: bool) -> @locatio
             vec2<f32>(weight, material.clearcoat.y));
         var ambient_visibility = 1.0;
         if material.flags.z <= 0.5 { ambient_visibility = screen_ambient_visibility(in.world, contact_plane_normal(geometry_normal, receiver_plane)); }
-        var shaded = direct + (diffuse * authored_ambient(n) * ambient_visibility + analytic_sky) * ao + glow;
+        let nv = clamp(dot(n,view_dir),0.,1.);
+        let emissive_diffuse = (diffuse * ambient_at(n,in.world) * ambient_visibility
+            + probe_specular(in.world,reflection,nv,rough,f0,analytic_sky,false)) * ao + glow;
+        var shaded = direct + emissive_diffuse;
         if weight > 0.0 {
             let coat_ray = reflect(-view_dir, geometry_normal);
             let coat_rough = material.clearcoat.y;
@@ -900,8 +1034,9 @@ fn mesh_textured(in: Projected, @builtin(front_facing) facing: bool) -> @locatio
                 coat_rough * coat_rough * 0.72))) * scene.sky_ambient.rgb *
                 clamp(scene.atmosphere.w, 0.0, 1.0) * mix(0.82, 0.24, coat_rough) *
                 (0.28 + 0.72 * smoothstep(-0.20, 0.25, coat_ray.y));
-            let lower = (diffuse * authored_ambient(n) * ambient_visibility + analytic_sky) * ao + glow;
-            shaded = direct + mix(lower, coat_sky * ao, weight);
+            let coat_nv = clamp(dot(geometry_normal,view_dir),0.,1.);
+            let coat_environment = probe_specular(in.world,coat_ray,coat_nv,coat_rough,vec3<f32>(0.04),coat_sky,true);
+            shaded = direct + mix(emissive_diffuse, coat_environment * ao, weight);
         }
         return material_output(authored_fog(select_color(shaded, in.selection), in.world), rgba.a);
     }
@@ -1004,6 +1139,20 @@ fn land_base(in:Projected) -> vec3<f32> {
     let mineral = mix(vec3<f32>(0.42, 0.41, 0.40), vec3<f32>(0.81, 0.68, 0.56), breakup);
     return in.color * mix(vegetation, mineral, rock) * (0.85 + grain * 0.30);
 }
+fn seasonal_snow(in: Projected, normal: vec3<f32>) -> f32 {
+    if scene.season_ground.w <= 0. || !is_terrain(in.surface) { return 0.; }
+    let up = clamp(normal.y, 0., 1.);
+    let broad_patch = terrain_detail(in.world.xz * 0.48);
+    let micro = terrain_detail(in.world.xz * 2.6);
+    let variation = 0.19 * (broad_patch - 0.5) + 0.09 * (micro - 0.5);
+    return smoothstep(0.50, 0.90, up + variation) * scene.season_ground.w;
+}
+fn seasonal_land_albedo(in: Projected, base: vec3<f32>, snow: f32) -> vec3<f32> {
+    if scene.season_leaf.w <= 0. || !is_terrain(in.surface) { return base; }
+    let grain = terrain_detail(in.world.xz * 4.1);
+    let snow_albedo = vec3<f32>(0.76, 0.82, 0.89) * (0.94 + 0.10 * grain);
+    return mix(base * scene.season_ground.rgb, snow_albedo, snow);
+}
 fn terrain_border(in: Projected, color: vec3<f32>) -> vec3<f32> {
     if !is_terrain(in.surface) || camera.view_settings.x > 0.5 {
         return color;
@@ -1035,22 +1184,27 @@ fn mesh(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4
         let swatch = reference_checker(in);
         let base = vec3<f32>(swatch.x);
         if mode >= 6u { return diagnostic(in,mode,base,n,0.,swatch.y,1.,1.,false); }
-        if scene.control.y > 0.5 || legacy_sun() {
+        if has_authored_lighting(in.world) {
             let delta = camera.eye.xyz - in.world;
             let view = delta * inverseSqrt(max(dot(delta, delta), 1e-8));
             let wet = ground_wetness(in.world, n);
-            let wet_base = base * mix(1.0, 0.72, wet);
-            let rough = mix(swatch.y, 0.18, wet * 0.72);
+            let snow = seasonal_snow(in, n);
+            let wet_base = seasonal_land_albedo(in, base, snow) * mix(1.0, 0.72, wet * (1.0 - snow));
+            let rough = mix(mix(swatch.y, 0.18, wet * 0.72), 0.88, snow);
             let direct = authored_direct_pbr(wet_base, vec3<f32>(0.04), 0., rough, n, n, view, in.world, receiver, vec2<f32>(0.0));
-            let shaded = direct + wet_base * 0.96 * authored_ambient(n) * screen_ambient_visibility(in.world, n);
+            let reflection = reflect(-view,n);
+            let nv = clamp(dot(n,view),0.,1.);
+            let specular = probe_specular(in.world,reflection,nv,rough,vec3<f32>(0.04),vec3<f32>(0.),false);
+            let shaded = direct + specular + wet_base * 0.96 * ambient_at(n,in.world) * screen_ambient_visibility(in.world, n);
             return exposed(terrain_border(in, authored_fog(select_color(shaded, in.selection), in.world)));
         }
     }
     if mode >= 6u { return diagnostic(in,mode,in.color,n,0.,0.8,1.,1.,false); }
-    if (scene.control.y > 0.5 || legacy_sun()) && !(legacy_sun() && in.surface > 0.5) {
-        let base = select_color(select(in.color, land_base(in), in.surface > 0.5), in.selection);
-
-        let shaded = base * mix(1.0, 0.72, ground_wetness(in.world, n)) * authored_light_on_plane(n, in.world, 1.0, receiver);
+    if has_authored_lighting(in.world) && !(legacy_sun() && in.surface > 0.5 && room_index(in.world) < 0) {
+        let snow = seasonal_snow(in, n);
+        let albedo = seasonal_land_albedo(in, select(in.color, land_base(in), in.surface > 0.5), snow);
+        let base = select_color(albedo, in.selection);
+        let shaded = base * mix(1.0, 0.72, ground_wetness(in.world, n) * (1.0 - snow)) * authored_light_on_plane(n, in.world, 1.0, receiver);
         return exposed(terrain_border(in, authored_fog(shaded, in.world)));
     }
     if in.surface > 0.5 {
@@ -1059,7 +1213,9 @@ fn mesh(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4
         let diffuse = max(dot(n,sun),0.0) * visibility;
         let fallback = mix(vec3<f32>(0.095,0.115,0.17),vec3<f32>(0.115,0.145,0.24),clamp(n.y,0.0,1.0));
         let hemi = select(fallback,scene.sky_ambient.rgb*(0.55 + 0.45*max(n.y,0.)),scene.sky_ambient.w > 0.5);
-        let base = land_base(in) * mix(1.0, 0.72, ground_wetness(in.world, n));
+        let snow = seasonal_snow(in, n);
+        let base = seasonal_land_albedo(in, land_base(in), snow)
+            * mix(1.0, 0.72, ground_wetness(in.world, n) * (1.0 - snow));
         let lit = base*((hemi + storm_fill(n)) * screen_ambient_visibility(in.world,contact_plane_normal(n,receiver)) +vec3<f32>(1.96,1.77,1.57)*diffuse+direct_lighting(n,in.world,receiver));
         let shaded = authored_fog(mix(lit,vec3<f32>(0.18,0.55,1.0),in.selection*0.28), in.world);
         return exposed(terrain_border(in, shaded));
@@ -1226,6 +1382,7 @@ fn cloud_density(world: vec3<f32>, h: f32, wind: vec2<f32>, threshold: f32,
 }
 
 fn sky_radiance(d: vec3<f32>) -> vec3<f32> {
+    if hdri.controls.w > 1.5 { return hdri_radiance(d,0.); }
     let air = sky_air(d);
     let authored = scene.cloud_motion.w > 0.5;
     if !authored && scene.atmosphere.w > 0. { return air; }

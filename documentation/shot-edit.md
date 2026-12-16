@@ -1,24 +1,39 @@
 # Shot Edit
 
-Use **Sequencer > Shot Edit** to assemble a film from editable ranges of your
-existing source sequence. The edit is separate from the source timeline. Moving
-or removing a shot does not move or delete any source keys, camera cuts, or audio.
+Use **Sequencer > Shot Edit** to assemble a film from editable ranges of the
+project's existing source timeline. Moving, slowing, grouping, or changing the
+take of a shot does not rewrite source animation, lens keys, camera cuts, or
+dialogue.
 
-1. Place the source playhead on a camera cut and click **Add Current Camera Cut**.
-   Or use **Add Source Range** to name a shot and enter inclusive in/out frames.
-2. Use **Up** and **Down** to reorder the selected ranges. The master edit
-   closes the gaps automatically. The range list shows both time coordinates.
-3. Use **Shot > Apply Trim / Rename** to commit changes, or **Go to Source** to
-   jump back to the source and edit animation, lenses, rigs or dialogue.
-4. Scrub or play the assembled picture in the separate monitor. Timeline audio
-   is still silent in the editor. Camera cuts inside a source range are retained.
-5. Choose **Export Full Edit** or **Shot > Export This Shot**. The export range
-   uses assembled edit frames. MP4 dialogue follows those same boundaries.
-   For a clean image sequence, PNG frame numbers retain their edit positions.
-6. Save the project to keep the named ranges and their order. Undo and redo work
-   on the edit without rewriting the source sequence.
+1. Place the source playhead within a camera cut and click **Add Current Camera
+   Cut**. Or use **Add Source Range** to name a shot and enter inclusive in/out
+   frames.
+2. Use **Up** and **Down** to reorder. The edit closes gaps automatically. Under
+   **Shot**, change the name, trim, or **Speed**, then click **Apply Trim /
+   Speed / Take**. At 50%, a four-frame source range plays for eight edit
+   frames. The monitor shows the exact source time, which can be between keys.
+3. To work on part of a film separately, select adjacent row numbers in
+   **Group Range**. Click **Open Nested** to edit that group's local timeline.
+   Back in the parent, trim or retime that edit as one shot. An untrimmed group
+   follows the length of its children; explicit trims are preserved. Restore the
+   full range and 100% speed before ungrouping.
+4. To try different performances, place the source playhead at the start of an
+   alternate performance. Open the original shot's menu and choose **Add
+   Alternate From Source Playhead**. Name the take, optionally pick a camera,
+   and apply. Switch between it and **Original** without moving the clip or
+   changing its speed. Changing the shot's trim moves the bounds of every take
+   together. A take without a camera override uses the original cut track at
+   the source time of that take.
+5. Scrub or play in Shot Edit; this does not seek the main Sequencer. Use **Go
+   to Source** to deliberately jump to the corresponding source range. Use
+   **Export Full Edit** or **Shot > Export This Shot** from the master edit.
+   Movie and PNG ranges use edit frame numbers. Motion blur stays within the
+   active nested span and camera cut. MP4 dialogue follows the same retiming;
+   changing speed also changes dialogue pitch. The preview remains silent.
+6. Save to keep edits and active takes. Undo and redo affect the arrangement,
+   not the source keys. Existing flat edits still load with no retiming or
+   take changes.
 
-The editor supports a single level of assembly over the project's source
-timeline, at its frame rate. Repeat a range to reuse it. There are no separate
-child-sequence assets, recursive nesting, take management, or crossfades yet.
-Projects without shots retain the normal Sequencer export and existing file format.
+Nested edits live inline in the project and share its animation source.
+Separate sequence asset files, crossfades between shots, and pitch-preserving
+dialogue retiming are not available.

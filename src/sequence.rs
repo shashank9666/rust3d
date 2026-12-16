@@ -25,16 +25,19 @@ pub struct LensKeys {
     pub focus: BTreeMap<u32, f32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub aperture: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub exposure: BTreeMap<u32, f32>,
 }
 impl LensKeys {
     pub(crate) fn is_empty(&self) -> bool {
-        self.focal.is_empty() && self.focus.is_empty() && self.aperture.is_empty()
+        self.focal.is_empty() && self.focus.is_empty() && self.aperture.is_empty() && self.exposure.is_empty()
     }
     pub(crate) fn valid(&self) -> bool {
         [
             (&self.focal, 1. ..=2000.),
             (&self.focus, 0.01..=10_000.),
             (&self.aperture, 0.7..=64.),
+            (&self.exposure, crate::project::CAMERA_EXPOSURE_RANGE),
         ]
         .into_iter()
         .all(|(keys, bounds)| {
@@ -74,6 +77,9 @@ impl LensKeys {
         if let Some(aperture) = Self::sample(&self.aperture, frame) {
             settings.aperture = aperture;
         }
+        if let Some(ev) = Self::sample(&self.exposure, frame) {
+            settings.exposure_ev = Some(ev);
+        }
         settings
     }
 }
@@ -87,6 +93,7 @@ pub enum Interpolation {
     EaseInOut,
     Spline,
     SplineConstantSpeed,
+    SmoothMotion,
 }
 
 impl Interpolation {
@@ -95,12 +102,12 @@ impl Interpolation {
     }
 
     pub(crate) fn is_spline(self) -> bool {
-        matches!(self, Self::Spline | Self::SplineConstantSpeed)
+        matches!(self, Self::Spline | Self::SplineConstantSpeed | Self::SmoothMotion)
     }
 
     fn weight(self, t: f32) -> f32 {
         match self {
-            Self::Linear | Self::Spline | Self::SplineConstantSpeed => t,
+            Self::Linear | Self::Spline | Self::SplineConstantSpeed | Self::SmoothMotion => t,
             Self::Hold => 0.,
             Self::EaseInOut => t * t * (3. - 2. * t),
         }
@@ -166,12 +173,14 @@ impl Pose {
     }
 }
 
-/// Shape-preserving cubic Hermite in frame time. Rotation and scale remain
-/// independently interpolated by the normal transform track.
-fn rail_position(previous: Option<(u32, Pose)>, (lo, a): (u32, Pose),
-                 (hi, b): (u32, Pose), next: Option<(u32, Pose)>, t: f32) -> Vec3 {
+/// Shape-preserving cubic Hermite in frame time.
+fn track_curve(previous: Option<(u32, Pose)>, (lo, a): (u32, Pose),
+               (hi, b): (u32, Pose), next: Option<(u32, Pose)>,
+               value: impl Fn(Pose) -> Vec3, stop_ends: bool) -> impl Fn(f32) -> Vec3 {
     let h = (hi - lo) as f32;
-    let slope = (b.position - a.position) / h;
+    let (start, end) = (value(a), value(b));
+    let slope = (end - start) / h;
+    let outer = if stop_ends { Vec3::ZERO } else { slope };
     let slope_at = |left: Vec3, left_dt: f32, right: Vec3, right_dt: f32| {
         let w1 = 2. * right_dt + left_dt;
         let w2 = right_dt + 2. * left_dt;
@@ -180,31 +189,40 @@ fn rail_position(previous: Option<(u32, Pose)>, (lo, a): (u32, Pose),
             if a * b > 0. { (w1 + w2) / (w1 / a + w2 / b) } else { 0. }
         }))
     };
-    let left = previous.map_or(slope, |(f, p)| match p.interpolation {
+    let left = previous.map_or(outer, |(f, p)| match p.interpolation {
         Interpolation::Hold | Interpolation::EaseInOut => Vec3::ZERO,
-        Interpolation::Spline | Interpolation::SplineConstantSpeed | Interpolation::Linear => {
+        _ => {
             let dt = (lo - f) as f32;
-            slope_at((a.position - p.position) / dt, dt, slope, h)
+            slope_at((start - value(p)) / dt, dt, slope, h)
         }
     });
-    let right = next.map_or(slope, |(f, p)| match b.interpolation {
+    let right = next.map_or(outer, |(f, p)| match b.interpolation {
         Interpolation::Hold | Interpolation::EaseInOut => Vec3::ZERO,
-        Interpolation::Spline | Interpolation::SplineConstantSpeed | Interpolation::Linear => {
+        _ => {
             let dt = (f - hi) as f32;
-            slope_at(slope, h, (p.position - b.position) / dt, dt)
+            slope_at(slope, h, (value(p) - end) / dt, dt)
         }
     });
-    let point = |t: f32| {
+    move |t: f32| {
         let t2 = t * t;
         let t3 = t2 * t;
-        let p = a.position * (1. + 2. * t3 - 3. * t2)
+        let p = start + (end - start) * (3. * t2 - 2. * t3)
             + left * (h * (t3 - 2. * t2 + t))
-            + b.position * (3. * t2 - 2. * t3)
             + right * (h * (t3 - t2));
-        p.clamp(a.position.min(b.position), a.position.max(b.position))
-    };
-    if a.interpolation == Interpolation::SplineConstantSpeed {
-        point(rail_distance_parameter(t, a.position, point))
+        p.clamp(start.min(end), start.max(end))
+    }
+}
+
+fn rail_curve(previous: Option<(u32, Pose)>, a: (u32, Pose), b: (u32, Pose),
+              next: Option<(u32, Pose)>) -> impl Fn(f32) -> Vec3 {
+    track_curve(previous, a, b, next, |pose| pose.position, false)
+}
+
+fn rail_position(previous: Option<(u32, Pose)>, a: (u32, Pose), b: (u32, Pose),
+                 next: Option<(u32, Pose)>, t: f32) -> Vec3 {
+    let point = rail_curve(previous, a, b, next);
+    if a.1.interpolation == Interpolation::SplineConstantSpeed {
+        point(rail_distance_parameter(t, a.1.position, &point))
     } else {
         point(t)
     }
@@ -216,52 +234,94 @@ fn rail_distance_parameter(t: f32, start: Vec3, point: impl Fn(f32) -> Vec3) -> 
     if t <= 0. || t >= 1. {
         return t;
     }
-    const STEPS: usize = 32;
-    let mut cumulative = [0.; STEPS + 1];
-    let mut previous = start;
-    for i in 1..=STEPS {
-        let p = point(i as f32 / STEPS as f32);
-        cumulative[i] = cumulative[i - 1] + p.distance(previous);
-        previous = p;
-    }
-    let length = cumulative[STEPS];
+    let cumulative = rail_arc_lengths(start, point);
+    let length = cumulative[RAIL_ARC_STEPS];
     if !length.is_finite() || length <= f32::EPSILON {
         return t;
     }
     let distance = t * length;
-    let upper = cumulative.partition_point(|s| *s <= distance).min(STEPS);
+    let upper = cumulative.partition_point(|s| *s <= distance).min(RAIL_ARC_STEPS);
     let lower = upper.saturating_sub(1);
     let along = cumulative[upper] - cumulative[lower];
     let offset = if along > 0. { (distance - cumulative[lower]) / along } else { 0. };
-    (lower as f32 + offset) / STEPS as f32
+    (lower as f32 + offset) / RAIL_ARC_STEPS as f32
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Shot {
-    pub name: String,
-    pub first: u32,
-    pub last: u32,
-}
+const RAIL_ARC_STEPS: usize = 32;
 
-impl Shot {
-    fn valid(&self, source_end: u32) -> bool {
-        self.first <= self.last && self.last <= source_end &&
-        !self.name.trim().is_empty() && self.name.chars().count() <= 64 &&
-        !self.name.chars().any(char::is_control)
+fn rail_arc_lengths(start: Vec3, point: impl Fn(f32) -> Vec3) -> [f32; RAIL_ARC_STEPS + 1] {
+    let mut cumulative = [0.; RAIL_ARC_STEPS + 1];
+    let mut previous = start;
+    for i in 1..=RAIL_ARC_STEPS {
+        let p = point(i as f32 / RAIL_ARC_STEPS as f32);
+        cumulative[i] = cumulative[i - 1] + p.distance(previous);
+        previous = p;
     }
+    cumulative
+}
 
-    pub fn len(&self) -> u32 {
-        self.last.saturating_sub(self.first).saturating_add(1)
+/// Fit integer Transform key times to distance within each moving rail run.
+/// Authored stationary/hold spans and run endpoints separate independent moves.
+pub(crate) fn retime_camera_rail(keys: &mut BTreeMap<u32, Pose>) -> bool {
+    let mut knots: Vec<_> = keys.iter().map(|(&f, &pose)| (f, pose)).collect();
+    let count = knots.len().saturating_sub(1);
+    let moves: Vec<_> = knots.windows(2).map(|p|
+        p[0].1.interpolation != Interpolation::Hold && p[0].1.position != p[1].1.position
+    ).collect();
+    for i in 0..count {
+        if moves[i] {
+            knots[i].1.interpolation = Interpolation::SplineConstantSpeed;
+        }
     }
+    let mut start = 0;
+    while start < count {
+        if !moves[start] {
+            start += 1;
+            continue;
+        }
+        let end = start + 1 + moves[(start + 1)..].iter().take_while(|&&m| m).count();
+        let (first, last) = (knots[start].0, knots[end].0);
+        // Tangents depend on frame spacing. Re-measure after retiming so
+        // curved, differently spaced knots approach the same average speed.
+        if end > start + 1 {
+            for _ in 0..6 {
+                let mut distances = Vec::with_capacity(end - start + 1);
+                distances.push(0.);
+                for i in start..end {
+                    let point = rail_curve(i.checked_sub(1).map(|p| knots[p]), knots[i], knots[i + 1], knots.get(i + 2).copied());
+                    distances.push(distances[i - start] + rail_arc_lengths(knots[i].1.position, point)[RAIL_ARC_STEPS]);
+                }
+                let total = distances[end - start];
+                if !total.is_finite() || total <= f32::EPSILON {
+                    break;
+                }
+                let mut changed = false;
+                let mut previous = first;
+                for i in (start + 1)..end {
+                    let desired = first + ((last - first) as f32 * distances[i - start] / total).round() as u32;
+                    // Frame quantization must not remove, overlap or reorder keys.
+                    let frame = desired.clamp(previous + 1, last - (end - i) as u32);
+                    changed |= frame != knots[i].0;
+                    knots[i].0 = frame;
+                    previous = frame;
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        start = end;
+    }
+    if knots.iter().copied().eq(keys.iter().map(|(&f, &pose)| (f, pose))) {
+        return false;
+    }
+    *keys = knots.into_iter().collect();
+    true
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ShotTime {
-    pub first: u32,
-    pub last: u32,
-    pub source: u32,
-}
+#[path = "shot_sequence.rs"]
+mod shot_sequence;
+pub(crate) use shot_sequence::{Shot, ShotEditMap, ShotTake, ShotTime, MAX_SPEED, MAX_TAKES, MIN_SPEED};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -279,6 +339,10 @@ pub struct Sequence {
     shots: Vec<Shot>,
     #[serde(default, skip_serializing_if = "crate::weather::Settings::is_default")]
     pub(crate) weather: crate::weather::Settings,
+    #[serde(default, skip_serializing_if = "crate::season::Season::is_off")]
+    pub(crate) season: crate::season::Season,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) environment: Option<crate::environment_probe::Settings>,
 }
 
 impl Default for Sequence {
@@ -291,6 +355,8 @@ impl Default for Sequence {
             dialogue: None,
             shots: Vec::new(),
             weather: Default::default(),
+            season: Default::default(),
+            environment: None,
         }
     }
 }
@@ -300,38 +366,21 @@ impl Sequence {
         &self.shots
     }
 
-    pub(crate) fn shot_ranges(&self) -> impl Iterator<Item = (u32, &Shot)> {
-        self.shots.iter().scan(0, |start, shot| {
-            let publish_frame = *start;
-            *start += shot.len();
-            Some((publish_frame, shot))
-        })
+    #[cfg(test)]
+    pub(crate) fn shot_at(&self, master: u32) -> Option<ShotTime> {
+        self.shot_edit_map().at(master, self.camera_cuts())
     }
 
-    pub(crate) fn shot_at(&self, master: u32) -> Option<ShotTime> {
-        self.shot_ranges().find_map(|(start, shot)| {
-            (start..start + shot.len()).contains(&master).then(|| ShotTime {
-                first: shot.first,
-                last: shot.last,
-                source: shot.first + (master - start),
-            })
-        })
+    pub(crate) fn shot_edit_map(&self) -> ShotEditMap {
+        ShotEditMap::from_shots(&self.shots)
     }
 
     pub(crate) fn shot_edit_end(&self) -> Option<u32> {
-        self.shots.iter().map(Shot::len).sum::<u32>().checked_sub(1)
-    }
-
-    fn check_shots(shots: &[Shot], source_end: u32) -> Result<()> {
-        anyhow::ensure!(shots.len() <= 256, "Shot Edit supports up to 256 shots");
-        anyhow::ensure!(shots.iter().all(|shot| shot.valid(source_end)), "A shot has an invalid name or source range");
-        anyhow::ensure!(shots.iter().map(Shot::len).sum::<u32>() <= MAX_DURATION_FRAMES,
-            "The assembled edit exceeds {MAX_DURATION_FRAMES} frames");
-        Ok(())
+        Shot::edit_len(&self.shots).checked_sub(1)
     }
 
     pub(crate) fn set_shots(&mut self, shots: Vec<Shot>) -> Result<()> {
-        Self::check_shots(&shots, self.last_frame())?;
+        Shot::validate_tree(&shots, self.last_frame())?;
         self.shots = shots;
         Ok(())
     }
@@ -364,11 +413,12 @@ impl Sequence {
                     a.playback.is_none_or(|p| p.start_frame <= last)
                         && a.animation_sections.iter().all(|s| s.end <= self.duration_frames)
                         && a.face_keys.values().all(|keys| keys.last_key_value().is_none_or(|(&f, _)| f <= last))
+                        && a.body_pose_keys.values().all(|keys| keys.last_key_value().is_none_or(|(&f, _)| f <= last))
                         && a.face_bone_keys.values().all(|keys| keys.last_key_value().is_none_or(|(&f, _)| f <= last))
                         && a.mouth_keys.last_key_value().is_none_or(|(&f, _)| f <= last)
                         && a.foot_keys.values().all(|keys| keys.last_key_value().is_none_or(|(&f, _)| f <= last))
                         && a.left_hand_keys.last_key_value().is_none_or(|(&f, _)| f <= last)
-                        && [&a.lens_keys.focal, &a.lens_keys.focus, &a.lens_keys.aperture]
+                        && [&a.lens_keys.focal, &a.lens_keys.focus, &a.lens_keys.aperture, &a.lens_keys.exposure]
                             .into_iter().all(|keys| keys.last_key_value().is_none_or(|(&f, _)| f <= last))
                 }),
             "Move or remove keys, cuts or clip starts/sections past the new end (frame {last}) first"
@@ -377,9 +427,11 @@ impl Sequence {
     }
 
     pub fn validate(&self, actors: &[Actor]) -> Result<()> {
+        if let Some(probe) = &self.environment { probe.validate()?; }
         self.validate_duration(actors)?;
         anyhow::ensure!(self.weather.valid(), "Invalid weather settings");
-        Self::check_shots(&self.shots, self.last_frame())?;
+        Shot::validate_tree(&self.shots, self.last_frame())?;
+        anyhow::ensure!(Shot::valid_cameras(&self.shots, actors), "A take refers to a missing camera");
         if let Some(dialogue) = &self.dialogue {
             dialogue.validate()?;
         }
@@ -441,6 +493,18 @@ impl Sequence {
         true
     }
 
+    pub(crate) fn smooth_actor_motion(&mut self, actor: usize) -> bool {
+        let Some(keys) = self.tracks.get_mut(&actor).filter(|k| k.len() >= 2) else { return false; };
+        let mut changed = false;
+        for key in keys.values_mut() {
+            if !matches!(key.interpolation, Interpolation::Hold | Interpolation::SmoothMotion) {
+                key.interpolation = Interpolation::SmoothMotion;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn sample(&self, actor: usize, frame: u32) -> Option<Pose> {
         self.sample_subframe(actor, frame as f32)
     }
@@ -462,7 +526,13 @@ impl Sequence {
                     let previous = keys.range(..lo).next_back().map(|(&f, &p)| (f, p));
                     let next = keys.range((std::ops::Bound::Excluded(hi), std::ops::Bound::Unbounded))
                         .next().map(|(&f, &p)| (f, p));
-                    pose.position = rail_position(previous, (lo, a), (hi, b), next, t);
+                    if a.interpolation == Interpolation::SmoothMotion {
+                        // Keep authored Euler angles (including deliberate full turns).
+                        pose.position = track_curve(previous, (lo, a), (hi, b), next, |k| k.position, true)(t);
+                        pose.rotation = track_curve(previous, (lo, a), (hi, b), next, |k| k.rotation, true)(t);
+                    } else {
+                        pose.position = rail_position(previous, (lo, a), (hi, b), next, t);
+                    }
                 }
                 Some(pose)
             }
@@ -506,6 +576,7 @@ impl Sequence {
     }
 
     pub fn actor_removed(&mut self, removed: usize) {
+        Shot::actor_removed(&mut self.shots, removed);
         self.camera_cuts.retain(|_, camera| {
             if *camera == removed {
                 return false;
@@ -724,6 +795,54 @@ mod tests {
     }
 
     #[test]
+    fn distance_retime_keeps_endpoints_holds_stationary_spans_and_pose_values() {
+        let pose = |x, rotation, interpolation| Pose {
+            position: Vec3::X * x,
+            rotation: Vec3::Y * rotation,
+            scale: 1.,
+            scale_axes: Vec3::ONE,
+            interpolation,
+        };
+        let mut keys: BTreeMap<u32, Pose> = [
+            (0, pose(0., 0., Interpolation::Linear)),
+            (24, pose(1., 20., Interpolation::Linear)),
+            (32, pose(5., 30., Interpolation::Hold)),
+            (50, pose(6., 45., Interpolation::Linear)),
+            (55, pose(6., 65., Interpolation::Linear)),
+            (75, pose(8., 90., Interpolation::Linear)),
+        ].into();
+        let old: BTreeMap<_, _> = keys.clone();
+        assert!(retime_camera_rail(&mut keys));
+        assert_eq!(keys.keys().copied().collect::<Vec<_>>(), [0, 6, 32, 50, 55, 75]);
+        assert_eq!(keys[&6].rotation, old[&24].rotation);
+        assert_eq!(keys[&6].position, old[&24].position);
+        assert_eq!(keys[&32], old[&32]);
+        assert_eq!(keys[&50], old[&50]);
+        assert!(!retime_camera_rail(&mut keys));
+    }
+
+    #[test]
+    fn old_cameras_inherit_exposure_and_new_keys_validate_and_round_trip() -> Result<()> {
+        use crate::project::{SceneActor, SceneActorKind};
+        let SceneActor::CineCamera(camera) = SceneActorKind::CineCamera.settings() else { unreachable!() };
+        let legacy = serde_json::to_value(camera)?;
+        assert!(legacy.get("exposure_ev").is_none());
+        let legacy = serde_json::from_value::<crate::project::CameraSettings>(legacy)?;
+        let mut keys: LensKeys = serde_json::from_str(r#"{"focus":{"1":4}}"#)?;
+        assert_eq!(keys.evaluate(legacy, 1.).exposure_ev, None);
+        keys.exposure = [(0, -1.), (8, 3.)].into();
+        let saved = serde_json::from_str::<LensKeys>(&serde_json::to_string(&keys)?)?;
+        assert_eq!(saved.evaluate(legacy, 3.5).exposure_ev, Some(0.75));
+        assert!(saved.valid());
+        assert!(!SceneActor::CineCamera(crate::project::CameraSettings {
+            exposure_ev: Some(f32::NAN), ..legacy
+        }).valid());
+        keys.exposure.insert(5, 8.01);
+        assert!(!keys.valid());
+        Ok(())
+    }
+
+    #[test]
     fn transform_interpolation_round_trips_and_samples_between_frames() -> Result<()> {
         let mut seq: Sequence = serde_json::from_str(
             r#"{"fps":24,"tracks":{"0":{"0":{"position":[0,0,0],"rotation":[0,0,0],"scale":1},"8":{"position":[8,0,0],"rotation":[0,80,0],"scale":9}}}}"#,
@@ -832,9 +951,9 @@ mod tests {
 #[test]
 fn shot_edit_keeps_source_times_when_reordered() -> anyhow::Result<()> {
     let mut seq = Sequence::default();
-    let a = Shot { name: "A".into(), first: 4, last: 7 };
-    let b = Shot { name: "B".into(), first: 80, last: 84 };
-    let c = Shot { name: "C".into(), first: 110, last: 110 };
+    let a = Shot::source("A", 4, 7);
+    let b = Shot::source("B", 80, 84);
+    let c = Shot::source("C", 110, 110);
     seq.set_shots(vec![a.clone(), b.clone(), c.clone()])?;
     assert_eq!(seq.shot_edit_end(), Some(9));
     assert_eq!(seq.shot_at(3).unwrap().source, 7);

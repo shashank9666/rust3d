@@ -89,11 +89,13 @@ impl Editor {
             .default_size(egui::vec2(540., 265.))
             .min_width(300.)
             .vscroll(true)
-            .show(ctx, |ui| self.curve_contents(ui));
+            .show(ctx, |ui| self.curve_contents(ui, 430.));
         self.show_transform_curves = open;
     }
 
-    fn curve_contents(&mut self, ui: &mut egui::Ui) {
+    pub(in crate::editor) fn curve_contents(&mut self, ui: &mut egui::Ui, max_height: f32) {
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-animation-curve-contents"), ui.min_rect()));
         let Some(actor) = self.selected_actor else {
             ui.weak("Select an actor with transform keys in Sequencer.");
             return;
@@ -166,13 +168,14 @@ impl Editor {
                     Linear => "Linear",
                     Hold => "Hold",
                     EaseInOut => "Ease In/Out",
+                    SmoothMotion => "Smooth Motion",
                     Spline => "Spline Position",
                     SplineConstantSpeed => "Spline Position (Constant Speed)",
                 };
                 egui::ComboBox::from_id_salt("key-interpolation")
                     .selected_text(label(mode))
                     .show_ui(ui, |ui| {
-                        for option in [Linear, Hold, EaseInOut, Spline, SplineConstantSpeed] {
+                        for option in [Linear, Hold, EaseInOut, Spline, SplineConstantSpeed, SmoothMotion] {
                             if matches!(option, Spline | SplineConstantSpeed) && !self.project.actors[actor].is_camera() { continue; }
                             ui.selectable_value(&mut mode, option, label(option));
                         }
@@ -189,7 +192,7 @@ impl Editor {
         ui.ctx().data_mut(|d| d.insert_temp(id, channel));
         let graph_size = egui::vec2(
             ui.available_width().max(180.),
-            ui.available_height().clamp(120., 430.),
+            ui.available_height().clamp(120., max_height),
         );
         let (area, response) = ui.allocate_exact_size(graph_size, egui::Sense::click());
         let graph = Rect::from_min_max(

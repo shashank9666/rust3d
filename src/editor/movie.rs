@@ -77,6 +77,31 @@ impl Shutter {
         self.times_in(sequence, frame, 0, sequence.last_frame())
     }
 
+    /// The shutter angle is in edit time. Transform that interval into
+    /// source time, then clip against the selected nested span and camera.
+    fn edit_times(self, shot: crate::sequence::ShotTime) -> ([f32; 8], usize) {
+        let mut times = [shot.source_sample(shot.subframe); 8];
+        let n = self.samples as usize;
+        if self.angle == 0. || n == 1 {
+            return (times, 1);
+        }
+        let exposure = f64::from(self.angle) / 360. * shot.speed;
+        let (before, after) = match self.timing {
+            ShutterTiming::Open => (0., exposure),
+            ShutterTiming::Center => (exposure * 0.5, exposure * 0.5),
+            ShutterTiming::Close => (exposure, 0.),
+        };
+        let open = (shot.subframe - before).max(shot.begin);
+        let close = (shot.subframe + after).min(shot.end);
+        if close <= open {
+            return (times, 1);
+        }
+        for (i, t) in times[..n].iter_mut().enumerate() {
+            *t = shot.source_sample(open + (close - open) * (i as f64 + 0.5) / n as f64);
+        }
+        (times, n)
+    }
+
     fn times_in(self, sequence: &Sequence, frame: u32, first: u32, last: u32) -> ([f32; 8], usize) {
         let mut times = [frame as f32; 8];
         let n = self.samples as usize;
@@ -483,6 +508,8 @@ struct MovieScene {
     unlit: bool,
     cinematic_shadows: bool,
     baked_shadow: Option<Arc<crate::light_bake::Shadow>>,
+    room_lighting: Option<Arc<crate::room_light::ProbeSet>>,
+    environment: Option<crate::environment_probe::Resolved>,
     // Each immutable export snapshot has its own single-worker simulation.
     physics: std::cell::RefCell<crate::physics::Playback>,
     physics_ground: Option<(crate::physics::GroundTransform, crate::landscape::Terrain)>,
@@ -510,8 +537,13 @@ impl MovieScene {
         self.actors[index].evaluated_rig_sample(rig, subframe, self.sequence.fps, || world)
     }
 
+    #[cfg(test)]
     fn view_at(&self, frame: u32, subframe: f32, transforms: &[Mat4]) -> (OrbitCamera, ViewConfig) {
-        let Some(index) = self.sequence.cut_at(frame) else {
+        self.view_at_camera(self.sequence.cut_at(frame), subframe, transforms)
+    }
+
+    fn view_at_camera(&self, index: Option<usize>, subframe: f32, transforms: &[Mat4]) -> (OrbitCamera, ViewConfig) {
+        let Some(index) = index else {
             return (self.camera, self.view);
         };
         let actor = &self.actors[index];
@@ -539,6 +571,18 @@ impl MovieScene {
         subframe: f32,
         temporal: Option<(usize, usize)>,
     ) -> Result<()> {
+        self.render_at_camera(viewport, size, frame, subframe, self.sequence.cut_at(frame), temporal)
+    }
+
+    fn render_at_camera(
+        &self,
+        viewport: &mut Viewport,
+        size: [u32; 2],
+        frame: u32,
+        subframe: f32,
+        camera_index: Option<usize>,
+        temporal: Option<(usize, usize)>,
+    ) -> Result<()> {
         let adjustments = self
             .blueprint
             .evaluate_subframe(subframe, self.sequence.fps);
@@ -555,15 +599,15 @@ impl MovieScene {
                     .unwrap_or_else(|| self.transform(index, subframe, adjustments.get(&index)))
             })
             .collect();
-        let (camera, config) = self.view_at(frame, subframe, &transforms);
+        let (camera, config) = self.view_at_camera(camera_index, subframe, &transforms);
+        let shot = camera_index
+            .and_then(|i| Some((i, self.actors.get(i)?.scene_at(subframe)?)));
         viewport.fov_deg = config.fov_deg;
         // Keep vertical FOV, but fill portrait output instead of insetting a wide filmback.
         viewport.sensor_aspect = if size[0] < size[1] {
             None
         } else {
-            self.sequence
-                .cut_at(frame)
-                .and_then(|i| self.actors.get(i)?.scene_at(subframe)?.cine_lens())
+            shot.and_then(|(_, scene)| scene.cine_lens())
                 .and_then(crate::project::CineLens::gate_aspect)
         };
         viewport.projection = config.projection;
@@ -571,20 +615,20 @@ impl MovieScene {
         viewport.far_clip = config.far_clip;
         viewport.show_grid = false;
         viewport.unlit = self.unlit;
+        viewport.set_environment(self.environment.as_ref());
+        viewport.set_room_lighting(self.room_lighting.clone());
         viewport.outdoor = self.outdoor;
-        viewport.exposure_ev = self.exposure_ev;
+        viewport.exposure_ev = shot.and_then(|(_, scene)| match scene {
+            SceneActor::Camera(settings) | SceneActor::CineCamera(settings) => settings.exposure_ev,
+            _ => None,
+        }).unwrap_or(self.exposure_ev);
         viewport.display_grade = self.display_grade;
         viewport.finish_frame = frame;
-        viewport.focus_blur = self
-            .sequence
-            .cut_at(frame)
-            .and_then(|i| {
-                let SceneActor::CineCamera(settings) = self.actors.get(i)?.scene_at(subframe)? else {
-                    return None;
-                };
-                // Resolve using animated actor transforms at the shutter sample time.
-                settings.with_tracking_focus(i, camera, |target| transforms.get(target).copied()).focus_blur()
-            });
+        viewport.focus_blur = shot.and_then(|(i, scene)| {
+            let SceneActor::CineCamera(settings) = scene else { return None; };
+            // Resolve using animated actor transforms at the shutter sample time.
+            settings.with_tracking_focus(i, camera, |target| transforms.get(target).copied()).focus_blur()
+        });
         viewport.particle_time = time;
         viewport.cloud_time = time;
         viewport.set_timeline_scene_effects(
@@ -1053,10 +1097,34 @@ impl Editor {
             unlit: self.gpu.unlit,
             cinematic_shadows: opts.cinematic_shadows,
             baked_shadow: self.active_baked_shadow(),
+            room_lighting: self.active_room_lighting(),
+            environment: if self.project.sequence.environment.is_some() {
+                Some(self.active_environment_probe().context(
+                    "HDRI is not ready. Check Window → Environment Light Mixer → HDRI Lighting."
+                )?)
+            } else { None },
             physics: crate::physics::Playback::new(physics).into(),
             physics_ground,
             dialogue,
         })
+    }
+
+    pub(in crate::editor) fn render_shot_monitor(
+        &mut self,
+        monitor: &mut Option<Viewport>,
+        size: [u32; 2],
+        shot: crate::sequence::ShotTime,
+    ) -> Result<egui::TextureId> {
+        let mut options = Options::for_format(
+            &self.project.root, "monitor", [2, 2], 0, 0, ExportFormat::PngSequence,
+        )?;
+        options.cinematic_shadows =
+            self.chrome.performance.shadow_tier >= crate::viewport::CINEMATIC_SHADOW_TIER;
+        let scene = self.movie_snapshot(&options)?;
+        let preview = monitor.get_or_insert_with(|| Viewport::new(&self.gpu.render_state()));
+        preview.set_baked_shadow(scene.baked_shadow.clone());
+        scene.render_at_camera(preview, size, shot.source, shot.source_sample(shot.subframe), shot.camera, None)?;
+        preview.texture_id().context("No Shot Edit display texture")
     }
 
     fn start_movie(&mut self, opts: Options, ctx: &egui::Context) -> Result<()> {
@@ -1132,14 +1200,13 @@ fn render_frames(
     progress.set_phase(ExportPhase::Frames);
     viewport.set_baked_shadow(scene.baked_shadow.clone());
     let mut staging = None;
+    let edit = opts.shot_edit.then(|| scene.sequence.shot_edit_map());
     for frame in opts.first..=opts.last {
         check_cancel(progress)?;
-        let (source, exposure) = if opts.shot_edit {
-            let shot = scene.sequence.shot_at(frame).context("Missing shot at export frame")?;
-            (shot.source, opts.shutter.times_in(&scene.sequence, shot.source, shot.first, shot.last))
-        } else {
-            (frame, opts.shutter.times(&scene.sequence, frame))
-        };
+        let shot = edit.as_ref().map(|map| {
+            map.at(frame, scene.sequence.camera_cuts()).context("Missing shot at export frame")
+        }).transpose()?;
+        let exposure = shot.map_or_else(|| opts.shutter.times(&scene.sequence, frame), |time| opts.shutter.edit_times(time));
         let (times, n) = preserve_export_coverage(exposure, opts.shutter.samples);
         if frame == opts.first {
             progress.samples.store(n as u32, Relaxed);
@@ -1149,7 +1216,12 @@ fn render_frames(
             if frame == opts.first {
                 progress.sample.store((i + 1) as u32, Relaxed);
             }
-            scene.render(viewport, size, source, time, (n > 1).then_some((i, n)))?;
+            let temporal = (n > 1).then_some((i, n));
+            if let Some(shot) = shot {
+                scene.render_at_camera(viewport, size, shot.source, time, shot.camera, temporal)?;
+            } else {
+                scene.render(viewport, size, frame, time, temporal)?;
+            }
         }
         output(viewport, &mut staging, frame)?;
         progress.written.fetch_add(1, Relaxed);
@@ -1349,6 +1421,10 @@ fn export_movie(
         })
     })
 }
+
+#[cfg(test)]
+#[path = "shot_movie_test.rs"]
+mod shot_movie_test;
 
 #[cfg(test)]
 #[path = "movie_cut_test.rs"]
@@ -1906,6 +1982,8 @@ mod tests {
             display_grade: app.display_grade(), outdoor: app.project.outdoor, unlit: false,
             cinematic_shadows: false,
             baked_shadow: app.active_baked_shadow(),
+            room_lighting: app.active_room_lighting(),
+            environment: None,
             physics: crate::physics::Playback::new(physics).into(), physics_ground: None, dialogue: None,
         };
         if let Ok(raw) = std::env::var("R3D_CONTACT_FOOT_ACTOR") {
@@ -2010,7 +2088,7 @@ mod tests {
             sequence: app.project.sequence.clone(), blueprint: Default::default(),
             widget_blueprint: Default::default(), camera: OrbitCamera::default(),
             view: ViewConfig::default(), exposure_ev: 0., display_grade: Default::default(),
-            outdoor: false, unlit: true, cinematic_shadows: false, baked_shadow: None, physics: Default::default(), physics_ground: None, dialogue: None,
+            outdoor: false, unlit: true, cinematic_shadows: false, baked_shadow: None, room_lighting: None, environment: None, physics: Default::default(), physics_ground: None, dialogue: None,
         };
         let camera_at = |time| {
             let matrices: Vec<_> = (0..scene.actors.len()).map(|i| scene.transform(i, time, None)).collect();
@@ -2075,7 +2153,7 @@ mod tests {
             camera: OrbitCamera::default(),
             view: ViewConfig::default(),
             exposure_ev: 0., display_grade: Default::default(), outdoor: false,
-            unlit: false, cinematic_shadows: false, baked_shadow: None, physics: Default::default(), physics_ground: None, dialogue: None,
+            unlit: false, cinematic_shadows: false, baked_shadow: None, room_lighting: None, environment: None, physics: Default::default(), physics_ground: None, dialogue: None,
         };
         let mut viewport = Viewport::new_capture(&gpu);
         scene.render(&mut viewport, [64, 64], 2, 2., None)?;
@@ -2124,7 +2202,7 @@ mod tests {
             outdoor: false,
             unlit: false,
             cinematic_shadows: false,
-            baked_shadow: None,
+            baked_shadow: None, room_lighting: None, environment: None,
             physics: Default::default(),
             physics_ground: None,
             dialogue: None,
@@ -2814,7 +2892,7 @@ mod tests {
             outdoor: false,
             unlit: false,
             cinematic_shadows: false,
-            baked_shadow: None,
+            baked_shadow: None, room_lighting: None, environment: None,
             physics: Default::default(),
             physics_ground: None,
             dialogue: None,

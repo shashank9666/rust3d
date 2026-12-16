@@ -4,11 +4,13 @@ mod asset_editors;
 mod asset_modes;
 mod autosave;
 mod baked_lighting;
+mod room_lighting;
 mod blueprint_ui;
 mod camera_menu;
 pub(crate) mod commands;
 mod details_panel;
 mod environment_mixer;
+mod environment_probe_ui;
 mod gizmo;
 mod file_menu;
 mod landscape_weights;
@@ -233,6 +235,7 @@ pub struct Editor {
     file_ui: file_menu::FileUi,
     window_ui: window_menu::WindowUi,
     environment_mixer: environment_mixer::EnvironmentMixer,
+    environment_probe_ui: environment_probe_ui::EnvironmentProbeUi,
     preferences: Option<EditorSettings>,
     preferences_error: Option<String>,
     project_settings: project_settings::ProjectSettingsUi,
@@ -272,6 +275,7 @@ pub struct Editor {
     dirty: bool,
     autosave: autosave::Autosave,
     baked_lighting: Option<baked_lighting::BakedLighting>,
+    room_lighting: room_lighting::RoomLighting,
     exit_prompt: bool,
     project_prompt: Option<Page>,
     project_request: Option<Page>,
@@ -834,6 +838,7 @@ impl Editor {
             file_ui: Default::default(),
             window_ui: Default::default(),
             environment_mixer: Default::default(),
+            environment_probe_ui: Default::default(),
             preferences: None,
             preferences_error: None,
             project_settings: Default::default(),
@@ -882,6 +887,7 @@ impl Editor {
             dirty: false,
             autosave: Default::default(),
             baked_lighting: None,
+            room_lighting: Default::default(),
             exit_prompt: false,
             project_prompt: None,
             project_request: None,
@@ -891,6 +897,7 @@ impl Editor {
             editor.apply_layout_preset(layout);
         }
         editor.restore_baked_lighting();
+        editor.restore_room_lighting();
         if let Some(error) = settings_error {
             editor.status = (false, error);
         }
@@ -2361,12 +2368,17 @@ impl Editor {
     }
 
     fn displayed_view(&self) -> (OrbitCamera, ViewConfig) {
+        let (camera, config, _) = self.displayed_camera();
+        (camera, config)
+    }
+
+    fn displayed_camera(&self) -> (OrbitCamera, ViewConfig, Option<crate::project::CameraSettings>) {
         let config = self.free_view_config();
         if let Some((camera, settings)) = self.active_camera_index()
             .and_then(|index| self.resolved_scene_camera_at(index)) {
-            (camera, settings.view_config(config))
+            (camera, settings.view_config(config), Some(settings))
         } else {
-            (self.camera, config)
+            (self.camera, config, None)
         }
     }
 
@@ -2769,7 +2781,8 @@ impl Editor {
                 let px = performance.scaled(px);
                 self.refresh_modeling_preview();
                 self.prepare_asset_modes(self.modes.active == modes::EditorMode::Fracture);
-                let (view_camera, config) = self.displayed_view();
+                let (view_camera, config, camera_settings) = self.displayed_camera();
+                let fallback_ev = self.viewport_exposure_ev();
                 let animated_count = self.refresh_rig_poses(self.selected_actor);
                 let effects: Vec<_> = self
                     .project
@@ -2810,9 +2823,14 @@ impl Editor {
                 );
                 let shadow = self.active_baked_shadow().filter(|_| performance.shadow_tier != 1);
                 self.gpu.set_baked_shadow(shadow.clone());
-                self.gpu.sensor_aspect = self
-                    .active_camera_index()
-                    .and_then(|i| self.project.actors[i].scene.as_ref()?.cine_lens())
+                let room = self.active_room_lighting();
+                self.gpu.set_room_lighting(room.clone());
+                let environment = self.active_environment_probe();
+                self.gpu.set_environment(environment.as_ref());
+                let cine_settings = self.active_camera_index()
+                    .filter(|&i| matches!(self.project.actors[i].scene, Some(crate::project::SceneActor::CineCamera(_))))
+                    .and(camera_settings);
+                self.gpu.sensor_aspect = cine_settings.and_then(|settings| settings.lens)
                     .and_then(crate::project::CineLens::gate_aspect);
                 let inset = self
                     .selected_actor
@@ -2837,7 +2855,7 @@ impl Editor {
                 self.gpu.projection = config.projection;
                 self.gpu.near_clip = config.near_clip;
                 self.gpu.far_clip = config.far_clip;
-                self.gpu.exposure_ev = self.viewport_exposure_ev();
+                self.gpu.exposure_ev = camera_settings.and_then(|c| c.exposure_ev).unwrap_or(fallback_ev);
                 let post_show = self.chrome.show.post;
                 self.gpu.screen_ambient_occlusion = post_show.ambient_occlusion;
                 let bloom_taps = performance.bloom_taps();
@@ -2850,15 +2868,8 @@ impl Editor {
                 self.gpu.display_grade.edge_aa = performance.edge_aa;
                 self.gpu.display_grade.fxaa = performance.fxaa;
                 self.gpu.finish_frame = self.transport.frame();
-                self.gpu.focus_blur = self
-                    .active_camera_index()
-                    .filter(|_| preview_dof)
-                    .and_then(|i| {
-                        if !matches!(self.project.actors[i].scene, Some(crate::project::SceneActor::CineCamera(_))) {
-                            return None;
-                        }
-                        self.resolved_scene_camera_at(i)?.1.focus_blur()
-                    });
+                self.gpu.focus_blur = cine_settings.filter(|_| preview_dof)
+                    .and_then(crate::project::CameraSettings::focus_blur);
                 self.gpu.show_grid = !piloting
                     && !cinematic
                     && self.settings.show_grid.unwrap_or(
@@ -2929,7 +2940,7 @@ impl Editor {
                     let work = self.gpu.work;
                     let label = if work.reused { "Cached frame" } else { "New frame" };
                     let bloom = if work.bloom_taps == 0 { "off".into() } else {
-                        format!("{} samples/px", work.bloom_taps)
+                        format!("{} glow band(s)", if work.bloom_taps < 8 { 1 } else if work.bloom_taps < 24 { 2 } else { 3 })
                     };
                     let tex = self.gpu.texture_memory();
                     let mib = |bytes| bytes as f64 / (1024. * 1024.);
@@ -3040,7 +3051,7 @@ impl Editor {
                     preview.fov_deg = fov;
                     preview.near_clip = lens_settings.near_clip_m.or(config.near_clip);
                     preview.far_clip = config.far_clip;
-                    preview.exposure_ev = self.gpu.exposure_ev;
+                    preview.exposure_ev = lens_settings.exposure_ev.unwrap_or(fallback_ev);
                     preview.display_grade = self.gpu.display_grade;
                     preview.finish_frame = self.gpu.finish_frame;
                     preview.temporal_aa = performance.temporal_aa;
@@ -3057,6 +3068,8 @@ impl Editor {
                     if !self.chrome.show.particles { preview.hide_precipitation(); }
                     preview.apply_shadow_tier(performance.shadow_tier);
                     preview.set_baked_shadow(shadow);
+                    preview.set_room_lighting(room);
+                    preview.set_environment(environment.as_ref());
                     let clean: Vec<_> = instances
                         .iter()
                         .map(|i| Instance {
@@ -3195,6 +3208,7 @@ impl Editor {
     pub(crate) fn draw(&mut self, ctx: &egui::Context) {
         self.release_animation_preview();
         self.tick_weather(ctx);
+        self.tick_environment_probe(ctx);
         let drawer_shortcuts = self.preferences.is_none()
             && !self.project_settings.open
             && !self.blueprint_ui.is_open()

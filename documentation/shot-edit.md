@@ -29,7 +29,7 @@ dialogue.
    **Export Full Edit** or **Shot > Export This Shot** from the master edit.
    Movie and PNG ranges use edit frame numbers. Motion blur stays within the
    active nested span and camera cut. MP4 dialogue follows the same retiming;
-   changing speed also changes dialogue pitch. The preview remains silent.
+   changing speed also changes dialogue pitch. On Windows, Play Edit now previews the dialogue with the same source-range and speed mapping as export, including the currently opened nested take. It shares Sequencer's Audio preview and audible-scrubbing switches. Pause, closing the window and leaving Sequencer stop playback.
 6. Save to keep edits and active takes. Undo and redo affect the arrangement,
    not the source keys. Existing flat edits still load with no retiming or
    take changes.

@@ -656,6 +656,10 @@ impl Transport {
         self.playing = true;
     }
 
+    pub(crate) fn playback_rate(&self) -> i8 {
+        if self.shuttle == 0 { 1 } else { self.shuttle }
+    }
+
     pub fn tick(&mut self, seconds: f32, fps: u32) {
         if !self.playing {
             return;

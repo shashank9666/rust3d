@@ -1,4 +1,5 @@
 //! A bounded, portable PCM dialogue section.
+pub(crate) mod preview;
 use crate::sequence::{MAX_LAST_FRAME, RATES};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -10,7 +11,7 @@ use std::{
 
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Dialogue {
     id: String,
@@ -101,7 +102,13 @@ impl Dialogue {
             "Invalid Shot Edit dialogue range");
         let bytes = read_bounded(&root.join("Content").join("Audio").join(format!("{}.wav", self.id)))
             .context("Dialogue WAV is missing or cannot be opened")?;
-        let audio = Wave::parse(&bytes)?;
+        self.render_shot_edit_data(&bytes, sequence, first, last)
+    }
+
+    pub(super) fn render_shot_edit_data(&self, bytes: &[u8], sequence: &crate::sequence::Sequence,
+        first: u32, last: u32) -> Result<Option<Vec<u8>>> {
+        let fps = sequence.fps;
+        let audio = Wave::parse(bytes)?;
         ensure!(audio.sample_count() == self.samples && audio.rate == self.rate,
             "Dialogue WAV changed since import; add it again");
         let at = |frame: u32| (u64::from(frame) * u64::from(audio.rate) / u64::from(fps)) as usize;
@@ -193,7 +200,12 @@ impl Dialogue {
                 .join(format!("{}.wav", self.id)),
         )
         .context("Dialogue WAV is missing or cannot be opened")?;
-        let audio = Wave::parse(&bytes)?;
+        self.render_range_data(&bytes, fps, first, last)
+    }
+
+    pub(super) fn render_range_data(&self, bytes: &[u8], fps: u32,
+        first: u32, last: u32) -> Result<Option<Vec<u8>>> {
+        let audio = Wave::parse(bytes)?;
         ensure!(
             audio.sample_count() == self.samples && audio.rate == self.rate,
             "Dialogue WAV changed since import; add it again"

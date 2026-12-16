@@ -953,6 +953,9 @@ mod grounded_feet;
 #[path = "vrm_constraints.rs"]
 mod vrm_constraints;
 
+#[path = "retarget_facing.rs"]
+mod retarget_facing;
+
 #[derive(Clone, Debug)]
 pub struct Rig {
     constraints: vrm_constraints::Plan,
@@ -1317,7 +1320,7 @@ impl Rig {
     /// Reconcile a source A-pose with a target T-pose before transferring
     /// motion. Both arm segments must be mapped and keyed, or retain the
     /// original rest-relative behavior. Never change either skeleton's bind pose.
-    fn align_arm_rest(&self, source: &Rig, clip: &Clip, rest: &mut [Option<RestJoint>]) {
+    fn align_arm_rest(&self, source: &Rig, clip: &Clip, rest: &mut [Option<RestJoint>], source_basis: Quat) {
         let from = source.global_poses(&source.local);
         let to = self.global_poses(&self.local);
         for names in [
@@ -1335,7 +1338,7 @@ impl Rig {
             let positions = |matrices: &[Mat4], ids: [usize; 3]| {
                 ids.map(|i| matrices[i].w_axis.truncate())
             };
-            let Some([upper, lower]) = arm_rest_alignment(positions(&from, src), positions(&to, dst))
+            let Some([upper, lower]) = arm_rest_alignment(positions(&from, src).map(|p| source_basis * p), positions(&to, dst))
                 else { continue; };
             if dst[..2].iter().any(|&i| rest[i].is_none()) { continue; }
             // Carry the forearm's corrected frame into hands and fingers so
@@ -1355,13 +1358,23 @@ impl Rig {
         }
     }
 
-    pub(crate) fn retarget_clip(&self, source: &Rig, index: usize, hip_motion: bool) -> Result<Clip> {
+    pub(crate) fn retarget_clip(&self, source: &Rig, index: usize, hip_motion: bool, align_facing: bool) -> Result<Clip> {
         ensure!(self.retarget_destination(), "Choose a VRM or GLB with humanoid joint bindings");
         let clip = source.retarget_sources().get(index).context("No compatible embedded source clip")?;
         let mut rest = self.retarget_rest_pose();
-        if !source.animation_only() { self.align_arm_rest(source, clip, &mut rest); }
+        // Convert only the source common frame. Local rotations and bind matrices
+        // stay untouched, and hip vectors use this same basis exactly once.
+        let basis = if align_facing { retarget_facing::source_basis(source, self) } else { Quat::IDENTITY };
+        let mut source_rest = source.retarget_rest_pose();
+        if basis != Quat::IDENTITY {
+            for joint in source_rest.iter_mut().flatten() {
+                joint.common_rotation = (basis * joint.common_rotation).normalize();
+                joint.common_parent_rotation = (basis * joint.common_parent_rotation).normalize();
+            }
+        }
+        if !source.animation_only() { self.align_arm_rest(source, clip, &mut rest, basis); }
         let map = clip_retarget::map_joints(&source.humanoid, &self.humanoid,
-            &source.retarget_rest_pose(), &rest, None)?;
+            &source_rest, &rest, None)?;
         let hip_scale = if hip_motion {
             let &s = source.humanoid.get("hips").context("The source rig has no mapped hips")?;
             let &t = self.humanoid.get("hips").context("The target rig has no mapped hips")?;

@@ -15,6 +15,10 @@
 4. Select the source clip. Leave **Include Hip Motion** off for in-place body performance; turn it on if the source includes hips translation and you want to carry over travel. VRMA hip travel scales to the target's rest hip height. If you bake that travel to Transform keys, do not also apply it as an independent movement path.
 5. Trim or move the resulting animation section like another clip. Save the project to retain the generated clip, its source, and the retarget recipe.
 
+Newly added motion also aligns upright humanoids that face different directions in their imported rest poses. It uses agreeing left/right shoulder and hip landmarks, not the file extension, and carries hip travel through the same yaw correction once. A-to-T arm correction is then evaluated in that common frame. Missing, crossed or inconsistent landmarks retain the previous rest-space fallback rather than guessing.
+
+Previously saved retarget recipes keep their original behavior and clip indices. To use the corrected mapping in an older scene, add the source clip again with the normal imported-motion picker and replace the desired section; this does not alter the old clip or an embedded/baked performance. This is automatic yaw/rest-space alignment, not a full interactive IK retarget editor or a guarantee of planted feet on different body proportions.
+
 The same mapped bones can have different bind orientations across source and target. Rust3D converts the rotation through their rest-space bases rather than copying local quaternion components. The current VRMA path handles body motion only. It does not apply expression, LookAt or custom channel tracks, collapse unmatched optional bones onto neighboring target bones, or export VRMA. The skin and other sequence layers remain independent.
 
 [VRM Animation 1.0 format and rest-pose compatibility](https://github.com/vrm-c/vrm-specification/blob/master/specification/VRMC_vrm_animation-1.0/README.md). [glTF 2.0 specification](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html).

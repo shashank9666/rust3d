@@ -32,7 +32,7 @@ Use **Cine Camera > Details > Exposure > Override Viewport Exposure** to set a f
 1. Import and place a compatible rigged GLB or VRM. Use **Skeletal Animation** to pick an embedded clip, or add a clip section in Sequencer.
 2. Move, trim and overlap clip sections for timing and blending. Keep world travel on the Transform track. For an in-place clip, leave hip travel off. Use authored foot plants at stance changes; retargeting does not add them automatically.
 3. On a compatible VRM character, use **Pose** to key a left-hand target. The target works in model space and is limited by arm reach. Use **Mouth** to key vowel expressions or import timed mouth cues as editable keys. This is not automatic lip sync.
-4. Use **Audio → Add or replace WAV** to place dialogue. MP4 mixes the audio when the export overlaps the section. The editor preview for this dialogue track is silent.
+4. Use **Audio → Add or replace WAV** to place dialogue. MP4 mixes the audio when the export overlaps the section. On Windows, **Audio > Preview Dialogue Audio** plays it through the default audio device during normal-speed playback. **Audible Scrubbing** plays an 80 ms, edge-faded grain when a paused playhead moves. Pause, closing/hiding Sequencer, project switching and project/import/preferences dialogs stop the preview. Shuttle playback is silent. These session-only switches do not mute exported audio. Device/file errors appear in Audio and the status bar; no device volume is changed.
 5. **Freeze Pose as Static Mesh** saves a separate GLB of the current pose. It does not export timeline animation.
 6. The animation node editor connects time and math to actor transform offsets for procedural motion.
 
@@ -86,3 +86,5 @@ Baking requires a single non-looping section, an empty Transform track, and no s
 ### Plant a foot on a slope
 
 In **Pose > Left/Right Foot Plant**, choose **Plant on Landscape** at a stance frame. Rust3D samples a small patch below the ankle, aligns the sole and holds the toes, then saves an editable world-space contact. Use **Release** at toe-off. A contact fades out as the leg moves out of reach. This requires a nearby, visible Landscape and a mapped ankle/toe with usable sole weights; it does not automatically find stance frames or probe arbitrary imported meshes during playback.
+
+Dialogue preview uses the same PCM range mapping as MP4 export. It caches the imported WAV while the section is unchanged, and builds the remaining playback range on start or a discontinuous seek. This is not streaming audio; the existing PCM render-range bound still applies to long assembled edits. Only the existing mono/stereo 16-bit PCM dialogue track is supported, not a multitrack mixer or live microphone. Non-Windows previews remain silent.

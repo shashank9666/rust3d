@@ -969,6 +969,8 @@ impl Editor {
         ui.strong("Dialogue Audio");
         #[cfg(target_os = "windows")]
         if ui.button("Add or replace WAV…").clicked() {
+            self.transport.pause();
+            self.dialogue_preview.stop();
             if let Some(path) = rfd::FileDialog::new()
                 .set_title("Choose dialogue WAV")
                 .add_filter("16-bit PCM WAV", &["wav"])
@@ -1018,7 +1020,20 @@ impl Editor {
                 ui.close_menu();
             }
         }
-        ui.weak("Included in MP4 export. Timeline preview is silent.");
+        ui.separator();
+        let audible = ui.checkbox(&mut self.dialogue_preview.enabled, "Preview Dialogue Audio");
+        let scrub = ui.checkbox(&mut self.dialogue_preview.scrub, "Audible Scrubbing");
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(egui::Id::new("test-dialogue-preview"), audible.rect);
+            d.insert_temp(egui::Id::new("test-dialogue-scrub"), scrub.rect);
+        });
+        #[cfg(not(test))]
+        let _ = (audible, scrub);
+        ui.weak("Windows: normal-speed playback and 80 ms seek previews. Shuttle is silent.");
+        ui.weak("Preview switches do not change the audio included in MP4 exports.");
+        if let Some(error) = &self.dialogue_preview.error { ui.colored_label(ERROR, error); }
+
     }
 
     fn import_dialogue(&mut self, path: &std::path::Path, frame: u32) {
@@ -2252,4 +2267,73 @@ fn transport_button(
         }
     }
     r
+}
+
+impl Editor {
+    pub(super) fn sync_dialogue_preview(&mut self) {
+        let active = self.show_sequencer && !self.chrome.immersive && !self.exit_prompt
+            && self.project_prompt.is_none() && self.project_request.is_none()
+            && !self.show_import && self.preferences.is_none();
+        let (frame, playing, shots) = if let Some((frame, playing, shots)) =
+            self.shot_edit.audio_context(&self.project.sequence) {
+            (frame, playing, Some(shots))
+        } else { (self.transport.frame, self.transport.playing, None) };
+        let active = active && (shots.is_some() || self.transport.playback_rate() == 1);
+        let previous = self.dialogue_preview.error.clone();
+        self.dialogue_preview.update(&self.project.root, &self.project.sequence, shots,
+            frame, playing, active, std::time::Instant::now());
+        if self.dialogue_preview.error != previous {
+            if let Some(error) = &self.dialogue_preview.error { self.status = (false, error.clone()); }
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+#[ignore = "requires native wgpu and opens the default Windows audio device"]
+fn dialogue_audio_ui_play_pause_seek_hide_and_switch() -> anyhow::Result<()> {
+    let gpu = super::tests::offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;
+    let dir = tempfile::tempdir()?;
+    let wav = dir.path().join("dialogue.wav");
+    std::fs::write(&wav, crate::audio::fixture_wave())?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), crate::project::Project::open(dir.path())?)?;
+    app.show_sequencer = true;
+    app.import_dialogue(&wav, 0);
+    let ctx = egui::Context::default();
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.,600.))), events, ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.dialogue_menu(ui, 0));
+        });
+    };
+    draw(&mut app, vec![]);
+    let click = |app: &mut Editor, id: &str| {
+        let pos = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(id))).unwrap().center();
+        for pressed in [true, false] {
+            draw(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE }]);
+        }
+    };
+    app.run_sequence_shortcut(super::commands::Action::SeqPlay);
+    app.sync_dialogue_preview();
+    assert!(app.dialogue_preview.error.is_none(), "{:?}", app.dialogue_preview.error);
+    assert!(app.dialogue_preview.output_is_open());
+    click(&mut app, "test-dialogue-preview");
+    app.sync_dialogue_preview();
+    assert!(!app.dialogue_preview.output_is_open());
+    click(&mut app, "test-dialogue-preview");
+    app.sync_dialogue_preview();
+    assert!(app.dialogue_preview.output_is_open());
+    app.run_sequence_shortcut(super::commands::Action::SeqPause);
+    app.sync_dialogue_preview();
+    assert!(!app.dialogue_preview.output_is_open());
+    app.seek_sequence(1); app.sync_dialogue_preview();
+    assert!(app.dialogue_preview.output_is_open());
+    app.toggle_sequencer(); app.sync_dialogue_preview();
+    assert!(!app.dialogue_preview.output_is_open());
+    app.toggle_sequencer();
+    app.run_sequence_shortcut(super::commands::Action::SeqPlay); app.sync_dialogue_preview();
+    assert!(app.dialogue_preview.output_is_open());
+    app.finish_project_switch();
+    assert!(!app.dialogue_preview.output_is_open());
+    Ok(())
 }

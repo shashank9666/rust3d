@@ -21,6 +21,12 @@ struct ShotDraft {
 }
 
 impl ShotEditUi {
+    pub(super) fn audio_context<'a>(&self, sequence: &'a crate::sequence::Sequence)
+        -> Option<(f64, bool, &'a [Shot])> {
+        self.open.then(|| (self.cursor, self.playing,
+            children_at(sequence.shots(), &self.path).unwrap_or_default()))
+    }
+
     fn advance(&mut self, elapsed: f32, fps: u32, end: u32) {
         if self.playing {
             // The final frame occupies [end, end + 1). Clamping to its start

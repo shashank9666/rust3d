@@ -267,6 +267,7 @@ pub struct Editor {
     widget_ui: widget_ui::WidgetUi,
     follow_camera_cuts: bool,
     transport: Transport,
+    dialogue_preview: crate::audio::preview::Preview,
     track_search: String,
     focus_track_search: bool,
     pose_draft: Option<(usize, u32, Pose)>,
@@ -879,6 +880,7 @@ impl Editor {
             widget_ui: Default::default(),
             follow_camera_cuts: false,
             transport: Transport::with_last_frame(last_frame),
+            dialogue_preview: Default::default(),
             track_search: String::new(),
             focus_track_search: false,
             pose_draft: None,
@@ -3351,6 +3353,7 @@ impl Editor {
             self.sequencer(ctx);
             self.shot_edit_window(ctx);
         }
+        self.sync_dialogue_preview();
         self.refresh_physics();
         self.viewport(
             ctx,
@@ -3409,6 +3412,7 @@ impl Editor {
     }
 
     pub(crate) fn finish_project_switch(&mut self) {
+        self.dialogue_preview.stop();
         self.finish_autosave(false);
     }
 

@@ -6,6 +6,16 @@ The [original 124-item checklist](ue5_gap_analysis_checklist.md) is preserved as
 
 ## Current implementation batch
 
+### Character authoring
+
+| ID | Status | Scope |
+| --- | --- | --- |
+| 1 | Partial | Compatible meshes share a named profile with hierarchy, rest matrices, humanoid bindings, sockets and hip transfer preference. Standalone JSON import and export allow reuse across projects. Mesh skin data is still held by each rig. |
+| 2 | Partial | Named joint sockets and two-joint virtual bones support translation and rotation offsets. Bake to actor transform keys or another rig's left hand. Attachments need rebaking when the source changes. |
+| 61 | Partial | The searchable skeleton tree shows imported skin joints and selects a socket parent. Editing the underlying joint hierarchy remains open. |
+
+See [Shared skeletons and sockets](skeletons-and-sockets.md) for compatibility rules, examples and checks.
+
 ### Cinematic editing and viewport tools
 
 See [Motion and measurement tools](motion-and-measurement.md) for commands, limits and regression tests. The original checklist remains intact.

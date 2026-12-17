@@ -9,6 +9,8 @@
 | [Landscape and environment](landscape-environment-editor.md) | Landscape, weather, seasons and HDRI |
 | [Baked room lighting](room-lighting.md) | Local diffuse bounce and rough reflections |
 | [Animation and cameras](animation-and-cameras.md) | Timeline, rigged characters, dialogue, lenses and cuts |
+| [Shared skeletons and sockets](skeletons-and-sockets.md) | Skeleton files, joint search, virtual bones, prop attachments and hand IK |
+| [Motion and measurement](motion-and-measurement.md) | Transform retiming, onion skins, motion trails, Game View and measurement |
 | [Rendering and export](rendering-and-export.md) | Preview settings, image sequences, movies and troubleshooting |
 | [Renderer Preview](renderer-preview.md) | Custom shaders, MCP, and experimental rendering |
 | [Widget Blueprint Studio](widget-blueprints.md) | Widget layout, visual scripting and interactive preview |

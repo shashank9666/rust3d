@@ -1,0 +1,387 @@
+use crate::{
+    project::Project,
+    sequence::{Interpolation, Pose},
+};
+use anyhow::{ensure, Context, Result};
+use glam::{EulerRot, Mat4, Quat, Vec3};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Hierarchy {
+    pub parents: Vec<Option<usize>>,
+    pub rest: Vec<[f32; 16]>,
+    pub joints: Vec<usize>,
+    pub bindings: BTreeMap<String, usize>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Socket {
+    pub name: String,
+    pub joint: usize,
+    pub aim: Option<usize>,
+    pub offset: Vec3,
+    pub degrees: Vec3,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Skeleton {
+    pub name: String,
+    pub hierarchy: Hierarchy,
+    pub hip_motion: bool,
+    pub sockets: Vec<Socket>,
+}
+
+fn name_valid(s: &str) -> bool {
+    !s.is_empty() && s.trim() == s && s.len() <= 96 && !s.chars().any(char::is_control)
+}
+
+impl Skeleton {
+    pub(crate) fn export(&self, path: &std::path::Path) -> Result<()> {
+        validate(std::slice::from_ref(self))?;
+        let directory = path.parent().context("Select an output directory")?;
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        serde_json::to_writer_pretty(&mut file, self)?;
+        file.as_file().sync_all()?;
+        file.persist_noclobber(path)
+            .context("Cannot write skeleton. Choose an unused file name")?;
+        Ok(())
+    }
+
+    pub(crate) fn import(path: &std::path::Path, expected: &Hierarchy) -> Result<Self> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        let limit = 16 * 1024 * 1024;
+        std::fs::File::open(path)?
+            .take(limit + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64 <= limit, "Skeleton file exceeds 16 MiB");
+        let profile: Self = serde_json::from_slice(&bytes)?;
+        validate(std::slice::from_ref(&profile))?;
+        ensure!(
+            &profile.hierarchy == expected,
+            "Skeleton hierarchy, rest pose or humanoid mapping differs from the selected mesh"
+        );
+        Ok(profile)
+    }
+}
+
+pub(crate) fn validate(profiles: &[Skeleton]) -> Result<()> {
+    ensure!(profiles.len() <= 128, "Too many skeletons");
+    for (i, s) in profiles.iter().enumerate() {
+        let h = &s.hierarchy;
+        let count = h.parents.len();
+        ensure!(
+            name_valid(&s.name)
+                && !profiles[..i]
+                    .iter()
+                    .any(|p| p.name.eq_ignore_ascii_case(&s.name) || p.hierarchy == *h),
+            "Duplicate skeleton or invalid name"
+        );
+        ensure!(
+            count > 0
+                && count == h.rest.len()
+                && h.rest.iter().flatten().all(|x| x.is_finite())
+                && h.bindings.values().all(|&n| n < count),
+            "Invalid skeleton"
+        );
+        ensure!(
+            !h.joints.is_empty()
+                && h.joints.iter().all(|&n| n < count)
+                && h.joints.windows(2).all(|w| w[0] < w[1]),
+            "Invalid skeleton joints"
+        );
+        let mut mark = vec![0u8; count];
+        for start in 0..count {
+            let mut node = Some(start);
+            while let Some(n) = node {
+                ensure!(
+                    n < count && mark[n] != 1,
+                    "Invalid or cyclic skeleton hierarchy"
+                );
+                if mark[n] == 2 {
+                    break;
+                }
+                mark[n] = 1;
+                node = h.parents[n];
+            }
+            node = Some(start);
+            while let Some(n) = node {
+                if mark[n] == 2 {
+                    break;
+                }
+                mark[n] = 2;
+                node = h.parents[n];
+            }
+        }
+        ensure!(s.sockets.len() <= 256, "Too many sockets");
+        for (j, a) in s.sockets.iter().enumerate() {
+            ensure!(
+                name_valid(&a.name)
+                    && !s.sockets[..j]
+                        .iter()
+                        .any(|x| x.name.eq_ignore_ascii_case(&a.name)),
+                "Socket names must be unique and between 1 and 96 bytes"
+            );
+            ensure!(
+                h.joints.contains(&a.joint)
+                    && a.aim
+                        .is_none_or(|target| target != a.joint && h.joints.contains(&target)),
+                "Choose distinct skin joints"
+            );
+            ensure!(
+                a.offset.is_finite()
+                    && a.degrees.is_finite()
+                    && a.offset.abs().max_element() <= 10000.
+                    && a.degrees.abs().max_element() <= 360000.,
+                "Invalid socket offset"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn socket_world(
+    project: &Project,
+    owner: usize,
+    socket: &Socket,
+    frame: u32,
+) -> Result<Mat4> {
+    let a = project.actors.get(owner).context("Missing character")?;
+    let rig = project.assets[a.asset]
+        .mesh
+        .rig
+        .as_ref()
+        .context("No skeleton")?;
+    let seq = &project.sequence;
+    let world = a.authored_transform(
+        seq.sample(owner, frame),
+        project.blueprint.adjustment(owner, frame, seq.fps).as_ref(),
+    );
+    let sample = a.evaluated_rig_sample(rig, frame as f32, seq.fps, || world);
+    let joint = rig
+        .socket_pose(sample, socket.joint, socket.aim)
+        .context("Missing joint or coincident virtual bone endpoints")?;
+    let [x, y, z] = socket.degrees.to_array().map(f32::to_radians);
+    let result = world
+        * joint
+        * Mat4::from_rotation_translation(Quat::from_euler(EulerRot::XYZ, x, y, z), socket.offset);
+    ensure!(result.is_finite(), "Invalid joint transform");
+    Ok(result)
+}
+
+pub(crate) fn bake(
+    project: &mut Project,
+    owner: usize,
+    target: usize,
+    socket: &Socket,
+    start: u32,
+    end: u32,
+    hand: bool,
+    replace: bool,
+) -> Result<()> {
+    ensure!(
+        start <= end && end <= project.sequence.last_frame(),
+        "Invalid frame range"
+    );
+    ensure!(owner != target, "Choose a different actor");
+    let prop = project.actors.get(target).context("Missing target")?;
+    let mut sequence = project.sequence.clone();
+    let mut hands = prop.left_hand_keys.clone();
+    if hand {
+        ensure!(
+            project.assets[prop.asset]
+                .mesh
+                .rig
+                .as_ref()
+                .is_some_and(|r| r.supports_left_hand()),
+            "Target needs a left arm IK chain"
+        );
+        ensure!(
+            replace || hands.range(start..=end).next().is_none(),
+            "Target has hand keys in this range"
+        );
+    } else {
+        ensure!(
+            replace
+                || sequence
+                    .tracks
+                    .get(&target)
+                    .is_none_or(|k| k.range(start..=end).next().is_none()),
+            "Target has transform keys in this range"
+        );
+    }
+    let mut previous = sequence
+        .tracks
+        .get(&target)
+        .and_then(|keys| keys.range(..start).next_back())
+        .map(|(_, p)| p.rotation);
+    for frame in start..=end {
+        let matrix = socket_world(project, owner, socket, frame)?;
+        let position = matrix.w_axis.truncate();
+        let adjustment = project.blueprint.adjustment(target, frame, sequence.fps);
+        if hand {
+            let local = prop
+                .authored_transform(sequence.sample(target, frame), adjustment.as_ref())
+                .inverse()
+                .transform_point3(position);
+            ensure!(
+                crate::pose_ik::valid_target(local),
+                "Invalid hand target at frame {frame}"
+            );
+            hands.insert(frame, local);
+        } else {
+            ensure!(
+                adjustment.is_none(),
+                "Disable procedural transforms on the prop before baking"
+            );
+            let x = matrix
+                .x_axis
+                .truncate()
+                .try_normalize()
+                .context("Degenerate socket axis")?;
+            let z = x
+                .cross(matrix.y_axis.truncate())
+                .try_normalize()
+                .context("Degenerate socket axes")?;
+            let q = Quat::from_mat3(&glam::Mat3::from_cols(x, z.cross(x), z));
+            let (a, b, c) = q.to_euler(EulerRot::XYZ);
+            let mut rotation = Vec3::new(a.to_degrees(), b.to_degrees(), c.to_degrees());
+            if let Some(prev) = previous {
+                rotation -= ((rotation - prev) / 360.).round() * 360.;
+            }
+            previous = Some(rotation);
+            let mut pose = project
+                .sequence
+                .sample(target, frame)
+                .unwrap_or_else(|| Pose::capture(prop));
+            pose.position = position;
+            pose.rotation = rotation;
+            sequence.key(target, frame, pose)?;
+            sequence.set_interpolation(target, frame, Interpolation::Linear);
+        }
+    }
+    sequence.validate(&project.actors)?;
+    if hand {
+        project.actors[target].left_hand_keys = hands;
+    } else {
+        project.sequence = sequence;
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::SceneActorKind;
+    use std::path::Path;
+
+    fn exercise(file: &Path, character: bool) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut p = Project::create(dir.path(), "Sockets")?;
+        let asset = p.import(file)?;
+        let owner = p.place(asset)?;
+        let prop = p.place_scene_actor(SceneActorKind::Empty, Vec3::ZERO)?;
+        let rig = p.assets[asset].mesh.rig.as_ref().context("no rig")?;
+        let h = rig.hierarchy();
+        let joint = if character {
+            *h.bindings.get("rightHand").context("hand")?
+        } else {
+            *h.joints.last().unwrap()
+        };
+        if !rig.clips.is_empty() {
+            p.actors[owner].playback = Some(crate::rig::Playback::new(0));
+        }
+        let socket = Socket {
+            name: "Grip".into(),
+            joint,
+            offset: Vec3::X * 0.16,
+            ..Default::default()
+        };
+        let profile = Skeleton {
+            name: "Character".into(),
+            hierarchy: h.clone(),
+            hip_motion: true,
+            sockets: vec![socket.clone()],
+        };
+        let path = dir.path().join("character.skeleton.json");
+        profile.export(&path)?;
+        assert!(profile.export(&path).is_err());
+        let mut wrong = h.clone();
+        wrong.rest[joint][12] += 1.;
+        assert!(Skeleton::import(&path, &wrong).is_err());
+        let shared = Skeleton::import(&path, &h)?;
+        assert_eq!(shared, profile);
+        p.sequence.skeletons.push(shared);
+        if !character {
+            let bytes = std::fs::read(file)?;
+            let mut glb = gltf::binary::Glb::from_slice(&bytes)?;
+            let mut json: serde_json::Value = serde_json::from_slice(&glb.json)?;
+            json["meshes"][0]["name"] = serde_json::json!("Alternative sleeve");
+            json["materials"] =
+                serde_json::json!([{"pbrMetallicRoughness":{"baseColorFactor":[0.2,0.5,0.7,1.0]}}]);
+            json["meshes"][0]["primitives"][0]["material"] = serde_json::json!(0);
+            glb.json = serde_json::to_vec(&json)?.into();
+            let variant = dir.path().join("sleeve.glb");
+            std::fs::write(&variant, glb.to_vec()?)?;
+            let second = p.import(&variant)?;
+            assert_ne!(asset, second);
+            let match_h = p.assets[second].mesh.rig.as_ref().unwrap().hierarchy();
+            let found = p
+                .sequence
+                .skeletons
+                .iter()
+                .find(|s| s.hierarchy == match_h)
+                .context("No shared skeleton")?;
+            assert_eq!(found.sockets[0], socket);
+            assert!(found.hip_motion);
+        }
+        let mut invalid = profile.clone();
+        invalid.hierarchy.parents[joint] = Some(joint);
+        assert!(validate(&[invalid]).is_err());
+        assert!(validate(&[profile.clone(), profile.clone()]).is_err());
+        let mut pose = Pose::capture(&p.actors[owner]);
+        p.sequence.key(owner, 0, pose)?;
+        pose.position.z += 1.;
+        p.sequence.key(owner, 24, pose)?;
+        bake(&mut p, owner, prop, &socket, 0, 24, false, false)?;
+        let original = p.sequence.tracks.clone();
+        assert!(bake(&mut p, owner, prop, &socket, 0, 24, false, false).is_err());
+        assert_eq!(original, p.sequence.tracks);
+        let mut virtual_bone = socket.clone();
+        virtual_bone.aim = Some(h.joints.iter().copied().find(|&n| n != joint).unwrap());
+        assert!(socket_world(&p, owner, &virtual_bone, 0)?.is_finite());
+        if character {
+            let other = p.place(asset)?;
+            bake(&mut p, owner, other, &socket, 0, 12, true, false)?;
+            assert_eq!(p.actors[other].left_hand_keys.len(), 13);
+        }
+        p.save()?;
+        let loaded = Project::open_existing(&p.root)?;
+        assert_eq!(loaded.sequence.skeletons, vec![profile]);
+        assert_eq!(
+            loaded.assets[asset].mesh.rig.as_ref().unwrap().hierarchy(),
+            h
+        );
+        for frame in 0..=24 {
+            let actual = loaded.sequence.sample(prop, frame).unwrap();
+            let expected = socket_world(&loaded, owner, &socket, frame)?;
+            assert!(actual.position.distance(expected.w_axis.truncate()) < 0.0001);
+        }
+        Ok(())
+    }
+    #[test]
+    fn animated_attachment_roundtrip() -> Result<()> {
+        exercise(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/two-joint-arm.glb"),
+            false,
+        )
+    }
+    #[test]
+    #[ignore = "requires RUST3D_CHARACTER pointing to a VRM with a humanoid left arm and right hand"]
+    fn character_attachment_roundtrip() -> Result<()> {
+        exercise(Path::new(&std::env::var("RUST3D_CHARACTER")?), true)
+    }
+}

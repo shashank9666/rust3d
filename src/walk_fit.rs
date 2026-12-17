@@ -226,6 +226,7 @@ mod tests {
             }
         }
         Rig {
+            node_names: Vec::new(),
             local,
             order: (0..7).collect(),
             parents: vec![None, Some(0), Some(1), Some(2), Some(0), Some(4), Some(5)],

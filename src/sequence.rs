@@ -326,6 +326,8 @@ pub(crate) use shot_sequence::{Shot, ShotEditMap, ShotTake, ShotTime, MAX_SPEED,
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sequence {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) skeletons: Vec<crate::skeleton::Skeleton>,
     pub fps: u32,
     #[serde(default = "default_duration", skip_serializing_if = "is_default_duration")]
     duration_frames: u32,
@@ -349,6 +351,7 @@ impl Default for Sequence {
     fn default() -> Self {
         Self {
             fps: 24,
+            skeletons: Vec::new(),
             duration_frames: DEFAULT_DURATION_FRAMES,
             tracks: BTreeMap::new(),
             camera_cuts: BTreeMap::new(),
@@ -427,6 +430,7 @@ impl Sequence {
     }
 
     pub fn validate(&self, actors: &[Actor]) -> Result<()> {
+        crate::skeleton::validate(&self.skeletons)?;
         if let Some(probe) = &self.environment { probe.validate()?; }
         self.validate_duration(actors)?;
         anyhow::ensure!(self.weather.valid(), "Invalid weather settings");

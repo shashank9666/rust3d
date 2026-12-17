@@ -14,6 +14,7 @@ mod environment_probe_ui;
 mod gizmo;
 mod motion_tools;
 mod measure;
+mod socket_tools;
 mod file_menu;
 mod landscape_weights;
 mod media_plate;
@@ -3202,6 +3203,7 @@ impl Editor {
                             self.paint_modeling_component(ui, rect);
                         } else {
                             self.motion_overlay(ui, rect);
+                            self.paint_socket(ui, rect);
                             self.paint_measurement(ui, rect);
                             self.paint_gizmo(ui, rect);
                         }

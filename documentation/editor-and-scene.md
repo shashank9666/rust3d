@@ -20,3 +20,18 @@ Use **Q/W/E/R** to select, move, rotate and scale. Drag a handle, and press **Es
 | Physics | Deterministic, translation-only rigid bodies with axis-aligned mesh bounds, contact against upright visible Landscape under the body center, and a fallback Floor Y plane. The explicit frame 0 key initializes the body; later keys do not drive it. Play or scrub past frame 0 to see simulation. No contact-driven rotation, arbitrary mesh collision, or live cloth |
 
 Use a copy for destructive geometry experiments. Full history-based mesh editing, arbitrary material graphs, and open-world streaming should not be assumed.
+
+## Viewport bookmarks and speed
+
+In the Perspective menu, open **Bookmarks** to set, jump to, or clear a slot.
+**Ctrl+0-9** records the current view; **0-9** restores it. A bookmark stores the
+camera pose, projection, field of view and clipping. Save the level to keep its
+bookmarks across restarts; each level has independent slots.
+Open **Camera Speed** for Fine, Normal, and Fast presets and the manual slider.
+Hold the right mouse button over the viewport and scroll to tune flight speed.
+
+## Jump to an edit state
+
+Open **Edit > Undo History** and select a recorded state to jump straight to it.
+You can move backward or forward without repeating Undo or Redo. Making a new
+edit discards later states. Landscape sculpts still have separate Undo/Redo.

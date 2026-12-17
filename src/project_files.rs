@@ -143,7 +143,7 @@ impl Project {
 
     fn empty_level(root: PathBuf) -> Self {
         Self { root, level: Level::Main, retargeted: vec![], assets: vec![], material_overrides: Default::default(),
-            actors: vec![], outliner_folders: vec![], sequence: Sequence::default(), blueprint: Blueprint::default(), widget_blueprint: Default::default(),
+            actors: vec![], outliner_folders: vec![], sequence: Sequence::default(), blueprint: Blueprint::default(), widget_blueprint: Default::default(), viewport_bookmarks: Default::default(),
             outdoor: false, terrain: None }
     }
 

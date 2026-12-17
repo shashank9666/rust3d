@@ -3,7 +3,7 @@ use super::*;
 use crate::{
     editor::add_menu::AddItem,
     project::SceneActor,
-    viewport::{Projection, ViewConfig},
+    viewport::{Projection, ViewConfig, ViewportBookmark},
 };
 
 const MIN_SPEED: f32 = 0.01;
@@ -11,12 +11,6 @@ const MAX_SPEED: f32 = 32.;
 const CLIP_MIN: f32 = 0.001;
 const CLIP_MAX: f32 = 10_000_000.;
 const CLIP_GAP: f32 = 0.001;
-
-#[derive(Clone, Copy)]
-struct Bookmark {
-    camera: OrbitCamera,
-    config: ViewConfig,
-}
 
 pub(super) struct CameraMenu {
     config: ViewConfig,
@@ -29,7 +23,6 @@ pub(super) struct CameraMenu {
     cinematic: bool,
     exposure_ev: f32,
     display_grade: crate::viewport::DisplayGrade,
-    bookmarks: [Option<Bookmark>; 10],
     search: String,
 }
 impl Default for CameraMenu {
@@ -45,7 +38,6 @@ impl Default for CameraMenu {
             cinematic: false,
             exposure_ev: 0.,
             display_grade: Default::default(),
-            bookmarks: [None; 10],
             search: String::new(),
         }
     }
@@ -239,16 +231,24 @@ impl Editor {
         } else {
             self.camera
         };
-        self.camera_menu.bookmarks[index] = Some(Bookmark { camera, config });
-        self.status = (true, format!("Set viewport bookmark {index}"));
+        let mark = ViewportBookmark { camera, config };
+        if !mark.valid() {
+            self.status = (false, "Cannot bookmark an invalid viewport pose.".into());
+            return;
+        }
+        if self.project.viewport_bookmarks.insert(index as u8, mark) != Some(mark) {
+            self.dirty = true;
+        }
+        self.status = (true, format!("Set viewport bookmark {index}. Save the level to keep it."));
     }
 
     fn jump_bookmark(&mut self, index: usize) {
-        if let Some(bookmark) = self.camera_menu.bookmarks[index] {
+        if let Some(&bookmark) = self.project.viewport_bookmarks.get(&(index as u8)) {
             self.follow_camera_cuts = false;
             self.pilot_camera = None;
             self.camera = bookmark.camera;
             self.camera_menu.config = bookmark.config;
+            self.clear_flight_fov();
             self.status = (true, format!("Jumped to viewport bookmark {index}"));
         }
     }
@@ -282,6 +282,13 @@ impl Editor {
     pub(super) fn camera_speed_popup(&mut self, ui: &mut egui::Ui) {
         ui.set_width(258.);
         menu_section(ui, "CAMERA SPEED");
+        ui.horizontal(|ui| {
+            for (label, speed) in [("Fine", 0.25), ("Normal", 1.), ("Fast", 4.)] {
+                if ui.selectable_label(self.camera_menu.speed == speed, label).clicked() {
+                    self.camera_menu.speed = speed;
+                }
+            }
+        });
         let r = ui
             .add(
                 egui::Slider::new(&mut self.camera_menu.speed, MIN_SPEED..=MAX_SPEED)
@@ -632,7 +639,7 @@ impl Editor {
             for i in 0..10 {
                 if ui
                     .add_enabled(
-                        self.camera_menu.bookmarks[i].is_some(),
+                        self.project.viewport_bookmarks.contains_key(&(i as u8)),
                         egui::Button::new(format!("Bookmark {i}")).shortcut_text(format!("{i}")),
                     )
                     .clicked()
@@ -645,7 +652,7 @@ impl Editor {
         });
         ui.menu_button("Set Bookmark", |ui| {
             for i in 0..10 {
-                let label = if self.camera_menu.bookmarks[i].is_some() {
+                let label = if self.project.viewport_bookmarks.contains_key(&(i as u8)) {
                     format!("Overwrite Bookmark {i}")
                 } else {
                     format!("Bookmark {i}")
@@ -664,16 +671,16 @@ impl Editor {
             for i in 0..10 {
                 if ui
                     .add_enabled(
-                        self.camera_menu.bookmarks[i].is_some(),
+                        self.project.viewport_bookmarks.contains_key(&(i as u8)),
                         egui::Button::new(format!("Bookmark {i}")),
                     )
                     .clicked()
                 {
-                    self.camera_menu.bookmarks[i] = None;
+                    self.dirty |= self.project.viewport_bookmarks.remove(&(i as u8)).is_some();
                 }
             }
         });
-        ui.small("Bookmarks last for this editor session.");
+        ui.small("Save the level to keep its bookmarks. Ctrl+digit sets; digit jumps.");
     }
 }
 
@@ -844,6 +851,7 @@ mod tests {
         key(&mut app, egui::Key::Num2, egui::Modifiers::COMMAND);
         app.set_projection(Projection::Perspective);
         app.camera.distance = 22.;
+        app.adjust_flight_fov(5.);
         key(&mut app, egui::Key::Num2, egui::Modifiers::NONE);
         assert_eq!(app.free_view_config(), config);
         assert_eq!(app.camera, original);

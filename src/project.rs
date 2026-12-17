@@ -992,6 +992,8 @@ struct Manifest {
     blueprint: Blueprint,
     #[serde(default, skip_serializing_if = "crate::widget_blueprint::WidgetBlueprint::is_empty")]
     widget_blueprint: crate::widget_blueprint::WidgetBlueprint,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    viewport_bookmarks: std::collections::BTreeMap<u8, crate::viewport::ViewportBookmark>,
     #[serde(default, skip_serializing_if = "is_false")]
     outdoor: bool,
     #[serde(
@@ -1056,6 +1058,7 @@ pub struct Project {
     pub sequence: Sequence,
     pub blueprint: Blueprint,
     pub(crate) widget_blueprint: crate::widget_blueprint::WidgetBlueprint,
+    pub(crate) viewport_bookmarks: std::collections::BTreeMap<u8, crate::viewport::ViewportBookmark>,
     pub outdoor: bool,
     terrain: Option<landscape::Terrain>,
 }
@@ -1293,6 +1296,7 @@ impl Project {
             sequence: Sequence::default(),
             blueprint: Blueprint::default(),
             widget_blueprint: Default::default(),
+            viewport_bookmarks: Default::default(),
             outdoor: false,
             terrain: None,
         };
@@ -1419,6 +1423,8 @@ impl Project {
         manifest.widget_blueprint.validate()?;
         manifest.widget_blueprint.validate_actors(manifest.actors.len())?;
         project.widget_blueprint = manifest.widget_blueprint;
+        Self::validate_viewport_bookmarks(&manifest.viewport_bookmarks)?;
+        project.viewport_bookmarks = manifest.viewport_bookmarks;
         project.blueprint = manifest.blueprint;
         project.actors = manifest.actors;
         Ok(project)
@@ -1998,7 +2004,18 @@ impl Project {
         }
     }
 
+    fn validate_viewport_bookmarks(
+        bookmarks: &std::collections::BTreeMap<u8, crate::viewport::ViewportBookmark>,
+    ) -> Result<()> {
+        ensure!(
+            bookmarks.iter().all(|(&slot, mark)| slot < 10 && mark.valid()),
+            "Invalid viewport bookmark"
+        );
+        Ok(())
+    }
+
     fn write_manifest(&self, name: &Path, skip_unchanged: bool, new_only: bool) -> Result<bool> {
+        Self::validate_viewport_bookmarks(&self.viewport_bookmarks)?;
         if name.components().count() > 1 {
             self.level_directory(true)?;
         }
@@ -2033,6 +2050,7 @@ impl Project {
             sequence: self.sequence.clone(),
             blueprint: self.blueprint.clone(),
             widget_blueprint: self.widget_blueprint.clone(),
+            viewport_bookmarks: self.viewport_bookmarks.clone(),
             outdoor: self.outdoor,
             terrain: self.terrain_edits().unwrap_or_default(),
         };
@@ -2075,6 +2093,32 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn viewport_bookmarks_round_trip_without_changing_legacy_manifests() -> Result<()> {
+        use crate::viewport::{OrbitCamera, Projection, ViewConfig, ViewportBookmark};
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::open(dir.path())?;
+        project.save()?;
+        assert!(!fs::read_to_string(dir.path().join(Project::MANIFEST))?.contains("viewport_bookmarks"));
+        let mark = ViewportBookmark {
+            camera: OrbitCamera::outdoor(),
+            config: ViewConfig {
+                projection: Projection::Top, fov_deg: 36., near_clip: Some(0.1), far_clip: Some(145.),
+            },
+        };
+        project.viewport_bookmarks.insert(4, mark);
+        project.save()?;
+        let mut reopened = Project::open_existing(dir.path())?;
+        assert_eq!(reopened.viewport_bookmarks.get(&4), Some(&mark));
+        reopened.viewport_bookmarks.insert(10, mark);
+        assert!(reopened.save().is_err());
+        assert_eq!(Project::open_existing(dir.path())?.viewport_bookmarks.len(), 1);
+        reopened.viewport_bookmarks.clear();
+        reopened.save()?;
+        assert!(Project::open_existing(dir.path())?.viewport_bookmarks.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn native_scene_entities_share_proxy_and_round_trip_without_outdoor_template() -> Result<()> {
         use SceneActorKind::*;

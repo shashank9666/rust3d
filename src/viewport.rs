@@ -23,7 +23,8 @@ const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array!
 const UV_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![8 => Float32x2, 9 => Float32x2, 10 => Float32x2, 11 => Float32x2, 12 => Float32x2];
 
 /// Perspective orbit or one of the six cardinal, world-aligned editor views.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Projection {
     #[default]
     Perspective,
@@ -54,7 +55,8 @@ impl Projection {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ViewConfig {
     pub projection: Projection,
     pub fov_deg: f32,
@@ -141,13 +143,35 @@ impl ViewBasis {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OrbitCamera {
     pub target: Vec3,
     pub distance: f32,
     pub yaw: f32,
     pub pitch: f32,
 }
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ViewportBookmark {
+    pub camera: OrbitCamera,
+    pub config: ViewConfig,
+}
+
+impl ViewportBookmark {
+    pub fn valid(self) -> bool {
+        let camera = self.camera;
+        let config = self.config;
+        let valid_clip = |value: f32| value.is_finite() && value > 0.;
+        camera.target.is_finite() && camera.distance.is_finite() && camera.distance > 0.
+            && camera.yaw.is_finite() && camera.pitch.is_finite()
+            && config.fov_deg > 0. && config.fov_deg < 180.
+            && config.near_clip.is_none_or(valid_clip)
+            && config.far_clip.is_none_or(valid_clip)
+            && config.near_clip.zip(config.far_clip).is_none_or(|(near, far)| near < far)
+    }
+}
+
 impl Default for OrbitCamera {
     fn default() -> Self {
         Self {

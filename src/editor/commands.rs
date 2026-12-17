@@ -459,35 +459,60 @@ impl Editor {
         true
     }
     fn scene_history(&mut self, redo: bool) {
-        let item = if redo {
-            self.command_ui.redo.last()
-        } else {
-            self.command_ui.undo.back()
-        };
-        let Some(item) = item else {
-            return;
-        };
-        let (expected, goal) = if redo {
-            (&item.before, &item.after)
-        } else {
-            (&item.after, &item.before)
-        };
-        if self
-            .history_snapshot()
-            .is_none_or(|s| s.data != expected.data)
-        {
-            self.command_ui.undo.clear();
-            self.command_ui.redo.clear();
-            self.status = (
-                false,
-                "Scene changed outside this history. Nothing was overwritten.".into(),
-            );
+        let current = self.command_ui.undo.len();
+        let target = if redo { current.checked_add(1) } else { current.checked_sub(1) };
+        if let Some(target) = target {
+            self.jump_scene_history(target);
+        }
+    }
+
+    // A state number is the count of recorded transactions currently applied.
+    // Validate the entire path and decode its endpoint before changing the project
+    // or either stack, then restore once without replaying intermediate side effects.
+    fn jump_scene_history(&mut self, target: usize) {
+        let current = self.command_ui.undo.len();
+        let steps = target.abs_diff(current);
+        let redo = target > current;
+        if steps == 0 || target > current + self.command_ui.redo.len() {
             return;
         }
+        let entries: Vec<&EditEntry> = if redo {
+            self.command_ui.redo.iter().rev().take(steps).collect()
+        } else {
+            self.command_ui.undo.iter().rev().take(steps).collect()
+        };
+        let initial = self.history_snapshot();
+        let mut cursor = initial.as_ref();
+        let mut restore_scene = false;
+        let mut restore_animation = false;
+        for item in &entries {
+            let (expected, goal) = if redo {
+                (&item.before, &item.after)
+            } else {
+                (&item.after, &item.before)
+            };
+            if cursor.is_none_or(|snapshot| snapshot.data != expected.data) {
+                self.command_ui.undo.clear();
+                self.command_ui.redo.clear();
+                self.status = (
+                    false,
+                    "Scene changed outside this history. Nothing was overwritten.".into(),
+                );
+                return;
+            }
+            cursor = Some(goal);
+            match item.title {
+                ANIMATION_SECTION_EDIT | MOUTH_CUE_IMPORT => restore_animation = true,
+                BLUEPRINT_EDIT | WIDGET_EDIT => {}
+                _ => restore_scene = true,
+            }
+        }
+        let goal = cursor.expect("nonempty transaction path");
         let Ok((actors, sequence, blueprint, folders, widgets)) = serde_json::from_slice(&goal.data) else {
+            self.status = (false, "Could not restore that history state.".into());
             return;
         };
-        let title = item.title;
+        let title = entries[steps - 1].title;
         let selected = goal.selected;
         if self.project.blueprint != blueprint {
             self.blueprint_ui.reset_after_history();
@@ -497,10 +522,10 @@ impl Editor {
         self.project.widget_blueprint = widgets;
         self.posed_meshes.clear();
         self.physics_preview = Default::default();
-        if title == ANIMATION_SECTION_EDIT || title == MOUTH_CUE_IMPORT {
-            self.project.actors = actors;
+        if restore_animation {
             self.transport.playing = false;
-        } else if title != BLUEPRINT_EDIT && title != WIDGET_EDIT {
+        }
+        if restore_scene {
             self.project.actors = actors;
             let previous_end = self.project.sequence.last_frame();
             self.project.sequence = sequence;
@@ -517,20 +542,25 @@ impl Editor {
             if let Some(index) = selected.filter(|&i| i < self.project.actors.len()) {
                 self.select_actor(index);
             }
+        } else if restore_animation {
+            self.project.actors = actors;
         }
-        if redo {
-            self.command_ui
-                .undo
-                .push_back(self.command_ui.redo.pop().unwrap());
-        } else {
-            self.command_ui
-                .redo
-                .push(self.command_ui.undo.pop_back().unwrap());
+        for _ in 0..steps {
+            if redo {
+                self.command_ui.undo.push_back(self.command_ui.redo.pop().unwrap());
+            } else {
+                self.command_ui.redo.push(self.command_ui.undo.pop_back().unwrap());
+            }
         }
         self.dirty = true;
         self.status = (
             true,
-            format!("{} {title}", if redo { "Redid" } else { "Undid" }),
+            if steps == 1 {
+                format!("{} {title}", if redo { "Redid" } else { "Undid" })
+            } else {
+                format!("Restored scene history state {target} ({steps} edits {}).",
+                    if redo { "redone" } else { "undone" })
+            },
         );
     }
     fn active_actor(&self) -> Option<&crate::project::Actor> {
@@ -1024,16 +1054,43 @@ impl Editor {
                             self.scene_history(true);
                         }
                     });
+                    let current = self.command_ui.undo.len();
+                    let total = current + self.command_ui.redo.len();
+                    if total == 0 {
+                        ui.weak("No recorded scene edits.");
+                        return;
+                    }
+                    ui.small("Select a state to restore it. New edits discard later states.");
+                    let mut jump = None;
                     egui::ScrollArea::vertical()
                         .max_height(250.)
                         .show(ui, |ui| {
-                            for e in self.command_ui.redo.iter().rev() {
-                                ui.weak(format!("Redo: {}", e.title));
-                            }
-                            for e in self.command_ui.undo.iter().rev() {
-                                ui.label(e.title);
+                            let titles = self.command_ui.undo.iter()
+                                .chain(self.command_ui.redo.iter().rev())
+                                .map(|edit| edit.title)
+                                .collect::<Vec<_>>();
+                            for index in (0..=total).rev() {
+                                let title = if index == 0 {
+                                    "Before earliest recorded edit"
+                                } else {
+                                    titles[index - 1]
+                                };
+                                let state = match index.cmp(&current) {
+                                    std::cmp::Ordering::Less => "",
+                                    std::cmp::Ordering::Equal => " (Current)",
+                                    std::cmp::Ordering::Greater => " (Later)",
+                                };
+                                let row = ui.selectable_label(index == current, format!("{index}. {title}{state}"));
+                                #[cfg(test)]
+                                ctx.data_mut(|d| d.insert_temp(egui::Id::new(("scene-history-state", index)), row.rect));
+                                if row.clicked() && index != current {
+                                    jump = Some(index);
+                                }
                             }
                         });
+                    if let Some(target) = jump {
+                        self.jump_scene_history(target);
+                    }
                 });
             self.command_ui.history_open = open;
         }
@@ -1224,5 +1281,57 @@ fn edit_menu_clipboard_history_and_rebound_save_share_dispatch() -> anyhow::Resu
     key(&mut editor, egui::Key::J, c.plus(egui::Modifiers::ALT));
     assert!(!editor.dirty);
     assert_eq!(Project::open(&editor.project.root)?.actors.len(), 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "native GPU verifies the interactive history window"]
+fn history_panel_jumps_across_multiple_transactions() -> anyhow::Result<()> {
+    let state = tests::offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let project = Project::create(dir.path(), "History Studio")?;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let mut editor = Editor::from_project(Viewport::new(&state), project)?;
+    for x in [1., 2., 3.] {
+        let before = editor.history_snapshot();
+        editor.project.place_scene_actor(crate::project::SceneActorKind::Empty, Vec3::new(x, 0., 0.))?;
+        editor.record_edit("Place Actor", before);
+    }
+    editor.command_ui.history_open = true;
+    let draw = |editor: &mut Editor, events| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1400., 820.))),
+            events,
+            ..Default::default()
+        }, |ctx| editor.draw(ctx));
+    };
+    let click = |editor: &mut Editor, index| {
+        let pos = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(("scene-history-state", index))))
+            .expect("history row").center();
+        for pressed in [true, false] {
+            draw(editor, vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+    };
+    draw(&mut editor, vec![]);
+    draw(&mut editor, vec![]);
+    click(&mut editor, 0_usize);
+    assert!(editor.project.actors.is_empty());
+    assert_eq!(editor.command_ui.redo.len(), 3);
+    click(&mut editor, 3_usize);
+    assert_eq!(editor.project.actors.len(), 3);
+    assert!(editor.command_ui.redo.is_empty());
+    editor.scene_history(false);
+    assert_eq!(editor.project.actors.len(), 2);
+    editor.project.actors[0].position.x = 99.;
+    editor.jump_scene_history(0);
+    assert_eq!(editor.project.actors.len(), 2);
+    assert_eq!(editor.project.actors[0].position.x, 99.);
+    assert!(editor.command_ui.undo.is_empty() && editor.command_ui.redo.is_empty());
     Ok(())
 }

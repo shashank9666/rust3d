@@ -12,6 +12,7 @@
 | [Rendering and export](rendering-and-export.md) | Preview settings, image sequences, movies and troubleshooting |
 | [Renderer Preview](renderer-preview.md) | Custom shaders, MCP, and experimental rendering |
 | [Widget Blueprint Studio](widget-blueprints.md) | Widget layout, visual scripting and interactive preview |
+| [UE5 gap checklist progress](ue5-gap-progress.md) | Original checklist, verified items, remaining work |
 | [Architecture and testing](development.md) | Source map, build checks and contributions |
 | [Licensing and assets](licensing.md) | License scope and third-party notices |
 

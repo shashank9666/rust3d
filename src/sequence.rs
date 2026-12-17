@@ -14,7 +14,7 @@ fn is_default_duration(value: &u32) -> bool { *value == DEFAULT_DURATION_FRAMES 
 pub const RATES: [u32; 4] = [24, 25, 30, 60];
 // An imported minute at 24 fps can need one key per frame on time-critical
 // tracks such as rotating wheels. Keep the manifest's size/load checks.
-const MAX_KEYS: usize = 16_384;
+pub(crate) const MAX_KEYS: usize = 16_384;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -12,6 +12,8 @@ mod details_panel;
 mod environment_mixer;
 mod environment_probe_ui;
 mod gizmo;
+mod motion_tools;
+mod measure;
 mod file_menu;
 mod landscape_weights;
 mod media_plate;
@@ -259,7 +261,10 @@ pub struct Editor {
     gizmo: gizmo::Gizmo,
     show_sequencer: bool,
     selected_animation_section: Option<(usize, crate::rig::Section)>,
+    game_view: bool,
     show_transform_curves: bool,
+    motion_tools: motion_tools::Tools,
+    measurement: measure::Measurement,
     animation_workspace: animation_workspace::AnimationWorkspace,
     shot_edit: shot_edit::ShotEditUi,
     movie: sequencer::MovieUi,
@@ -872,7 +877,10 @@ impl Editor {
             gizmo: Default::default(),
             show_sequencer: false,
             selected_animation_section: None,
+            game_view: false,
             show_transform_curves: false,
+            motion_tools: Default::default(),
+            measurement: Default::default(),
             animation_workspace: Default::default(),
             shot_edit: Default::default(),
             movie,
@@ -2591,12 +2599,12 @@ impl Editor {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG))
             .show(ctx, |ui| {
-                if !self.window_ui.hide_viewport_toolbar { self.viewport_tools(ui); }
+                if !self.chrome.immersive && !self.game_view && !self.window_ui.hide_viewport_toolbar { self.viewport_tools(ui); }
                 let size = ui.available_size();
                 let (area, res) = ui.allocate_exact_size(size, Sense::click_and_drag());
                 let cells = workspace::viewport_cells(
                     area,
-                    if self.chrome.immersive {
+                    if self.chrome.immersive || self.game_view {
                         0
                     } else {
                         self.settings.viewport_layout
@@ -2660,10 +2668,11 @@ impl Editor {
                     }
                 }
                 let piloting = self.active_scene_camera().is_some();
-                let terrain_tool = !piloting && self.uses_terrain_brush();
-                let foliage_tool = !piloting && self.modes.active == modes::EditorMode::Foliage;
+                let clean_view = self.game_view || self.chrome.immersive;
+                let terrain_tool = !clean_view && !piloting && self.uses_terrain_brush();
+                let foliage_tool = !clean_view && !piloting && self.modes.active == modes::EditorMode::Foliage;
                 let paint_tool = terrain_tool || foliage_tool;
-                let cinematic = self.cinematic_viewport() && !paint_tool;
+                let cinematic = clean_view || (self.cinematic_viewport() && !paint_tool);
                 let modal_blocks_view = self.model_export.is_some()
                     || self.show_import
                     || self.media_plate_request.is_some()
@@ -2703,6 +2712,11 @@ impl Editor {
                 }
                 if !paint_tool && !piloting && !cinematic && sun_aim.is_none() && !self.component_pick_active() {
                     self.update_gizmo(ui, rect, &res, drawer_rect);
+                    if !modal_blocks_view && !drop_highlight && res.clicked_by(egui::PointerButton::Middle) {
+                        if let Some(point) = res.interact_pointer_pos().filter(|p| !drawer_rect.is_some_and(|r|r.contains(*p))) {
+                            self.measure_at(rect, point, ctx.input(|i|i.modifiers.shift));
+                        }
+                    }
                 }
                 let pointer = ctx
                     .input(|i| i.pointer.hover_pos())
@@ -2974,7 +2988,7 @@ impl Editor {
                         self.paint_landscape_proxy_outline(ui, rect);
                     }
                 }
-                if !self.window_ui.hide_viewport_ui && self.chrome.show.skeletal
+                if !clean_view && !self.window_ui.hide_viewport_ui && self.chrome.show.skeletal
                     && animated_count > self.posed_meshes.len()
                 {
                     let live = self.posed_meshes.len();
@@ -3054,7 +3068,7 @@ impl Editor {
                     response
                         .on_hover_text("Scroll to zoom. Double-click to edit in this projection.");
                 }
-                if let Some((name, (camera, fov), lens_settings)) = inset {
+                if let Some((name, (camera, fov), lens_settings)) = inset.filter(|_| !clean_view) {
                     let preview = self
                         .camera_inset
                         .get_or_insert_with(|| Viewport::new(&self.gpu.render_state()));
@@ -3187,11 +3201,13 @@ impl Editor {
                         if self.component_pick_active() {
                             self.paint_modeling_component(ui, rect);
                         } else {
+                            self.motion_overlay(ui, rect);
+                            self.paint_measurement(ui, rect);
                             self.paint_gizmo(ui, rect);
                         }
                     }
                 }
-                if piloting {
+                if piloting && !clean_view {
                     let name = &self.project.actors[self.active_camera_index().unwrap()].name;
                     let label = if self.sequencer_camera_index().is_some() {
                         format!("Camera Cuts  ·  {name}  ·  Esc to unlock")

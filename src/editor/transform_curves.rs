@@ -101,6 +101,7 @@ impl Editor {
             return;
         };
         ui.strong(&self.project.actors[actor].name);
+        self.motion_controls(ui, actor);
         let Some(keys) = self
             .project
             .sequence

@@ -1282,6 +1282,19 @@ impl Rig {
         self.body_pose = body_pose::Controls::read(self, document, &global, &value);
     }
 
+    pub(crate) fn trail_joints(&self) -> Vec<(usize, String)> {
+        let mut joints = std::collections::BTreeMap::new();
+        for skin in &self.skins {
+            for &index in &skin.joints {
+                joints.entry(index).or_insert_with(|| format!("Joint {index}"));
+            }
+        }
+        for (&name, &index) in &self.humanoid {
+            joints.insert(index, name.to_string());
+        }
+        joints.into_iter().collect()
+    }
+
     pub(crate) fn joint_position(&self, sample: Sample, node: usize) -> Option<Vec3> {
         let (_, global) = self.solved_pose(sample);
         let position = global.get(node)?.w_axis.truncate();

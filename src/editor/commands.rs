@@ -24,6 +24,7 @@ pub(crate) enum Action {
     Drawer,
     Frame,
     Immersive,
+    GameView,
     SeqToggle,
     SeqPlay,
     SeqPause,
@@ -131,7 +132,7 @@ impl Binding {
     }
 }
 impl Action {
-    const ALL: [Self; 51] = [
+    const ALL: [Self; 52] = [
         Self::New,
         Self::Open,
         Self::Save,
@@ -151,6 +152,7 @@ impl Action {
         Self::Drawer,
         Self::Frame,
         Self::Immersive,
+        Self::GameView,
         Self::SeqToggle,
         Self::SeqPlay,
         Self::SeqPause,
@@ -211,6 +213,7 @@ impl Action {
             Self::ProjectSettings => "Project Settings…",
             Self::Drawer => "Toggle Content Drawer",
             Self::Frame => "Frame Selected",
+            Self::GameView => "Game View",
             Self::Immersive => "Immersive View",
             Self::SeqToggle => "Play / Pause",
             Self::SeqPlay => "Play Forward",
@@ -293,6 +296,7 @@ impl Action {
             Self::ProjectSettings => (P, true, true),
             Self::Drawer => (Space, true, false),
             Self::Frame => (F, false, false),
+            Self::GameView => (G, false, false),
             Self::Immersive => (F11, false, false),
             _ => return None,
         };
@@ -691,6 +695,7 @@ impl Editor {
                 }
             }
             a @ (Action::SeqToggle | Action::SeqPlay | Action::SeqPause | Action::SeqStart | Action::SeqEnd | Action::SeqPrev | Action::SeqNext | Action::SeqJumpBack | Action::SeqJumpForward | Action::SeqShuttleBack | Action::SeqShuttleForward | Action::SeqPrevEdit | Action::SeqNextEdit | Action::SeqKey | Action::SeqInsertKey | Action::SeqEnterKey | Action::SeqSplit | Action::SeqTrimLeft | Action::SeqTrimRight | Action::SeqSearch) => self.run_sequence_shortcut(a),
+            Action::GameView => self.game_view = !self.game_view,
             Action::Immersive => {
                 self.chrome.immersive = !self.chrome.immersive;
                 self.drawer_open = false;
@@ -1142,6 +1147,16 @@ fn sequencer_shortcuts_scrub_key_and_respect_context() -> anyhow::Result<()> {
     };
     use egui::{Key::*, Modifiers as M};
     let viewport = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new("test-viewport-rect"))).unwrap().center();
+    let original_grid = app.settings.show_grid;
+    key(&mut app, viewport, G, M::NONE);
+    assert!(app.game_view && !app.gpu.show_grid);
+    key(&mut app, viewport, G, M::NONE);
+    assert!(!app.game_view);
+    assert_eq!(app.settings.show_grid, original_grid);
+    key(&mut app, viewport, F11, M::NONE);
+    assert!(app.chrome.immersive && !app.gpu.show_grid);
+    key(&mut app, viewport, F11, M::NONE);
+    assert!(!app.chrome.immersive);
     key(&mut app, viewport, I, M::NONE);
     assert!(app.project.sequence.tracks[&actor].contains_key(&0), "I should create the first track from the viewport");
     key(&mut app, ruler, ArrowRight, M::NONE);

@@ -196,8 +196,16 @@ impl Editor {
                     if rig.retarget_destination() {
                         ui.separator();
                         let submenu = ui.menu_button("Imported glTF / GLB / VRMA", |ui| {
-                            let hip_motion = ui.checkbox(&mut self.chrome.retarget_hip_motion, "Include Hip Motion")
+                            let hierarchy = rig.hierarchy();
+                            let shared = self.project.sequence.skeletons.iter().find(|s| s.hierarchy == hierarchy);
+                            let mut include_hips = shared.map_or(self.chrome.retarget_hip_motion, |s| s.hip_motion);
+                            let hip_motion = ui.add_enabled(shared.is_none(), egui::Checkbox::new(&mut include_hips, "Include Hip Motion"))
                                 .on_hover_text("Also transfer mapped hips translation. Actor transforms and scale stay unchanged.");
+                            if let Some(profile) = shared {
+                                ui.weak(format!("Set by {} in the Transform Curve Editor", profile.name));
+                            } else {
+                                self.chrome.retarget_hip_motion = include_hips;
+                            }
                             #[cfg(test)]
                             ui.ctx().data_mut(|d| d.insert_temp(
                                 egui::Id::new("test-retarget-hip-motion"), hip_motion.rect));
@@ -216,7 +224,7 @@ impl Editor {
                                     #[cfg(test)]
                                     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("test-retarget-source", source, clip)), row.rect));
                                     if row.clicked() {
-                                        retarget = Some((source, clip, self.chrome.retarget_hip_motion));
+                                        retarget = Some((source, clip, include_hips));
                                         ui.close_menu();
                                     }
                                 }

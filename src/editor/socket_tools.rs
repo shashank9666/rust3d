@@ -1,0 +1,459 @@
+use super::*;
+use crate::skeleton::{self, Skeleton, Socket};
+
+#[derive(Clone, Default)]
+struct Draft {
+    socket: Socket,
+    selected: Option<usize>,
+    name: String,
+    target: Option<usize>,
+    start: u32,
+    end: u32,
+    replace: bool,
+    hand: bool,
+    search: String,
+    hips: bool,
+}
+
+impl Editor {
+    pub(super) fn paint_socket(&self, ui: &egui::Ui, rect: Rect) {
+        let marker = egui::Id::new("socket-world-preview");
+        let Some((owner, world)) =
+            ui.data_mut(|data| data.remove_temp::<(usize, glam::Mat4)>(marker))
+        else {
+            return;
+        };
+        if self.selected_actor != Some(owner) || !self.show_sequencer {
+            return;
+        }
+        let (camera, config) = self.displayed_view();
+        let matrix = camera.matrix_for(rect.aspect_ratio(), config);
+        let p = world.w_axis.truncate();
+        let Some((start, _)) = super::gizmo::project(matrix, rect, p) else {
+            return;
+        };
+        let painter = ui.painter().with_clip_rect(rect);
+        for (axis, color) in [
+            (world.x_axis, C::LIGHT_RED),
+            (world.y_axis, C::LIGHT_GREEN),
+            (world.z_axis, C::LIGHT_BLUE),
+        ] {
+            let end = p + axis.truncate().normalize_or_zero() * 0.15;
+            if let Some((point, _)) = super::gizmo::project(matrix, rect, end) {
+                painter.line_segment([start, point], egui::Stroke::new(2_f32, color));
+            }
+        }
+        painter.circle_stroke(start, 5., egui::Stroke::new(2_f32, C::WHITE));
+    }
+
+    pub(super) fn socket_controls(&mut self, ui: &mut egui::Ui, owner: usize) {
+        let asset = self.project.actors[owner].asset;
+        let Some(rig) = self.project.assets[asset].mesh.rig.clone() else {
+            return;
+        };
+        if rig.animation_only() {
+            return;
+        }
+        ui.collapsing("Skeleton, sockets and virtual bones", |ui| {
+            self.skeleton_panel(ui, owner, asset, &rig);
+        });
+    }
+
+    fn skeleton_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        owner: usize,
+        asset: usize,
+        rig: &crate::rig::Rig,
+    ) {
+        let h = rig.hierarchy();
+        let joints: Vec<_> = rig
+            .trail_joints()
+            .into_iter()
+            .filter(|(id, _)| h.joints.contains(id))
+            .collect();
+        let Some(&(first, _)) = joints.first() else {
+            return;
+        };
+        let seq = &self.project.sequence;
+        let slot = seq.skeletons.iter().position(|s| s.hierarchy == h);
+        let existing = slot.map(|i| &seq.skeletons[i]);
+        let id = ui.id().with((&self.project.root, owner, asset, slot));
+        let mut d = ui
+            .data(|data| data.get_temp::<Draft>(id))
+            .unwrap_or_else(|| Draft {
+                name: existing.map_or_else(
+                    || format!("Skeleton {}", seq.skeletons.len() + 1),
+                    |s| s.name.clone(),
+                ),
+                hips: existing.is_some_and(|s| s.hip_motion),
+                socket: Socket {
+                    joint: first,
+                    ..Default::default()
+                },
+                start: self.transport.frame(),
+                end: self.transport.frame(),
+                ..Default::default()
+            });
+        ui.collapsing("Skeleton tree", |ui| {
+            ui.add(egui::TextEdit::singleline(&mut d.search).hint_text("Find bone"));
+            let query = d.search.trim().to_lowercase();
+            let mut children = vec![Vec::new(); h.parents.len() + 1];
+            for (node, parent) in h.parents.iter().enumerate() {
+                children[parent.unwrap_or(h.parents.len())].push(node);
+            }
+            let names: std::collections::BTreeMap<_, _> = joints.iter().cloned().collect();
+            let mut stack = vec![(h.parents.len(), 0usize)];
+            egui::ScrollArea::vertical()
+                .id_salt("skeleton-tree-scroll")
+                .max_height(160.)
+                .show(ui, |ui| {
+                    while let Some((node, depth)) = stack.pop() {
+                        let mut next = depth;
+                        if let Some(name) = names.get(&node) {
+                            if name.to_lowercase().contains(&query) {
+                                ui.horizontal(|ui| {
+                                    ui.add_space((depth.min(12) * 9) as f32);
+                                    if ui.selectable_label(d.socket.joint == node, name).clicked() {
+                                        d.socket.joint = node;
+                                        if d.socket.aim == Some(node) {
+                                            d.socket.aim = None;
+                                        }
+                                    }
+                                });
+                            }
+                            next += 1;
+                        }
+                        stack.extend(children[node].iter().rev().map(|&n| (n, next)));
+                    }
+                });
+        });
+        let mut save = false;
+        let mut remove = false;
+        let mut bake = false;
+        let mut update = false;
+        let mut imported = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("{} skin joints", joints.len()));
+            ui.text_edit_singleline(&mut d.name);
+            ui.checkbox(&mut d.hips, "Include hip motion on retarget");
+            let update_button = ui.button(if existing.is_some() {
+                "Update profile"
+            } else {
+                "Create shared skeleton"
+            });
+            #[cfg(test)]
+            ui.data_mut(|d| d.insert_temp(egui::Id::new("profile-button"), update_button.rect));
+            update = update_button.clicked();
+            if let Some(profile) = existing {
+                if ui.button("Export skeleton").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Skeleton JSON", &["json"])
+                        .set_file_name("character.skeleton.json")
+                        .save_file()
+                    {
+                        self.status = match profile.export(&path) {
+                            Ok(()) => (true, format!("Exported {}", path.display())),
+                            Err(e) => (false, e.to_string()),
+                        };
+                    }
+                }
+            } else if ui.button("Import skeleton").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Skeleton JSON", &["json"])
+                    .pick_file()
+                {
+                    match Skeleton::import(&path, &h) {
+                        Ok(profile) => imported = Some(profile),
+                        Err(e) => self.status = (false, e.to_string()),
+                    }
+                }
+            }
+        });
+        if let Some(profile) = existing {
+            ui.weak("Shared by level meshes with the same joint indices, parents, rest pose and humanoid mapping.");
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .selectable_label(d.selected.is_none(), "New socket")
+                    .clicked()
+                {
+                    d.selected = None;
+                    d.socket = Socket {
+                        joint: first,
+                        ..Default::default()
+                    };
+                }
+                for (i, s) in profile.sockets.iter().enumerate() {
+                    if ui
+                        .selectable_label(d.selected == Some(i), &s.name)
+                        .clicked()
+                    {
+                        d.selected = Some(i);
+                        d.socket = s.clone();
+                        d.replace = false;
+                    }
+                }
+            });
+            let label = |n: usize| {
+                joints
+                    .iter()
+                    .find(|(i, _)| *i == n)
+                    .map(|(_, s)| s.clone())
+                    .unwrap_or_else(|| format!("Joint {n}"))
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Socket name");
+                let name_edit = ui.text_edit_singleline(&mut d.socket.name);
+                #[cfg(test)]
+                ui.data_mut(|d| d.insert_temp(egui::Id::new("socket-name"), name_edit.rect));
+                #[cfg(not(test))]
+                let _ = name_edit;
+                egui::ComboBox::from_label("Parent joint")
+                    .selected_text(label(d.socket.joint))
+                    .show_ui(ui, |ui| {
+                        for (n, name) in &joints {
+                            ui.selectable_value(&mut d.socket.joint, *n, name);
+                        }
+                    });
+                egui::ComboBox::from_label("Virtual bone target")
+                    .selected_text(d.socket.aim.map_or_else(|| "Use joint axes".into(), label))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut d.socket.aim, None, "Use joint axes");
+                        for (n, name) in &joints {
+                            if *n != d.socket.joint {
+                                ui.selectable_value(&mut d.socket.aim, Some(*n), name);
+                            }
+                        }
+                    });
+            });
+            for (title, values, speed) in [
+                ("Offset", &mut d.socket.offset, 0.01),
+                ("Rotation (deg)", &mut d.socket.degrees, 0.5),
+            ] {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(title);
+                    for i in 0..3 {
+                        ui.add(
+                            egui::DragValue::new(&mut values[i])
+                                .prefix(["X ", "Y ", "Z "][i])
+                                .speed(speed),
+                        );
+                    }
+                });
+            }
+            if let Ok(m) =
+                skeleton::socket_world(&self.project, owner, &d.socket, self.transport.frame())
+            {
+                let p = m.w_axis;
+                let marker = egui::Id::new("socket-world-preview");
+                ui.data_mut(|data| data.insert_temp(marker, (owner, m)));
+                ui.monospace(format!(
+                    "World position    {:.3}    {:.3}    {:.3}",
+                    p.x, p.y, p.z
+                ));
+            }
+            ui.horizontal(|ui| {
+                let button = ui.button("Save socket");
+                #[cfg(test)]
+                ui.data_mut(|d| d.insert_temp(egui::Id::new("socket-save"), button.rect));
+                save = button.clicked();
+                remove = ui
+                    .add_enabled(d.selected.is_some(), egui::Button::new("Remove socket"))
+                    .clicked();
+            });
+            if d.selected.and_then(|i| profile.sockets.get(i)) == Some(&d.socket) {
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    egui::ComboBox::from_label("Attach to socket")
+                        .selected_text(
+                            d.target
+                                .and_then(|i| self.project.actors.get(i))
+                                .map_or("Select actor", |a| a.name.as_str()),
+                        )
+                        .show_ui(ui, |ui| {
+                            for (i, a) in self.project.actors.iter().enumerate() {
+                                if i != owner {
+                                    ui.selectable_value(
+                                        &mut d.target,
+                                        Some(i),
+                                        format!("{} ({i})", a.name),
+                                    );
+                                }
+                            }
+                        });
+                    ui.checkbox(&mut d.hand, "Target left hand IK");
+                    let last = seq.last_frame();
+                    ui.add(
+                        egui::DragValue::new(&mut d.start)
+                            .range(0..=last)
+                            .prefix("In "),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut d.end)
+                            .range(0..=last)
+                            .prefix("Out "),
+                    );
+                    if ui.button("Full range").clicked() {
+                        d.start = 0;
+                        d.end = last;
+                    }
+                    ui.checkbox(&mut d.replace, "Replace existing keys in range");
+                    bake = ui
+                        .add_enabled(d.target.is_some(), egui::Button::new("Bake attachment"))
+                        .clicked();
+                });
+                ui.weak("Bakes one key per frame. Bake again after changing the source animation.");
+            }
+        }
+        if save || remove || update || bake || imported.is_some() {
+            let before = self.history_snapshot();
+            let apply = || -> anyhow::Result<()> {
+                if bake {
+                    return skeleton::bake(
+                        &mut self.project,
+                        owner,
+                        d.target.unwrap(),
+                        &d.socket,
+                        d.start,
+                        d.end,
+                        d.hand,
+                        d.replace,
+                    );
+                }
+                let mut profiles = self.project.sequence.skeletons.clone();
+                let mut profile = imported
+                    .or_else(|| slot.map(|i| profiles[i].clone()))
+                    .unwrap_or(Skeleton {
+                        name: String::new(),
+                        hierarchy: h,
+                        hip_motion: false,
+                        sockets: Vec::new(),
+                    });
+                if update {
+                    profile.name = d.name.trim().to_string();
+                    profile.hip_motion = d.hips;
+                }
+                if remove || save {
+                    if let Some(n) = d.selected {
+                        anyhow::ensure!(n < profile.sockets.len(), "Select a saved socket");
+                        if remove {
+                            profile.sockets.remove(n);
+                        } else {
+                            profile.sockets[n] = d.socket.clone();
+                        }
+                    } else if save {
+                        profile.sockets.push(d.socket.clone());
+                    }
+                }
+                if let Some(n) = slot {
+                    profiles[n] = profile;
+                } else {
+                    profiles.push(profile);
+                }
+                skeleton::validate(&profiles)?;
+                self.project.sequence.skeletons = profiles;
+                Ok(())
+            };
+            match apply() {
+                Err(error) => self.status = (false, error.to_string()),
+                Ok(()) => {
+                    if remove {
+                        d.selected = None;
+                        d.socket = Socket {
+                            joint: first,
+                            ..Default::default()
+                        };
+                    }
+                    if save && d.selected.is_none() {
+                        d.selected =
+                            Some(self.project.sequence.skeletons[slot.unwrap()].sockets.len() - 1);
+                    }
+                    d.replace = false;
+                    self.pose_draft = None;
+                    self.transport.pause();
+                    self.dirty = true;
+                    let title = if bake {
+                        "Bake socket attachment"
+                    } else {
+                        "Edit skeleton profile"
+                    };
+                    self.record_edit(title, before);
+                    self.status = (
+                        true,
+                        format!("{title} saved in the current edit. Save the project to keep it."),
+                    );
+                }
+            }
+        }
+        ui.data_mut(|data| data.insert_temp(id, d));
+    }
+}
+
+#[test]
+#[ignore = "native GPU for socket controls on an imported skin"]
+fn socket_editor_roundtrip() -> anyhow::Result<()> {
+    let gpu = super::tests::offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let mut project = Project::create(dir.path(), "Socket UI")?;
+    let file =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/two-joint-arm.glb");
+    let asset = project.import(&file)?;
+    let owner = project.place(asset)?;
+    let rig = project.assets[asset].mesh.rig.clone().unwrap();
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 700.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| app.skeleton_panel(ui, owner, asset, &rig));
+            },
+        );
+    };
+    let click = |app: &mut Editor, name: &str| {
+        draw(app, vec![]);
+        let pos = ctx
+            .data(|d| d.get_temp::<Rect>(egui::Id::new(name)))
+            .unwrap()
+            .center();
+        for pressed in [true, false] {
+            draw(
+                app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    };
+    click(&mut app, "profile-button");
+    assert_eq!(app.project.sequence.skeletons.len(), 1);
+    click(&mut app, "socket-name");
+    draw(&mut app, vec![egui::Event::Text("Handle".into())]);
+    click(&mut app, "socket-save");
+    assert_eq!(app.project.sequence.skeletons[0].sockets[0].name, "Handle");
+    app.run_command(&ctx, super::commands::Action::Undo);
+    assert!(app.project.sequence.skeletons[0].sockets.is_empty());
+    app.run_command(&ctx, super::commands::Action::Redo);
+    app.project.save()?;
+    assert_eq!(
+        Project::open_existing(&app.project.root)?
+            .sequence
+            .skeletons[0]
+            .sockets[0]
+            .name,
+        "Handle"
+    );
+    Ok(())
+}

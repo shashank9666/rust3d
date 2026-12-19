@@ -1,0 +1,40 @@
+# Shared skeletons and sockets
+
+## Attach a prop to a hand
+
+1. Import a skinned GLB or VRM and place the character and prop in the level. Add an animation clip to the character.
+2. Select the character and open **Sequencer → Transform Curve Editor → Skeleton, sockets and virtual bones**. The skeleton controls also work before the first actor transform key.
+3. Name the skeleton and click **Create shared skeleton**. The hip motion setting controls future clip retargeting on compatible meshes. Existing clips retain their original settings.
+4. Choose **New socket**. Type a name such as **Grip** and select the hand from **Skeleton tree** or **Parent joint**. A blank search shows all skin joints. The tree skips non-skin helper nodes.
+5. Adjust local offset and rotation in degrees. The viewport shows the socket origin and three axes. The world position readout follows the playhead. Click **Save socket**.
+6. Under **Attach to socket**, choose the prop. Set an inclusive In and Out range or select **Full range**. A single frame places one key. **Bake attachment** samples the solved character at each integer frame and writes ordinary linear transform keys. Save the project to keep the edits.
+
+The bake preserves the prop's sampled scale. Existing keys inside the range block the operation unless **Replace existing keys in range** is checked. Keys outside the interval remain in place. Interpolation into and out of the interval can change. A failed bake leaves the target unchanged. The prop needs another bake after changing the socket, source clip or character movement.
+
+## Aim a virtual bone
+
+Choose a second joint under **Virtual bone target**. The new frame starts at the parent and points positive X toward the second joint. Apply socket rotation after this alignment. The virtual frame has no independent twist control. Avoid coincident endpoints and an abrupt reversal through negative X.
+
+For a handoff, choose a second character as the target and check **Target left hand IK**. The editor converts the socket's world position into that character's local coordinates. The existing two-bone solver handles reach. This writes left-hand positions only. Keep the two characters separate.
+
+## Share a profile
+
+Compatible meshes in the same level use the same profile automatically. They must have identical node order, parents, rest matrices, skin joint indices and humanoid bindings. Material differences are allowed. The mesh keeps its own skin weights and animation data.
+
+**Export skeleton** saves a standalone JSON asset. Choose an unused filename. **Import skeleton** is available on a compatible character without a profile. A mismatched profile is rejected. Imported data is stored with the level, so moving the JSON file later does not break the project. File edits do not automatically propagate to other projects.
+
+## Checks
+
+Run from the source directory with the Rust toolchain installed.
+
+```powershell
+cargo test --locked skeleton::tests::animated_attachment_roundtrip
+cargo test --locked socket_editor_roundtrip -- --ignored
+```
+
+The second test requires a graphics adapter. The optional character test reads a local VRM selected by the user. It does not package that model.
+
+```powershell
+$env:RUST3D_CHARACTER = Read-Host "Absolute path of a VRM with a right hand and a supported left arm"
+cargo test --locked character_attachment_roundtrip -- --ignored
+```

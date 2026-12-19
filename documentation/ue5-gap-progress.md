@@ -6,6 +6,33 @@ The [original 124-item checklist](ue5_gap_analysis_checklist.md) is preserved as
 
 ## Current implementation batch
 
+### Character authoring
+
+| ID | Status | Scope |
+| --- | --- | --- |
+| 1 | Partial | Compatible meshes share a named profile with hierarchy, rest matrices, humanoid bindings, sockets and hip transfer preference. Standalone JSON import and export allow reuse across projects. Mesh skin data is still held by each rig. |
+| 2 | Partial | Named joint sockets and two-joint virtual bones support translation and rotation offsets. Bake to actor transform keys or another rig's left hand. Attachments need rebaking when the source changes. |
+| 61 | Partial | The searchable skeleton tree shows imported skin joints and selects a socket parent. Editing the underlying joint hierarchy remains open. |
+
+See [Shared skeletons and sockets](skeletons-and-sockets.md) for compatibility rules, examples and checks.
+
+### Cinematic editing and viewport tools
+
+See [Motion and measurement tools](motion-and-measurement.md) for commands, limits and regression tests. The original checklist remains intact.
+
+| ID | Status | Scope |
+| --- | --- | --- |
+| 45 | Partial | Per-axis Euler filtering in a selected range. Weighted handles, infinity settings and simultaneous channel graphs remain open. |
+| 46 | Partial | Scale, offset, snap and bake transform keys on one or all actors. Time dilation and non-transform tracks remain open. |
+| 56 | Partial | Earlier and later projected triangle previews for selected meshes, including rig sampling. Large meshes and near-plane clipping have limits. |
+| 57 | Partial | Actor knots support screen-plane edits. Joint paths are read-only. |
+| 66 | Complete | G toggles Game View. F11 toggles immersive view. The native shortcut regression checks both toggles, grid suppression and retention of the saved grid preference. |
+| 70 | Complete | Middle-click mesh surfaces for world bounds, distances and angle. The native regression clicks an imported OBJ in Perspective and Top, then clears the measurement. The geometry test covers right angles and coincident points. Measurement uses the picking mesh. |
+
+The transform regression suite covers all-track collisions, scaling, snapping, invalid destinations, Euler unwrapping, integer-frame baking and project reopening. The native motion overlay test checks two ghost meshes, drag projection and Undo using a rigid OBJ. Rigged ghost previews and joint trails still need visual validation with a character. No full-list parity claim is made.
+
+### Previous work
+
 | ID | Status | Evidence and acceptance |
 | --- | --- | --- |
 | 64 | Complete | Per-level bookmarks retain camera pose, projection, FOV and clips. Save/reopen/clear and the Windows camera-menu/shortcut regression passed. Camera Speed includes Fine, Normal and Fast and retains RMB+wheel tuning. |
@@ -22,8 +49,8 @@ Windows release verification: 241 default tests passed, plus the two separately 
 | 9, 11, 18 | Partial | Transform logic graph, overlapping clip crossfades, and authored walk fitting. No AnimBP pose graph, inertialization or runtime phase synchronization. |
 | 23, 25, 30–33, 38, 62 | Partial | Hand/foot controls, authored terrain contacts, humanoid mapping, limited bind-pose correction, camera look-at and imported VRM constraints. No general rig graph, chain editor or automatic contact-preserving retargeting. |
 | 40–42 | Partial | Authored mouth cues and one dialogue WAV; Windows audio playback. No automatic lip sync or multi-track mixer. |
-| 43–48, 50, 57 | Partial | Nested same-project shot editing, alternate takes, basic transform curves, single-key retiming, camera rails, lens/exposure keys, PNG/MP4 export with sampling. No live take recorder, weighted curve tangents, batch retiming, general actor/bone motion trails, EXR passes or farm queue. |
-| 66, 67 | Partial | Immersive view and scene camera pilot; do not count arbitrary actor pilot or full Game View parity. |
+| 43, 44, 47, 48, 50 | Partial | Nested same-project shot editing, alternate takes, camera rails, lens/exposure keys and PNG/MP4 export with sampling. Live take recording, EXR passes and farm queues remain open. |
+| 67 | Partial | Scene cameras can be piloted. Arbitrary actors still need pilot support. |
 | 74, 83, 91, 92 | Partial | Named levels, mesh face extrusion, additive height sculpt layers, and separate terrain weight maps. No packed sublevel instances or full editing parity. |
 | 104, 118, 123 | Partial | Limited visual logic and Widget Blueprint preview, plus a release build workflow. No full gameplay graph/component surface, CommonUI routing or complete in-editor packaging. |
 

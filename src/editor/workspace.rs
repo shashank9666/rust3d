@@ -3006,6 +3006,8 @@ impl Editor {
                 ui.add_space(6.);
             }
             ui.separator();
+            let game_key = self.shortcut_display(super::commands::Action::GameView);
+            ui.checkbox(&mut self.game_view, format!("Game View   {game_key}"));
             let shortcut = self.shortcut_display(super::commands::Action::Immersive);
             ui.checkbox(
                 &mut self.chrome.immersive,

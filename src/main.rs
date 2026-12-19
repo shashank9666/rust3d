@@ -27,6 +27,7 @@ mod rig;
 mod room_light;
 mod season;
 mod sequence;
+mod skeleton;
 mod settings;
 mod viewport;
 mod water;

@@ -958,6 +958,7 @@ mod retarget_facing;
 
 #[derive(Clone, Debug)]
 pub struct Rig {
+    node_names: Vec<String>,
     constraints: vrm_constraints::Plan,
     local: Vec<Pose>,
     order: Vec<usize>,
@@ -1222,6 +1223,7 @@ impl Rig {
             });
         }
         Ok(Some(Self {
+            node_names: gltf.nodes().map(|n| n.name().unwrap_or_default().to_owned()).collect(),
             local,
             order,
             parents,
@@ -1280,6 +1282,44 @@ impl Rig {
         }
         let global = self.global_poses(&self.local);
         self.body_pose = body_pose::Controls::read(self, document, &global, &value);
+    }
+
+    pub(crate) fn hierarchy(&self) -> crate::skeleton::Hierarchy {
+        let mut joints: Vec<_> = self.skins.iter().flat_map(|s|s.joints.iter().copied()).collect();
+        joints.sort_unstable();
+        joints.dedup();
+        crate::skeleton::Hierarchy {
+            parents: self.parents.clone(),
+            rest: self.local.iter().map(|p|p.matrix().to_cols_array()).collect(),
+            joints,
+            bindings: self.humanoid.iter().map(|(&key,&node)|(key.to_owned(),node)).collect(),
+        }
+    }
+
+    pub(crate) fn socket_pose(&self, sample: Sample, joint: usize, aim: Option<usize>) -> Option<Mat4> {
+        let (_, global) = self.solved_pose(sample);
+        let base = *global.get(joint)?;
+        let Some(target) = aim else {return Some(base)};
+        let origin = base.w_axis.truncate();
+        let direction = (global.get(target)?.w_axis.truncate()-origin).try_normalize()?;
+        let rotation = Quat::from_rotation_arc(Vec3::X,direction);
+        Some(Mat4::from_rotation_translation(rotation,origin))
+    }
+
+    pub(crate) fn trail_joints(&self) -> Vec<(usize, String)> {
+        let mut joints = std::collections::BTreeMap::new();
+        for skin in &self.skins {
+            for &index in &skin.joints {
+                joints.entry(index).or_insert_with(|| {
+                    self.node_names.get(index).filter(|name| !name.is_empty())
+                        .map_or_else(|| format!("Joint {index}"), |name| format!("{name} [{index}]"))
+                });
+            }
+        }
+        for (&name, &index) in &self.humanoid {
+            joints.insert(index, name.to_string());
+        }
+        joints.into_iter().collect()
     }
 
     pub(crate) fn joint_position(&self, sample: Sample, node: usize) -> Option<Vec3> {

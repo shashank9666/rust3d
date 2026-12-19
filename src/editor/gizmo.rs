@@ -343,7 +343,7 @@ fn closest_axis(pivot: Vec3, axis: Vec3, (eye, ray): (Vec3, Vec3)) -> Option<f32
 }
 
 impl Editor {
-    pub(super) fn pick_actor(&mut self, rect: Rect, point: Pos2) {
+    pub(super) fn mesh_hit(&self, rect: Rect, point: Pos2) -> Option<(usize,Vec3)> {
         let (camera, config) = self.displayed_view();
         let matrix = camera.matrix_for(rect.aspect_ratio(), config);
         let (eye, ray) = Self::screen_ray(camera, config, rect, point);
@@ -373,7 +373,11 @@ impl Editor {
                     .map(|distance| (i, distance))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some((i, _)) = nearest {
+        nearest.map(|(i, distance)| (i, eye + ray * distance))
+    }
+
+    pub(super) fn pick_actor(&mut self, rect: Rect, point: Pos2) {
+        if let Some((i, _)) = self.mesh_hit(rect,point) {
             self.select_actor_in_viewport(i);
         } else {
             self.clear_scene_selection();

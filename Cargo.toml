@@ -21,6 +21,11 @@ serde_json = "1"
 tempfile = "3"
 ufbx = "=0.11.5"
 wgpu = "24.0.5"
+meshopt = "0.4"
+rapier3d = "0.22"
+fastnoise-lite = "1"
+landmass = "0.7"
+block-mesh = "0.2"
 
 [dev-dependencies]
 png = "0.18"

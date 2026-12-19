@@ -4,6 +4,7 @@ mod blueprint;
 mod widget_blueprint;
 mod clip_retarget;
 mod editor;
+mod engine_integrations;
 mod environment_probe;
 mod gltf_package;
 mod import;

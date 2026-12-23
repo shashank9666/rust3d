@@ -135,7 +135,8 @@ impl Bloom {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(96),
+                        // Bloom reads the first seven vec4s of the display uniform.
+                        min_binding_size: wgpu::BufferSize::new(7 * 16),
                     },
                     count: None,
                 },

@@ -1775,8 +1775,14 @@ impl Project {
             metadata.is_file() && metadata.len() <= Self::MAX_MANIFEST,
             "scene manifest is not a regular file or is too large"
         );
-        let manifest: Manifest = serde_json::from_reader(manifest.take(Self::MAX_MANIFEST + 1))
-            .context("read scene manifest")?;
+        let mut data = Vec::new();
+        manifest.take(Self::MAX_MANIFEST + 1).read_to_end(&mut data)
+            .context("read scene manifest bytes")?;
+        ensure!(data.len() as u64 <= Self::MAX_MANIFEST, "scene manifest is too large");
+        // Windows tools can prepend a UTF-8 BOM. Strip only that marker;
+        // malformed JSON still reports the original parse error.
+        let json = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&data);
+        let manifest: Manifest = serde_json::from_slice(json).context("read scene manifest")?;
         if manifest.version != 1 || manifest.assets.len() > 256 || manifest.actors.len() > 1024 {
             bail!("unsupported manifest version or scene size");
         }
@@ -2717,6 +2723,22 @@ mod tests {
             .is_err());
         assert_eq!(project.actors.len(), index);
         assert_eq!(valid, fs::read(project.root.join(Project::MANIFEST))?);
+        Ok(())
+    }
+
+    #[test]
+    fn utf8_bom_manifest_opens_without_rewriting_the_file() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut project = Project::create(temp.path(), "Windows scene")?;
+        project.place_scene_actor(SceneActorKind::Empty, Vec3::ZERO)?;
+        project.save()?;
+        let path = project.root.join(Project::MANIFEST);
+        let mut bytes = b"\xEF\xBB\xBF".to_vec();
+        bytes.extend(fs::read(&path)?);
+        fs::write(&path, &bytes)?;
+        let reopened = Project::open_existing(&path)?;
+        assert_eq!(reopened.actors.len(), 1);
+        assert_eq!(fs::read(path)?, bytes);
         Ok(())
     }
 

@@ -2059,7 +2059,7 @@ impl Rig {
             let pole = sample.foot_poles[foot.slot()]
                 .filter(|p| crate::pose_ik::valid_target(*p))
                 .or_else(|| planted_knee_pole(point(upper), point(lower), original, target));
-            let blend = sample.foot_ik_blend[foot.slot()].clamp(0.0, 1.0) * weight;
+            let blend = sample.foot_ik_blend[foot.slot()].clamp(0.0, 1.0);
             if self.apply_limb_with_pole(chain, &mut local, &global, target, pole, blend).is_some() {
                 global = self.global_poses(&local);
             }

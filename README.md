@@ -11,6 +11,15 @@ cargo run --locked --release
 cargo test --locked
 ```
 
+On Windows with a GNU Rust toolchain, use the repository launcher if the editor builds but exits with `0xc0000139` (`STATUS_ENTRYPOINT_NOT_FOUND`). It keeps the MinGW runtime DLLs together without changing your system PATH.
+
+```powershell
+.\tools\run-windows.ps1 -Release
+.\tools\run-windows.ps1 .\reference\Downloaded\vrm_smooth_demo_project
+```
+
+If you have multiple MinGW installs, pass `-MingwBin` with the matching 64-bit compiler's `bin` directory.
+
 From the Project Browser, create a Blank or Landscape project, or open an existing folder containing `scene.re5.json`. Drop GLB, glTF, VRM, FBX or OBJ assets into the editor. Drop onto the viewport to place the asset immediately, or import to the Content Browser and place it later.
 
 ## Documentation

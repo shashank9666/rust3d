@@ -919,6 +919,9 @@ mod viewport_bloom;
 mod viewport_velocity_blur;
 pub(crate) use viewport_velocity_blur::Motion as VelocityMotion;
 
+// One vec4 per member of the WGSL Display uniform.
+type DisplayValues = [[f32; 4]; 10];
+const DISPLAY_BUFFER_SIZE: u64 = std::mem::size_of::<DisplayValues>() as u64;
 const DISPLAY_SHADER: &str = r#"
 @group(0) @binding(0) var scene: texture_2d<f32>;
 struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec4<f32>, bloom: vec4<f32>, flare: vec4<f32>, color: vec4<f32>, wheels0: vec4<f32>, wheels1: vec4<f32>, extra: vec4<f32> };
@@ -2773,7 +2776,7 @@ impl Viewport {
         };
         let grade_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("display grade"),
-            size: 160,
+            size: DISPLAY_BUFFER_SIZE,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -2805,7 +2808,7 @@ impl Viewport {
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
-                            min_binding_size: wgpu::BufferSize::new(96),
+                            min_binding_size: wgpu::BufferSize::new(DISPLAY_BUFFER_SIZE),
                         },
                         count: None,
                     },
@@ -4000,7 +4003,7 @@ impl Viewport {
             }
         }
         let focus = self.focus_blur.filter(|_| !ortho && !mode.diagnostic());
-        let display_values = [
+        let display_values: DisplayValues = [
             [
                 if grade.aces_sdr { 2. } else { f32::from(grade.filmic) },
                 grade.contrast,

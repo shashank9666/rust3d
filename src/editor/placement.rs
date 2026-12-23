@@ -717,6 +717,19 @@ impl Editor {
                     .show(ui, |ui| {
                         if kind == SceneActorKind::CineCamera {
                             changed |= checkbox(ui, "Enable Depth of Field", &mut camera.depth_of_field, defaults.depth_of_field);
+                            changed |= checkbox(ui, "Motion Blur (movie)", &mut camera.motion_blur, defaults.motion_blur);
+                            ui.horizontal(|ui| {
+                                ui.label("Shutter Angle (deg)");
+                                let mut v = camera.shutter_angle_deg;
+                                if ui.add(egui::DragValue::new(&mut v).range(0.0..=360.0).speed(1.0)).changed() { camera.shutter_angle_deg = v; changed = true; }
+                                if ui.small_button("Reset").clicked() { camera.shutter_angle_deg = defaults.shutter_angle_deg; changed = true; }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Focus Blur Scale");
+                                let mut v = camera.focus_blur_scale;
+                                if ui.add(egui::DragValue::new(&mut v).range(0.0..=8.0).speed(0.01)).changed() { camera.focus_blur_scale = v; changed = true; }
+                                if ui.small_button("Reset").clicked() { camera.focus_blur_scale = defaults.focus_blur_scale; changed = true; }
+                            });
                             let mut focus = camera.focus_tracking.unwrap_or_default();
                             checkbox(ui, "Track Focus Target", &mut focus.enabled, false);
                             if focus.enabled {

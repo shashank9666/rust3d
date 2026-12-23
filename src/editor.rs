@@ -2890,23 +2890,24 @@ impl Editor {
                 self.gpu.display_grade = if bloom_taps > 0 {
                     let mut grade = camera_settings
                         .map_or_else(|| self.display_grade(), |settings| settings.apply_post(self.display_grade()));
-                    // Post-process volumes (unbound or camera-inside bounds), sorted by priority.
+                    // Post-process volumes (unbound or camera-inside/falloff), sorted by priority.
                     let cam_pos = self.camera.target;
                     let mut volumes: Vec<(f32, f32, crate::project::PostProcessSettings)> = Vec::new();
                     for actor in &self.project.actors {
                         let Some(crate::project::SceneActor::Volume(v)) = &actor.scene else { continue; };
                         let Some(post) = v.post else { continue; };
-                        if v.blend_weight <= 0.0 { continue; }
-                        let inside = v.unbound || {
-                            let local = glam::Quat::from_euler(glam::EulerRot::YXZ, actor.rotation.y.to_radians(), actor.rotation.x.to_radians(), actor.rotation.z.to_radians()).inverse() * (cam_pos - actor.position);
-                            local.x.abs() <= v.size.x * 0.5 && local.y.abs() <= v.size.y * 0.5 && local.z.abs() <= v.size.z * 0.5
-                        };
-                        if inside { volumes.push((v.priority, v.blend_weight, post)); }
+                        let actor_tf = glam::Mat4::from_scale_rotation_translation(
+                            glam::Vec3::splat(actor.scale),
+                            glam::Quat::from_euler(glam::EulerRot::YXZ, actor.rotation.y.to_radians(), actor.rotation.x.to_radians(), actor.rotation.z.to_radians()),
+                            actor.position,
+                        );
+                        let w = v.influence_at(cam_pos, actor_tf);
+                        if w > 0.0 { volumes.push((v.priority, w, post)); }
                     }
                     volumes.sort_by(|a,b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-                    for (_, w, post) in volumes {
+                    for (_, t, post) in volumes {
                         let g = post.apply(grade);
-                        let t = w.clamp(0.0, 1.0);
+                        let t = t.clamp(0.0, 1.0);
                         grade.contrast += (g.contrast - grade.contrast) * t;
                         grade.saturation += (g.saturation - grade.saturation) * t;
                         grade.vignette += (g.vignette - grade.vignette) * t;
@@ -2920,6 +2921,7 @@ impl Editor {
                         grade.tint += (g.tint - grade.tint) * t;
                         grade.gamma += (g.gamma - grade.gamma) * t;
                         grade.sharpen += (g.sharpen - grade.sharpen) * t;
+                        grade.lens_distortion += (g.lens_distortion - grade.lens_distortion) * t;
                     }
                     crate::viewport::DisplayGrade { bloom_taps, ..post_show.apply(grade) }
                 } else {

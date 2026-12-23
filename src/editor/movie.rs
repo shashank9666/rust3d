@@ -768,18 +768,13 @@ impl MovieScene {
         for (actor, transform) in self.actors.iter().zip(&transforms) {
             let Some(crate::project::SceneActor::Volume(v)) = &actor.scene else { continue; };
             let Some(post) = v.post else { continue; };
-            if v.blend_weight <= 0.0 { continue; }
-            let actor_pos = transform.transform_point3(glam::Vec3::ZERO);
-            let inside = v.unbound || {
-                let local = transform.inverse().transform_point3(cam_pos);
-                local.x.abs() <= v.size.x * 0.5 && local.y.abs() <= v.size.y * 0.5 && local.z.abs() <= v.size.z * 0.5
-            };
-            if inside { let _ = actor_pos; volumes.push((v.priority, v.blend_weight, post)); }
+            let w = v.influence_at(cam_pos, *transform);
+            if w > 0.0 { volumes.push((v.priority, w, post)); }
         }
         volumes.sort_by(|a,b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        for (_, w, post) in volumes {
+        for (_, t, post) in volumes {
             let g = post.apply(grade);
-            let t = w.clamp(0.0, 1.0);
+            let t = t.clamp(0.0, 1.0);
             grade.contrast += (g.contrast - grade.contrast) * t;
             grade.saturation += (g.saturation - grade.saturation) * t;
             grade.vignette += (g.vignette - grade.vignette) * t;
@@ -793,6 +788,7 @@ impl MovieScene {
             grade.tint += (g.tint - grade.tint) * t;
             grade.gamma += (g.gamma - grade.gamma) * t;
             grade.sharpen += (g.sharpen - grade.sharpen) * t;
+            grade.lens_distortion += (g.lens_distortion - grade.lens_distortion) * t;
         }
         viewport.display_grade = grade;
         viewport.finish_frame = frame;

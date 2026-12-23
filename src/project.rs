@@ -77,6 +77,8 @@ impl SceneActorKind {
             focus_tracking: None,
             near_clip_m: None,
             exposure_ev: None,
+            motion_blur: false,
+            shutter_angle_deg: 180.,
             post: None,
             shake: None,
             crane: None,
@@ -141,6 +143,7 @@ impl SceneActorKind {
                 unbound: false,
                 priority: 0.0,
                 blend_weight: 1.0,
+                blend_radius: 0.0,
                 post: None,
             }),
         }
@@ -172,6 +175,12 @@ pub struct CameraSettings {
     /// A fixed camera exposure, in stops. Unset inherits the viewport/export EV.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exposure_ev: Option<f32>,
+    /// Render motion blur for this camera in movie export.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub motion_blur: bool,
+    /// Shutter angle in degrees for motion blur (360 = one frame).
+    #[serde(default = "default_shutter_angle", skip_serializing_if = "is_default_shutter_angle")]
+    pub shutter_angle_deg: f32,
     /// Camera-local grade overrides layered over the project post processing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post: Option<PostProcessSettings>,
@@ -424,6 +433,8 @@ pub(crate) const CAMERA_EXPOSURE_RANGE: std::ops::RangeInclusive<f32> = -8. ..=8
 
 fn default_focus_blur_scale() -> f32 { 1. }
 fn is_default_focus_blur_scale(value: &f32) -> bool { *value == 1. }
+fn default_shutter_angle() -> f32 { 180. }
+fn is_default_shutter_angle(value: &f32) -> bool { (*value - 180.).abs() < 0.0001 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -866,11 +877,30 @@ pub struct VolumeSettings {
     pub priority: f32,
     #[serde(default = "default_volume_blend_weight")]
     pub blend_weight: f32,
+    #[serde(default)]
+    pub blend_radius: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post: Option<PostProcessSettings>,
 }
 
 fn default_volume_blend_weight() -> f32 { 1.0 }
+
+impl VolumeSettings {
+    /// Returns blend influence (0..=blend_weight) for a world point given this actor's world transform.
+    pub fn influence_at(&self, world: glam::Vec3, actor_transform: glam::Mat4) -> f32 {
+        let w = self.blend_weight.clamp(0.0, 1.0);
+        if w <= 0.0 { return 0.0; }
+        if self.unbound { return w; }
+        let local = actor_transform.inverse().transform_point3(world);
+        let half = self.size * 0.5;
+        let d = local.abs() - half;
+        let outside = glam::Vec3::new(d.x.max(0.0), d.y.max(0.0), d.z.max(0.0)).length();
+        if outside <= 0.0 { return w; }
+        if self.blend_radius <= 0.0 { return 0.0; }
+        let t = (1.0 - (outside / self.blend_radius)).clamp(0.0, 1.0);
+        w * t * t * (3.0 - 2.0 * t)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(
@@ -990,6 +1020,8 @@ impl SceneActor {
                     && v.size.max_element() <= 10_000.
                     && v.priority.is_finite()
                     && (0.0..=1.0).contains(&v.blend_weight)
+                    && v.blend_radius.is_finite()
+                    && v.blend_radius >= 0.0
                     && v.post.is_none_or(PostProcessSettings::valid)
             }
         }

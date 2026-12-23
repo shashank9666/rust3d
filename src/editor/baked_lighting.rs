@@ -149,7 +149,17 @@ impl Editor {
                 })
             }));
         }
-        let atlas = light_bake::bake(&triangles, inputs.direction, inputs.light_slot)?;
+        // No static casters (for example, every mesh was keyed or made Movable):
+        // keep a valid all-lit atlas so the cache and previews stay consistent.
+        let atlas = if triangles.is_empty() {
+            light_bake::Shadow {
+                matrix: Mat4::IDENTITY,
+                depth: vec![1.0; (light_bake::SIZE * light_bake::SIZE) as usize],
+                light_slot: inputs.light_slot,
+            }
+        } else {
+            light_bake::bake(&triangles, inputs.direction, inputs.light_slot)?
+        };
         Ok(BakedLighting {
             inputs,
             atlas: Arc::new(atlas),

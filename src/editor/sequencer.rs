@@ -691,9 +691,12 @@ impl Editor {
             .focal_length(settings.fov_deg)
             .clamp(lens.min_focal_mm, lens.max_focal_mm);
         let keys = &mut actor.lens_keys;
-        ui.strong(format!("Lens and Exposure Keys at {frame:04}"));
+        let shake = settings.shake.unwrap_or_default();
+        let post = settings.post.unwrap_or_default();
+        let crane = settings.crane.unwrap_or_default();
+        ui.strong(format!("Lens, Shake, Post and Crane Keys at {frame:04}"));
         ui.weak(
-            "Drag a value or add a key. For a manual rack focus, enable Depth of Field and turn off focus tracking.",
+            "Drag a value or add a key. For a manual rack focus, enable Depth of Field and turn off focus tracking. Keyed channels override the camera's static values while present.",
         );
         let mut changed = false;
         for (label, initial, limits, keys) in [
@@ -720,6 +723,108 @@ impl Editor {
                 settings.exposure_ev.unwrap_or(fallback_ev),
                 crate::project::CAMERA_EXPOSURE_RANGE,
                 &mut keys.exposure,
+            ),
+            (
+                "Shake Amplitude (m)",
+                shake.amplitude_m,
+                0. ..=2.,
+                &mut keys.shake_amplitude,
+            ),
+            (
+                "Shake Rotation (deg)",
+                shake.rotation_deg,
+                0. ..=30.,
+                &mut keys.shake_rotation,
+            ),
+            (
+                "Shake Frequency (Hz)",
+                shake.frequency_hz,
+                0.01..=20.,
+                &mut keys.shake_frequency,
+            ),
+            (
+                "Post Contrast",
+                post.contrast.unwrap_or(1.),
+                0.25..=4.,
+                &mut keys.post_contrast,
+            ),
+            (
+                "Post Saturation",
+                post.saturation.unwrap_or(1.),
+                0. ..=4.,
+                &mut keys.post_saturation,
+            ),
+            (
+                "Post Vignette",
+                post.vignette.unwrap_or(0.5),
+                0. ..=2.,
+                &mut keys.post_vignette,
+            ),
+            (
+                "Post Film Grain",
+                post.film_grain.unwrap_or(0.5),
+                0. ..=2.,
+                &mut keys.post_film_grain,
+            ),
+            (
+                "Post Bloom Intensity",
+                post.bloom.unwrap_or(1.),
+                0. ..=8.,
+                &mut keys.post_bloom,
+            ),
+            (
+                "Post Bloom Threshold",
+                post.bloom_threshold.unwrap_or(1.),
+                0.01..=64.,
+                &mut keys.post_bloom_threshold,
+            ),
+            (
+                "Post Lens Flare",
+                post.lens_flare.unwrap_or(0.5),
+                0. ..=4.,
+                &mut keys.post_lens_flare,
+            ),
+            (
+                "Post Flare Threshold",
+                post.lens_flare_threshold.unwrap_or(2.),
+                0.01..=64.,
+                &mut keys.post_lens_flare_threshold,
+            ),
+            (
+                "Crane Mast (m)",
+                crane.mast_height_m,
+                0. ..=100.,
+                &mut keys.crane_mast,
+            ),
+            (
+                "Crane Boom Length (m)",
+                crane.boom_length_m,
+                0.05..=100.,
+                &mut keys.crane_boom_length,
+            ),
+            (
+                "Crane Boom Yaw (deg)",
+                crane.boom_yaw_deg,
+                -360. ..=360.,
+                &mut keys.crane_boom_yaw,
+            ),
+            (
+                "Crane Boom Pitch (deg)",
+                crane.boom_pitch_deg,
+                -85. ..=85.,
+                &mut keys.crane_boom_pitch,
+            ),
+            (
+                "Crane Head Yaw (deg)",
+                crane.head_yaw_deg,
+                -180. ..=180.,
+                &mut keys.crane_head_yaw,
+            ),
+            (
+                "Crane Head Pitch (deg)",
+                crane.head_pitch_deg,
+                -85. ..=85.,
+                &mut keys.crane_head_pitch,
             ),
         ] {
             let mut value = keys.get(&frame).copied().unwrap_or(initial);
@@ -1084,10 +1189,7 @@ impl Editor {
                         .chain(actor.body_pose_keys.values().flat_map(|keys| keys.keys()))
                         .chain(actor.left_hand_keys.keys())
                         .chain(actor.foot_keys.values().flat_map(|keys| keys.keys()))
-                        .chain(actor.lens_keys.focal.keys())
-                        .chain(actor.lens_keys.focus.keys())
-                        .chain(actor.lens_keys.aperture.keys())
-                        .chain(actor.lens_keys.exposure.keys())
+                        .chain(actor.lens_keys.tracks().into_iter().flat_map(|(_, keys)| keys.keys()))
                     { check(at); }
                     for section in &actor.animation_sections {
                         check(section.start());
@@ -1746,12 +1848,7 @@ impl Editor {
                 }
                 for (index, item) in self.project.actors.iter().enumerate() {
                     if !item.lens_keys.is_empty() {
-                        for (label, keys) in [
-                            ("Focal Length", &item.lens_keys.focal),
-                            ("Focus Distance", &item.lens_keys.focus),
-                            ("Aperture", &item.lens_keys.aperture),
-                            ("Exposure", &item.lens_keys.exposure),
-                        ] {
+                        for (label, keys) in item.lens_keys.tracks() {
                             if keys.is_empty() || !track_matches(&search, &[&item.name, "Lens", label]) {
                                 continue;
                             }

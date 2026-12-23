@@ -664,11 +664,16 @@ impl MovieScene {
         else {
             return (self.camera, self.view);
         };
-        let Some(camera) = settings.orbit_view(index, transforms[index], |target| {
+        let Some(mut camera) = settings.orbit_view(index, transforms[index], |target| {
             transforms.get(target).copied()
         }) else {
             return (self.camera, self.view);
         };
+        camera = settings.with_shake(
+            camera,
+            subframe,
+            self.sequence.fps,
+        );
         (
             camera,
             settings.view_config(self.view),
@@ -752,7 +757,12 @@ impl MovieScene {
             SceneActor::Camera(settings) | SceneActor::CineCamera(settings) => settings.exposure_ev,
             _ => None,
         }).unwrap_or(self.exposure_ev);
-        viewport.display_grade = self.display_grade;
+        viewport.display_grade = match shot {
+            Some((_, SceneActor::Camera(settings) | SceneActor::CineCamera(settings))) => {
+                settings.apply_post(self.display_grade)
+            }
+            _ => self.display_grade,
+        };
         viewport.finish_frame = frame;
         viewport.focus_blur = shot.and_then(|(i, scene)| {
             let SceneActor::CineCamera(settings) = scene else { return None; };

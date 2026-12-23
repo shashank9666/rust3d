@@ -2888,7 +2888,9 @@ impl Editor {
                 let bloom_taps = performance.bloom_taps();
                 let preview_dof = post_show.depth_of_field;
                 self.gpu.display_grade = if bloom_taps > 0 {
-                    crate::viewport::DisplayGrade { bloom_taps, ..post_show.apply(self.display_grade()) }
+                    let grade = camera_settings
+                        .map_or_else(|| self.display_grade(), |settings| settings.apply_post(self.display_grade()));
+                    crate::viewport::DisplayGrade { bloom_taps, ..post_show.apply(grade) }
                 } else {
                     Default::default()
                 };
@@ -3070,6 +3072,14 @@ impl Editor {
                         .on_hover_text("Scroll to zoom. Double-click to edit in this projection.");
                 }
                 if let Some((name, (camera, fov), lens_settings)) = inset.filter(|_| !clean_view) {
+                    let mut inset_grade = if bloom_taps > 0 {
+                        let grade = post_show.apply(lens_settings.apply_post(self.display_grade()));
+                        crate::viewport::DisplayGrade { bloom_taps, ..grade }
+                    } else {
+                        Default::default()
+                    };
+                    inset_grade.edge_aa = performance.edge_aa;
+                    inset_grade.fxaa = performance.fxaa;
                     let preview = self
                         .camera_inset
                         .get_or_insert_with(|| Viewport::new(&self.gpu.render_state()));
@@ -3079,7 +3089,7 @@ impl Editor {
                     preview.near_clip = lens_settings.near_clip_m.or(config.near_clip);
                     preview.far_clip = config.far_clip;
                     preview.exposure_ev = lens_settings.exposure_ev.unwrap_or(fallback_ev);
-                    preview.display_grade = self.gpu.display_grade;
+                    preview.display_grade = inset_grade;
                     preview.finish_frame = self.gpu.finish_frame;
                     preview.temporal_aa = performance.temporal_aa;
                     preview.focus_blur = preview_dof.then(|| lens_settings.focus_blur()).flatten();

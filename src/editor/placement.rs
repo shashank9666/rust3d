@@ -200,6 +200,11 @@ impl Editor {
             Some(self.actor_visual_transform(target, actor))
         };
         let view = settings.orbit_view(index, transform, target_world)?;
+        let view = settings.with_shake(
+            view,
+            self.transport.frame as f32,
+            self.project.sequence.fps,
+        );
         Some((view, settings.with_tracking_focus(index, view, target_world)))
     }
 
@@ -621,6 +626,90 @@ impl Editor {
                             ui.weak("Sequencer exposure keys take priority over this setting.");
                         } else {
                             ui.weak("Used in preview and export. Positive EV brightens the shot.");
+                        }
+                    });
+                egui::CollapsingHeader::new("Post Process Overrides")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let mut enabled = camera.post.is_some();
+                        if ui
+                            .checkbox(&mut enabled, "Override Project Post Processing")
+                            .on_hover_text("Layer camera-specific grading over the project display settings for this shot.")
+                            .changed()
+                        {
+                            camera.post = enabled.then(Default::default);
+                            changed = true;
+                        }
+                        if let Some(post) = camera.post.as_mut() {
+                            changed |= optional_number(ui, "Contrast", &mut post.contrast, 1., 0.25..=4., 0.01);
+                            changed |= optional_number(ui, "Saturation", &mut post.saturation, 1., 0. ..=4., 0.01);
+                            changed |= optional_number(ui, "Vignette", &mut post.vignette, 0.5, 0. ..=2., 0.01);
+                            changed |= optional_number(ui, "Film Grain", &mut post.film_grain, 0.5, 0. ..=2., 0.01);
+                            changed |= optional_number(ui, "Bloom Intensity", &mut post.bloom, 1., 0. ..=8., 0.01);
+                            changed |= optional_number(ui, "Bloom Threshold", &mut post.bloom_threshold, 1., 0.01..=64., 0.05);
+                            changed |= optional_number(ui, "Lens Flare Intensity", &mut post.lens_flare, 0.5, 0. ..=4., 0.01);
+                            changed |= optional_number(ui, "Lens Flare Threshold", &mut post.lens_flare_threshold, 2., 0.01..=64., 0.05);
+                            if ui.button("Clear Post Overrides").clicked() {
+                                camera.post = None;
+                                changed = true;
+                            }
+                            ui.small("Checked values override the project grade while this camera is active. Preview and movie export share the same evaluation.");
+                        } else {
+                            ui.weak("Uses the project tone curve, exposure, bloom, vignette and grain.");
+                        }
+                    });
+                egui::CollapsingHeader::new("Camera Shake")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let mut enabled = camera.shake.is_some();
+                        if ui
+                            .checkbox(&mut enabled, "Enable Procedural Camera Shake")
+                            .changed()
+                        {
+                            camera.shake = enabled.then(Default::default);
+                            changed = true;
+                        }
+                        if let Some(shake) = camera.shake.as_mut() {
+                            changed |= number(ui, "Sway Amplitude (m)", &mut shake.amplitude_m, 0. ..=2., 0.002, 0.03);
+                            changed |= number(ui, "Rotation Sway (deg)", &mut shake.rotation_deg, 0. ..=30., 0.05, 0.5);
+                            changed |= number(ui, "Frequency (Hz)", &mut shake.frequency_hz, 0.01..=20., 0.05, 1.2);
+                            ui.horizontal(|ui| {
+                                ui.label("Seed");
+                                changed |= ui.add(egui::DragValue::new(&mut shake.seed).speed(1.)).changed();
+                            });
+                            ui.small("Deterministic and frame-rate independent; preview and export evaluate the same shake.");
+                        } else {
+                            ui.weak("Holds the authored position, spline rail and aim without handheld sway.");
+                        }
+                    });
+                egui::CollapsingHeader::new("Camera Crane Rig")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let mut enabled = camera.crane.is_some();
+                        if ui
+                            .checkbox(&mut enabled, "Enable Camera Crane Rig")
+                            .on_hover_text(
+                                "Treat the camera actor's placed Transform as the crane base. The boom offsets the camera eye and the head pans/tilts over the authored aim or Look At target.",
+                            )
+                            .changed()
+                        {
+                            camera.crane = enabled.then(Default::default);
+                            changed = true;
+                        }
+                        if let Some(crane) = camera.crane.as_mut() {
+                            changed |= number(ui, "Mast Height (m)", &mut crane.mast_height_m, 0. ..=100., 0.05, 2.);
+                            changed |= number(ui, "Boom Length (m)", &mut crane.boom_length_m, 0.05..=100., 0.05, 4.);
+                            changed |= number(ui, "Boom Yaw (deg)", &mut crane.boom_yaw_deg, -360. ..=360., 0.5, 0.);
+                            changed |= number(ui, "Boom Pitch (deg)", &mut crane.boom_pitch_deg, -85. ..=85., 0.5, 20.);
+                            changed |= number(ui, "Head Pan (deg)", &mut crane.head_yaw_deg, -180. ..=180., 0.5, 0.);
+                            changed |= number(ui, "Head Tilt (deg)", &mut crane.head_pitch_deg, -85. ..=85., 0.5, 0.);
+                            ui.small("Boom is relative to the actor's placed Transform; Keyed tracks in Sequencer > Lens Keys animate it per frame. Look At still aims from the boom tip.");
+                            if ui.button("Remove Crane Rig").clicked() {
+                                camera.crane = None;
+                                changed = true;
+                            }
+                        } else {
+                            ui.weak("The actor Transform is the camera eye, as before.");
                         }
                     });
                 egui::CollapsingHeader::new("Focus Settings")
@@ -1093,6 +1182,32 @@ pub(super) fn reset_value<T: PartialEq + Copy + std::fmt::Debug>(
         if reset.clicked() { *value = default; return true; }
         false
     }).inner
+}
+
+fn optional_number(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut Option<f32>,
+    default: f32,
+    range: std::ops::RangeInclusive<f32>,
+    speed: f32,
+) -> bool {
+    let mut changed = false;
+    let mut enabled = value.is_some();
+    if ui.checkbox(&mut enabled, label).changed() {
+        *value = enabled.then_some(default);
+        changed = true;
+    }
+    if let Some(v) = value.as_mut() {
+        ui.horizontal(|ui| {
+            ui.add_space(18.);
+            changed |= ui
+                .add(egui::DragValue::new(v).range(range.clone()).speed(speed))
+                .changed()
+                | reset_value(ui, label, v, default);
+        });
+    }
+    changed
 }
 
 fn checkbox(ui: &mut egui::Ui, label: &str, value: &mut bool, default: bool) -> bool {

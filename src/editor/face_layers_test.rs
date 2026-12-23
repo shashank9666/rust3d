@@ -101,6 +101,20 @@ fn expression_layers_survive_transfer_playback_and_movie() -> Result<()> {
     }
     let mut app = Editor::from_project(Viewport::new(&gpu), Project::open_existing(root)?)?;
     app.show_sequencer = true;
+    // Frame both characters so each occupies a different screen half for the pixel-diff check.
+    let spread = 0.85;
+    app.project.actors[source].position[0] = -spread;
+    app.project.actors[target].position[0] = spread;
+    // Ensure both faces point toward the camera (yaw=0 looks along -Z).
+    app.project.actors[source].rotation[1] = 0.0;
+    app.project.actors[target].rotation[1] = 180.0;
+    let mid = (glam::Vec3::from(app.project.actors[source].position)
+        + glam::Vec3::from(app.project.actors[target].position))
+        * 0.5;
+    app.camera.target = glam::Vec3::new(mid.x, mid.y + 0.9, mid.z);
+    app.camera.yaw = 0.0;
+    app.camera.pitch = 0.08;
+    app.camera.distance = 4.2;
     let movie = pose_snapshot(&app);
     let fps = movie.sequence.fps;
     assert_eq!(fps, 24);

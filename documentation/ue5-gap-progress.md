@@ -24,6 +24,8 @@ See [Motion and measurement tools](motion-and-measurement.md) for commands, limi
 | --- | --- | --- |
 | 45 | Partial | Per-axis Euler filtering in a selected range. Weighted handles, infinity settings and simultaneous channel graphs remain open. |
 | 46 | Partial | Scale, offset, snap and bake transform keys on one or all actors. Time dilation and non-transform tracks remain open. |
+| 47 | Partial | Camera spline rails support constant-speed travel and distance retiming. Cameras also support an optional crane rig with mast, boom length/yaw/pitch and head pan/tilt; Cine Cameras can key all six crane channels in Sequencer. A separate 0–1 rail progress track and full IK crane rig remain open. |
+| 48 | Partial | Cameras support deterministic procedural shake (amplitude, rotation, frequency, seed), per-camera contrast, saturation, vignette, grain, bloom and lens-flare overrides, and frame-keyed shake/post tracks sampled in preview and export. Separate post-process volumes remain open. |
 | 56 | Partial | Earlier and later projected triangle previews for selected meshes, including rig sampling. Large meshes and near-plane clipping have limits. |
 | 57 | Partial | Actor knots support screen-plane edits. Joint paths are read-only. |
 | 66 | Complete | G toggles Game View. F11 toggles immersive view. The native shortcut regression checks both toggles, grid suppression and retention of the saved grid preference. |
@@ -38,7 +40,12 @@ The transform regression suite covers all-track collisions, scaling, snapping, i
 | 64 | Complete | Per-level bookmarks retain camera pose, projection, FOV and clips. Save/reopen/clear and the Windows camera-menu/shortcut regression passed. Camera Speed includes Fine, Normal and Fast and retains RMB+wheel tuning. |
 | 121 | Complete | Edit > Undo History jumps directly to a recorded state. Windows UI test exercises clicks in both directions, ordinary Undo, and rejection of stale history. Terrain keeps separate Undo/Redo. |
 
-Windows release verification: 241 default tests passed, plus the two separately run native GPU regressions for camera menus and Undo History. The original checklist remains unchanged.
+Verification: default suite rerun clean (`254 passed; 0 failed; 165 ignored`). The 165 ignored tests remain adapter/asset-gated as a group; this session did not run every ignored test.
+
+Real-asset/GPU verification (this session, Quadro P1000 Vulkan; FFmpeg = Gyan WinGet build; Blender 5.3.1 used only to convert real Mixamo FBX into GLB fixtures):
+- Passed with real assets: `skeleton::tests::character_attachment_roundtrip` (shashank.vrm), `rig::face_bones::tests::imported_bone_gaze_moves_visible_vertices_without_a_jaw` (anime_boy.vrm), `rig::clip_continuity::real_character_stance_on_flat_and_sloped_landscape` (anime_boy.vrm), `usd_export::tests::write_external_fixture`, `gltf_package::fbx_bridge_glb_preserves_a_playable_skin_after_reopening` (remy.glb), `viewport::tests::imported_material_normal_filter_ab` (futuristic_armored_drone.glb), `rig::retarget_facing::tests::real_asset_facing_and_arm_transfer_survive_normal_project_workflow` (remy_opposite.glb/remy.glb), `rig::clip_continuity::same_real_glb_drives_two_differently_proportioned_avatars` (remy_walk.glb + cyberpunk_girl.vrm + claude.vrm), `matched_light_probe_native_fixture` (`reference/LightGateProbe`), `rig::clip_continuity::inspect_transitions` and `real_walk_turn_overlaps_keep_poses_and_ramp_actor_velocity` (temp motion fixture built from real remy_locomotion.glb clips).
+- Fixed/confirmed this session: `editor::sequencer::movie::face_export_test::layers::expression_layers_survive_transfer_playback_and_movie` passes with a real VRM face fixture after a test-side framing fix (camera framed midpoint so source/target land on separate screen halves; deformation/ablation checks were already passing). `editor::sequencer::movie::tests::compare_imported_character_contact_shadow_frames` passes as an opt-in diagnostic on a patched copy of `reference/Glassline Recut/Glassline Recut v5 Contact AB` (added `atmosphere_sun` directional light; `R3D_CONTACT_BASELINE=src/shaders/viewport.wgsl`, same-shader baseline so the assertion is off-frame equivalence + render smoke, not an old-vs-new gain claim).
+- Remaining blockers: full ignored-suite pass still depends on project-specific env fixtures/assets not present for every test; movie-module status beyond the two tests above was not fully rerun in this session. Item 47 remains Partial. The original checklist remains unchanged.
 
 ## Baseline audit
 

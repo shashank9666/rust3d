@@ -273,6 +273,9 @@ impl Editor {
         let camera_settings = shot.and_then(|i| self.resolved_scene_camera_at(i).map(|(_, settings)| settings));
         let exposure = camera_settings.and_then(|settings| settings.exposure_ev).unwrap_or_else(|| self.viewport_exposure_ev());
         let mut grade = self.display_grade();
+        if let Some(settings) = camera_settings {
+            grade = settings.apply_post(grade);
+        }
         let performance = self.chrome.performance;
         grade.edge_aa = performance.edge_aa;
         grade.fxaa = performance.fxaa;

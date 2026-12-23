@@ -16,7 +16,7 @@ pub const RATES: [u32; 4] = [24, 25, 30, 60];
 // tracks such as rotating wheels. Keep the manifest's size/load checks.
 pub(crate) const MAX_KEYS: usize = 16_384;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LensKeys {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -27,10 +27,90 @@ pub struct LensKeys {
     pub aperture: BTreeMap<u32, f32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub exposure: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shake_amplitude: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shake_rotation: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shake_frequency: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub post_contrast: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub post_saturation: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub post_vignette: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub post_film_grain: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub post_bloom: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub post_bloom_threshold: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub post_lens_flare: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub post_lens_flare_threshold: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub crane_mast: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub crane_boom_length: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub crane_boom_yaw: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub crane_boom_pitch: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub crane_head_yaw: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub crane_head_pitch: BTreeMap<u32, f32>,
 }
 impl LensKeys {
     pub(crate) fn is_empty(&self) -> bool {
-        self.focal.is_empty() && self.focus.is_empty() && self.aperture.is_empty() && self.exposure.is_empty()
+        self.focal.is_empty()
+            && self.focus.is_empty()
+            && self.aperture.is_empty()
+            && self.exposure.is_empty()
+            && self.shake_amplitude.is_empty()
+            && self.shake_rotation.is_empty()
+            && self.shake_frequency.is_empty()
+            && self.post_contrast.is_empty()
+            && self.post_saturation.is_empty()
+            && self.post_vignette.is_empty()
+            && self.post_film_grain.is_empty()
+            && self.post_bloom.is_empty()
+            && self.post_bloom_threshold.is_empty()
+            && self.post_lens_flare.is_empty()
+            && self.post_lens_flare_threshold.is_empty()
+            && self.crane_mast.is_empty()
+            && self.crane_boom_length.is_empty()
+            && self.crane_boom_yaw.is_empty()
+            && self.crane_boom_pitch.is_empty()
+            && self.crane_head_yaw.is_empty()
+            && self.crane_head_pitch.is_empty()
+    }
+    /// Every keyed track, for frame-limit checks and timeline rows.
+    pub(crate) fn tracks(&self) -> [(&'static str, &BTreeMap<u32, f32>); 21] {
+        [
+            ("Focal Length", &self.focal),
+            ("Focus Distance", &self.focus),
+            ("Aperture", &self.aperture),
+            ("Exposure", &self.exposure),
+            ("Shake Amplitude", &self.shake_amplitude),
+            ("Shake Rotation", &self.shake_rotation),
+            ("Shake Frequency", &self.shake_frequency),
+            ("Contrast", &self.post_contrast),
+            ("Saturation", &self.post_saturation),
+            ("Vignette", &self.post_vignette),
+            ("Film Grain", &self.post_film_grain),
+            ("Bloom", &self.post_bloom),
+            ("Bloom Threshold", &self.post_bloom_threshold),
+            ("Lens Flare", &self.post_lens_flare),
+            ("Flare Threshold", &self.post_lens_flare_threshold),
+            ("Crane Mast", &self.crane_mast),
+            ("Crane Boom Length", &self.crane_boom_length),
+            ("Crane Boom Yaw", &self.crane_boom_yaw),
+            ("Crane Boom Pitch", &self.crane_boom_pitch),
+            ("Crane Head Yaw", &self.crane_head_yaw),
+            ("Crane Head Pitch", &self.crane_head_pitch),
+        ]
     }
     pub(crate) fn valid(&self) -> bool {
         [
@@ -38,6 +118,23 @@ impl LensKeys {
             (&self.focus, 0.01..=10_000.),
             (&self.aperture, 0.7..=64.),
             (&self.exposure, crate::project::CAMERA_EXPOSURE_RANGE),
+            (&self.shake_amplitude, 0. ..=2.),
+            (&self.shake_rotation, 0. ..=30.),
+            (&self.shake_frequency, 0.01..=20.),
+            (&self.post_contrast, 0.25..=4.),
+            (&self.post_saturation, 0. ..=4.),
+            (&self.post_vignette, 0. ..=2.),
+            (&self.post_film_grain, 0. ..=2.),
+            (&self.post_bloom, 0. ..=8.),
+            (&self.post_bloom_threshold, 0.01..=64.),
+            (&self.post_lens_flare, 0. ..=4.),
+            (&self.post_lens_flare_threshold, 0.01..=64.),
+            (&self.crane_mast, 0. ..=100.),
+            (&self.crane_boom_length, 0.05..=100.),
+            (&self.crane_boom_yaw, -360. ..=360.),
+            (&self.crane_boom_pitch, -85. ..=85.),
+            (&self.crane_head_yaw, -180. ..=180.),
+            (&self.crane_head_pitch, -85. ..=85.),
         ]
         .into_iter()
         .all(|(keys, bounds)| {
@@ -79,6 +176,87 @@ impl LensKeys {
         }
         if let Some(ev) = Self::sample(&self.exposure, frame) {
             settings.exposure_ev = Some(ev);
+        }
+        let has_post = [
+            &self.post_contrast,
+            &self.post_saturation,
+            &self.post_vignette,
+            &self.post_film_grain,
+            &self.post_bloom,
+            &self.post_bloom_threshold,
+            &self.post_lens_flare,
+            &self.post_lens_flare_threshold,
+        ]
+        .iter()
+        .any(|keys| !keys.is_empty());
+        if has_post {
+            let mut post = settings.post.unwrap_or_default();
+            macro_rules! keyed {
+                ($keys:expr, $field:ident) => {
+                    if let Some(value) = Self::sample(&$keys, frame) {
+                        post.$field = Some(value);
+                    }
+                };
+            }
+            keyed!(self.post_contrast, contrast);
+            keyed!(self.post_saturation, saturation);
+            keyed!(self.post_vignette, vignette);
+            keyed!(self.post_film_grain, film_grain);
+            keyed!(self.post_bloom, bloom);
+            keyed!(self.post_bloom_threshold, bloom_threshold);
+            keyed!(self.post_lens_flare, lens_flare);
+            keyed!(self.post_lens_flare_threshold, lens_flare_threshold);
+            settings.post = Some(post);
+        }
+        let has_shake = !self.shake_amplitude.is_empty()
+            || !self.shake_rotation.is_empty()
+            || !self.shake_frequency.is_empty();
+        if has_shake {
+            // A camera without a static shake block starts neutral so keying
+            // only rotation does not silently introduce default eye sway.
+            let mut shake = settings.shake.unwrap_or(crate::project::CameraShake {
+                amplitude_m: 0.,
+                rotation_deg: 0.,
+                ..Default::default()
+            });
+            if let Some(value) = Self::sample(&self.shake_amplitude, frame) {
+                shake.amplitude_m = value;
+            }
+            if let Some(value) = Self::sample(&self.shake_rotation, frame) {
+                shake.rotation_deg = value;
+            }
+            if let Some(value) = Self::sample(&self.shake_frequency, frame) {
+                shake.frequency_hz = value;
+            }
+            settings.shake = Some(shake);
+        }
+        let has_crane = !self.crane_mast.is_empty()
+            || !self.crane_boom_length.is_empty()
+            || !self.crane_boom_yaw.is_empty()
+            || !self.crane_boom_pitch.is_empty()
+            || !self.crane_head_yaw.is_empty()
+            || !self.crane_head_pitch.is_empty();
+        if has_crane {
+            let mut crane = settings.crane.unwrap_or_default();
+            if let Some(value) = Self::sample(&self.crane_mast, frame) {
+                crane.mast_height_m = value;
+            }
+            if let Some(value) = Self::sample(&self.crane_boom_length, frame) {
+                crane.boom_length_m = value;
+            }
+            if let Some(value) = Self::sample(&self.crane_boom_yaw, frame) {
+                crane.boom_yaw_deg = value;
+            }
+            if let Some(value) = Self::sample(&self.crane_boom_pitch, frame) {
+                crane.boom_pitch_deg = value;
+            }
+            if let Some(value) = Self::sample(&self.crane_head_yaw, frame) {
+                crane.head_yaw_deg = value;
+            }
+            if let Some(value) = Self::sample(&self.crane_head_pitch, frame) {
+                crane.head_pitch_deg = value;
+            }
+            settings.crane = Some(crane);
         }
         settings
     }
@@ -421,8 +599,8 @@ impl Sequence {
                         && a.mouth_keys.last_key_value().is_none_or(|(&f, _)| f <= last)
                         && a.foot_keys.values().all(|keys| keys.last_key_value().is_none_or(|(&f, _)| f <= last))
                         && a.left_hand_keys.last_key_value().is_none_or(|(&f, _)| f <= last)
-                        && [&a.lens_keys.focal, &a.lens_keys.focus, &a.lens_keys.aperture, &a.lens_keys.exposure]
-                            .into_iter().all(|keys| keys.last_key_value().is_none_or(|(&f, _)| f <= last))
+                        && a.lens_keys.tracks()
+                            .into_iter().all(|(_, keys)| keys.last_key_value().is_none_or(|(&f, _)| f <= last))
                 }),
             "Move or remove keys, cuts or clip starts/sections past the new end (frame {last}) first"
         );
@@ -847,6 +1025,80 @@ mod tests {
         }).valid());
         keys.exposure.insert(5, 8.01);
         assert!(!keys.valid());
+        Ok(())
+    }
+
+    #[test]
+    fn keyed_shake_and_post_tracks_layer_over_camera_values_and_round_trip() -> Result<()> {
+        use crate::project::{CameraSettings, CameraShake, PostProcessSettings, SceneActor, SceneActorKind};
+        let SceneActor::CineCamera(camera) = SceneActorKind::CineCamera.settings() else { unreachable!() };
+        let empty: LensKeys = serde_json::from_str("{}")?;
+        assert_eq!(empty.evaluate(camera, 4.), camera);
+        let mut keys = LensKeys::default();
+        keys.post_contrast = [(0, 1.0), (10, 2.0)].into();
+        keys.post_bloom = [(0, 0.5), (10, 2.5)].into();
+        keys.post_vignette = [(0, 0.1), (10, 0.9)].into();
+        keys.shake_amplitude = [(0, 0.02), (10, 0.12)].into();
+        keys.shake_rotation = [(0, 0.5), (10, 2.5)].into();
+        keys.crane_boom_length = [(0, 2.), (10, 6.)].into();
+        keys.crane_boom_yaw = [(0, 0.), (10, 90.)].into();
+        keys.crane_head_pitch = [(0, -10.), (10, 10.)].into();
+        let static_camera = CameraSettings {
+            post: Some(PostProcessSettings {
+                contrast: Some(1.2),
+                saturation: Some(0.8),
+                bloom: Some(0.3),
+                ..Default::default()
+            }),
+            shake: Some(CameraShake { amplitude_m: 0.1, rotation_deg: 1., frequency_hz: 2., seed: 7 }),
+            crane: Some(crate::project::CameraCrane {
+                mast_height_m: 5.,
+                boom_pitch_deg: 10.,
+                ..Default::default()
+            }),
+            ..camera
+        };
+        let at5 = keys.evaluate(static_camera, 5.);
+        let post = at5.post.unwrap();
+        assert_eq!(post.contrast, Some(1.5), "keyed track overrides static contrast");
+        assert_eq!(post.bloom, Some(1.5), "keyed bloom overrides static bloom");
+        assert!((post.vignette.unwrap() - 0.5).abs() < 1e-5, "unset static field is supplied by its track");
+        assert_eq!(post.saturation, Some(0.8), "unkeyed static field is preserved");
+        let shake = at5.shake.unwrap();
+        assert!((shake.amplitude_m - 0.07).abs() < 1e-6);
+        assert!((shake.rotation_deg - 1.5).abs() < 1e-6);
+        assert_eq!((shake.frequency_hz, shake.seed), (2., 7), "unkeyed shake fields and seed survive");
+        let crane = at5.crane.unwrap();
+        assert_eq!(crane.mast_height_m, 5., "unkeyed static crane mast is preserved");
+        assert_eq!(crane.boom_pitch_deg, 10., "unkeyed static crane pitch is preserved");
+        assert!((crane.boom_length_m - 4.).abs() < 1e-5);
+        assert!((crane.boom_yaw_deg - 45.).abs() < 1e-5);
+        assert!(crane.head_pitch_deg.abs() < 1e-5, "keyed crane interpolation crosses zero");
+        assert_eq!(keys.evaluate(static_camera, 50.).post.unwrap().contrast, Some(2.0));
+        // Without a static shake block, only keyed channels move; frequency uses its default.
+        let neutral = keys.evaluate(camera, 10.).shake.unwrap();
+        assert_eq!((neutral.amplitude_m, neutral.rotation_deg, neutral.frequency_hz), (0.12, 2.5, 1.2));
+        let neutral_crane = keys.evaluate(camera, 10.).crane.unwrap();
+        assert_eq!((neutral_crane.mast_height_m, neutral_crane.boom_pitch_deg), (2., 20.), "unkeyed crane fields use crane defaults");
+        let mut rotation_only = LensKeys::default();
+        rotation_only.shake_rotation = [(0, 2.)].into();
+        let minimal = rotation_only.evaluate(camera, 0.).shake.unwrap();
+        assert_eq!((minimal.amplitude_m, minimal.rotation_deg), (0., 2.));
+        // A keyed bloom enables the filter budget when the project bloom is off.
+        let grade = at5.apply_post(crate::viewport::DisplayGrade { bloom_taps: 0, ..Default::default() });
+        assert_eq!((grade.bloom, grade.bloom_taps), (1.5, 16));
+        let saved: LensKeys = serde_json::from_slice(&serde_json::to_vec(&keys)?)?;
+        assert_eq!(saved, keys);
+        assert!(saved.valid());
+        let mut bad = keys.clone();
+        bad.shake_rotation.insert(3, 31.);
+        assert!(!bad.valid());
+        bad.shake_rotation.remove(&3);
+        bad.post_bloom_threshold.insert(3, 0.);
+        assert!(!bad.valid());
+        bad.post_bloom_threshold.remove(&3);
+        bad.crane_boom_pitch.insert(3, 86.);
+        assert!(!bad.valid());
         Ok(())
     }
 

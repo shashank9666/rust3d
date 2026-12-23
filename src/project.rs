@@ -77,6 +77,9 @@ impl SceneActorKind {
             focus_tracking: None,
             near_clip_m: None,
             exposure_ev: None,
+            post: None,
+            shake: None,
+            crane: None,
         };
         let light = LightSettings {
             intensity: 4.,
@@ -165,6 +168,222 @@ pub struct CameraSettings {
     /// A fixed camera exposure, in stops. Unset inherits the viewport/export EV.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exposure_ev: Option<f32>,
+    /// Camera-local grade overrides layered over the project post processing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post: Option<PostProcessSettings>,
+    /// Deterministic procedural handheld shake for preview and export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shake: Option<CameraShake>,
+    /// Optional crane appendage that offsets the camera eye from the actor's
+    /// placed pivot. Unset keeps the authored transform as the camera eye.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crane: Option<CameraCrane>,
+}
+
+/// Physical camera crane controls relative to the actor's placed pivot.
+/// The actor Transform is the crane base; the boom extends in base-local
+/// coordinates and the head offsets layer over the authored aim.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CameraCrane {
+    /// Height of the crane pivot/mast tip above the actor origin, in metres.
+    pub mast_height_m: f32,
+    /// Boom arm length from the mast tip to the camera head, in metres.
+    pub boom_length_m: f32,
+    /// Boom rotation around vertical, in degrees. 0 extends toward base +Z.
+    pub boom_yaw_deg: f32,
+    /// Boom elevation, in degrees. Positive raises the camera head.
+    pub boom_pitch_deg: f32,
+    /// Operator pan added to the authored camera aim, in degrees.
+    pub head_yaw_deg: f32,
+    /// Operator tilt added to the authored camera aim, in degrees.
+    pub head_pitch_deg: f32,
+}
+
+impl Default for CameraCrane {
+    fn default() -> Self {
+        Self {
+            mast_height_m: 2.,
+            boom_length_m: 4.,
+            boom_yaw_deg: 0.,
+            boom_pitch_deg: 20.,
+            head_yaw_deg: 0.,
+            head_pitch_deg: 0.,
+        }
+    }
+}
+
+impl CameraCrane {
+    pub(crate) fn valid(self) -> bool {
+        self.mast_height_m.is_finite() && (0. ..=100.).contains(&self.mast_height_m)
+            && self.boom_length_m.is_finite() && (0.05..=100.).contains(&self.boom_length_m)
+            && self.boom_yaw_deg.is_finite() && (-360. ..=360.).contains(&self.boom_yaw_deg)
+            && self.boom_pitch_deg.is_finite() && (-85. ..=85.).contains(&self.boom_pitch_deg)
+            && self.head_yaw_deg.is_finite() && (-180. ..=180.).contains(&self.head_yaw_deg)
+            && self.head_pitch_deg.is_finite() && (-85. ..=85.).contains(&self.head_pitch_deg)
+    }
+
+    /// Camera head offset in the crane base's local axes.
+    fn local_offset(self) -> Vec3 {
+        let yaw = self.boom_yaw_deg.to_radians();
+        let pitch = self.boom_pitch_deg.to_radians();
+        Vec3::new(
+            self.boom_length_m * pitch.cos() * yaw.sin(),
+            self.mast_height_m + self.boom_length_m * pitch.sin(),
+            self.boom_length_m * pitch.cos() * yaw.cos(),
+        )
+    }
+}
+
+/// Camera-local display grade overrides. Unset fields keep the project grade;
+/// these are view transforms, not scene lighting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostProcessSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contrast: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saturation: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vignette: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub film_grain: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bloom: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bloom_threshold: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lens_flare: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lens_flare_threshold: Option<f32>,
+}
+
+impl PostProcessSettings {
+    pub fn is_empty(self) -> bool {
+        self.contrast.is_none()
+            && self.saturation.is_none()
+            && self.vignette.is_none()
+            && self.film_grain.is_none()
+            && self.bloom.is_none()
+            && self.bloom_threshold.is_none()
+            && self.lens_flare.is_none()
+            && self.lens_flare_threshold.is_none()
+    }
+
+    pub(crate) fn valid(self) -> bool {
+        let inside = |value: Option<f32>, range: std::ops::RangeInclusive<f32>| {
+            value.is_none_or(|v| v.is_finite() && range.contains(&v))
+        };
+        inside(self.contrast, 0.25..=4.)
+            && inside(self.saturation, 0. ..=4.)
+            && inside(self.vignette, 0. ..=2.)
+            && inside(self.film_grain, 0. ..=2.)
+            && inside(self.bloom, 0. ..=8.)
+            && inside(self.bloom_threshold, 0.01..=64.)
+            && inside(self.lens_flare, 0. ..=4.)
+            && inside(self.lens_flare_threshold, 0.01..=64.)
+    }
+
+    /// Layer the authored overrides over an already-resolved project grade.
+    /// Turning bloom on from a camera enables the default filter band budget;
+    /// the project taps are kept when bloom is already active.
+    pub(crate) fn apply(self, mut grade: crate::viewport::DisplayGrade) -> crate::viewport::DisplayGrade {
+        if let Some(v) = self.contrast { grade.contrast = v; }
+        if let Some(v) = self.saturation { grade.saturation = v; }
+        if let Some(v) = self.vignette { grade.vignette = v; }
+        if let Some(v) = self.film_grain { grade.film_grain = v; }
+        if let Some(v) = self.bloom {
+            grade.bloom = v;
+            if v > 0. && grade.bloom_taps == 0 {
+                grade.bloom_taps = 16;
+            }
+        }
+        if let Some(v) = self.bloom_threshold { grade.bloom_threshold = v; }
+        if let Some(v) = self.lens_flare { grade.lens_flare = v; }
+        if let Some(v) = self.lens_flare_threshold { grade.lens_flare_threshold = v; }
+        grade
+    }
+}
+
+/// Procedural handheld camera motion. It is evaluated from authored time and
+/// seed, so preview, PNG frames and MP4 subframe samples agree.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraShake {
+    /// Eye sway amplitude in metres.
+    #[serde(default = "default_shake_amplitude")]
+    pub amplitude_m: f32,
+    /// Yaw and pitch sway amplitude in degrees.
+    #[serde(default = "default_shake_rotation")]
+    pub rotation_deg: f32,
+    /// Base oscillation rate in hertz.
+    #[serde(default = "default_shake_frequency")]
+    pub frequency_hz: f32,
+    #[serde(default)]
+    pub seed: u32,
+}
+
+fn default_shake_amplitude() -> f32 { 0.03 }
+fn default_shake_rotation() -> f32 { 0.5 }
+fn default_shake_frequency() -> f32 { 1.2 }
+
+impl Default for CameraShake {
+    fn default() -> Self {
+        Self {
+            amplitude_m: default_shake_amplitude(),
+            rotation_deg: default_shake_rotation(),
+            frequency_hz: default_shake_frequency(),
+            seed: 0,
+        }
+    }
+}
+
+impl CameraShake {
+    pub(crate) fn valid(self) -> bool {
+        self.amplitude_m.is_finite() && (0. ..=2.).contains(&self.amplitude_m)
+            && self.rotation_deg.is_finite() && (0. ..=30.).contains(&self.rotation_deg)
+            && self.frequency_hz.is_finite() && (0.01..=20.).contains(&self.frequency_hz)
+    }
+
+    /// Bounded sum of incommensurate sines in roughly [-1, 1], driven only by
+    /// the seed and channel so it is deterministic and frame-rate independent.
+    fn noise(seed: u32, channel: u32, time: f32) -> f32 {
+        let mut state = seed ^ channel.wrapping_mul(0x9E37_79B9);
+        let mut sum = 0.;
+        for (multiple, weight) in [(1.0_f32, 0.58_f32), (1.618, 0.29), (2.414, 0.13)] {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let phase = (state >> 8) as f32 / 16_777_216.0 * std::f32::consts::TAU;
+            sum += weight * (std::f32::consts::TAU * multiple * time + phase).sin();
+        }
+        sum
+    }
+
+    pub(crate) fn apply(self, camera: &mut crate::viewport::OrbitCamera, seconds: f32) {
+        if !seconds.is_finite() || (self.amplitude_m == 0. && self.rotation_deg == 0.) {
+            return;
+        }
+        let t = seconds * self.frequency_hz;
+        let (sy, cy) = camera.yaw.sin_cos();
+        let (sp, cp) = camera.pitch.sin_cos();
+        let back = Vec3::new(sy * cp, sp, cy * cp);
+        let forward = -back;
+        let right = forward.cross(Vec3::Y).normalize_or_zero();
+        let right = if right.length_squared() > 0.5 { right } else { Vec3::X };
+        let eye = camera.target + back * camera.distance;
+        let sway = right * Self::noise(self.seed, 1, t)
+            + Vec3::Y * Self::noise(self.seed, 2, t)
+            + forward * Self::noise(self.seed, 3, t);
+        let shaken_eye = eye + sway * self.amplitude_m;
+        let rotation = self.rotation_deg.to_radians();
+        let yaw = camera.yaw + rotation * Self::noise(self.seed, 4, t);
+        let pitch = (camera.pitch + rotation * Self::noise(self.seed, 5, t)).clamp(-1.54, 1.54);
+        let (sy, cy) = yaw.sin_cos();
+        let (sp, cp) = pitch.sin_cos();
+        let back = Vec3::new(sy * cp, sp, cy * cp);
+        camera.yaw = yaw;
+        camera.pitch = pitch;
+        camera.target = shaken_eye - back * camera.distance;
+    }
 }
 
 pub(crate) const CAMERA_EXPOSURE_RANGE: std::ops::RangeInclusive<f32> = -8. ..=8.;
@@ -250,6 +469,24 @@ impl CineLens {
 }
 
 impl CameraSettings {
+    /// Apply this camera's optional grade overrides to a resolved project grade.
+    pub(crate) fn apply_post(self, grade: crate::viewport::DisplayGrade) -> crate::viewport::DisplayGrade {
+        self.post.map_or(grade, |post| post.apply(grade))
+    }
+
+    /// Apply this camera's optional procedural shake at a sequence frame.
+    pub(crate) fn with_shake(
+        self,
+        mut view: crate::viewport::OrbitCamera,
+        frame: f32,
+        fps: u32,
+    ) -> crate::viewport::OrbitCamera {
+        if let Some(shake) = self.shake {
+            shake.apply(&mut view, frame / fps.max(1) as f32);
+        }
+        view
+    }
+
     pub(crate) fn view_config(self, fallback: crate::viewport::ViewConfig) -> crate::viewport::ViewConfig {
         crate::viewport::ViewConfig {
             fov_deg: self.fov_deg,
@@ -266,7 +503,10 @@ impl CameraSettings {
         transform: Mat4,
         target_transform: impl FnOnce(usize) -> Option<Mat4>,
     ) -> Option<crate::viewport::OrbitCamera> {
-        let eye = transform.w_axis.truncate();
+        let eye = self.crane.map_or_else(
+            || transform.w_axis.truncate(),
+            |crane| transform.transform_point3(crane.local_offset()),
+        );
         let target = self
             .look_at
             .and_then(|track| track.point(index, target_transform));
@@ -277,14 +517,19 @@ impl CameraSettings {
             .or_else(|| transform.transform_vector3(-Vec3::Z).try_normalize())?;
         let back = -forward;
         let horizontal = back.x.hypot(back.z);
-        let yaw = if horizontal < 1e-4 {
+        let mut yaw = if horizontal < 1e-4 {
             let right = transform.transform_vector3(Vec3::X);
             (-right.z).atan2(right.x)
         } else {
             back.x.atan2(back.z)
         };
         let limit = std::f32::consts::FRAC_PI_2 - 1e-5;
-        let pitch = back.y.atan2(horizontal).clamp(-limit, limit);
+        let mut pitch = back.y.atan2(horizontal);
+        if let Some(crane) = self.crane {
+            yaw += crane.head_yaw_deg.to_radians();
+            pitch += crane.head_pitch_deg.to_radians();
+        }
+        pitch = pitch.clamp(-limit, limit);
         let (s, c) = pitch.sin_cos();
         let back = Vec3::new(yaw.sin() * c, s, yaw.cos() * c);
         Some(crate::viewport::OrbitCamera {
@@ -652,6 +897,9 @@ impl SceneActor {
                     && c.near_clip_m.is_none_or(|near| (0.001..=10.).contains(&near))
                     && c.exposure_ev.is_none_or(|ev| CAMERA_EXPOSURE_RANGE.contains(&ev))
                     && c.lens.is_none_or(CineLens::valid)
+                    && c.post.is_none_or(crate::project::PostProcessSettings::valid)
+                    && c.shake.is_none_or(crate::project::CameraShake::valid)
+                    && c.crane.is_none_or(crate::project::CameraCrane::valid)
                     && [c.look_at, c.focus_tracking].into_iter().flatten().all(|track| {
                         track.offset.is_finite() && track.offset.abs().max_element() <= 10_000.
                     })
@@ -2415,5 +2663,165 @@ fn cine_near_clip_roundtrips_without_changing_legacy_camera() -> anyhow::Result<
     assert_eq!(a.view_config(fallback).far_clip, Some(250.));
     assert_eq!(b.view_config(fallback).near_clip, Some(0.02));
     assert!(!SceneActor::CineCamera(CameraSettings { near_clip_m: Some(-1.), ..a }).valid());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn camera_post_overrides_layer_over_project_grade_and_validate() -> anyhow::Result<()> {
+    use crate::viewport::DisplayGrade;
+    let base = DisplayGrade { contrast: 1.2, saturation: 0.9, vignette: 0.1, bloom_taps: 0, ..Default::default() };
+    let post = PostProcessSettings {
+        vignette: Some(0.65),
+        bloom: Some(0.8),
+        bloom_threshold: Some(3.),
+        ..Default::default()
+    };
+    let graded = post.apply(base);
+    assert_eq!(graded.contrast, 1.2);
+    assert_eq!(graded.saturation, 0.9);
+    assert_eq!(graded.vignette, 0.65);
+    assert_eq!(graded.bloom, 0.8);
+    assert_eq!(graded.bloom_threshold, 3.);
+    assert_eq!(graded.bloom_taps, 16, "camera bloom enables the default filter budget");
+    let project_bloom = DisplayGrade { bloom: 0.3, bloom_taps: 4, ..Default::default() };
+    assert_eq!(post.apply(project_bloom).bloom_taps, 4);
+    assert!(PostProcessSettings::default().is_empty());
+    for bad in [
+        PostProcessSettings { contrast: Some(0.1), ..Default::default() },
+        PostProcessSettings { saturation: Some(f32::NAN), ..Default::default() },
+        PostProcessSettings { vignette: Some(-0.1), ..Default::default() },
+        PostProcessSettings { bloom_threshold: Some(0.), ..Default::default() },
+        PostProcessSettings { lens_flare_threshold: Some(100.), ..Default::default() },
+    ] {
+        assert!(!bad.valid());
+        assert!(!SceneActor::Camera(CameraSettings { post: Some(bad), ..SceneActorKind::Camera.settings().into_camera() }).valid());
+    }
+    let saved: CameraSettings = serde_json::from_str(r#"{"fov_deg":45,"aperture":2.8,"focus_distance":10}"#)?;
+    assert_eq!(saved.post, None);
+    assert_eq!(saved.shake, None);
+    let camera = CameraSettings { post: Some(post), ..saved };
+    let roundtrip: CameraSettings = serde_json::from_slice(&serde_json::to_vec(&camera)?)?;
+    assert_eq!(roundtrip, camera);
+    Ok(())
+}
+
+#[cfg(test)]
+trait IntoCameraForTest {
+    fn into_camera(self) -> CameraSettings;
+}
+
+#[cfg(test)]
+impl IntoCameraForTest for SceneActor {
+    fn into_camera(self) -> CameraSettings {
+        match self {
+            SceneActor::Camera(settings) => settings,
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn camera_shake_is_deterministic_bounded_and_seed_sensitive() -> anyhow::Result<()> {
+    use crate::viewport::OrbitCamera;
+    let state = |camera: &OrbitCamera| {
+        let (sy, cy) = camera.yaw.sin_cos();
+        let (sp, cp) = camera.pitch.sin_cos();
+        let back = Vec3::new(sy * cp, sp, cy * cp);
+        (camera.target + back * camera.distance, camera.yaw, camera.pitch)
+    };
+    let original = OrbitCamera::default();
+    let shake = CameraShake::default();
+    let mut a = original;
+    let mut b = original;
+    shake.apply(&mut a, 0.37);
+    shake.apply(&mut b, 0.37);
+    assert_eq!((a.target, a.yaw, a.pitch), (b.target, b.yaw, b.pitch));
+    let (eye0, yaw0, pitch0) = state(&original);
+    let (eye1, yaw1, pitch1) = state(&a);
+    assert!(eye1.distance(eye0) > 1e-5 && eye1.distance(eye0) <= shake.amplitude_m * 1.8);
+    assert!((yaw1 - yaw0).abs() <= shake.rotation_deg.to_radians() * 1.1);
+    assert!((pitch1 - pitch0).abs() <= shake.rotation_deg.to_radians() * 1.1);
+    let mut other = original;
+    CameraShake { seed: 99, ..shake }.apply(&mut other, 0.37);
+    assert_ne!((other.target, other.yaw), (a.target, a.yaw));
+    // Same authored time yields the same view regardless of frame rate.
+    let settings = CameraSettings { shake: Some(shake), ..SceneActorKind::Camera.settings().into_camera() };
+    let frame60 = settings.with_shake(original, 30., 60);
+    let frame24 = settings.with_shake(original, 12., 24);
+    assert_eq!((frame60.target, frame60.yaw, frame60.pitch), (frame24.target, frame24.yaw, frame24.pitch));
+    let still = CameraSettings { shake: Some(CameraShake { amplitude_m: 0., rotation_deg: 0., ..shake }), ..settings };
+    let static_view = still.with_shake(original, 30., 60);
+    assert_eq!((static_view.target, static_view.yaw, static_view.pitch), (original.target, original.yaw, original.pitch));
+    assert!(CameraShake { amplitude_m: 3., ..shake }.valid() == false);
+    assert!(CameraShake { frequency_hz: 0., ..shake }.valid() == false);
+    assert!(!SceneActor::Camera(CameraSettings { shake: Some(CameraShake { rotation_deg: 45., ..shake }), ..settings }).valid());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn camera_crane_offsets_boom_and_layers_head_controls_over_aim() -> anyhow::Result<()> {
+    use crate::project::{CameraCrane, CameraSettings, LookAtTracking, SceneActor, SceneActorKind};
+    use crate::viewport::ViewConfig;
+    let SceneActor::Camera(base) = SceneActorKind::Camera.settings() else { unreachable!() };
+    assert_eq!(base.crane, None);
+    let legacy: CameraSettings = serde_json::from_str(
+        r#"{"fov_deg":45,"aperture":2.8,"focus_distance":10}"#,
+    )?;
+    assert_eq!(legacy.crane, None);
+    let partial: CameraCrane = serde_json::from_str(r#"{"boom_length_m":6}"#)?;
+    assert_eq!(partial, CameraCrane { boom_length_m: 6., ..Default::default() });
+
+    let crane = CameraCrane {
+        mast_height_m: 2.,
+        boom_length_m: 3.,
+        boom_yaw_deg: 90.,
+        boom_pitch_deg: 0.,
+        head_yaw_deg: 0.,
+        head_pitch_deg: 0.,
+    };
+    let settings = CameraSettings { crane: Some(crane), ..base };
+    let view = settings.orbit_view(0, Mat4::IDENTITY, |_| None).unwrap();
+    let (eye, forward) = view.ray_for(1., glam::Vec2::ZERO, ViewConfig::default());
+    assert!(eye.abs_diff_eq(Vec3::new(3., 2., 0.), 1e-5), "boom yaw 90 should place eye on +X: {eye:?}");
+    assert!(forward.abs_diff_eq(-Vec3::Z, 1e-5), "head-less crane keeps authored aim");
+
+    let rotated = Mat4::from_rotation_translation(
+        Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+        Vec3::new(10., 0., -4.),
+    );
+    let view = settings.orbit_view(0, rotated, |_| None).unwrap();
+    let (rotated_eye, _) = view.ray_for(1., glam::Vec2::ZERO, ViewConfig::default());
+    assert!(rotated_eye.abs_diff_eq(Vec3::new(10., 2., -7.), 1e-4), "{rotated_eye:?}");
+
+    let looked = CameraSettings {
+        look_at: Some(LookAtTracking { enabled: true, target: Some(1), offset: Vec3::ZERO }),
+        ..settings
+    };
+    let view = looked.orbit_view(0, Mat4::IDENTITY, |_| Some(Mat4::IDENTITY)).unwrap();
+    let (_, aim) = view.ray_for(1., glam::Vec2::ZERO, ViewConfig::default());
+    assert!(aim.abs_diff_eq(Vec3::new(-3., -2., 0.).normalize(), 1e-5), "Look At aims from the boom tip: {aim:?}");
+
+    let headed = CameraSettings {
+        crane: Some(CameraCrane { head_yaw_deg: 15., head_pitch_deg: 10., ..crane }),
+        ..base
+    };
+    let view = headed.orbit_view(0, Mat4::IDENTITY, |_| None).unwrap();
+    assert!((view.yaw - 15_f32.to_radians()).abs() < 1e-5);
+    assert!((view.pitch - 10_f32.to_radians()).abs() < 1e-5);
+
+    let roundtrip: CameraSettings = serde_json::from_slice(&serde_json::to_vec(&settings)?)?;
+    assert_eq!(roundtrip, settings);
+    for bad in [
+        CameraCrane { boom_length_m: 0., ..crane },
+        CameraCrane { boom_pitch_deg: 86., ..crane },
+        CameraCrane { head_yaw_deg: f32::NAN, ..crane },
+        CameraCrane { mast_height_m: -1., ..crane },
+    ] {
+        assert!(!bad.valid());
+        assert!(!SceneActor::Camera(CameraSettings { crane: Some(bad), ..base }).valid());
+    }
     Ok(())
 }

@@ -552,6 +552,10 @@ pub struct Sequence {
     #[serde(default = "default_duration", skip_serializing_if = "is_default_duration")]
     duration_frames: u32,
     pub tracks: BTreeMap<usize, BTreeMap<u32, Pose>>,
+    /// Normalized 0-1 progress along an actor's transform track, measured by
+    /// arc length. Non-empty entries replace time-based placement.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rail_tracks: BTreeMap<usize, BTreeMap<u32, f32>>,
     /// Each section runs from its first frame until the next cut or sequence end.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     camera_cuts: BTreeMap<u32, usize>,
@@ -574,6 +578,7 @@ impl Default for Sequence {
             skeletons: Vec::new(),
             duration_frames: DEFAULT_DURATION_FRAMES,
             tracks: BTreeMap::new(),
+            rail_tracks: BTreeMap::new(),
             camera_cuts: BTreeMap::new(),
             dialogue: None,
             shots: Vec::new(),
@@ -631,6 +636,7 @@ impl Sequence {
         anyhow::ensure!(
             self.camera_cuts.last_key_value().is_none_or(|(&f, _)| f <= last)
                 && self.tracks.values().all(|keys| keys.last_key_value().is_none_or(|(&f, _)| f <= last))
+                && self.rail_tracks.values().all(|keys| keys.last_key_value().is_none_or(|(&f, _)| f <= last))
                 && self.dialogue.as_ref().is_none_or(|d| d.start <= last)
                 && actors.iter().all(|a| {
                     a.playback.is_none_or(|p| p.start_frame <= last)
@@ -669,6 +675,14 @@ impl Sequence {
                     || keys
                         .iter()
                         .any(|(&f, pose)| f > self.last_frame() || !pose.valid())
+            })
+            || self.rail_tracks.iter().any(|(&actor, keys)| {
+                actor >= actors.len()
+                    || keys.iter().any(|(&f, &progress)| {
+                        f > self.last_frame()
+                            || !progress.is_finite()
+                            || !(0. ..=1.).contains(&progress)
+                    })
             })
         {
             bail!("invalid animation sequence");
@@ -739,7 +753,7 @@ impl Sequence {
         }
         let frame = frame.clamp(0., self.last_frame() as f32);
         let keys = self.tracks.get(&actor)?;
-        match (
+        let pose = match (
             keys.range(..=frame.floor() as u32).next_back(),
             keys.range(frame.ceil() as u32..).next(),
         ) {
@@ -762,7 +776,83 @@ impl Sequence {
             }
             (Some((_, &pose)), _) | (_, Some((_, &pose))) => Some(pose),
             _ => None,
+        }?;
+        Some(self.rail_pose(actor, frame, pose))
+    }
+
+    /// A keyed 0-1 progress replaces time-based placement along the actor's
+    /// transform track: 0 is the first key, 1 the last, measured by arc
+    /// length so equal progress means equal travelled distance.
+    fn rail_pose(&self, actor: usize, frame: f32, fallback: Pose) -> Pose {
+        let Some(progress) = self
+            .rail_tracks
+            .get(&actor)
+            .and_then(|rail| Self::scalar_at(rail, frame))
+        else {
+            return fallback;
+        };
+        let Some(keys) = self.tracks.get(&actor).filter(|keys| keys.len() >= 2) else {
+            return fallback;
+        };
+        let keys: Vec<(u32, Pose)> = keys.iter().map(|(&f, &p)| (f, p)).collect();
+        let lengths: Vec<f32> = keys
+            .windows(2)
+            .map(|pair| pair[0].1.position.distance(pair[1].1.position))
+            .collect();
+        let total: f32 = lengths.iter().sum();
+        if !(total > 1e-5) {
+            return fallback;
         }
+        let mut remaining = progress.clamp(0., 1.) * total;
+        for (i, length) in lengths.iter().enumerate() {
+            if remaining <= *length || i + 1 == lengths.len() {
+                let t = if *length > 1e-6 { (remaining / length).clamp(0., 1.) } else { 0. };
+                return keys[i].1.lerp(keys[i + 1].1, t);
+            }
+            remaining -= length;
+        }
+        fallback
+    }
+
+    fn scalar_at(keys: &BTreeMap<u32, f32>, frame: f32) -> Option<f32> {
+        if !frame.is_finite() {
+            return None;
+        }
+        let t = frame.clamp(0., MAX_LAST_FRAME as f32);
+        match (
+            keys.range(..=t.floor() as u32).next_back(),
+            keys.range(t.ceil() as u32..).next(),
+        ) {
+            (Some((&a, &v)), Some((&b, &w))) if a < b => {
+                Some(v + (w - v) * (t - a as f32) / (b - a) as f32)
+            }
+            (Some((_, &v)), _) | (_, Some((_, &v))) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Set or remove one rail-progress key. The value must be in 0..=1.
+    pub fn key_rail(&mut self, actor: usize, frame: u32, progress: Option<f32>) -> bool {
+        if frame > self.last_frame() {
+            return false;
+        }
+        let rail = self.rail_tracks.entry(actor).or_default();
+        let changed = if let Some(progress) = progress {
+            let progress = progress.clamp(0., 1.);
+            rail.insert(frame, progress) != Some(progress)
+        } else {
+            rail.remove(&frame).is_some()
+        };
+        if rail.is_empty() {
+            self.rail_tracks.remove(&actor);
+        }
+        changed
+    }
+
+    pub fn rail_at(&self, actor: usize, frame: f32) -> Option<f32> {
+        self.rail_tracks
+            .get(&actor)
+            .and_then(|rail| Self::scalar_at(rail, frame))
     }
 
     pub fn camera_cuts(&self) -> &BTreeMap<u32, usize> {
@@ -809,6 +899,14 @@ impl Sequence {
             true
         });
         self.tracks = std::mem::take(&mut self.tracks)
+            .into_iter()
+            .filter_map(|(index, keys)| match index.cmp(&removed) {
+                std::cmp::Ordering::Less => Some((index, keys)),
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some((index - 1, keys)),
+            })
+            .collect();
+        self.rail_tracks = std::mem::take(&mut self.rail_tracks)
             .into_iter()
             .filter_map(|(index, keys)| match index.cmp(&removed) {
                 std::cmp::Ordering::Less => Some((index, keys)),
@@ -986,6 +1084,57 @@ mod tests {
         assert_eq!(sample(&reopened, 12.5), sample(&seq, 12.5));
         assert!(seq.set_interpolation(0, 10, Interpolation::Hold));
         assert_eq!(sample(&seq, 18.), point(0., 2.).position);
+        Ok(())
+    }
+
+    #[test]
+    fn rail_progress_track_follows_arc_length_and_validates() -> Result<()> {
+        let start = Pose {
+            position: Vec3::ZERO,
+            rotation: Vec3::ZERO,
+            scale: 1.,
+            scale_axes: Vec3::ONE,
+            interpolation: Interpolation::Linear,
+        };
+        let mid = Pose { position: Vec3::new(0., 0., 1.), ..start };
+        let end = Pose { position: Vec3::new(0., 0., 5.), ..start };
+        let mut seq = Sequence::default();
+        seq.tracks.insert(0, [(0, start), (10, mid), (20, end)].into());
+        let at = |seq: &Sequence, frame| seq.sample_subframe(0, frame).unwrap().position;
+        // Without rail keys time drives placement.
+        assert_eq!(at(&seq, 5.), Vec3::new(0., 0., 0.5));
+        // Half the 5 m arc length lands 2.5 m in, inside the longer segment.
+        seq.rail_tracks.insert(0, [(0, 0.), (20, 1.)].into());
+        assert_eq!(at(&seq, 0.), Vec3::ZERO);
+        assert_eq!(at(&seq, 10.), Vec3::new(0., 0., 2.5));
+        assert_eq!(at(&seq, 20.), Vec3::new(0., 0., 5.));
+        assert_eq!(seq.rail_at(0, 5.), Some(0.25));
+        let dir = tempfile::tempdir()?;
+        let mut project = crate::project::Project::open(dir.path())?;
+        project.place_scene_actor(crate::project::SceneActorKind::Empty, Vec3::ZERO)?;
+        project.place_scene_actor(crate::project::SceneActorKind::Empty, Vec3::ZERO)?;
+        let actors = project.actors;
+        seq.validate(&actors)?;
+        let reopened: Sequence = serde_json::from_slice(&serde_json::to_vec(&seq)?)?;
+        assert_eq!(at(&reopened, 17.5), at(&seq, 17.5));
+
+        seq.rail_tracks.get_mut(&0).unwrap().insert(3, 1.5);
+        assert!(seq.validate(&actors).is_err());
+        seq.rail_tracks.get_mut(&0).unwrap().insert(3, 0.5);
+        seq.rail_tracks.insert(7, [(0, 0.5)].into());
+        assert!(seq.validate(&actors).is_err());
+        seq.rail_tracks.remove(&7);
+
+        assert!(seq.key_rail(0, 12, Some(2.)));
+        assert_eq!(seq.rail_tracks[&0][&12], 1.);
+        assert!(seq.key_rail(0, 12, None));
+        assert!(seq.key_rail(0, 3, None));
+        assert!(seq.key_rail(0, 0, None) && seq.key_rail(0, 20, None));
+        assert!(seq.rail_tracks.is_empty(), "empty tracks are dropped");
+
+        seq.rail_tracks.insert(1, [(0, 1.)].into());
+        seq.actor_removed(0);
+        assert_eq!(seq.rail_tracks[&0], [(0, 1.)].into());
         Ok(())
     }
 

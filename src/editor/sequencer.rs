@@ -1684,8 +1684,35 @@ impl Editor {
             }
             ui.menu_button("Track", |ui| {
                 if let Some(actor) = selected {
+                    let has_keys = self.project.sequence.tracks.get(&actor).is_some_and(|keys| keys.len() >= 2);
+                    if has_keys {
+                        ui.separator();
+                        let mut progress = self.project.sequence.rail_at(actor, frame as f32).unwrap_or(0.);
+                        ui.horizontal(|ui| {
+                            ui.label("Rail Progress (0-1)");
+                            ui.add(egui::DragValue::new(&mut progress).range(0.0..=1.0).speed(0.01))
+                                .on_hover_text("Replace time-based placement with distance along the Transform track.");
+                        });
+                        let keyed = self.project.sequence.rail_tracks.get(&actor).is_some_and(|keys| keys.contains_key(&frame));
+                        let has_rail = self.project.sequence.rail_tracks.get(&actor).is_some_and(|keys| !keys.is_empty());
+                        ui.horizontal(|ui| {
+                            if ui.button(if keyed { "Update Progress Key" } else { "Set Progress Key" }).clicked() {
+                                if self.project.sequence.key_rail(actor, frame, Some(progress)) { self.dirty = true; }
+                                ui.close_menu();
+                            }
+                            if ui.add_enabled(keyed, egui::Button::new("Delete Progress Key")).clicked() {
+                                if self.project.sequence.key_rail(actor, frame, None) { self.dirty = true; }
+                                ui.close_menu();
+                            }
+                            if ui.add_enabled(has_rail, egui::Button::new("Clear Rail Track")).clicked() {
+                                self.project.sequence.rail_tracks.remove(&actor);
+                                self.dirty = true;
+                                ui.close_menu();
+                            }
+                        });
+                        ui.separator();
+                    }
                     if self.project.actors[actor].is_camera() {
-                        let has_keys = self.project.sequence.tracks.get(&actor).is_some_and(|keys| keys.len() >= 2);
                         let rail = ui.add_enabled(has_keys, egui::Button::new("Convert Camera Track to Spline Rail"))
                             .on_hover_text("Use keyed camera positions as rail knots. Keep Hold segments and existing lens keys.");
                         #[cfg(test)]

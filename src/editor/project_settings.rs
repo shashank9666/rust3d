@@ -11,7 +11,7 @@ use std::{
 const FILE: &str = "project-settings.re5.json";
 const LIMIT: u64 = 32 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Defaults {
     realtime: bool,
@@ -42,6 +42,9 @@ struct Defaults {
     lens_flare: f32,
     #[serde(default = "default_lens_flare_threshold")]
     lens_flare_threshold: f32,
+    /// Optional .cube LUT, relative to the project root, replacing ACES.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    color_lut: Option<std::path::PathBuf>,
 }
 
 fn disabled(value: &bool) -> bool { !*value }
@@ -71,12 +74,13 @@ impl Default for Defaults {
             bloom_threshold: default_bloom_threshold(),
             lens_flare: 0.,
             lens_flare_threshold: default_lens_flare_threshold(),
+            color_lut: None,
         }
     }
 }
 
 impl Defaults {
-    fn validate(self) -> Result<()> {
+    fn validate(&self) -> Result<()> {
         ensure!(
             !(self.temporal_aa && self.occlusion),
             "Stationary AA and occlusion cannot run together"
@@ -103,6 +107,16 @@ impl Defaults {
                 && (0. ..=16.).contains(&self.lens_flare_threshold),
             "Invalid exposure or color grade"
         );
+        ensure!(
+            self.color_lut.as_ref().is_none_or(|path| {
+                path.is_relative()
+                    && !path.has_root()
+                    && !path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+            }),
+            "Color LUT path must stay inside the project"
+        );
         Ok(())
     }
 
@@ -120,7 +134,7 @@ impl Defaults {
         Ok(values)
     }
 
-    fn write(self, path: &Path, replace: bool) -> Result<()> {
+    fn write(&self, path: &Path, replace: bool) -> Result<()> {
         self.validate()?;
         let parent = path
             .parent()
@@ -203,6 +217,8 @@ const PAGES: &[(&str, Option<PageKind>)] = &[
 pub(super) struct ProjectSettingsUi {
     saved: Defaults,
     draft: Defaults,
+    /// Project root, for resolving the Color LUT file picker.
+    root: std::path::PathBuf,
     pub(super) open: bool,
     page: PageKind,
     pub(super) search: String,
@@ -215,7 +231,7 @@ impl Editor {
         match File::open(self.project.root.join(FILE)) {
             Ok(file) => {
                 let values = Defaults::read(file).context("Project Settings")?;
-                self.project_settings.saved = values;
+                self.project_settings.saved = values.clone();
                 self.apply_project_defaults(values);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -250,13 +266,35 @@ impl Editor {
                 ..Default::default()
             },
         );
+        let (lut, error) = match &values.color_lut {
+            Some(path) => {
+                let path = self.project.root.join(path);
+                let read = std::fs::metadata(&path)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|meta| {
+                        ensure!(meta.len() <= 16 * 1024 * 1024, "LUT exceeds 16 MiB");
+                        std::fs::read_to_string(&path).map_err(anyhow::Error::from)
+                    })
+                    .and_then(|text| crate::lut_cube::parse_cube(&text));
+                match read {
+                    Ok(lut) => (Some(lut), None),
+                    Err(e) => (None, Some(format!("Color LUT {}: {e:#}", path.display()))),
+                }
+            }
+            None => (None, None),
+        };
+        self.gpu.set_color_lut(lut.as_ref());
+        if let Some(error) = error {
+            self.status = (false, error);
+        }
     }
 
     pub(super) fn open_project_settings(&mut self) {
         let settings = &mut self.project_settings;
         if !settings.open {
             settings.open = true;
-            settings.draft = settings.saved;
+            settings.draft = settings.saved.clone();
+            settings.root = self.project.root.clone();
             settings.filter = "All";
             settings.search.clear();
             settings.message.clear();
@@ -420,10 +458,10 @@ impl Editor {
                         })
                 } else {
                     // Section exports use the same validated schema; non-page values use defaults.
-                    let mut values = state.draft;
+                    let mut values = state.draft.clone();
                     if let Some(page) = page {
                         values = Defaults::default();
-                        values.merge(state.draft, page);
+                        values.merge(state.draft.clone(), page);
                     }
                     values.write(&path, false)
                 };
@@ -435,10 +473,10 @@ impl Editor {
             }
         }
         if apply {
-            let values = state.draft;
-            match values.write(&self.project.root.join(FILE), true) {
+            let values = state.draft.clone();
+            match values.clone().write(&self.project.root.join(FILE), true) {
                 Ok(()) => {
-                    state.saved = values;
+                    state.saved = values.clone();
                     state.message = "Project settings saved.".into();
                     self.apply_project_defaults(values);
                 }
@@ -549,6 +587,7 @@ fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
     let query = state.search.trim().to_ascii_lowercase();
     let filter = state.filter;
     let keys = state.show_keys;
+    let root = state.root.clone();
     let mut shown = false;
     let v = &mut state.draft;
 
@@ -757,7 +796,8 @@ fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
                     "Bloom Intensity",
                     "Bloom Threshold",
                     "Lens Flare Intensity",
-                    "Lens Flare Threshold"
+                    "Lens Flare Threshold",
+                    "Color LUT (.cube)"
                 ],
                 |ui: &mut egui::Ui| {
                     field!(
@@ -870,12 +910,48 @@ fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
                                 .on_hover_text("Minimum exposed HDR luminance for lens ghosts.");
                         }
                     );
+                    field!(ui, "Default Postprocessing", "Color LUT (.cube)", "color_lut",
+                        |ui: &mut egui::Ui| {
+                            ui.horizontal(|ui| {
+                                let shown = v.color_lut.as_ref()
+                                    .map(|p| p.display().to_string())
+                                    .unwrap_or_else(|| "None (ACES 1.3 SDR)".into());
+                                ui.label(RichText::new(shown).color(DIM));
+                                #[cfg(windows)]
+                                if ui.small_button("Browse...").clicked() {
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .add_filter("Cube LUT", &["cube"])
+                                        .set_directory(&root)
+                                        .pick_file()
+                                    {
+                                        v.color_lut = Some(path.strip_prefix(&root)
+                                            .map(std::path::Path::to_path_buf)
+                                            .unwrap_or(path));
+                                    }
+                                }
+                                if v.color_lut.is_some() && ui.small_button("Clear").clicked() {
+                                    v.color_lut = None;
+                                }
+                            });
+                            ui.small("A .cube LUT replaces the ACES display LUT and grades the sRGB-encoded image. Paths are relative to the project.");
+                        }
+                    );
                 }
             );
         }
     }
     if !shown {
         ui.small("No settings match this search and category.");
+    }
+}
+
+#[test]
+fn color_lut_paths_stay_relative_to_the_project() {
+    let mut values = Defaults { color_lut: Some("luts/film.cube".into()), ..Defaults::default() };
+    assert!(values.validate().is_ok());
+    for path in ["../outside.cube", "/outside.cube"] {
+        values.color_lut = Some(path.into());
+        assert!(values.validate().is_err(), "{path} must be rejected");
     }
 }
 
@@ -896,19 +972,19 @@ fn settings_file_validation_and_section_merge_do_not_clobber_other_defaults() ->
         ..Defaults::default()
     };
     values.write(&path, false)?;
-    assert_eq!(Defaults::read(File::open(&path)?)?, values);
+    assert_eq!(Defaults::read(File::open(&path)?)?, values.clone());
     assert!(Defaults::default().write(&path, false).is_err());
     let mut state = Defaults {
         draw_distance: Some(99.),
         realtime: false,
         ..Defaults::default()
     };
-    state.merge(values, PageKind::Rendering);
+    state.merge(values.clone(), PageKind::Rendering);
     assert!(state.filmic && state.aces_sdr);
     assert_eq!((state.vignette, state.film_grain), (0.5, 0.2));
     assert_eq!((state.bloom, state.bloom_threshold), (0.65, 1.6));
     assert_eq!((state.lens_flare, state.lens_flare_threshold), (0.35, 3.1));
-    let mut legacy = serde_json::to_value(values)?;
+    let mut legacy = serde_json::to_value(&values)?;
     legacy.as_object_mut().unwrap().remove("aces_sdr");
     legacy.as_object_mut().unwrap().remove("vignette");
     legacy.as_object_mut().unwrap().remove("film_grain");

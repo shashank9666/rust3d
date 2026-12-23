@@ -72,3 +72,23 @@ pub fn parse_cube(text: &str) -> Result<CubeLut> {
     }
     Ok(CubeLut { size, data_rgba16f })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cube_parses_size_and_domain_and_rejects_bad_data() {
+        let ramp = "0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+        let lut = parse_cube(&format!("TITLE test\nLUT_3D_SIZE 2\n{ramp}")).unwrap();
+        assert_eq!(lut.size, 2);
+        assert_eq!(lut.data_rgba16f.len(), 8 * 8);
+        // DOMAIN_MAX rescales input values into the sampled 0..1 range.
+        let wide = parse_cube(&format!("LUT_3D_SIZE 2\nDOMAIN_MAX 2 2 2\n{ramp}")).unwrap();
+        assert_eq!(wide.size, 2);
+        assert!(parse_cube("LUT_1D_SIZE 2\n0 0 0\n1 1 1\n").is_err());
+        assert!(parse_cube("LUT_3D_SIZE 2\n0 0 0\n").is_err());
+        assert!(parse_cube("0 0 0\n").is_err());
+        assert!(parse_cube("LUT_3D_SIZE 200\n").is_err());
+    }
+}

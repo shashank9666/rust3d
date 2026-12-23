@@ -21,6 +21,9 @@ const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array!
 ];
 
 const UV_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![8 => Float32x2, 9 => Float32x2, 10 => Float32x2, 11 => Float32x2, 12 => Float32x2];
+const ACES_LUT_SIZE: u32 = 49;
+const ACES_LUT: &[u8; (ACES_LUT_SIZE as usize).pow(3) * 8] =
+    include_bytes!("shaders/luts/aces13_srgb_49_rgba16f.bin");
 
 /// Perspective orbit or one of the six cardinal, world-aligned editor views.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1305,7 +1308,17 @@ fn apply_grade(source: vec3<f32>, pixel: vec2<f32>) -> vec4<f32> {
         rgb = max(mix(vec3<f32>(luma), rgb, 1.0 + sharp * 0.5), vec3<f32>(0.0));
     }
     let lut_mode = display.wheels1.w;
-    if grade.x > 1.5 && lut_mode < 0.5 {
+    let lut_size = display.shadows.w;
+    if lut_size > 0.5 && lut_mode < 0.5 {
+        // A user .cube LUT grades the display-referred image: encode to sRGB,
+        // sample the volume at texel centers, then decode to display-linear.
+        let encoded = pow(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+        let uv = (encoded * (lut_size - 1.0) + 0.5) / lut_size;
+        rgb = pow(
+            max(textureSampleLevel(aces_lut, aces_sampler, uv, 0.).rgb, vec3<f32>(0.0)),
+            vec3<f32>(2.2),
+        );
+    } else if grade.x > 1.5 && lut_mode < 0.5 {
         rgb = aces_sdr(rgb);
     } else if grade.x > 0.5 {
         // Neutral film-style shoulder, using the peak channel to preserve hue.
@@ -2353,6 +2366,8 @@ pub(crate) struct CapturePipelineSeed {
     depth: DepthPrograms,
     grade_layout: wgpu::BindGroupLayout,
     aces_lut_group: wgpu::BindGroup,
+    lut_layout: wgpu::BindGroupLayout,
+    custom_lut: Option<u32>,
     grade_pipeline: wgpu::RenderPipeline,
     accumulation_pipeline: wgpu::RenderPipeline,
     resolve_motion_pipeline: wgpu::RenderPipeline,
@@ -2457,6 +2472,9 @@ pub struct Viewport {
     grade_buffer: wgpu::Buffer,
     grade_layout: wgpu::BindGroupLayout,
     aces_lut_group: wgpu::BindGroup,
+    aces_lut_layout: wgpu::BindGroupLayout,
+    /// Edge size when a user .cube LUT replaced the ACES display LUT.
+    custom_lut: Option<u32>,
     grade_pipeline: wgpu::RenderPipeline,
     bloom_filter: viewport_bloom::Bloom,
     accumulation_pipeline: wgpu::RenderPipeline,
@@ -2465,6 +2483,9 @@ pub struct Viewport {
     velocity_blur: Option<viewport_velocity_blur::VelocityBlur>,
     last_used_velocity_blur: bool,
     last_grade: Option<DisplayGrade>,
+    /// Bumped by [`Viewport::set_color_lut`] so cached frames are invalidated.
+    lut_revision: u64,
+    last_lut_revision: u64,
     pub(crate) finish_frame: u32,
     last_finish_frame: u32,
     sky: wgpu::RenderPipeline,
@@ -2544,6 +2565,8 @@ impl Viewport {
             depth: self.live_sun.programs.clone(),
             grade_layout: self.grade_layout.clone(),
             aces_lut_group: self.aces_lut_group.clone(),
+            lut_layout: self.aces_lut_layout.clone(),
+            custom_lut: self.custom_lut,
             grade_pipeline: self.grade_pipeline.clone(),
             accumulation_pipeline: self.accumulation_pipeline.clone(),
             resolve_motion_pipeline: self.resolve_motion_pipeline.clone(),
@@ -2910,11 +2933,12 @@ impl Viewport {
         });
         let (
             grade_layout, aces_lut_group, bloom_filter, grade_pipeline,
-            accumulation_pipeline, resolve_motion_pipeline,
+            accumulation_pipeline, resolve_motion_pipeline, lut_layout, custom_lut,
         ) = if let Some(s) = seed {
             (
                 s.grade_layout.clone(), s.aces_lut_group.clone(), s.bloom_filter.without_targets(),
                 s.grade_pipeline.clone(), s.accumulation_pipeline.clone(), s.resolve_motion_pipeline.clone(),
+                s.lut_layout.clone(), s.custom_lut,
             )
         } else {
             let grade_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2973,17 +2997,14 @@ impl Viewport {
                     },
                 ],
             });
-            const ACES_SIZE: u32 = 49;
-            const ACES_LUT: &[u8; (ACES_SIZE as usize).pow(3) * 8] =
-                include_bytes!("shaders/luts/aces13_srgb_49_rgba16f.bin");
             let aces_lut = device.create_texture_with_data(
                 &state.queue,
                 &wgpu::TextureDescriptor {
                     label: Some("ACES 1.3 / sRGB SDR LUT"),
                     size: wgpu::Extent3d {
-                        width: ACES_SIZE,
-                        height: ACES_SIZE,
-                        depth_or_array_layers: ACES_SIZE,
+                        width: ACES_LUT_SIZE,
+                        height: ACES_LUT_SIZE,
+                        depth_or_array_layers: ACES_LUT_SIZE,
                     },
                     mip_level_count: 1,
                     sample_count: 1,
@@ -3076,7 +3097,7 @@ impl Viewport {
             let resolve_motion_pipeline = make_display_pass("resolve_motion", FORMAT, None);
             (
                 grade_layout, aces_lut_group, bloom_filter, grade_pipeline,
-                accumulation_pipeline, resolve_motion_pipeline,
+                accumulation_pipeline, resolve_motion_pipeline, aces_lut_layout, None,
             )
         };
         let target = Target::new(device, [1, 1], &grade_layout, &grade_buffer);
@@ -3179,6 +3200,8 @@ impl Viewport {
             grade_buffer,
             grade_layout,
             aces_lut_group,
+            aces_lut_layout: lut_layout,
+            custom_lut,
             grade_pipeline,
             bloom_filter,
             accumulation_pipeline,
@@ -3187,6 +3210,8 @@ impl Viewport {
             velocity_blur: None,
             last_used_velocity_blur: false,
             last_grade: None,
+            lut_revision: 0,
+            last_lut_revision: 0,
             finish_frame: 0,
             last_finish_frame: 0,
             materials,
@@ -3309,6 +3334,71 @@ impl Viewport {
         );
         refresh_variant_bounds(variant, vertices);
         true
+    }
+
+    /// Replace the display LUT. `None` restores the baked ACES 1.3 SDR LUT.
+    pub(crate) fn set_color_lut(&mut self, lut: Option<&crate::lut_cube::CubeLut>) {
+        let device = &self.state.device;
+        let (label, size, data) = match lut {
+            Some(lut) => ("color grade LUT", lut.size, lut.data_rgba16f.as_slice()),
+            None => ("ACES 1.3 / sRGB SDR LUT", ACES_LUT_SIZE, ACES_LUT.as_slice()),
+        };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: size,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.state.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(size * 8),
+                rows_per_image: Some(size),
+            },
+            wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: size,
+            },
+        );
+        let view = texture.create_view(&Default::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("display LUT sampler"),
+            min_filter: wgpu::FilterMode::Linear,
+            mag_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        self.aces_lut_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("display LUT and sampler"),
+            layout: &self.aces_lut_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        self.custom_lut = lut.map(|lut| lut.size);
+        self.lut_revision = self.lut_revision.wrapping_add(1);
     }
 
     /// GPU-skinned posed variant: `base` supplies materials, UVs and draw
@@ -3882,6 +3972,7 @@ impl Viewport {
         let static_view = size == self.target.size
             && self.last_view == Some(view)
             && self.last_grade == Some(grade)
+            && self.last_lut_revision == self.lut_revision
             && (grade.film_grain == 0. || self.last_finish_frame == self.finish_frame)
             && self.last_focus_blur == self.focus_blur
             && self
@@ -4309,7 +4400,7 @@ impl Viewport {
             [grade.gain[0], grade.gain[1], grade.gain[2], if grade.neutral_lut { 1.0 } else { 0.0 }],
             [grade.ssr, grade.ssr_max_roughness, grade.ao_radius, grade.ao_intensity],
             [grade.film_toe, grade.film_shoulder, grade.film_black_clip, grade.film_white_clip],
-            [grade.shadows[0], grade.shadows[1], grade.shadows[2], 0.0],
+            [grade.shadows[0], grade.shadows[1], grade.shadows[2], self.custom_lut.map_or(0.0, |size| size as f32)],
             [grade.midtones[0], grade.midtones[1], grade.midtones[2], 0.0],
             [grade.highlights[0], grade.highlights[1], grade.highlights[2], 0.0],
         ];
@@ -4390,6 +4481,7 @@ impl Viewport {
         }
         self.work = work;
         self.last_grade = Some(grade);
+        self.last_lut_revision = self.lut_revision;
         self.last_finish_frame = self.finish_frame;
         self.last_focus_blur = self.focus_blur;
         self.last_view = (taa || temporal.is_none()).then_some(view);

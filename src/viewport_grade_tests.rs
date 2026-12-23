@@ -54,5 +54,36 @@ fn film_curve_and_range_grades_change_rendered_pixels() -> Result<()> {
         DisplayGrade { film_black_clip: 0.2, film_white_clip: 0.8, ..Default::default() },
     )?;
     assert_ne!(base, clipped, "black/white clip must reach the picture");
+
+    // A custom .cube LUT replaces the ACES volume and can be cleared again.
+    let brightness = |bytes: &[u8]| {
+        bytes
+            .chunks_exact(4)
+            .map(|p| u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2]))
+            .sum::<u64>()
+    };
+    let identity = crate::lut_cube::parse_cube(
+        "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n",
+    )?;
+    view.set_color_lut(Some(&identity));
+    assert_eq!(view.custom_lut, Some(2));
+    let graded = draw(&mut view, DisplayGrade::default())?;
+    assert!(
+        brightness(&graded) * 2 > brightness(&base),
+        "an identity LUT keeps the image: base {} graded {}",
+        brightness(&base),
+        brightness(&graded)
+    );
+    let black = crate::lut_cube::parse_cube(&format!(
+        "LUT_3D_SIZE 2\n{}",
+        "0 0 0\n".repeat(8)
+    ))?;
+    view.set_color_lut(Some(&black));
+    let dark = draw(&mut view, DisplayGrade::default())?;
+    assert!(brightness(&dark) * 8 < brightness(&base), "a black LUT darkens");
+    view.set_color_lut(None);
+    assert_eq!(view.custom_lut, None);
+    let restored = draw(&mut view, DisplayGrade::default())?;
+    assert_eq!(restored, base, "clearing restores the ACES path");
     Ok(())
 }

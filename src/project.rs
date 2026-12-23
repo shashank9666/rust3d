@@ -1149,6 +1149,12 @@ pub struct Actor {
     pub(crate) right_hand_ik_blend: std::collections::BTreeMap<u32, f32>,
     #[serde(default, skip_serializing_if = "crate::pose_ik::FootKeys::is_empty")]
     pub(crate) foot_keys: crate::pose_ik::FootKeys,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) foot_target_keys: std::collections::BTreeMap<crate::pose_ik::Foot, crate::pose_ik::HandKeys>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) foot_pole_keys: std::collections::BTreeMap<crate::pose_ik::Foot, crate::pose_ik::HandKeys>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) foot_ik_blend: std::collections::BTreeMap<crate::pose_ik::Foot, std::collections::BTreeMap<u32, f32>>,
     #[serde(default, skip_serializing_if = "crate::sequence::LensKeys::is_empty")]
     pub lens_keys: crate::sequence::LensKeys,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1296,7 +1302,8 @@ impl Actor {
     ) {
         use crate::pose_ik::{Foot, foot_contact, valid_target};
         let contacts = Foot::ALL.map(|foot| foot_contact(&self.foot_keys, foot, frame));
-        if contacts.iter().all(Option::is_none) { return; }
+        let has_target = Foot::ALL.into_iter().any(|f| self.foot_target_keys.get(&f).is_some_and(|k| !k.is_empty()) || self.foot_pole_keys.get(&f).is_some_and(|k| !k.is_empty()) || self.foot_ik_blend.get(&f).is_some_and(|k| !k.is_empty()));
+        if contacts.iter().all(Option::is_none) && !has_target { return; }
         let world = world();
         let inverse = world.inverse();
         if inverse.is_finite() {
@@ -1307,6 +1314,34 @@ impl Actor {
                 contact.rotation = contact.rotation.zip(model_rotation).map(|(q, inv)| (inv * q).normalize());
                 valid_target(contact.position).then_some(contact)
             });
+            for foot in Foot::ALL {
+                let slot = foot.slot();
+                if let Some(keys) = self.foot_target_keys.get(&foot) {
+                    if let Some(target) = crate::pose_ik::sample_hand(keys, frame) {
+                        let p = inverse.transform_point3(target);
+                        if valid_target(p) {
+                            let existing = sample.foot_targets[slot].unwrap_or(crate::pose_ik::FootContact { position: p, rotation: None, toe_local: None, weight: 1.0 });
+                            sample.foot_targets[slot] = Some(crate::pose_ik::FootContact { position: p, rotation: existing.rotation, toe_local: existing.toe_local, weight: 1.0 });
+                        }
+                    }
+                }
+                if let Some(keys) = self.foot_pole_keys.get(&foot) {
+                    if let Some(pole) = crate::pose_ik::sample_hand(keys, frame) {
+                        let p = inverse.transform_point3(pole);
+                        if valid_target(p) { sample.foot_poles[slot] = Some(p); }
+                    }
+                }
+                if let Some(keys) = self.foot_ik_blend.get(&foot) {
+                    if !keys.is_empty() {
+                        let f = frame.max(0.0);
+                        let k0 = f.floor() as u32;
+                        let k1 = f.ceil() as u32;
+                        let a = keys.range(..=k0).next_back().map(|(_,v)|*v).or_else(|| keys.values().next().copied()).unwrap_or(1.0);
+                        let b = keys.range(k1..).next().map(|(_,v)|*v).or_else(|| keys.values().next_back().copied()).unwrap_or(a);
+                        sample.foot_ik_blend[slot] = if k0==k1 { a } else { a + (b-a) * (f-k0 as f32) };
+                    }
+                }
+            }
         }
     }
 
@@ -1324,6 +1359,9 @@ impl Actor {
             || !self.right_hand_pole_keys.is_empty()
             || !self.right_hand_ik_blend.is_empty()
             || !self.foot_keys.is_empty()
+            || !self.foot_target_keys.is_empty()
+            || !self.foot_pole_keys.is_empty()
+            || !self.foot_ik_blend.is_empty()
     }
 
     pub fn is_camera(&self) -> bool {
@@ -2074,6 +2112,18 @@ impl Project {
                         })))
                 && (actor.right_hand_ik_blend.is_empty()
                     || actor.right_hand_ik_blend.iter().all(|(&frame, &v)| frame <= crate::sequence::MAX_LAST_FRAME && v.is_finite() && (0.0..=1.0).contains(&v)))
+                && actor.foot_target_keys.iter().all(|(&foot, keys)| {
+                    asset.mesh.rig.as_ref().is_some_and(|r| r.supports_foot(foot))
+                        && keys.iter().all(|(&frame, &target)| frame <= crate::sequence::MAX_LAST_FRAME && crate::pose_ik::valid_target(target))
+                })
+                && actor.foot_pole_keys.iter().all(|(&foot, keys)| {
+                    asset.mesh.rig.as_ref().is_some_and(|r| r.supports_foot(foot))
+                        && keys.iter().all(|(&frame, &target)| frame <= crate::sequence::MAX_LAST_FRAME && crate::pose_ik::valid_target(target))
+                })
+                && actor.foot_ik_blend.iter().all(|(&foot, keys)| {
+                    asset.mesh.rig.as_ref().is_some_and(|r| r.supports_foot(foot))
+                        && keys.iter().all(|(&frame, &v)| frame <= crate::sequence::MAX_LAST_FRAME && v.is_finite() && (0.0..=1.0).contains(&v))
+                })
                 && actor.body_pose_keys.iter().all(|(&channel, keys)| {
                     !keys.is_empty() && asset.mesh.rig.as_ref().is_some_and(|rig| rig.body_pose.supports(channel))
                         && keys.iter().all(|(&frame, &value)| frame <= crate::sequence::MAX_LAST_FRAME && channel.valid(value))
@@ -2209,6 +2259,9 @@ impl Project {
             right_hand_pole_keys: Default::default(),
             right_hand_ik_blend: Default::default(),
             foot_keys: Default::default(),
+            foot_target_keys: Default::default(),
+            foot_pole_keys: Default::default(),
+            foot_ik_blend: Default::default(),
             lens_keys: Default::default(),
             scene,
         });

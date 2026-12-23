@@ -857,6 +857,8 @@ pub(crate) struct Sample {
     pub(crate) right_hand_pole: Option<Vec3>,
     pub(crate) right_hand_ik_blend: f32,
     pub(crate) foot_targets: [Option<crate::pose_ik::FootContact>; 2],
+    pub(crate) foot_poles: [Option<Vec3>; 2],
+    pub(crate) foot_ik_blend: [f32; 2],
 }
 
 impl Default for Sample {
@@ -875,6 +877,8 @@ impl Default for Sample {
             right_hand_pole: None,
             right_hand_ik_blend: 1.0,
             foot_targets: [None; 2],
+            foot_poles: [None; 2],
+            foot_ik_blend: [1.0; 2],
         }
     }
 }
@@ -2052,8 +2056,11 @@ impl Rig {
             }
             if weight <= 0. { continue; }
             let target = original.lerp(goal, weight);
-            let pole = planted_knee_pole(point(upper), point(lower), original, target);
-            if self.apply_limb_with_pole(chain, &mut local, &global, target, pole, 1.0).is_some() {
+            let pole = sample.foot_poles[foot.slot()]
+                .filter(|p| crate::pose_ik::valid_target(*p))
+                .or_else(|| planted_knee_pole(point(upper), point(lower), original, target));
+            let blend = sample.foot_ik_blend[foot.slot()].clamp(0.0, 1.0) * weight;
+            if self.apply_limb_with_pole(chain, &mut local, &global, target, pole, blend).is_some() {
                 global = self.global_poses(&local);
             }
             // Match the ankle's world orientation independently of knee/hip

@@ -1080,6 +1080,30 @@ impl Editor {
         changed
     }
 
+    pub(super) fn edit_foot_ik_target(&mut self, index: usize, foot: crate::pose_ik::Foot, frame: u32, target: Option<Vec3>, clear: bool, pole: bool) -> bool {
+        if frame > self.project.sequence.last_frame() || target.is_some_and(|v| !crate::pose_ik::valid_target(v)) || !self.project.actors.get(index).and_then(|a| self.project.assets.get(a.asset)).and_then(|a| a.mesh.rig.as_ref()).is_some_and(|r| r.supports_foot(foot)) { return false; }
+        let before = self.history_snapshot();
+        let actor = &mut self.project.actors[index];
+        let map = if pole { &mut actor.foot_pole_keys } else { &mut actor.foot_target_keys };
+        let keys = map.entry(foot).or_default();
+        let changed = if clear { let c = !keys.is_empty(); keys.clear(); c }
+            else if let Some(t) = target { keys.insert(frame, t) != Some(t) }
+            else { keys.remove(&frame).is_some() };
+        if keys.is_empty() { map.remove(&foot); }
+        if changed { self.transport.pause(); self.dirty = true; self.record_edit(if pole { "Edit Foot IK Pole" } else { "Edit Foot IK Target" }, before); }
+        changed
+    }
+
+    pub(super) fn edit_foot_ik_blend(&mut self, index: usize, foot: crate::pose_ik::Foot, frame: u32, blend: Option<f32>) -> bool {
+        if frame > self.project.sequence.last_frame() || blend.is_some_and(|v| !v.is_finite() || !(0.0..=1.0).contains(&v)) || !self.project.actors.get(index).and_then(|a| self.project.assets.get(a.asset)).and_then(|a| a.mesh.rig.as_ref()).is_some_and(|r| r.supports_foot(foot)) { return false; }
+        let before = self.history_snapshot();
+        let keys = self.project.actors[index].foot_ik_blend.entry(foot).or_default();
+        let changed = if let Some(v) = blend { keys.insert(frame, v.clamp(0.0,1.0)) != Some(v.clamp(0.0,1.0)) } else { keys.remove(&frame).is_some() };
+        if keys.is_empty() { self.project.actors[index].foot_ik_blend.remove(&foot); }
+        if changed { self.transport.pause(); self.dirty = true; self.record_edit("Edit Foot IK Blend", before); }
+        changed
+    }
+
     pub(super) fn edit_foot_plant(&mut self, index: usize, foot: crate::pose_ik::Foot, frame: u32, key: Option<crate::pose_ik::FootKey>) -> bool {
         if frame > self.project.sequence.last_frame()
             || key.is_some_and(|key| !key.valid())

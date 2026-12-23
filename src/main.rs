@@ -11,6 +11,7 @@ mod import;
 mod landscape;
 mod launcher;
 mod light_bake;
+mod lut_cube;
 mod material_mips;
 mod texture_telemetry;
 mod mesh;

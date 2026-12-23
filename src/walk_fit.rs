@@ -169,7 +169,7 @@ impl Rig {
             let [upper, lower, ankle] = chain;
             // A nearly straight retargeted knee has an unstable bend plane.
             let pole = point(shifted[lower]) + fit.forward * leg_length;
-            self.apply_limb_with_pole(chain, local, &shifted, goal, Some(pole));
+            self.apply_limb_with_pole(chain, local, &shifted, goal, Some(pole), 1.0);
             let parent = self.parents[upper].map_or(Mat4::IDENTITY, |p| shifted[p]);
             let shin = similarity_rotation(parent * local[upper].matrix() * local[lower].matrix())?;
             local[ankle].rotation = (shin.conjugate() * rotation).normalize();

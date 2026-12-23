@@ -276,7 +276,7 @@ fn left_hand_rotation_reaches_target_without_stretching_the_rig() -> Result<()> 
     let mut local = rig.local.clone();
     let globals = rig.global_poses(&local);
     let target = Vec3::new(0.65, 1.1, 0.15);
-    rig.apply_left_hand(&mut local, &globals, target)
+    rig.apply_left_hand(&mut local, &globals, target, None, 1.0)
         .context("hand solve")?;
     let result = rig.global_poses(&local);
     let pos = |ms: &[Mat4], i: usize| ms[i].w_axis.truncate();
@@ -842,7 +842,7 @@ struct Moment {
     time: f32,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Sample {
     primary: Option<Moment>,
     blend: Option<(Moment, f32)>,
@@ -851,7 +851,26 @@ pub(crate) struct Sample {
     pub(crate) face_angles: [f32; face_bones::Channel::ALL.len()],
     pub(crate) body_offsets: [Vec3; body_pose::Channel::ALL.len()],
     pub(crate) left_hand: Option<Vec3>,
+    pub(crate) left_hand_pole: Option<Vec3>,
+    pub(crate) left_hand_ik_blend: f32,
     pub(crate) foot_targets: [Option<crate::pose_ik::FootContact>; 2],
+}
+
+impl Default for Sample {
+    fn default() -> Self {
+        Self {
+            primary: None,
+            blend: None,
+            mouth: [0.; 5],
+            face: [0.; crate::mouth::Face::ALL.len()],
+            face_angles: [0.; face_bones::Channel::ALL.len()],
+            body_offsets: [Vec3::ZERO; body_pose::Channel::ALL.len()],
+            left_hand: None,
+            left_hand_pole: None,
+            left_hand_ik_blend: 1.0,
+            foot_targets: [None; 2],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1880,16 +1899,16 @@ impl Rig {
         self.foot_transform(sample, foot).map(|m| m.w_axis.truncate())
     }
 
-    fn apply_left_hand(&self, local: &mut [Pose], global: &[Mat4], target: Vec3) -> Option<()> {
-        self.apply_limb(self.left_arm?, local, global, target)
+    fn apply_left_hand(&self, local: &mut [Pose], global: &[Mat4], target: Vec3, pole: Option<Vec3>, ik_blend: f32) -> Option<()> {
+        self.apply_limb_with_pole(self.left_arm?, local, global, target, pole, ik_blend)
     }
 
     fn apply_limb(&self, chain: [usize; 3], local: &mut [Pose], global: &[Mat4], target: Vec3) -> Option<()> {
-        self.apply_limb_with_pole(chain, local, global, target, None)
+        self.apply_limb_with_pole(chain, local, global, target, None, 1.0)
     }
 
     fn apply_limb_with_pole(&self, [upper, lower, hand]: [usize; 3], local: &mut [Pose],
-        global: &[Mat4], target: Vec3, pole: Option<Vec3>) -> Option<()> {
+        global: &[Mat4], target: Vec3, pole: Option<Vec3>, ik_blend: f32) -> Option<()> {
         let point = |i: usize| global[i].w_axis.truncate();
         if point(hand).distance_squared(target) <= 1e-12 {
             return None;
@@ -1911,12 +1930,13 @@ impl Rig {
         }
         let solved = crate::pose_ik::solve(point(upper), point(lower), point(hand), target, pole)?;
         let lower_parent = solved.upper_delta * old_lower_parent;
-        local[upper].rotation =
-            (upper_parent.conjugate() * solved.upper_delta * upper_parent * local[upper].rotation)
-                .normalize();
-        local[lower].rotation =
-            (lower_parent.conjugate() * solved.lower_delta * lower_parent * local[lower].rotation)
-                .normalize();
+        let fk_upper = local[upper].rotation;
+        let fk_lower = local[lower].rotation;
+        let ik_upper = (upper_parent.conjugate() * solved.upper_delta * upper_parent * local[upper].rotation).normalize();
+        let ik_lower = (lower_parent.conjugate() * solved.lower_delta * lower_parent * local[lower].rotation).normalize();
+        let t = ik_blend.clamp(0.0, 1.0);
+        local[upper].rotation = fk_upper.slerp(ik_upper, t).normalize();
+        local[lower].rotation = fk_lower.slerp(ik_lower, t).normalize();
         Some(())
     }
 
@@ -1929,7 +1949,8 @@ impl Rig {
             .left_hand
             .filter(|p| crate::pose_ik::valid_target(*p))
         {
-            if self.apply_left_hand(&mut local, &global, target).is_some() {
+            let pole = sample.left_hand_pole.filter(|p| crate::pose_ik::valid_target(*p));
+            if self.apply_left_hand(&mut local, &global, target, pole, sample.left_hand_ik_blend).is_some() {
                 global = self.global_poses(&local);
             }
         }
@@ -1977,7 +1998,7 @@ impl Rig {
             if weight <= 0. { continue; }
             let target = original.lerp(goal, weight);
             let pole = planted_knee_pole(point(upper), point(lower), original, target);
-            if self.apply_limb_with_pole(chain, &mut local, &global, target, pole).is_some() {
+            if self.apply_limb_with_pole(chain, &mut local, &global, target, pole, 1.0).is_some() {
                 global = self.global_poses(&local);
             }
             // Match the ankle's world orientation independently of knee/hip

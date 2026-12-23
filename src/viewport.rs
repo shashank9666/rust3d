@@ -3158,19 +3158,28 @@ impl Viewport {
         variant.surface = original.surface;
         variant.terrain_half_extent = original.terrain_half_extent;
         variant.textured = original.textured.clone();
-        if let Some(textured) = &mut variant.textured {
-            for (center, prim) in textured.blend_centers.iter_mut().zip(&textured.primitives) {
-                if center.is_some() {
-                    let bounds = vertices
-                        .get(prim.first as usize..(prim.first + prim.count) as usize)
-                        .and_then(DrawBounds::new);
-                    if let Some(bounds) = bounds {
-                        *center = Some((bounds.min + bounds.max) * 0.5);
-                    }
-                }
-            }
-        }
+        refresh_variant_bounds(&mut variant, vertices);
         variant
+    }
+
+    /// Rewrite a posed variant in place: same vertex count and material slots,
+    /// only positions/normals change. Returns false when the counts differ and
+    /// the caller must fall back to [`Self::upload_variant`].
+    pub(crate) fn update_variant(&mut self, variant: &mut GpuMesh, vertices: &[Vertex]) -> bool {
+        if variant.count as usize != vertices.len() {
+            return false;
+        }
+        static NEXT_GEOMETRY_KEY: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        variant.shadow_geometry_key = NEXT_GEOMETRY_KEY
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.state.queue.write_buffer(
+            &variant.vertices,
+            0,
+            bytemuck::cast_slice(vertices),
+        );
+        refresh_variant_bounds(variant, vertices);
+        true
     }
 
     pub fn upload_landscape(&self, mesh: &Mesh, stage: bool) -> GpuMesh {
@@ -4250,9 +4259,26 @@ fn upload_vertices(device: &wgpu::Device, vertices: &[Vertex], label: &str) -> G
         vertices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label),
             contents: bytemuck::cast_slice(data),
-            usage: wgpu::BufferUsages::VERTEX,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         }),
         count: vertices.len() as u32,
+    }
+}
+
+/// Recompute culling bounds and alpha-blend centers after a variant rewrite.
+fn refresh_variant_bounds(variant: &mut GpuMesh, vertices: &[Vertex]) {
+    variant.draw_bounds = DrawBounds::new(vertices);
+    if let Some(textured) = &mut variant.textured {
+        for (center, prim) in textured.blend_centers.iter_mut().zip(&textured.primitives) {
+            if center.is_some() {
+                let bounds = vertices
+                    .get(prim.first as usize..(prim.first + prim.count) as usize)
+                    .and_then(DrawBounds::new);
+                if let Some(bounds) = bounds {
+                    *center = Some((bounds.min + bounds.max) * 0.5);
+                }
+            }
+        }
     }
 }
 

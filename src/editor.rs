@@ -1280,6 +1280,7 @@ impl Editor {
                 Some((i, rig, base))
             });
         let mut total = 0;
+        let mut jobs = Vec::new();
         for (slot, (i, rig, base)) in entries.enumerate() {
             total += 1;
             if slot >= active.len() {
@@ -1296,19 +1297,58 @@ impl Editor {
             }) {
                 continue;
             }
-            if let Some(vertices) = rig.skin_sample(sample) {
-                self.posed_meshes.insert(
-                    i,
-                    PosedMesh {
-                        original: key,
-                        rig: rig.clone(),
-                        sample,
-                        mesh: self.gpu.upload_variant(base, &vertices, "posed character"),
-                    },
-                );
-            } else {
+            jobs.push((i, rig.clone(), sample, key));
+        }
+        // Skinning is independent per live rig; spread it over the cores and
+        // keep GPU uploads serial afterwards.
+        let posed: Vec<(usize, std::sync::Arc<crate::rig::Rig>, crate::rig::Sample, u64, Option<Vec<crate::mesh::Vertex>>)> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = jobs
+                    .into_iter()
+                    .map(|(i, rig, sample, key)| {
+                        scope.spawn(move || {
+                            let vertices = rig.skin_sample(sample);
+                            (i, rig, sample, key, vertices)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+                    })
+                    .collect()
+            });
+        for (i, rig, sample, key, vertices) in posed {
+            let Some(vertices) = vertices else {
                 self.posed_meshes.remove(&i);
+                continue;
+            };
+            if let Some(old) = self.posed_meshes.get_mut(&i) {
+                if old.original == key && self.gpu.update_variant(&mut old.mesh, &vertices) {
+                    old.rig = rig;
+                    old.sample = sample;
+                    continue;
+                }
             }
+            let Some(base) = self
+                .asset_modes
+                .mesh_for(&self.project, selected, i)
+                .or_else(|| self.meshes.get(self.project.actors[i].asset))
+            else {
+                continue;
+            };
+            self.posed_meshes.insert(
+                i,
+                PosedMesh {
+                    original: key,
+                    rig,
+                    sample,
+                    mesh: self.gpu.upload_variant(base, &vertices, "posed character"),
+                },
+            );
         }
         self.posed_meshes.retain(|i, _| active.contains(i));
         total

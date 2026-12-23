@@ -2603,6 +2603,103 @@ fn widget_functions_return_and_actor_targets_remap() -> Result<()> {
 }
 
 #[test]
+#[ignore = "manual profiling; needs a wgpu adapter and RUST3D_PROFILE_PROJECT pointing at a project"]
+fn profile_vrm_smooth_demo_frame_cost() -> Result<()> {
+    use std::time::{Duration, Instant};
+    let Some(root) = std::env::var_os("RUST3D_PROFILE_PROJECT").map(std::path::PathBuf::from)
+    else {
+        return Ok(());
+    };
+    let root = root.as_path();
+    let gpu = offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;
+    let project = Project::open(root).context("open demo project")?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), project).context("editor from project")?;
+    eprintln!("actors: {}", app.project.actors.len());
+
+    // Whole-frame cost of the rig preview path.
+    app.transport.seek(0);
+    app.refresh_rig_poses(None);
+    let frames = 30u32;
+    let start = Instant::now();
+    for frame in 0..frames {
+        app.transport.seek(frame);
+        app.refresh_rig_poses(None);
+    }
+    let total = start.elapsed();
+    eprintln!(
+        "refresh_rig_poses: {frames} frames {:?} => {:.2} ms/frame",
+        total,
+        total.as_secs_f64() * 1000.0 / frames as f64
+    );
+    eprintln!("posed meshes: {}", app.posed_meshes.len());
+
+    // Where the per-frame time goes, for one frame.
+    let frame = 30u32;
+    app.transport.seek(frame);
+    let fps = app.project.sequence.fps;
+    let mut evaluated = Duration::ZERO;
+    let mut rigs = Vec::new();
+    for i in 0..app.project.actors.len() {
+        if rigs.len() >= crate::rig::ACTIVE_RIGS {
+            break;
+        }
+        let actor = &app.project.actors[i];
+        let Some(rig) = animated_rig(&app.project, actor) else { continue };
+        let t = Instant::now();
+        let sample = actor.evaluated_rig_sample(rig, frame as f32, fps, || glam::Mat4::IDENTITY);
+        evaluated += t.elapsed();
+        rigs.push((rig.clone(), sample));
+    }
+    let vertices_total: u64 = rigs
+        .iter()
+        .filter_map(|(rig, sample)| rig.skin_sample(*sample))
+        .map(|v| v.len() as u64)
+        .sum();
+
+    let t = Instant::now();
+    let serial: Vec<_> = rigs.iter().map(|(rig, sample)| rig.skin_sample(*sample)).collect();
+    let serial_time = t.elapsed();
+
+    let parallel = || {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = rigs
+                .iter()
+                .map(|(rig, sample)| scope.spawn(move || rig.skin_sample(*sample)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                .collect::<Vec<_>>()
+        })
+    };
+    let t = Instant::now();
+    let _warm = parallel();
+    let warm_time = t.elapsed();
+    let t = Instant::now();
+    let _again = parallel();
+    let parallel_time = t.elapsed();
+
+    // In-place GPU rewrite of the same vertices.
+    let t = Instant::now();
+    let mut wrote = 0;
+    let mut posed: Vec<_> = app.posed_meshes.values_mut().collect();
+    for (posed, vertices) in posed.iter_mut().zip(serial.iter()) {
+        if let Some(vertices) = vertices {
+            if app.gpu.update_variant(&mut posed.mesh, vertices) {
+                wrote += 1;
+            }
+        }
+    }
+    let update_time = t.elapsed();
+
+    eprintln!(
+        "{} rigs @ frame {frame}: evaluate {:?}, vertices {vertices_total}, skin serial {:?}, parallel(warm) {:?}, parallel {:?}, update_variant x{wrote} {:?}",
+        rigs.len(), evaluated, serial_time, warm_time, parallel_time, update_time
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "native actor control via Widget Blueprint Preview"]
 fn widget_blueprint_actor_action_changes_viewport_without_editing_scene() -> Result<()> {
     use crate::project::{SceneActorKind, Starter};

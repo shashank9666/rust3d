@@ -791,6 +791,36 @@ impl Editor {
                 &mut keys.post_lens_flare_threshold,
             ),
             (
+                "Post Chromatic Aberration",
+                post.chromatic_aberration.unwrap_or(0.),
+                0. ..=1.,
+                &mut keys.post_chromatic_aberration,
+            ),
+            (
+                "Post Temperature",
+                post.temperature.unwrap_or(0.),
+                -1. ..=1.,
+                &mut keys.post_temperature,
+            ),
+            (
+                "Post Tint",
+                post.tint.unwrap_or(0.),
+                -1. ..=1.,
+                &mut keys.post_tint,
+            ),
+            (
+                "Post Gamma",
+                post.gamma.unwrap_or(1.),
+                0.1..=4.,
+                &mut keys.post_gamma,
+            ),
+            (
+                "Post Sharpen",
+                post.sharpen.unwrap_or(0.),
+                0. ..=1.,
+                &mut keys.post_sharpen,
+            ),
+            (
                 "Crane Mast (m)",
                 crane.mast_height_m,
                 0. ..=100.,

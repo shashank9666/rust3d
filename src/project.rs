@@ -258,6 +258,14 @@ pub struct PostProcessSettings {
     pub lens_flare_threshold: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chromatic_aberration: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tint: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gamma: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharpen: Option<f32>,
 }
 
 impl PostProcessSettings {
@@ -271,6 +279,10 @@ impl PostProcessSettings {
             && self.lens_flare.is_none()
             && self.lens_flare_threshold.is_none()
             && self.chromatic_aberration.is_none()
+            && self.temperature.is_none()
+            && self.tint.is_none()
+            && self.gamma.is_none()
+            && self.sharpen.is_none()
     }
 
     pub(crate) fn valid(self) -> bool {
@@ -286,6 +298,10 @@ impl PostProcessSettings {
             && inside(self.lens_flare, 0. ..=4.)
             && inside(self.lens_flare_threshold, 0.01..=64.)
             && inside(self.chromatic_aberration, 0. ..=1.)
+            && inside(self.temperature, -1. ..=1.)
+            && inside(self.tint, -1. ..=1.)
+            && inside(self.gamma, 0.1..=4.)
+            && inside(self.sharpen, 0. ..=1.)
     }
 
     /// Layer the authored overrides over an already-resolved project grade.
@@ -306,6 +322,10 @@ impl PostProcessSettings {
         if let Some(v) = self.lens_flare { grade.lens_flare = v; }
         if let Some(v) = self.lens_flare_threshold { grade.lens_flare_threshold = v; }
         if let Some(v) = self.chromatic_aberration { grade.chromatic_aberration = v; }
+        if let Some(v) = self.temperature { grade.temperature = v; }
+        if let Some(v) = self.tint { grade.tint = v; }
+        if let Some(v) = self.gamma { grade.gamma = v; }
+        if let Some(v) = self.sharpen { grade.sharpen = v; }
         grade
     }
 }

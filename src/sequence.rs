@@ -50,6 +50,16 @@ pub struct LensKeys {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub post_lens_flare_threshold: BTreeMap<u32, f32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub post_chromatic_aberration: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub post_temperature: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub post_tint: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub post_gamma: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub post_sharpen: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub crane_mast: BTreeMap<u32, f32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub crane_boom_length: BTreeMap<u32, f32>,
@@ -79,6 +89,11 @@ impl LensKeys {
             && self.post_bloom_threshold.is_empty()
             && self.post_lens_flare.is_empty()
             && self.post_lens_flare_threshold.is_empty()
+            && self.post_chromatic_aberration.is_empty()
+            && self.post_temperature.is_empty()
+            && self.post_tint.is_empty()
+            && self.post_gamma.is_empty()
+            && self.post_sharpen.is_empty()
             && self.crane_mast.is_empty()
             && self.crane_boom_length.is_empty()
             && self.crane_boom_yaw.is_empty()
@@ -87,7 +102,7 @@ impl LensKeys {
             && self.crane_head_pitch.is_empty()
     }
     /// Every keyed track, for frame-limit checks and timeline rows.
-    pub(crate) fn tracks(&self) -> [(&'static str, &BTreeMap<u32, f32>); 21] {
+    pub(crate) fn tracks(&self) -> [(&'static str, &BTreeMap<u32, f32>); 26] {
         [
             ("Focal Length", &self.focal),
             ("Focus Distance", &self.focus),
@@ -104,6 +119,11 @@ impl LensKeys {
             ("Bloom Threshold", &self.post_bloom_threshold),
             ("Lens Flare", &self.post_lens_flare),
             ("Flare Threshold", &self.post_lens_flare_threshold),
+            ("Chromatic Aberration", &self.post_chromatic_aberration),
+            ("Temperature", &self.post_temperature),
+            ("Tint", &self.post_tint),
+            ("Gamma", &self.post_gamma),
+            ("Sharpen", &self.post_sharpen),
             ("Crane Mast", &self.crane_mast),
             ("Crane Boom Length", &self.crane_boom_length),
             ("Crane Boom Yaw", &self.crane_boom_yaw),
@@ -129,6 +149,11 @@ impl LensKeys {
             (&self.post_bloom_threshold, 0.01..=64.),
             (&self.post_lens_flare, 0. ..=4.),
             (&self.post_lens_flare_threshold, 0.01..=64.),
+            (&self.post_chromatic_aberration, 0. ..=1.),
+            (&self.post_temperature, -1. ..=1.),
+            (&self.post_tint, -1. ..=1.),
+            (&self.post_gamma, 0.1..=4.),
+            (&self.post_sharpen, 0. ..=1.),
             (&self.crane_mast, 0. ..=100.),
             (&self.crane_boom_length, 0.05..=100.),
             (&self.crane_boom_yaw, -360. ..=360.),
@@ -186,6 +211,11 @@ impl LensKeys {
             &self.post_bloom_threshold,
             &self.post_lens_flare,
             &self.post_lens_flare_threshold,
+            &self.post_chromatic_aberration,
+            &self.post_temperature,
+            &self.post_tint,
+            &self.post_gamma,
+            &self.post_sharpen,
         ]
         .iter()
         .any(|keys| !keys.is_empty());
@@ -206,6 +236,11 @@ impl LensKeys {
             keyed!(self.post_bloom_threshold, bloom_threshold);
             keyed!(self.post_lens_flare, lens_flare);
             keyed!(self.post_lens_flare_threshold, lens_flare_threshold);
+            keyed!(self.post_chromatic_aberration, chromatic_aberration);
+            keyed!(self.post_temperature, temperature);
+            keyed!(self.post_tint, tint);
+            keyed!(self.post_gamma, gamma);
+            keyed!(self.post_sharpen, sharpen);
             settings.post = Some(post);
         }
         let has_shake = !self.shake_amplitude.is_empty()

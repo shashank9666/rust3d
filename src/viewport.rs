@@ -853,6 +853,10 @@ pub struct DisplayGrade {
     pub lens_flare: f32,
     pub lens_flare_threshold: f32,
     pub chromatic_aberration: f32,
+    pub temperature: f32,
+    pub tint: f32,
+    pub gamma: f32,
+    pub sharpen: f32,
     pub edge_aa: bool,
     pub fxaa: bool,
 }
@@ -872,6 +876,10 @@ impl Default for DisplayGrade {
             lens_flare: 0.,
             lens_flare_threshold: 2.,
             chromatic_aberration: 0.,
+            temperature: 0.,
+            tint: 0.,
+            gamma: 1.,
+            sharpen: 0.,
             edge_aa: false,
             fxaa: false,
         }
@@ -893,7 +901,7 @@ pub(crate) use viewport_velocity_blur::Motion as VelocityMotion;
 
 const DISPLAY_SHADER: &str = r#"
 @group(0) @binding(0) var scene: texture_2d<f32>;
-struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec4<f32>, bloom: vec4<f32>, flare: vec4<f32> };
+struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec4<f32>, bloom: vec4<f32>, flare: vec4<f32>, color: vec4<f32> };
 @group(0) @binding(1) var<uniform> display: Display;
 @group(0) @binding(2) var scene_depth: texture_depth_2d;
 @group(1) @binding(0) var aces_lut: texture_3d<f32>;
@@ -1120,8 +1128,18 @@ fn apply_grade(source: vec3<f32>, pixel: vec2<f32>) -> vec4<f32> {
     if grade.y != 1.0 {
         rgb = 0.18 * pow(rgb / 0.18, vec3<f32>(grade.y));
     }
+    // White balance / tint
+    let wb_t = display.color.x;
+    let wb_g = display.color.y;
+    if abs(wb_t) > 0.0001 || abs(wb_g) > 0.0001 {
+        rgb = max(rgb * vec3<f32>(1.0 + wb_t * 0.25, 1.0 - wb_g * 0.15, 1.0 - wb_t * 0.25), vec3<f32>(0.0));
+    }
     let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     rgb = max(mix(vec3<f32>(luma), rgb, grade.z), vec3<f32>(0.0));
+    let sharp = display.flare.w;
+    if sharp > 0.0001 {
+        rgb = max(mix(vec3<f32>(luma), rgb, 1.0 + sharp * 0.5), vec3<f32>(0.0));
+    }
     if grade.x > 1.5 {
         rgb = aces_sdr(rgb);
     } else if grade.x > 0.5 {
@@ -1142,6 +1160,10 @@ fn apply_grade(source: vec3<f32>, pixel: vec2<f32>) -> vec4<f32> {
             let amplitude = sqrt(light * (1.0 - light)) * display.finish.y * 0.22;
             rgb = max(rgb + vec3<f32>(amplitude * pixel_noise(vec2<u32>(pixel), u32(display.finish.z))), vec3<f32>(0.0));
         }
+    }
+    let gamma = max(display.bloom.w, 0.1);
+    if abs(gamma - 1.0) > 0.0001 {
+        rgb = pow(max(rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / gamma));
     }
     // The sRGB attachment converts the linear result exactly once.
     return vec4<f32>(rgb, 1.0);
@@ -3893,8 +3915,9 @@ impl Viewport {
                 self.finish_frame as f32,
                 if grade.fxaa { 2. } else { f32::from(grade.edge_aa) },
             ],
-            [grade.bloom, grade.bloom_threshold, f32::from(grade.bloom_taps), 0.],
-            [grade.lens_flare, grade.lens_flare_threshold, grade.chromatic_aberration, 0.],
+            [grade.bloom, grade.bloom_threshold, f32::from(grade.bloom_taps), grade.gamma],
+            [grade.lens_flare, grade.lens_flare_threshold, grade.chromatic_aberration, grade.sharpen],
+            [grade.temperature, grade.tint, 0.0, 0.0],
         ];
         queue.write_buffer(&self.grade_buffer, 0, bytemuck::cast_slice(&display_values));
         let bloom_group = self.bloom_filter.encode(

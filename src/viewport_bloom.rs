@@ -3,7 +3,7 @@ use super::HDR_FORMAT;
 /// Threshold before reducing resolution so a thin highlight is not averaged
 /// below threshold. Subsequent levels filter only extracted linear radiance.
 const SHADER: &str = r#"
-struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec4<f32>, bloom: vec4<f32>, flare: vec4<f32> }
+struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec4<f32>, bloom: vec4<f32>, flare: vec4<f32>, color: vec4<f32> }
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var linear_sampler: sampler;
 @group(0) @binding(2) var<uniform> params: Display;

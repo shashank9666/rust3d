@@ -757,12 +757,44 @@ impl MovieScene {
             SceneActor::Camera(settings) | SceneActor::CineCamera(settings) => settings.exposure_ev,
             _ => None,
         }).unwrap_or(self.exposure_ev);
-        viewport.display_grade = match shot {
+        let mut grade = match shot {
             Some((_, SceneActor::Camera(settings) | SceneActor::CineCamera(settings))) => {
                 settings.apply_post(self.display_grade)
             }
             _ => self.display_grade,
         };
+        let cam_pos = camera.target;
+        let mut volumes: Vec<(f32, f32, crate::project::PostProcessSettings)> = Vec::new();
+        for (actor, transform) in self.actors.iter().zip(&transforms) {
+            let Some(crate::project::SceneActor::Volume(v)) = &actor.scene else { continue; };
+            let Some(post) = v.post else { continue; };
+            if v.blend_weight <= 0.0 { continue; }
+            let actor_pos = transform.transform_point3(glam::Vec3::ZERO);
+            let inside = v.unbound || {
+                let local = transform.inverse().transform_point3(cam_pos);
+                local.x.abs() <= v.size.x * 0.5 && local.y.abs() <= v.size.y * 0.5 && local.z.abs() <= v.size.z * 0.5
+            };
+            if inside { let _ = actor_pos; volumes.push((v.priority, v.blend_weight, post)); }
+        }
+        volumes.sort_by(|a,b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        for (_, w, post) in volumes {
+            let g = post.apply(grade);
+            let t = w.clamp(0.0, 1.0);
+            grade.contrast += (g.contrast - grade.contrast) * t;
+            grade.saturation += (g.saturation - grade.saturation) * t;
+            grade.vignette += (g.vignette - grade.vignette) * t;
+            grade.film_grain += (g.film_grain - grade.film_grain) * t;
+            grade.bloom += (g.bloom - grade.bloom) * t;
+            grade.bloom_threshold += (g.bloom_threshold - grade.bloom_threshold) * t;
+            grade.lens_flare += (g.lens_flare - grade.lens_flare) * t;
+            grade.lens_flare_threshold += (g.lens_flare_threshold - grade.lens_flare_threshold) * t;
+            grade.chromatic_aberration += (g.chromatic_aberration - grade.chromatic_aberration) * t;
+            grade.temperature += (g.temperature - grade.temperature) * t;
+            grade.tint += (g.tint - grade.tint) * t;
+            grade.gamma += (g.gamma - grade.gamma) * t;
+            grade.sharpen += (g.sharpen - grade.sharpen) * t;
+        }
+        viewport.display_grade = grade;
         viewport.finish_frame = frame;
         viewport.focus_blur = shot.and_then(|(i, scene)| {
             let SceneActor::CineCamera(settings) = scene else { return None; };

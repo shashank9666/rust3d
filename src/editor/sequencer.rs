@@ -821,6 +821,12 @@ impl Editor {
                 &mut keys.post_sharpen,
             ),
             (
+                "Post Lens Distortion",
+                post.lens_distortion.unwrap_or(0.),
+                -1. ..=1.,
+                &mut keys.post_lens_distortion,
+            ),
+            (
                 "Crane Mast (m)",
                 crane.mast_height_m,
                 0. ..=100.,

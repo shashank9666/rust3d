@@ -270,6 +270,8 @@ pub struct PostProcessSettings {
     pub gamma: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sharpen: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lens_distortion: Option<f32>,
 }
 
 impl PostProcessSettings {
@@ -287,6 +289,7 @@ impl PostProcessSettings {
             && self.tint.is_none()
             && self.gamma.is_none()
             && self.sharpen.is_none()
+            && self.lens_distortion.is_none()
     }
 
     pub(crate) fn valid(self) -> bool {
@@ -306,6 +309,7 @@ impl PostProcessSettings {
             && inside(self.tint, -1. ..=1.)
             && inside(self.gamma, 0.1..=4.)
             && inside(self.sharpen, 0. ..=1.)
+            && inside(self.lens_distortion, -1. ..=1.)
     }
 
     /// Layer the authored overrides over an already-resolved project grade.
@@ -330,6 +334,7 @@ impl PostProcessSettings {
         if let Some(v) = self.tint { grade.tint = v; }
         if let Some(v) = self.gamma { grade.gamma = v; }
         if let Some(v) = self.sharpen { grade.sharpen = v; }
+        if let Some(v) = self.lens_distortion { grade.lens_distortion = v; }
         grade
     }
 }

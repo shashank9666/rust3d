@@ -60,6 +60,8 @@ pub struct LensKeys {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub post_sharpen: BTreeMap<u32, f32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub post_lens_distortion: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub crane_mast: BTreeMap<u32, f32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub crane_boom_length: BTreeMap<u32, f32>,
@@ -94,6 +96,7 @@ impl LensKeys {
             && self.post_tint.is_empty()
             && self.post_gamma.is_empty()
             && self.post_sharpen.is_empty()
+            && self.post_lens_distortion.is_empty()
             && self.crane_mast.is_empty()
             && self.crane_boom_length.is_empty()
             && self.crane_boom_yaw.is_empty()
@@ -102,7 +105,7 @@ impl LensKeys {
             && self.crane_head_pitch.is_empty()
     }
     /// Every keyed track, for frame-limit checks and timeline rows.
-    pub(crate) fn tracks(&self) -> [(&'static str, &BTreeMap<u32, f32>); 26] {
+    pub(crate) fn tracks(&self) -> [(&'static str, &BTreeMap<u32, f32>); 27] {
         [
             ("Focal Length", &self.focal),
             ("Focus Distance", &self.focus),
@@ -124,6 +127,7 @@ impl LensKeys {
             ("Tint", &self.post_tint),
             ("Gamma", &self.post_gamma),
             ("Sharpen", &self.post_sharpen),
+            ("Lens Distortion", &self.post_lens_distortion),
             ("Crane Mast", &self.crane_mast),
             ("Crane Boom Length", &self.crane_boom_length),
             ("Crane Boom Yaw", &self.crane_boom_yaw),
@@ -154,6 +158,7 @@ impl LensKeys {
             (&self.post_tint, -1. ..=1.),
             (&self.post_gamma, 0.1..=4.),
             (&self.post_sharpen, 0. ..=1.),
+            (&self.post_lens_distortion, -1. ..=1.),
             (&self.crane_mast, 0. ..=100.),
             (&self.crane_boom_length, 0.05..=100.),
             (&self.crane_boom_yaw, -360. ..=360.),
@@ -216,6 +221,7 @@ impl LensKeys {
             &self.post_tint,
             &self.post_gamma,
             &self.post_sharpen,
+            &self.post_lens_distortion,
         ]
         .iter()
         .any(|keys| !keys.is_empty());
@@ -241,6 +247,7 @@ impl LensKeys {
             keyed!(self.post_tint, tint);
             keyed!(self.post_gamma, gamma);
             keyed!(self.post_sharpen, sharpen);
+            keyed!(self.post_lens_distortion, lens_distortion);
             settings.post = Some(post);
         }
         let has_shake = !self.shake_amplitude.is_empty()

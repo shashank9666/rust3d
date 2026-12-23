@@ -857,6 +857,7 @@ pub struct DisplayGrade {
     pub tint: f32,
     pub gamma: f32,
     pub sharpen: f32,
+    pub lens_distortion: f32,
     pub edge_aa: bool,
     pub fxaa: bool,
 }
@@ -880,6 +881,7 @@ impl Default for DisplayGrade {
             tint: 0.,
             gamma: 1.,
             sharpen: 0.,
+            lens_distortion: 0.,
             edge_aa: false,
             fxaa: false,
         }
@@ -933,17 +935,30 @@ fn circle_radius(pixel: vec2<i32>) -> f32 {
     return min(14.0, abs(z - display.lens.z) / max(z, 0.0001) * display.lens.w * display.gate.w);
 }
 
+fn distorted_pixel(pixel: vec2<i32>) -> vec2<i32> {
+    let dist = display.color.z;
+    if abs(dist) <= 0.0001 { return pixel; }
+    let gate_min = vec2<i32>(display.gate.xy);
+    let gate_max = gate_min + vec2<i32>(display.gate.zw) - 1;
+    let center = vec2<f32>(gate_min) + 0.5 * display.gate.zw;
+    let p = (vec2<f32>(pixel) - center) / max(display.gate.zw * 0.5, vec2<f32>(1.0));
+    let r2 = dot(p, p);
+    let warped = center + p * (1.0 + dist * r2) * (display.gate.zw * 0.5);
+    return vec2<i32>(clamp(round(warped), vec2<f32>(gate_min), vec2<f32>(gate_max)));
+}
+
 fn scene_with_focus(pixel: vec2<i32>) -> vec3<f32> {
-    var color = max(textureLoad(scene, pixel, 0).rgb, vec3<f32>(0.0));
+    let src_pixel = distorted_pixel(pixel);
+    var color = max(textureLoad(scene, src_pixel, 0).rgb, vec3<f32>(0.0));
     let ca = display.flare.z;
     let gate_min = vec2<i32>(display.gate.xy);
     let gate_max = gate_min + vec2<i32>(display.gate.zw) - 1;
-    if ca > 0.0 && all(pixel >= gate_min) && all(pixel <= gate_max) {
+    if ca > 0.0 && all(src_pixel >= gate_min) && all(src_pixel <= gate_max) {
         let center = vec2<f32>(gate_min) + 0.5 * display.gate.zw;
-        let dir = (vec2<f32>(pixel) - center) / max(display.gate.zw * 0.5, vec2<f32>(1.0));
+        let dir = (vec2<f32>(src_pixel) - center) / max(display.gate.zw * 0.5, vec2<f32>(1.0));
         let shift = vec2<i32>(round(dir * ca * 4.0));
-        let pr = clamp(pixel + shift, gate_min, gate_max);
-        let pb = clamp(pixel - shift, gate_min, gate_max);
+        let pr = clamp(src_pixel + shift, gate_min, gate_max);
+        let pb = clamp(src_pixel - shift, gate_min, gate_max);
         color = max(vec3<f32>(textureLoad(scene, pr, 0).r, color.g, textureLoad(scene, pb, 0).b), vec3<f32>(0.0));
     }
     if display.lens.w <= 0.0 { return color; }
@@ -3917,7 +3932,7 @@ impl Viewport {
             ],
             [grade.bloom, grade.bloom_threshold, f32::from(grade.bloom_taps), grade.gamma],
             [grade.lens_flare, grade.lens_flare_threshold, grade.chromatic_aberration, grade.sharpen],
-            [grade.temperature, grade.tint, 0.0, 0.0],
+            [grade.temperature, grade.tint, grade.lens_distortion, 0.0],
         ];
         queue.write_buffer(&self.grade_buffer, 0, bytemuck::cast_slice(&display_values));
         let bloom_group = self.bloom_filter.encode(

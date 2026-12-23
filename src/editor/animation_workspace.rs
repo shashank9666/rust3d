@@ -220,7 +220,10 @@ impl Editor {
         ui.push_id(("skeleton-pose-panel", actor, node), |ui| {
             if let Some(channel) = target { self.body_control_menu(ui, actor, frame, channel); }
             else if hand { self.hand_target_menu(ui, actor, frame, false); }
-            else if let Some(foot) = foot { self.foot_plants_menu(ui, actor, frame, Some(foot)); }
+            else if let Some(foot) = foot {
+                self.foot_plants_menu(ui, actor, frame, Some(foot));
+                self.foot_target_menu(ui, actor, frame, foot);
+            }
         });
     }
 

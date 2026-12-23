@@ -2724,6 +2724,77 @@ fn profile_vrm_smooth_demo_frame_cost() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires a wgpu adapter"]
+fn foot_ik_target_pole_and_blend_edit_persist_and_reach_preview() -> Result<()> {
+    use crate::pose_ik::Foot;
+    let gpu = offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let mut project = Project::open(dir.path())?;
+    let file = dir.path().join("leg.vrm");
+    crate::rig::test_foot_avatar(&file)?;
+    let asset = project.import(&file)?;
+    let actor = project.place(asset)?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    let target = Vec3::new(0.15, 1.05, 0.08);
+    let pole = Vec3::new(0.0, 0.9, 1.0);
+    let last = app.project.sequence.last_frame();
+    // Unsupported foot, out-of-range frame, invalid target and invalid blend.
+    assert!(!app.edit_foot_ik_target(actor, Foot::Right, 3, Some(target), false, false));
+    assert!(!app.edit_foot_ik_target(actor, Foot::Left, last + 1, Some(target), false, false));
+    assert!(!app.edit_foot_ik_target(actor, Foot::Left, 3, Some(Vec3::new(f32::NAN, 0., 0.)), false, false));
+    assert!(!app.edit_foot_ik_blend(actor, Foot::Left, 3, Some(1.5)));
+
+    assert!(app.edit_foot_ik_target(actor, Foot::Left, 3, Some(target), false, false));
+    assert!(app.edit_foot_ik_target(actor, Foot::Left, 3, Some(pole), false, true));
+    assert!(app.edit_foot_ik_blend(actor, Foot::Left, 3, Some(0.35)));
+    let sample_at = |app: &mut Editor| {
+        app.transport.seek(3);
+        app.refresh_rig_poses(Some(actor));
+        app.posed_meshes[&actor].sample
+    };
+    let check = |app: &mut Editor| {
+        let item = &app.project.actors[actor];
+        assert_eq!(item.foot_target_keys[&Foot::Left][&3], target);
+        assert_eq!(item.foot_pole_keys[&Foot::Left][&3], pole);
+        assert_eq!(item.foot_ik_blend[&Foot::Left][&3], 0.35);
+        let world = { let item = &app.project.actors[actor]; app.actor_visual_transform(actor, item) };
+        let inverse = world.inverse();
+        let sample = sample_at(app);
+        assert_eq!(
+            sample.foot_targets[Foot::Left.slot()].map(|contact| contact.position),
+            Some(inverse.transform_point3(target))
+        );
+        assert_eq!(sample.foot_poles[Foot::Left.slot()], Some(inverse.transform_point3(pole)));
+        assert!((sample.foot_ik_blend[Foot::Left.slot()] - 0.35).abs() < 1e-6);
+    };
+    check(&mut app);
+
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    app.run_command(&ctx, super::commands::Action::Undo);
+    assert!(app.project.actors[actor].foot_ik_blend.is_empty());
+    assert!(app.project.actors[actor].foot_target_keys.contains_key(&Foot::Left));
+    app.run_command(&ctx, super::commands::Action::Redo);
+    assert_eq!(app.project.actors[actor].foot_ik_blend[&Foot::Left][&3], 0.35);
+
+    assert!(app.save());
+    let project = Project::open(&app.project.root)?;
+    assert_eq!(project.actors[actor].foot_target_keys[&Foot::Left][&3], target);
+    assert_eq!(project.actors[actor].foot_pole_keys[&Foot::Left][&3], pole);
+    assert_eq!(project.actors[actor].foot_ik_blend[&Foot::Left][&3], 0.35);
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    check(&mut app);
+
+    // Clearing drops the whole foot IK setup in one undoable edit.
+    assert!(app.edit_foot_ik_target(actor, Foot::Left, 3, None, true, false));
+    let item = &app.project.actors[actor];
+    assert!(item.foot_target_keys.is_empty());
+    assert!(item.foot_pole_keys.is_empty());
+    assert!(item.foot_ik_blend.is_empty());
+    Ok(())
+}
+
+#[test]
 #[ignore = "native actor control via Widget Blueprint Preview"]
 fn widget_blueprint_actor_action_changes_viewport_without_editing_scene() -> Result<()> {
     use crate::project::{SceneActorKind, Starter};

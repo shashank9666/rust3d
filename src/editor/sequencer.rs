@@ -1084,14 +1084,107 @@ impl Editor {
         if frame > self.project.sequence.last_frame() || target.is_some_and(|v| !crate::pose_ik::valid_target(v)) || !self.project.actors.get(index).and_then(|a| self.project.assets.get(a.asset)).and_then(|a| a.mesh.rig.as_ref()).is_some_and(|r| r.supports_foot(foot)) { return false; }
         let before = self.history_snapshot();
         let actor = &mut self.project.actors[index];
-        let map = if pole { &mut actor.foot_pole_keys } else { &mut actor.foot_target_keys };
-        let keys = map.entry(foot).or_default();
-        let changed = if clear { let c = !keys.is_empty(); keys.clear(); c }
-            else if let Some(t) = target { keys.insert(frame, t) != Some(t) }
-            else { keys.remove(&frame).is_some() };
-        if keys.is_empty() { map.remove(&foot); }
+        let changed = if clear {
+            // Clear the whole foot IK setup so the underlying clip plays.
+            let target = actor.foot_target_keys.remove(&foot).is_some();
+            let pole = actor.foot_pole_keys.remove(&foot).is_some();
+            let blend = actor.foot_ik_blend.remove(&foot).is_some();
+            target || pole || blend
+        } else {
+            let map = if pole { &mut actor.foot_pole_keys } else { &mut actor.foot_target_keys };
+            let keys = map.entry(foot).or_default();
+            let changed = if let Some(t) = target { keys.insert(frame, t) != Some(t) }
+                else { keys.remove(&frame).is_some() };
+            if keys.is_empty() { map.remove(&foot); }
+            changed
+        };
         if changed { self.transport.pause(); self.dirty = true; self.record_edit(if pole { "Edit Foot IK Pole" } else { "Edit Foot IK Target" }, before); }
         changed
+    }
+
+    pub(super) fn foot_target_menu(&mut self, ui: &mut egui::Ui, actor: usize, frame: u32, foot: crate::pose_ik::Foot) {
+        let item = &self.project.actors[actor];
+        let supported = self.project.assets[item.asset].mesh.rig.as_ref().is_some_and(|r| r.supports_foot(foot));
+        let Some(rig) = self.project.assets[item.asset].mesh.rig.as_ref().filter(|_| supported) else {
+            ui.weak("Select a rig with a supported leg chain.");
+            return;
+        };
+        let mut body = item.rig_sample(rig, frame as f32, self.project.sequence.fps);
+        body.foot_targets[foot.slot()] = None;
+        let original = rig.foot_transform(body, foot).map(|m| m.w_axis.truncate());
+        let target_keys = item.foot_target_keys.get(&foot).cloned().unwrap_or_default();
+        let pole_keys = item.foot_pole_keys.get(&foot).cloned().unwrap_or_default();
+        let blend_keys = item.foot_ik_blend.get(&foot).cloned().unwrap_or_default();
+        let current = crate::pose_ik::sample_hand(&target_keys, frame as f32);
+        let Some(current) = current.or(original) else {
+            ui.weak("The ankle position is invalid at this frame.");
+            return;
+        };
+        let draft_id = ui.id().with(("body-foot", foot.slot(), &self.project.root, actor, frame, current.to_array().map(f32::to_bits)));
+        let mut target = ui.ctx().data(|d| d.get_temp::<Vec3>(draft_id)).unwrap_or(current);
+        let keyed = target_keys.contains_key(&frame);
+        let has_keys = !target_keys.is_empty() || !pole_keys.is_empty() || !blend_keys.is_empty();
+        ui.strong(format!("{} Foot IK / {frame:04}", foot.label()));
+        ui.weak("Model-space ankle position. IK/FK blend: 0 = FK, 1 = IK.");
+        ui.horizontal(|ui| {
+            for i in 0..3 {
+                ui.add(egui::DragValue::new(&mut target[i]).speed(0.003)
+                    .range(-100_000.0..=100_000.0).max_decimals(4).prefix(format!("{} ", ["X", "Y", "Z"][i])));
+            }
+        });
+        ui.ctx().data_mut(|d| d.insert_temp(draft_id, target));
+        let mut edit = None;
+        let mut clear = false;
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(if keyed { "Update Key" } else { "Set Key" }).clicked() {
+                edit = Some(Some(target));
+            }
+            if ui.add_enabled(original.is_some(), egui::Button::new("Key Original Ankle"))
+                .on_hover_text("Use the ankle from the underlying body pose at this frame.").clicked() {
+                edit = Some(original);
+            }
+            if ui.add_enabled(keyed, egui::Button::new("Delete Key")).clicked() {
+                edit = Some(None);
+            }
+            if ui.add_enabled(has_keys, egui::Button::new("Clear Foot Tracks"))
+                .on_hover_text("Remove this foot's IK target, pole and blend keys. Undo restores them.").clicked() {
+                clear = true;
+            }
+        });
+        if clear || edit.is_some() {
+            if self.edit_foot_ik_target(actor, foot, frame, edit.flatten(), clear, false) {
+                ui.ctx().data_mut(|d| d.remove::<Vec3>(draft_id));
+            }
+        }
+        let mut blend = blend_keys.get(&frame).copied()
+            .or_else(|| blend_keys.range(..=frame).next_back().map(|(_, v)| *v)).unwrap_or(1.0);
+        ui.horizontal(|ui| {
+            ui.label("IK/FK Blend");
+            if ui.add(egui::DragValue::new(&mut blend).range(0.0..=1.0).speed(0.01)).changed() {
+                self.edit_foot_ik_blend(actor, foot, frame, Some(blend));
+            }
+            if ui.small_button("Delete Blend Key").clicked() {
+                self.edit_foot_ik_blend(actor, foot, frame, None);
+            }
+        });
+        let pole_cur = crate::pose_ik::sample_hand(&pole_keys, frame as f32).unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+        let pole_id = ui.id().with(("body-foot-pole", foot.slot(), &self.project.root, actor, frame, pole_cur.to_array().map(f32::to_bits)));
+        let mut pole = ui.ctx().data(|d| d.get_temp::<Vec3>(pole_id)).unwrap_or(pole_cur);
+        ui.label("Pole Target (model-space)");
+        ui.horizontal(|ui| {
+            for i in 0..3 {
+                ui.add(egui::DragValue::new(&mut pole[i]).speed(0.003).range(-100_000.0..=100_000.0).max_decimals(4).prefix(format!("{} ", ["X", "Y", "Z"][i])));
+            }
+        });
+        ui.ctx().data_mut(|d| d.insert_temp(pole_id, pole));
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Set Pole Key").clicked() {
+                self.edit_foot_ik_target(actor, foot, frame, Some(pole), false, true);
+            }
+            if ui.button("Delete Pole Key").clicked() {
+                self.edit_foot_ik_target(actor, foot, frame, None, false, true);
+            }
+        });
     }
 
     pub(super) fn edit_foot_ik_blend(&mut self, index: usize, foot: crate::pose_ik::Foot, frame: u32, blend: Option<f32>) -> bool {
@@ -1553,6 +1646,13 @@ impl Editor {
                     }
                     ui.menu_button("Left Hand IK", |ui| self.hand_target_menu(ui, actor, frame, false));
                     ui.menu_button("Right Hand IK", |ui| self.hand_target_menu(ui, actor, frame, true));
+                    ui.menu_button("Foot IK", |ui| {
+                        for foot in crate::pose_ik::Foot::ALL {
+                            ui.push_id(foot.slot(), |ui| {
+                                self.foot_target_menu(ui, actor, frame, foot);
+                            });
+                        }
+                    });
                     self.foot_plants_menu(ui, actor, frame, None);
                 } else {
                     ui.weak("Select a rigged actor.");

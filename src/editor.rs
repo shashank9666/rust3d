@@ -3330,6 +3330,7 @@ impl Editor {
                             self.paint_socket(ui, rect);
                             self.paint_measurement(ui, rect);
                             self.paint_gizmo(ui, rect);
+                            self.paint_ik_gizmo(ui, rect);
                         }
                     }
                 }

@@ -46,6 +46,46 @@ pub(super) struct Gizmo {
     hovered: Option<usize>,
     /// True for the whole handle gesture, including the release frame.
     consumed_primary: bool,
+    ik_hover: Option<IkHandle>,
+    ik_drag: Option<IkDrag>,
+}
+
+/// Draggable IK widgets: an ankle target or its knee pole.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum IkHandle {
+    FootTarget(usize),
+    FootPole(usize),
+}
+
+impl IkHandle {
+    fn slot(self) -> usize {
+        match self {
+            Self::FootTarget(slot) | Self::FootPole(slot) => slot,
+        }
+    }
+
+    fn pole(self) -> bool {
+        matches!(self, Self::FootPole(_))
+    }
+
+    fn label(self) -> String {
+        let side = if self.slot() == 0 { "Left" } else { "Right" };
+        format!("{side} Foot {}", if self.pole() { "Knee Pole" } else { "IK Target" })
+    }
+}
+
+struct IkDrag {
+    actor: usize,
+    handle: IkHandle,
+    start: Vec3,
+    model: Vec3,
+    plane: Vec3,
+    normal: Vec3,
+    inverse: Mat4,
+    camera: OrbitCamera,
+    view: ViewConfig,
+    rect: Rect,
+    frame: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -511,6 +551,9 @@ impl Editor {
             }
             return;
         }
+        if self.update_ik_gizmo(ui, rect, res) {
+            return;
+        }
         if self.gizmo.consumed_primary
             || (!res.hovered() && !res.is_pointer_button_down_on())
             || self.show_import
@@ -555,6 +598,206 @@ impl Editor {
                 frame: self.transport.frame(),
                 is_preview: self.animated_pose(index).is_some() || self.auto_key_active(),
                 previous_draft: self.pose_draft,
+            });
+        }
+    }
+
+    /// World positions of the selected rig's draggable IK widgets.
+    fn ik_handles(&self) -> Vec<(IkHandle, Vec3)> {
+        if self.window_ui.hide_viewport_ui || self.chrome.gizmo_hidden {
+            return Vec::new();
+        }
+        let Some(i) = self.selected_actor else {
+            return Vec::new();
+        };
+        let Some(actor) = self.project.actors.get(i).filter(|a| a.visible) else {
+            return Vec::new();
+        };
+        let Some(rig) = self
+            .project
+            .assets
+            .get(actor.asset)
+            .and_then(|asset| asset.mesh.rig.as_ref())
+        else {
+            return Vec::new();
+        };
+        let world = self.actor_visual_transform(i, actor);
+        let frame = self.transport.frame();
+        let sample =
+            actor.evaluated_rig_sample(rig, frame as f32, self.project.sequence.fps, || world);
+        let mut handles = Vec::new();
+        for foot in crate::pose_ik::Foot::ALL {
+            if !rig.supports_foot(foot) {
+                continue;
+            }
+            let target = actor
+                .foot_target_keys
+                .get(&foot)
+                .and_then(|keys| crate::pose_ik::sample_hand(keys, frame as f32))
+                .or_else(|| {
+                    rig.foot_transform(sample, foot)
+                        .map(|matrix| matrix.w_axis.truncate())
+                });
+            if let Some(target) = target {
+                handles.push((IkHandle::FootTarget(foot.slot()), world.transform_point3(target)));
+            }
+            if let Some(pole) = actor
+                .foot_pole_keys
+                .get(&foot)
+                .and_then(|keys| crate::pose_ik::sample_hand(keys, frame as f32))
+            {
+                handles.push((IkHandle::FootPole(foot.slot()), world.transform_point3(pole)));
+            }
+        }
+        handles
+    }
+
+    /// Screen-space pick and screen-plane drag for IK widgets. Returns true
+    /// while it owns the pointer gesture.
+    fn update_ik_gizmo(&mut self, ui: &egui::Ui, rect: Rect, res: &egui::Response) -> bool {
+        use egui::PointerButton::Primary;
+        let (pointer, pressed, down) = ui.input(|i| {
+            (
+                i.pointer.interact_pos(),
+                i.pointer.button_pressed(Primary),
+                i.pointer.button_down(Primary),
+            )
+        });
+        if let Some(mut drag) = self.gizmo.ik_drag.take() {
+            self.gizmo.consumed_primary = true;
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            if down {
+                if let Some(pointer) = pointer {
+                    let (eye, ray) = Self::screen_ray(drag.camera, drag.view, drag.rect, pointer);
+                    let denominator = drag.normal.dot(ray);
+                    if denominator.abs() > 1e-6 {
+                        let distance = drag.normal.dot(drag.plane - eye) / denominator;
+                        if distance > 0. {
+                            drag.model = drag.inverse.transform_point3(eye + ray * distance);
+                        }
+                    }
+                }
+                self.gizmo.ik_drag = Some(drag);
+            } else if drag.model != drag.start {
+                let foot = crate::pose_ik::Foot::ALL[drag.handle.slot().min(1)];
+                self.edit_foot_ik_target(
+                    drag.actor,
+                    foot,
+                    drag.frame,
+                    Some(drag.model),
+                    false,
+                    drag.handle.pole(),
+                );
+            }
+            return true;
+        }
+        let matrix = self.camera.matrix_for(rect.aspect_ratio(), self.free_view_config());
+        let nearest = |handles: Vec<(IkHandle, Vec3)>, pointer: Pos2| {
+            handles
+                .into_iter()
+                .filter_map(|(handle, world)| {
+                    let (screen, _) = project(matrix, rect, world)?;
+                    let distance = screen.distance(pointer);
+                    (distance <= 11.).then_some((distance, handle, world))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+        };
+        self.gizmo.ik_hover = None;
+        let Some(pointer) = pointer.filter(|p| rect.contains(*p)) else {
+            return false;
+        };
+        let Some((_, handle, world)) = nearest(self.ik_handles(), pointer) else {
+            return false;
+        };
+        self.gizmo.ik_hover = Some(handle);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        if !pressed || !res.is_pointer_button_down_on() {
+            return false;
+        }
+        let (_, ray) = self.world_ray(rect, pointer);
+        let normal = ray.normalize_or_zero();
+        let Some(index) = self.selected_actor else {
+            return false;
+        };
+        if normal.length_squared() < 1e-6 {
+            return false;
+        }
+        let inverse = self
+            .actor_visual_transform(index, &self.project.actors[index])
+            .inverse();
+        let model = inverse.transform_point3(world);
+        self.gizmo.consumed_primary = true;
+        self.transport.pause();
+        self.gizmo.ik_drag = Some(IkDrag {
+            actor: index,
+            handle,
+            start: model,
+            model,
+            plane: world,
+            normal,
+            inverse,
+            camera: self.camera,
+            view: self.free_view_config(),
+            rect,
+            frame: self.transport.frame(),
+        });
+        true
+    }
+
+    pub(super) fn paint_ik_gizmo(&self, ui: &egui::Ui, rect: Rect) {
+        let matrix = self.camera.matrix_for(rect.aspect_ratio(), self.free_view_config());
+        let painter = ui.painter().with_clip_rect(rect);
+        for (handle, world) in self.ik_handles() {
+            let world = match &self.gizmo.ik_drag {
+                Some(drag) if drag.handle == handle => self
+                    .actor_visual_transform(drag.actor, &self.project.actors[drag.actor])
+                    .transform_point3(drag.model),
+                _ => world,
+            };
+            let Some((pos, _)) = project(matrix, rect, world) else {
+                continue;
+            };
+            let hot = self.gizmo.ik_hover == Some(handle)
+                || self.gizmo.ik_drag.as_ref().is_some_and(|drag| drag.handle == handle);
+            let color = if hot {
+                C::from_rgb(255, 220, 92)
+            } else if handle.pole() {
+                C::from_rgb(63, 155, 255)
+            } else {
+                C::from_rgb(112, 210, 75)
+            };
+            if handle.pole() {
+                let diamond = |radius: f32| {
+                    vec![
+                        pos + egui::vec2(0., -radius),
+                        pos + egui::vec2(radius, 0.),
+                        pos + egui::vec2(0., radius),
+                        pos + egui::vec2(-radius, 0.),
+                    ]
+                };
+                painter.add(egui::Shape::convex_polygon(diamond(8.), C::BLACK, Stroke::NONE));
+                painter.add(egui::Shape::convex_polygon(
+                    diamond(6.),
+                    color,
+                    Stroke::new(1., C::BLACK),
+                ));
+            } else {
+                painter.circle_filled(pos, 7., C::BLACK);
+                painter.circle_stroke(pos, 6., Stroke::new(2., color));
+                painter.circle_filled(pos, 2., color);
+            }
+            if hot {
+                painter.text(
+                    pos + egui::vec2(12., -10.),
+                    egui::Align2::LEFT_BOTTOM,
+                    handle.label(),
+                    egui::FontId::proportional(12.),
+                    C::WHITE,
+                );
+            }
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(egui::Id::new(("test-ik-handle", handle.slot(), handle.pole())), pos)
             });
         }
     }
@@ -752,6 +995,92 @@ mod tests {
             "Orthographic view hides its normal axis"
         );
         assert_eq!(AXIS_LABELS, ["X", "Z", "Y"]);
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn ik_handles_drag_foot_target_and_pole() -> anyhow::Result<()> {
+        use crate::pose_ik::Foot;
+        let dir = tempfile::tempdir()?;
+        let state = offscreen_gpu()?;
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let mut project = Project::open(dir.path())?;
+        let file = dir.path().join("leg.vrm");
+        crate::rig::test_foot_avatar(&file)?;
+        let asset = project.import(&file)?;
+        let actor = project.place(asset)?;
+        let mut app = Editor::from_project(Viewport::new(&state), project)?;
+        app.selected_actor = Some(actor);
+        app.drawer_open = false;
+        app.frame_selected();
+        let size = [1136, 680];
+        let textures = std::cell::RefCell::new(egui::TexturesDelta::default());
+        let frame = |app: &mut Editor, events: Vec<egui::Event>| {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        egui::vec2(size[0] as f32, size[1] as f32),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |c| app.draw(c),
+            );
+            textures.borrow_mut().append(out.textures_delta);
+        };
+        let move_mouse = |p| vec![egui::Event::PointerMoved(p)];
+        let button = |p, pressed| {
+            vec![
+                egui::Event::PointerMoved(p),
+                egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        for _ in 0..3 {
+            frame(&mut app, vec![]);
+        }
+        let rect = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new("test-viewport-rect"))).unwrap();
+        let handle_id = |pole: bool| egui::Id::new(("test-ik-handle", 0usize, pole));
+        let target = ctx.data(|d| d.get_temp::<Pos2>(handle_id(false))).expect("ankle handle");
+        assert!(rect.contains(target));
+        let camera = app.camera;
+        let end = target + egui::vec2(36., -18.);
+        frame(&mut app, button(target, true));
+        assert!(app.gizmo_active());
+        frame(&mut app, move_mouse(end));
+        frame(&mut app, button(end, false));
+        assert_eq!(app.camera, camera, "IK drag must not move the camera");
+        let keys = app.project.actors[actor].foot_target_keys.get(&Foot::Left).expect("target key");
+        assert!(keys.contains_key(&0));
+        let keyed = keys[&0];
+        app.run_command(&ctx, super::super::commands::Action::Undo);
+        assert!(app.project.actors[actor]
+            .foot_target_keys
+            .get(&Foot::Left)
+            .is_none_or(|keys| !keys.contains_key(&0)));
+
+        // The pole handle only appears once a pole key exists.
+        assert!(ctx.data(|d| d.get_temp::<Pos2>(handle_id(true))).is_none());
+        assert!(app.edit_foot_ik_target(actor, Foot::Left, 0, Some(Vec3::new(0., 1., 1.)), false, true));
+        frame(&mut app, vec![]);
+        let pole = ctx.data(|d| d.get_temp::<Pos2>(handle_id(true))).expect("pole handle");
+        let end = pole + egui::vec2(-24., 14.);
+        frame(&mut app, button(pole, true));
+        frame(&mut app, move_mouse(end));
+        frame(&mut app, button(end, false));
+        let moved_pole = app.project.actors[actor].foot_pole_keys[&Foot::Left][&0];
+        assert_ne!(moved_pole, Vec3::new(0., 1., 1.));
+        assert_ne!(moved_pole, keyed, "pole drag writes the pole track only");
+        assert!(app.save());
+        let reopened = Project::open(&app.project.root)?;
+        assert_eq!(reopened.actors[actor].foot_pole_keys[&Foot::Left][&0], moved_pole);
+        Ok(())
     }
 
     #[test]

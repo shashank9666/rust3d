@@ -1213,8 +1213,8 @@ fn apply_grade(source: vec3<f32>, pixel: vec2<f32>) -> vec4<f32> {
     let auto_exp = clamp(display.color.w, 0.0, 1.0);
     if auto_exp > 0.0001 {
         let luma0 = max(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0001);
-        let target = 0.18;
-        let adapt = clamp(target / luma0, 0.25, 4.0);
+        let target_luma = 0.18;
+        let adapt = clamp(target_luma / luma0, 0.25, 4.0);
         rgb *= mix(1.0, adapt, auto_exp);
     }
     if grade.y != 1.0 {

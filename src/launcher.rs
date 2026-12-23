@@ -1076,61 +1076,13 @@ impl Launcher {
     }
 
     fn show_recovery_prompt(&mut self, ctx: &egui::Context) {
-        let Some(root) = self
-            .recovery_prompt
-            .as_ref()
-            .and_then(Request::recovery_root)
-        else {
-            return;
-        };
-        let root = root.to_path_buf();
-        let mut decision = None;
-        egui::CentralPanel::default().show(ctx, |_| {});
-        let modal = egui::Modal::new(egui::Id::new("autosave_recovery")).show(ctx, |ui| {
-            ui.set_width(370.);
-            ui.heading("Recover unsaved changes?");
-            ui.label(format!(
-                "An autosave was found for {}.",
-                root.file_name()
-                    .unwrap_or(root.as_os_str())
-                    .to_string_lossy()
-            ));
-            ui.label("You can recover it without replacing your last manual save.");
-            ui.add_space(8.);
-            ui.horizontal(|ui| {
-                let recover = ui.add(egui::Button::new("Recover Autosave").fill(BLUE));
-                #[cfg(test)]
-                ui.ctx()
-                    .data_mut(|d| d.insert_temp(egui::Id::new("test-recover"), recover.rect));
-                if recover.clicked() {
-                    decision = Some(true);
-                }
-                if ui
-                    .add_enabled(
-                        root.join(Project::MANIFEST).is_file(),
-                        egui::Button::new("Open Last Save"),
-                    )
-                    .clicked()
-                {
-                    decision = Some(false);
-                }
-            });
-            ui.button("Cancel").clicked()
-        });
-        if let Some(recover) = decision {
-            if let Some(original) = self.recovery_prompt.take() {
-                self.start_load(
-                    if recover {
-                        Request::Recover(root)
-                    } else {
-                        original
-                    },
-                    ctx,
-                );
-            }
-        } else if modal.inner || modal.should_close() {
-            self.recovery_prompt = None;
-            ctx.request_repaint();
+        // Recovery prompt disabled: always continue with the original request.
+        if let Some(original) = self.recovery_prompt.take() {
+            let request = match original.recovery_root() {
+                Some(root) if !root.join(Project::MANIFEST).is_file() => Request::Recover(root.to_path_buf()),
+                _ => original,
+            };
+            self.start_load(request, ctx);
         }
     }
 

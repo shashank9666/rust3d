@@ -185,15 +185,7 @@ impl Editor {
     }
 
     fn after_save_prompt(&mut self, target: Destination) -> Result<()> {
-        let recovery = match &target {
-            Destination::Level(l, false) => self.project.level_has_recovery(l),
-            Destination::Project(path, false) => Project::recovery_available(path),
-            _ => false,
-        };
-        if recovery {
-            self.file_ui.prompt = Some(Prompt::Recover(target));
-            return Ok(());
-        }
+        // Recovery prompt disabled: continue with normal open.
         self.switch_file(target)
     }
 

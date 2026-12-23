@@ -1327,6 +1327,30 @@ fn post_process_fields(
     changed |= optional_number(ui, "SSR Max Roughness", &mut post.ssr_max_roughness, 0.6, 0. ..=1., 0.01);
     changed |= optional_number(ui, "AO Radius", &mut post.ao_radius, 0.42, 0. ..=10., 0.01);
     changed |= optional_number(ui, "AO Intensity", &mut post.ao_intensity, 0.65, 0. ..=4., 0.01);
+    ui.horizontal(|ui| {
+        use crate::project::ToneMapper;
+        ui.label("Tone Mapper");
+        let text = match post.tone_mapper {
+            None => "Inherit",
+            Some(ToneMapper::Filmic) => "Filmic",
+            Some(ToneMapper::Aces) => "ACES 1.3 SDR",
+            Some(ToneMapper::Neutral) => "Neutral",
+        };
+        egui::ComboBox::from_id_salt(ui.id().with("post-tone-mapper"))
+            .selected_text(text)
+            .show_ui(ui, |ui| {
+                changed |= ui.selectable_value(&mut post.tone_mapper, None, "Inherit").clicked();
+                for (mapper, label) in [
+                    (ToneMapper::Filmic, "Filmic"),
+                    (ToneMapper::Aces, "ACES 1.3 SDR"),
+                    (ToneMapper::Neutral, "Neutral"),
+                ] {
+                    changed |= ui
+                        .selectable_value(&mut post.tone_mapper, Some(mapper), label)
+                        .clicked();
+                }
+            });
+    });
     changed
 }
 

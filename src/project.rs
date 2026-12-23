@@ -252,6 +252,15 @@ impl CameraCrane {
     }
 }
 
+/// Display tone mapping choice for camera and post-process volume overrides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToneMapper {
+    Filmic,
+    Aces,
+    Neutral,
+}
+
 /// Camera-local display grade overrides. Unset fields keep the project grade;
 /// these are view transforms, not scene lighting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -319,6 +328,8 @@ pub struct PostProcessSettings {
     pub midtones_gain: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub highlights_gain: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone_mapper: Option<ToneMapper>,
 }
 
 impl PostProcessSettings {
@@ -354,6 +365,7 @@ impl PostProcessSettings {
             && self.shadows_gain.is_none()
             && self.midtones_gain.is_none()
             && self.highlights_gain.is_none()
+            && self.tone_mapper.is_none()
     }
 
     pub(crate) fn valid(self) -> bool {
@@ -434,6 +446,13 @@ impl PostProcessSettings {
         if let Some(v) = self.shadows_gain { grade.shadows = v; }
         if let Some(v) = self.midtones_gain { grade.midtones = v; }
         if let Some(v) = self.highlights_gain { grade.highlights = v; }
+        if let Some(mapper) = self.tone_mapper {
+            match mapper {
+                ToneMapper::Filmic => { grade.filmic = true; grade.aces_sdr = false; }
+                ToneMapper::Aces => { grade.filmic = false; grade.aces_sdr = true; }
+                ToneMapper::Neutral => { grade.filmic = false; grade.aces_sdr = false; }
+            }
+        }
         grade
     }
 
@@ -477,6 +496,8 @@ impl PostProcessSettings {
         grade.film_white_clip += (target.film_white_clip - grade.film_white_clip) * t;
         if t > 0.5 {
             grade.neutral_lut = target.neutral_lut;
+            grade.filmic = target.filmic;
+            grade.aces_sdr = target.aces_sdr;
         }
     }
 }
@@ -3063,6 +3084,26 @@ fn camera_post_overrides_layer_over_project_grade_and_validate() -> anyhow::Resu
     let roundtrip: CameraSettings = serde_json::from_slice(&serde_json::to_vec(&camera)?)?;
     assert_eq!(roundtrip, camera);
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn tone_mapper_override_applies_and_snaps_during_blend() {
+    use crate::viewport::DisplayGrade;
+    let post = PostProcessSettings { tone_mapper: Some(ToneMapper::Aces), ..Default::default() };
+    let graded = post.apply(DisplayGrade::default());
+    assert!(graded.aces_sdr && !graded.filmic);
+    let base = DisplayGrade::default();
+    let mut quarter = base;
+    post.blend_into(&mut quarter, 0.25);
+    assert!(!quarter.aces_sdr, "partial weight keeps the inherited mapper");
+    let mut most = base;
+    post.blend_into(&mut most, 0.75);
+    assert!(most.aces_sdr, "past half weight the override wins");
+    let roundtrip: PostProcessSettings =
+        serde_json::from_slice(&serde_json::to_vec(&post).unwrap()).unwrap();
+    assert_eq!(roundtrip, post);
+    assert!(PostProcessSettings { tone_mapper: Some(ToneMapper::Neutral), ..Default::default() }.valid());
 }
 
 #[cfg(test)]

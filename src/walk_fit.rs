@@ -246,6 +246,7 @@ mod tests {
             face_bones: Default::default(),
             body_pose: Default::default(),
             left_arm: None,
+            right_arm: None,
             vrm_humanoid: true,
             embedded_count: 1,
         }

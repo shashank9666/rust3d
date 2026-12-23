@@ -219,7 +219,7 @@ impl Editor {
         let foot = match role { "leftFoot" => Some(Foot::Left), "rightFoot" => Some(Foot::Right), _ => None };
         ui.push_id(("skeleton-pose-panel", actor, node), |ui| {
             if let Some(channel) = target { self.body_control_menu(ui, actor, frame, channel); }
-            else if hand { self.hand_target_menu(ui, actor, frame); }
+            else if hand { self.hand_target_menu(ui, actor, frame, false); }
             else if let Some(foot) = foot { self.foot_plants_menu(ui, actor, frame, Some(foot)); }
         });
     }
@@ -750,8 +750,8 @@ mod tests {
         assert!(!app.edit_body_pose(hand, Channel::Pelvis, 12, Some(Vec3::ZERO)));
 
         let wrist = Vec3::new(0.65, 1.1, 0.15);
-        assert!(app.edit_hand_target(hand, 3, Some(wrist), false));
-        assert!(app.edit_hand_target(hand, 8, None, true));
+        assert!(app.edit_hand_target(hand, 3, Some(wrist), false, false));
+        assert!(app.edit_hand_target(hand, 8, None, true, false));
         assert!(app.project.actors[hand].left_hand_keys.is_empty());
         app.run_command(&ctx, Action::Undo);
         assert_eq!(app.project.actors[hand].left_hand_keys[&3], wrist);

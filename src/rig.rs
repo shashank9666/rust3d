@@ -853,6 +853,9 @@ pub(crate) struct Sample {
     pub(crate) left_hand: Option<Vec3>,
     pub(crate) left_hand_pole: Option<Vec3>,
     pub(crate) left_hand_ik_blend: f32,
+    pub(crate) right_hand: Option<Vec3>,
+    pub(crate) right_hand_pole: Option<Vec3>,
+    pub(crate) right_hand_ik_blend: f32,
     pub(crate) foot_targets: [Option<crate::pose_ik::FootContact>; 2],
 }
 
@@ -868,6 +871,9 @@ impl Default for Sample {
             left_hand: None,
             left_hand_pole: None,
             left_hand_ik_blend: 1.0,
+            right_hand: None,
+            right_hand_pole: None,
+            right_hand_ik_blend: 1.0,
             foot_targets: [None; 2],
         }
     }
@@ -991,6 +997,7 @@ pub struct Rig {
     pub(crate) face_bones: face_bones::Controls,
     pub(crate) body_pose: body_pose::Controls,
     left_arm: Option<[usize; 3]>,
+    right_arm: Option<[usize; 3]>,
     legs: [Option<[usize; 3]>; 2],
     humanoid: Bindings,
     vrm_humanoid: bool,
@@ -1259,6 +1266,7 @@ impl Rig {
             face_bones: Default::default(),
             body_pose: Default::default(),
             left_arm: None,
+            right_arm: None,
             legs: [None; 2],
         }))
     }
@@ -1559,6 +1567,27 @@ impl Rig {
                     && crate::pose_ik::solve(a, b, c, c, None).is_some()
                 {
                     self.left_arm = Some([upper, lower, hand]);
+                }
+            }
+        }
+        if let (Some(upper), Some(lower), Some(hand)) =
+            (bone("rightUpperArm"), bone("rightLowerArm"), bone("rightHand"))
+        {
+            if self.parents[lower] == Some(upper)
+                && self.parents[hand] == Some(lower)
+                && self.local[upper].matrix.is_none()
+                && self.local[lower].matrix.is_none()
+                && self.skins.iter().any(|skin| skin.joints.contains(&hand))
+            {
+                let global = self.global_poses(&self.local);
+                let a = global[upper].w_axis.truncate();
+                let b = global[lower].w_axis.truncate();
+                let c = global[hand].w_axis.truncate();
+                if similarity_rotation(global[upper]).is_some()
+                    && similarity_rotation(global[lower]).is_some()
+                    && crate::pose_ik::solve(a, b, c, c, None).is_some()
+                {
+                    self.right_arm = Some([upper, lower, hand]);
                 }
             }
         }
@@ -1874,8 +1903,21 @@ impl Rig {
         self.left_arm.is_some()
     }
 
+    pub(crate) fn supports_right_hand(&self) -> bool {
+        self.right_arm.is_some()
+    }
+
     pub(crate) fn left_hand_position(&self, sample: Sample) -> Option<Vec3> {
         let [_, _, hand] = self.left_arm?;
+        let mut local = self.blended_pose(sample);
+        self.body_pose.apply(&mut local, sample.body_offsets);
+        let global = self.global_poses(&local);
+        let position = global[hand].w_axis.truncate();
+        crate::pose_ik::valid_target(position).then_some(position)
+    }
+
+    pub(crate) fn right_hand_position(&self, sample: Sample) -> Option<Vec3> {
+        let [_, _, hand] = self.right_arm?;
         let mut local = self.blended_pose(sample);
         self.body_pose.apply(&mut local, sample.body_offsets);
         let global = self.global_poses(&local);
@@ -1901,6 +1943,10 @@ impl Rig {
 
     fn apply_left_hand(&self, local: &mut [Pose], global: &[Mat4], target: Vec3, pole: Option<Vec3>, ik_blend: f32) -> Option<()> {
         self.apply_limb_with_pole(self.left_arm?, local, global, target, pole, ik_blend)
+    }
+
+    fn apply_right_hand(&self, local: &mut [Pose], global: &[Mat4], target: Vec3, pole: Option<Vec3>, ik_blend: f32) -> Option<()> {
+        self.apply_limb_with_pole(self.right_arm?, local, global, target, pole, ik_blend)
     }
 
     fn apply_limb(&self, chain: [usize; 3], local: &mut [Pose], global: &[Mat4], target: Vec3) -> Option<()> {
@@ -1951,6 +1997,15 @@ impl Rig {
         {
             let pole = sample.left_hand_pole.filter(|p| crate::pose_ik::valid_target(*p));
             if self.apply_left_hand(&mut local, &global, target, pole, sample.left_hand_ik_blend).is_some() {
+                global = self.global_poses(&local);
+            }
+        }
+        if let Some(target) = sample
+            .right_hand
+            .filter(|p| crate::pose_ik::valid_target(*p))
+        {
+            let pole = sample.right_hand_pole.filter(|p| crate::pose_ik::valid_target(*p));
+            if self.apply_right_hand(&mut local, &global, target, pole, sample.right_hand_ik_blend).is_some() {
                 global = self.global_poses(&local);
             }
         }

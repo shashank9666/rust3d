@@ -1141,6 +1141,12 @@ pub struct Actor {
     pub(crate) left_hand_pole_keys: crate::pose_ik::HandKeys,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub(crate) left_hand_ik_blend: std::collections::BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "crate::pose_ik::HandKeys::is_empty")]
+    pub(crate) right_hand_keys: crate::pose_ik::HandKeys,
+    #[serde(default, skip_serializing_if = "crate::pose_ik::HandKeys::is_empty")]
+    pub(crate) right_hand_pole_keys: crate::pose_ik::HandKeys,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) right_hand_ik_blend: std::collections::BTreeMap<u32, f32>,
     #[serde(default, skip_serializing_if = "crate::pose_ik::FootKeys::is_empty")]
     pub(crate) foot_keys: crate::pose_ik::FootKeys,
     #[serde(default, skip_serializing_if = "crate::sequence::LensKeys::is_empty")]
@@ -1234,6 +1240,19 @@ impl Actor {
                 if k0==k1 { a } else { a + (b-a) * (f-k0 as f32) }
             }
         };
+        sample.right_hand = crate::pose_ik::sample_hand(&self.right_hand_keys, frame);
+        sample.right_hand_pole = crate::pose_ik::sample_hand(&self.right_hand_pole_keys, frame);
+        sample.right_hand_ik_blend = {
+            let keys = &self.right_hand_ik_blend;
+            if keys.is_empty() { 1.0 } else {
+                let f = frame.max(0.0);
+                let k0 = f.floor() as u32;
+                let k1 = f.ceil() as u32;
+                let a = keys.range(..=k0).next_back().map(|(_,v)|*v).or_else(|| keys.values().next().copied()).unwrap_or(1.0);
+                let b = keys.range(k1..).next().map(|(_,v)|*v).or_else(|| keys.values().next_back().copied()).unwrap_or(a);
+                if k0==k1 { a } else { a + (b-a) * (f-k0 as f32) }
+            }
+        };
         sample
     }
 
@@ -1301,6 +1320,9 @@ impl Actor {
             || !self.left_hand_keys.is_empty()
             || !self.left_hand_pole_keys.is_empty()
             || !self.left_hand_ik_blend.is_empty()
+            || !self.right_hand_keys.is_empty()
+            || !self.right_hand_pole_keys.is_empty()
+            || !self.right_hand_ik_blend.is_empty()
             || !self.foot_keys.is_empty()
     }
 
@@ -2035,6 +2057,23 @@ impl Project {
                         })))
                 && (actor.left_hand_ik_blend.is_empty()
                     || actor.left_hand_ik_blend.iter().all(|(&frame, &v)| frame <= crate::sequence::MAX_LAST_FRAME && v.is_finite() && (0.0..=1.0).contains(&v)))
+                && (actor.right_hand_keys.is_empty()
+                    || (asset
+                        .mesh
+                        .rig
+                        .as_ref()
+                        .is_some_and(|r| r.supports_right_hand())
+                        && actor.right_hand_keys.iter().all(|(&frame, &target)| {
+                            frame <= crate::sequence::MAX_LAST_FRAME
+                                && crate::pose_ik::valid_target(target)
+                        })))
+                && (actor.right_hand_pole_keys.is_empty()
+                    || (asset.mesh.rig.as_ref().is_some_and(|r| r.supports_right_hand())
+                        && actor.right_hand_pole_keys.iter().all(|(&frame, &target)| {
+                            frame <= crate::sequence::MAX_LAST_FRAME && crate::pose_ik::valid_target(target)
+                        })))
+                && (actor.right_hand_ik_blend.is_empty()
+                    || actor.right_hand_ik_blend.iter().all(|(&frame, &v)| frame <= crate::sequence::MAX_LAST_FRAME && v.is_finite() && (0.0..=1.0).contains(&v)))
                 && actor.body_pose_keys.iter().all(|(&channel, keys)| {
                     !keys.is_empty() && asset.mesh.rig.as_ref().is_some_and(|rig| rig.body_pose.supports(channel))
                         && keys.iter().all(|(&frame, &value)| frame <= crate::sequence::MAX_LAST_FRAME && channel.valid(value))
@@ -2166,6 +2205,9 @@ impl Project {
             left_hand_keys: Default::default(),
             left_hand_pole_keys: Default::default(),
             left_hand_ik_blend: Default::default(),
+            right_hand_keys: Default::default(),
+            right_hand_pole_keys: Default::default(),
+            right_hand_ik_blend: Default::default(),
             foot_keys: Default::default(),
             lens_keys: Default::default(),
             scene,

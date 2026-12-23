@@ -1,4 +1,4 @@
-use super::*;
+﻿use super::*;
 #[path = "movie.rs"]
 mod movie;
 use crate::sequence::{Interpolation, Pose, MAX_DURATION_FRAMES, RATES};
@@ -305,7 +305,7 @@ impl Editor {
             let hit = ui
                 .interact(clip, ui.id().with(("shot", start)), Sense::click())
                 .on_hover_text(format!(
-                    "{name} · frames {start:04}–{:04}\nRight-click for cut options",
+                    "{name} Â· frames {start:04}â€“{:04}\nRight-click for cut options",
                     end - 1
                 ));
             if hit.clicked() {
@@ -576,7 +576,7 @@ impl Editor {
         }
         let mut source = None;
         ui.separator();
-        ui.menu_button("Copy Expression Tracks From…", |ui| {
+        ui.menu_button("Copy Expression Tracks Fromâ€¦", |ui| {
             ui.weak("Keeps frame timing and existing target channels.");
             let mut available = false;
             for (index, other) in self.project.actors.iter().enumerate() {
@@ -621,7 +621,7 @@ impl Editor {
             ui.weak("This actor has no supported VRM mouth shapes");
             return;
         }
-        ui.strong(format!("Mouth key · {frame:04}"));
+        ui.strong(format!("Mouth key Â· {frame:04}"));
         for shape in std::iter::once(Shape::Rest).chain(Shape::VOWELS) {
             let supported = rig.supports_mouth(shape);
             let keyed = item.mouth_keys.get(&frame) == Some(&shape);
@@ -654,7 +654,7 @@ impl Editor {
             return;
         }
         #[cfg(target_os = "windows")]
-        if ui.button("Import Dialogue Mouth Cues…").clicked() {
+        if ui.button("Import Dialogue Mouth Cuesâ€¦").clicked() {
             if let Some(path) = rfd::FileDialog::new()
                 .set_title("Choose timed mouth-cue JSON")
                 .add_filter("Cue JSON", &["json"])
@@ -943,25 +943,31 @@ impl Editor {
         self.selected_asset.context("Static pose was not selected")
     }
 
-    pub(super) fn hand_target_menu(&mut self, ui: &mut egui::Ui, actor: usize, frame: u32) {
+    pub(super) fn hand_target_menu(&mut self, ui: &mut egui::Ui, actor: usize, frame: u32, right: bool) {
         let item = &self.project.actors[actor];
-        let Some(rig) = self.project.assets[item.asset].mesh.rig.as_ref().filter(|r| r.supports_left_hand()) else {
-            ui.weak("Select a rig with a supported left arm chain.");
+        let supported = self.project.assets[item.asset].mesh.rig.as_ref().is_some_and(|r| if right { r.supports_right_hand() } else { r.supports_left_hand() });
+        let Some(rig) = self.project.assets[item.asset].mesh.rig.as_ref().filter(|_| supported) else {
+            ui.weak(if right { "Select a rig with a supported right arm chain." } else { "Select a rig with a supported left arm chain." });
             return;
         };
         let mut body = item.rig_sample(rig, frame as f32, self.project.sequence.fps);
-        body.left_hand = None;
-        let original = rig.left_hand_position(body);
-        let current = crate::pose_ik::sample_hand(&item.left_hand_keys, frame as f32);
+        if right { body.right_hand = None; } else { body.left_hand = None; }
+        let original = if right { rig.right_hand_position(body) } else { rig.left_hand_position(body) };
+        let (keys, pole_keys, blend_keys_map) = if right {
+            (item.right_hand_keys.clone(), item.right_hand_pole_keys.clone(), item.right_hand_ik_blend.clone())
+        } else {
+            (item.left_hand_keys.clone(), item.left_hand_pole_keys.clone(), item.left_hand_ik_blend.clone())
+        };
+        let current = crate::pose_ik::sample_hand(&keys, frame as f32);
         let Some(current) = current.or(original) else {
             ui.weak("The wrist position is invalid at this frame.");
             return;
         };
-        let draft_id = ui.id().with(("body-hand", &self.project.root, actor, frame, current.to_array().map(f32::to_bits)));
+        let draft_id = ui.id().with(("body-hand", right, &self.project.root, actor, frame, current.to_array().map(f32::to_bits)));
         let mut target = ui.ctx().data(|d| d.get_temp::<Vec3>(draft_id)).unwrap_or(current);
-        let keyed = item.left_hand_keys.contains_key(&frame);
-        let has_keys = !item.left_hand_keys.is_empty();
-        ui.strong(format!("Left Hand IK / {frame:04}"));
+        let keyed = keys.contains_key(&frame);
+        let has_keys = !keys.is_empty();
+        ui.strong(format!("{} Hand IK / {frame:04}", if right { "Right" } else { "Left" }));
         ui.weak("Model-space wrist position. IK/FK blend: 0 = FK, 1 = IK.");
         ui.horizontal(|ui| {
             for i in 0..3 {
@@ -989,28 +995,30 @@ impl Editor {
             }
         });
         if clear || edit.is_some() {
-            if self.edit_hand_target(actor, frame, edit.flatten(), clear) {
+            if self.edit_hand_target(actor, frame, edit.flatten(), clear, right) {
                 ui.ctx().data_mut(|d| d.remove::<Vec3>(draft_id));
             }
         }
 
         // IK/FK blend + pole target (v1)
-        let blend_keys = &self.project.actors[actor].left_hand_ik_blend;
-        let mut blend = blend_keys.get(&frame).copied().or_else(|| blend_keys.range(..=frame).next_back().map(|(_,v)|*v)).unwrap_or(1.0);
+        // IK/FK blend + pole target
+        let mut blend = blend_keys_map.get(&frame).copied().or_else(|| blend_keys_map.range(..=frame).next_back().map(|(_,v)|*v)).unwrap_or(1.0);
         ui.horizontal(|ui| {
             ui.label("IK/FK Blend");
             if ui.add(egui::DragValue::new(&mut blend).range(0.0..=1.0).speed(0.01)).changed() {
                 let before = self.history_snapshot();
-                self.project.actors[actor].left_hand_ik_blend.insert(frame, blend.clamp(0.0,1.0));
-                self.record_edit("Edit Left Hand IK", before);
+                let map = if right { &mut self.project.actors[actor].right_hand_ik_blend } else { &mut self.project.actors[actor].left_hand_ik_blend };
+                map.insert(frame, blend.clamp(0.0,1.0));
+                self.record_edit(if right { "Edit Right Hand IK" } else { "Edit Left Hand IK" }, before);
             }
             if ui.small_button("Delete Blend Key").clicked() {
                 let before = self.history_snapshot();
-                if self.project.actors[actor].left_hand_ik_blend.remove(&frame).is_some() { self.record_edit("Edit Left Hand IK", before); }
+                let map = if right { &mut self.project.actors[actor].right_hand_ik_blend } else { &mut self.project.actors[actor].left_hand_ik_blend };
+                if map.remove(&frame).is_some() { self.record_edit(if right { "Edit Right Hand IK" } else { "Edit Left Hand IK" }, before); }
             }
         });
-        let pole_cur = crate::pose_ik::sample_hand(&self.project.actors[actor].left_hand_pole_keys, frame as f32).unwrap_or(Vec3::new(0.0, 0.0, 1.0));
-        let pole_id = ui.id().with(("body-hand-pole", &self.project.root, actor, frame, pole_cur.to_array().map(f32::to_bits)));
+        let pole_cur = crate::pose_ik::sample_hand(&pole_keys, frame as f32).unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+        let pole_id = ui.id().with(("body-hand-pole", right, &self.project.root, actor, frame, pole_cur.to_array().map(f32::to_bits)));
         let mut pole = ui.ctx().data(|d| d.get_temp::<Vec3>(pole_id)).unwrap_or(pole_cur);
         ui.label("Pole Target (model-space)");
         ui.horizontal(|ui| {
@@ -1022,44 +1030,52 @@ impl Editor {
         ui.horizontal_wrapped(|ui| {
             if ui.button("Set Pole Key").clicked() {
                 let before = self.history_snapshot();
-                self.project.actors[actor].left_hand_pole_keys.insert(frame, pole);
-                self.record_edit("Edit Left Hand IK", before);
+                let map = if right { &mut self.project.actors[actor].right_hand_pole_keys } else { &mut self.project.actors[actor].left_hand_pole_keys };
+                map.insert(frame, pole);
+                self.record_edit(if right { "Edit Right Hand IK" } else { "Edit Left Hand IK" }, before);
             }
             if ui.button("Delete Pole Key").clicked() {
                 let before = self.history_snapshot();
-                if self.project.actors[actor].left_hand_pole_keys.remove(&frame).is_some() { self.record_edit("Edit Left Hand IK", before); }
+                let map = if right { &mut self.project.actors[actor].right_hand_pole_keys } else { &mut self.project.actors[actor].left_hand_pole_keys };
+                if map.remove(&frame).is_some() { self.record_edit(if right { "Edit Right Hand IK" } else { "Edit Left Hand IK" }, before); }
             }
             if ui.button("Clear Pole Track").clicked() {
                 let before = self.history_snapshot();
-                if !self.project.actors[actor].left_hand_pole_keys.is_empty() { self.project.actors[actor].left_hand_pole_keys.clear(); self.record_edit("Edit Left Hand IK", before); }
+                let map = if right { &mut self.project.actors[actor].right_hand_pole_keys } else { &mut self.project.actors[actor].left_hand_pole_keys };
+                if !map.is_empty() { map.clear(); self.record_edit(if right { "Edit Right Hand IK" } else { "Edit Left Hand IK" }, before); }
             }
         });
     }
-
-    pub(super) fn edit_hand_target(&mut self, index: usize, frame: u32, target: Option<Vec3>, clear: bool) -> bool {
+    pub(super) fn edit_hand_target(&mut self, index: usize, frame: u32, target: Option<Vec3>, clear: bool, right: bool) -> bool {
         if frame > self.project.sequence.last_frame()
             || target.is_some_and(|v| !crate::pose_ik::valid_target(v))
             || !self.project.actors.get(index).and_then(|a| self.project.assets.get(a.asset))
-                .and_then(|a| a.mesh.rig.as_ref()).is_some_and(|r| r.supports_left_hand())
+                .and_then(|a| a.mesh.rig.as_ref()).is_some_and(|r| if right { r.supports_right_hand() } else { r.supports_left_hand() })
         { return false; }
         let before = self.history_snapshot();
         let changed = if clear {
             let actor = &mut self.project.actors[index];
-            let mut changed = !actor.left_hand_keys.is_empty();
-            actor.left_hand_keys.clear();
-            if !actor.left_hand_pole_keys.is_empty() { actor.left_hand_pole_keys.clear(); changed = true; }
-            if !actor.left_hand_ik_blend.is_empty() { actor.left_hand_ik_blend.clear(); changed = true; }
+            let (keys, pole, blend) = if right {
+                (&mut actor.right_hand_keys, &mut actor.right_hand_pole_keys, &mut actor.right_hand_ik_blend)
+            } else {
+                (&mut actor.left_hand_keys, &mut actor.left_hand_pole_keys, &mut actor.left_hand_ik_blend)
+            };
+            let mut changed = !keys.is_empty();
+            keys.clear();
+            if !pole.is_empty() { pole.clear(); changed = true; }
+            if !blend.is_empty() { blend.clear(); changed = true; }
             changed
         } else if let Some(target) = target {
-            let keys = &mut self.project.actors[index].left_hand_keys;
+            let keys = if right { &mut self.project.actors[index].right_hand_keys } else { &mut self.project.actors[index].left_hand_keys };
             keys.insert(frame, target) != Some(target)
         } else {
-            self.project.actors[index].left_hand_keys.remove(&frame).is_some()
+            let keys = if right { &mut self.project.actors[index].right_hand_keys } else { &mut self.project.actors[index].left_hand_keys };
+            keys.remove(&frame).is_some()
         };
         if changed {
             self.transport.pause();
             self.dirty = true;
-            self.record_edit("Edit Left Hand IK", before);
+            self.record_edit(if right { "Edit Right Hand IK" } else { "Edit Left Hand IK" }, before);
         }
         changed
     }
@@ -1153,7 +1169,7 @@ impl Editor {
         let last_frame = self.project.sequence.last_frame();
         ui.strong("Dialogue Audio");
         #[cfg(target_os = "windows")]
-        if ui.button("Add or replace WAV…").clicked() {
+        if ui.button("Add or replace WAVâ€¦").clicked() {
             self.transport.pause();
             self.dialogue_preview.stop();
             if let Some(path) = rfd::FileDialog::new()
@@ -1394,7 +1410,7 @@ impl Editor {
             ui.label("Shot_1");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .small_button("×")
+                    .small_button("Ã—")
                     .on_hover_text("Close Sequencer")
                     .clicked()
                 {
@@ -1458,7 +1474,7 @@ impl Editor {
                 self.track_search.clear();
             }
             let key = ui
-                .add_enabled(selected.is_some(), egui::Button::new("◇  Key Transform"))
+                .add_enabled(selected.is_some(), egui::Button::new("â—‡  Key Transform"))
                 .on_hover_text(format!("Set a transform key at the playhead ({})",
                     self.shortcut_display(super::commands::Action::SeqInsertKey)));
             if key.clicked() {
@@ -1511,7 +1527,8 @@ impl Editor {
                     for channel in crate::rig::body_pose::Channel::ALL {
                         ui.menu_button(channel.label(), |ui| self.body_control_menu(ui, actor, frame, channel));
                     }
-                    ui.menu_button("Left Hand IK", |ui| self.hand_target_menu(ui, actor, frame));
+                    ui.menu_button("Left Hand IK", |ui| self.hand_target_menu(ui, actor, frame, false));
+                    ui.menu_button("Right Hand IK", |ui| self.hand_target_menu(ui, actor, frame, true));
                     self.foot_plants_menu(ui, actor, frame, None);
                 } else {
                     ui.weak("Select a rigged actor.");
@@ -1559,7 +1576,7 @@ impl Editor {
                         }
                         let can_retime = self.project.sequence.tracks.get(&actor).is_some_and(|keys| keys.len() >= 3);
                         let fit = ui.add_enabled(can_retime, egui::Button::new("Retime Camera Rail by Distance"))
-                            .on_hover_text("Move intermediate Transform keys for a steadier move across knots. Keeps each moving run’s endpoints, holds, cuts, and lens key times.");
+                            .on_hover_text("Move intermediate Transform keys for a steadier move across knots. Keeps each moving runâ€™s endpoints, holds, cuts, and lens key times.");
                         if fit.clicked() {
                             self.fit_camera_rail_speed(actor);
                             ui.close_menu();
@@ -1713,7 +1730,7 @@ impl Editor {
                     let hit = ui
                         .interact(section, ui.id().with("dialogue-section"), Sense::click())
                         .on_hover_text(format!(
-                            "{} · starts at frame {:04}",
+                            "{} Â· starts at frame {:04}",
                             clip.label, clip.start
                         ));
                     if hit.clicked() {
@@ -1760,7 +1777,7 @@ impl Editor {
                                 center,
                                 egui::Align2::CENTER_CENTER,
                                 if *shape == crate::mouth::Shape::Rest {
-                                    "·"
+                                    "Â·"
                                 } else {
                                     shape.label()
                                 },
@@ -2079,7 +2096,7 @@ impl Editor {
                         ui.painter().with_clip_rect(label.shrink(2.)).text(
                             label.left_center() + egui::vec2(2., 0.),
                             egui::Align2::LEFT_CENTER,
-                            format!("{}  ·  Transform", truncate(name, 22)),
+                            format!("{}  Â·  Transform", truncate(name, 22)),
                             egui::FontId::proportional(12.),
                             TEXT,
                         );
@@ -2176,7 +2193,7 @@ impl Editor {
                                     ui.close_menu();
                                 }
                                 ui.separator();
-                                ui.strong(format!("Outgoing interpolation · {at:04}"));
+                                ui.strong(format!("Outgoing interpolation Â· {at:04}"));
                                 for (mode, label) in [
                                     (Interpolation::Linear, "Linear"),
                                     (Interpolation::Hold, "Hold"),

@@ -2976,31 +2976,8 @@ impl Editor {
                         if w > 0.0 { volumes.push((v.priority, w, post)); }
                     }
                     volumes.sort_by(|a,b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-                    for (_, t, post) in volumes {
-                        let g = post.apply(grade);
-                        let t = t.clamp(0.0, 1.0);
-                        grade.contrast += (g.contrast - grade.contrast) * t;
-                        grade.saturation += (g.saturation - grade.saturation) * t;
-                        grade.vignette += (g.vignette - grade.vignette) * t;
-                        grade.film_grain += (g.film_grain - grade.film_grain) * t;
-                        grade.bloom += (g.bloom - grade.bloom) * t;
-                        grade.bloom_threshold += (g.bloom_threshold - grade.bloom_threshold) * t;
-                        grade.lens_flare += (g.lens_flare - grade.lens_flare) * t;
-                        grade.lens_flare_threshold += (g.lens_flare_threshold - grade.lens_flare_threshold) * t;
-                        grade.chromatic_aberration += (g.chromatic_aberration - grade.chromatic_aberration) * t;
-                        grade.temperature += (g.temperature - grade.temperature) * t;
-                        grade.tint += (g.tint - grade.tint) * t;
-                        grade.gamma += (g.gamma - grade.gamma) * t;
-                        grade.sharpen += (g.sharpen - grade.sharpen) * t;
-                        grade.lens_distortion += (g.lens_distortion - grade.lens_distortion) * t;
-                        for i in 0..3 { grade.lift[i] += (g.lift[i]-grade.lift[i])*t; grade.gain[i] += (g.gain[i]-grade.gain[i])*t; }
-                        grade.wheel_gamma += (g.wheel_gamma - grade.wheel_gamma) * t;
-                        grade.auto_exposure += (g.auto_exposure - grade.auto_exposure) * t;
-                        grade.ssr += (g.ssr - grade.ssr) * t;
-                        grade.ssr_max_roughness += (g.ssr_max_roughness - grade.ssr_max_roughness) * t;
-                        grade.ao_radius += (g.ao_radius - grade.ao_radius) * t;
-                        grade.ao_intensity += (g.ao_intensity - grade.ao_intensity) * t;
-                        if t > 0.5 { grade.neutral_lut = g.neutral_lut; }
+                    for (_, weight, post) in volumes {
+                        post.blend_into(&mut grade, weight);
                     }
                     crate::viewport::DisplayGrade { bloom_taps, ..post_show.apply(grade) }
                 } else {

@@ -878,6 +878,16 @@ pub struct DisplayGrade {
     pub lift: [f32; 3],
     pub gain: [f32; 3],
     pub wheel_gamma: f32,
+    /// Film tone curve: toe steepens shadows, shoulder compresses highlights,
+    /// black/white clip remap the input range.
+    pub film_toe: f32,
+    pub film_shoulder: f32,
+    pub film_black_clip: f32,
+    pub film_white_clip: f32,
+    /// Per-luminance range gain, UE-style shadows/midtones/highlights.
+    pub shadows: [f32; 3],
+    pub midtones: [f32; 3],
+    pub highlights: [f32; 3],
     pub neutral_lut: bool,
     pub auto_exposure: f32,
     pub ssr: f32,
@@ -911,6 +921,13 @@ impl Default for DisplayGrade {
             lift: [0., 0., 0.],
             gain: [1., 1., 1.],
             wheel_gamma: 1.,
+            film_toe: 0.,
+            film_shoulder: 0.,
+            film_black_clip: 0.,
+            film_white_clip: 1.,
+            shadows: [1., 1., 1.],
+            midtones: [1., 1., 1.],
+            highlights: [1., 1., 1.],
             neutral_lut: false,
             auto_exposure: 0.,
             ssr: 0.,
@@ -937,11 +954,11 @@ mod viewport_velocity_blur;
 pub(crate) use viewport_velocity_blur::Motion as VelocityMotion;
 
 // One vec4 per member of the WGSL Display uniform.
-type DisplayValues = [[f32; 4]; 10];
+type DisplayValues = [[f32; 4]; 14];
 const DISPLAY_BUFFER_SIZE: u64 = std::mem::size_of::<DisplayValues>() as u64;
 const DISPLAY_SHADER: &str = r#"
 @group(0) @binding(0) var scene: texture_2d<f32>;
-struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec4<f32>, bloom: vec4<f32>, flare: vec4<f32>, color: vec4<f32>, wheels0: vec4<f32>, wheels1: vec4<f32>, extra: vec4<f32> };
+struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec4<f32>, bloom: vec4<f32>, flare: vec4<f32>, color: vec4<f32>, wheels0: vec4<f32>, wheels1: vec4<f32>, extra: vec4<f32>, film: vec4<f32>, shadows: vec4<f32>, midtones: vec4<f32>, highlights: vec4<f32> };
 @group(0) @binding(1) var<uniform> display: Display;
 @group(0) @binding(2) var scene_depth: texture_depth_2d;
 @group(1) @binding(0) var aces_lut: texture_3d<f32>;
@@ -1226,6 +1243,33 @@ fn ssr(pixel: vec2<i32>, color: vec3<f32>) -> vec3<f32> {
     return mix(color, hit, clamp(strength * (0.2 + 0.8 * fres), 0.0, 0.5));
 }
 
+fn film_curve(rgb: vec3<f32>, film: vec4<f32>) -> vec3<f32> {
+    // film = toe, shoulder, black clip, white clip
+    let span = max(film.w - film.z, 0.0001);
+    let x = clamp((rgb - vec3<f32>(film.z)) / span, vec3<f32>(0.0), vec3<f32>(1.0));
+    let luma = dot(x, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let toe = max(1.0 + film.x, 0.05);
+    let shoulder = max(1.0 + film.y, 0.05);
+    let low = pow(luma, toe);
+    let high = 1.0 - pow(1.0 - luma, shoulder);
+    let curved = mix(low, high, luma);
+    return x * (curved / max(luma, 0.00001));
+}
+
+fn range_grade(rgb: vec3<f32>, shadows: vec3<f32>, midtones: vec3<f32>, highlights: vec3<f32>) -> vec3<f32> {
+    let luma = clamp(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    let low = 1.0 - smoothstep(0.0, 0.5, luma);
+    let high = smoothstep(0.5, 1.0, luma);
+    let mid = max(1.0 - low - high, 0.0);
+    return max(
+        rgb
+            * mix(vec3<f32>(1.0), shadows, low)
+            * mix(vec3<f32>(1.0), midtones, mid)
+            * mix(vec3<f32>(1.0), highlights, high),
+        vec3<f32>(0.0),
+    );
+}
+
 fn apply_grade(source: vec3<f32>, pixel: vec2<f32>) -> vec4<f32> {
     let grade = display.grade;
     var rgb = source;
@@ -1270,6 +1314,10 @@ fn apply_grade(source: vec3<f32>, pixel: vec2<f32>) -> vec4<f32> {
         let rolled = min(peak, 0.5) + 0.5 * shoulder / (shoulder + 0.5);
         rgb *= rolled / max(peak, 0.00001);
     }
+    if any(display.film != vec4<f32>(0.0, 0.0, 0.0, 1.0)) {
+        rgb = film_curve(rgb, display.film);
+    }
+    rgb = range_grade(rgb, display.shadows.xyz, display.midtones.xyz, display.highlights.xyz);
     let local = (pixel - display.gate.xy) / max(display.gate.zw, vec2<f32>(1.0));
     if all(local >= vec2<f32>(0.0)) && all(local < vec2<f32>(1.0)) {
         if display.finish.x > 0.0 {
@@ -4260,6 +4308,10 @@ impl Viewport {
             [grade.lift[0], grade.lift[1], grade.lift[2], grade.wheel_gamma],
             [grade.gain[0], grade.gain[1], grade.gain[2], if grade.neutral_lut { 1.0 } else { 0.0 }],
             [grade.ssr, grade.ssr_max_roughness, grade.ao_radius, grade.ao_intensity],
+            [grade.film_toe, grade.film_shoulder, grade.film_black_clip, grade.film_white_clip],
+            [grade.shadows[0], grade.shadows[1], grade.shadows[2], 0.0],
+            [grade.midtones[0], grade.midtones[1], grade.midtones[2], 0.0],
+            [grade.highlights[0], grade.highlights[1], grade.highlights[2], 0.0],
         ];
         queue.write_buffer(&self.grade_buffer, 0, bytemuck::cast_slice(&display_values));
         let bloom_group = self.bloom_filter.encode(
@@ -4521,6 +4573,10 @@ mod capture_seed_tests;
 #[cfg(test)]
 #[path = "viewport_skin_tests.rs"]
 mod skin_tests;
+
+#[cfg(test)]
+#[path = "viewport_grade_tests.rs"]
+mod grade_tests;
 
 #[cfg(test)]
 mod tests {

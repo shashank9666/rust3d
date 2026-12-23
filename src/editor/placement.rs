@@ -656,32 +656,7 @@ impl Editor {
                 egui::CollapsingHeader::new("Post Process Overrides")
                     .default_open(false)
                     .show(ui, |ui| {
-                        let mut enabled = camera.post.is_some();
-                        if ui
-                            .checkbox(&mut enabled, "Override Project Post Processing")
-                            .on_hover_text("Layer camera-specific grading over the project display settings for this shot.")
-                            .changed()
-                        {
-                            camera.post = enabled.then(Default::default);
-                            changed = true;
-                        }
-                        if let Some(post) = camera.post.as_mut() {
-                            changed |= optional_number(ui, "Contrast", &mut post.contrast, 1., 0.25..=4., 0.01);
-                            changed |= optional_number(ui, "Saturation", &mut post.saturation, 1., 0. ..=4., 0.01);
-                            changed |= optional_number(ui, "Vignette", &mut post.vignette, 0.5, 0. ..=2., 0.01);
-                            changed |= optional_number(ui, "Film Grain", &mut post.film_grain, 0.5, 0. ..=2., 0.01);
-                            changed |= optional_number(ui, "Bloom Intensity", &mut post.bloom, 1., 0. ..=8., 0.01);
-                            changed |= optional_number(ui, "Bloom Threshold", &mut post.bloom_threshold, 1., 0.01..=64., 0.05);
-                            changed |= optional_number(ui, "Lens Flare Intensity", &mut post.lens_flare, 0.5, 0. ..=4., 0.01);
-                            changed |= optional_number(ui, "Lens Flare Threshold", &mut post.lens_flare_threshold, 2., 0.01..=64., 0.05);
-                            if ui.button("Clear Post Overrides").clicked() {
-                                camera.post = None;
-                                changed = true;
-                            }
-                            ui.small("Checked values override the project grade while this camera is active. Preview and movie export share the same evaluation.");
-                        } else {
-                            ui.weak("Uses the project tone curve, exposure, bloom, vignette and grain.");
-                        }
+                        changed |= post_process_editor(ui, &mut camera.post);
                     });
                 egui::CollapsingHeader::new("Camera Shake")
                     .default_open(false)
@@ -995,6 +970,15 @@ impl Editor {
                 ui.small(if volume.room_lighting {
                     "Fit to one room, leave rotation at zero, and separate rooms inside shared walls. Use Build > Bake Room Lighting."
                 } else { "Editor bounds only. Does not affect physics or rendering." });
+                ui.separator();
+                changed |= checkbox(ui, "Unbound (Affects Whole Level)", &mut volume.unbound, defaults.unbound);
+                changed |= number(ui, "Priority", &mut volume.priority, -100. ..=100., 0.5, defaults.priority);
+                changed |= number(ui, "Blend Weight", &mut volume.blend_weight, 0. ..=1., 0.01, defaults.blend_weight);
+                changed |= number(ui, "Blend Radius (m)", &mut volume.blend_radius, 0. ..=100., 0.05, defaults.blend_radius);
+                ui.small("Volumes affect the active camera eye; higher priority resolves last.");
+                egui::CollapsingHeader::new("Post Process Overrides")
+                    .default_open(false)
+                    .show(ui, |ui| changed |= post_process_editor(ui, &mut volume.post));
             }
             (SceneActor::ParticleEmitter(emitter), SceneActor::ParticleEmitter(defaults)) => {
                 ui.strong("Emission");
@@ -1245,6 +1229,104 @@ fn optional_number(
                 | reset_value(ui, label, v, default);
         });
     }
+    changed
+}
+
+fn optional_color(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut Option<[f32; 3]>,
+    default: [f32; 3],
+    range: std::ops::RangeInclusive<f32>,
+) -> bool {
+    let mut changed = false;
+    let mut enabled = value.is_some();
+    if ui.checkbox(&mut enabled, label).changed() {
+        *value = enabled.then_some(default);
+        changed = true;
+    }
+    if let Some(v) = value.as_mut() {
+        ui.horizontal(|ui| {
+            ui.add_space(18.);
+            for (axis, component) in ["R", "G", "B"].into_iter().zip(v.iter_mut()) {
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(component)
+                            .range(range.clone())
+                            .speed(0.005)
+                            .prefix(format!("{axis} ")),
+                    )
+                    .changed();
+            }
+            changed |= reset_value(ui, label, v, default);
+        });
+    }
+    changed
+}
+
+/// Author the per-actor post-process override list shared by cameras and
+/// post-process volumes.
+fn post_process_editor(
+    ui: &mut egui::Ui,
+    post: &mut Option<crate::project::PostProcessSettings>,
+) -> bool {
+    let mut changed = false;
+    let mut enabled = post.is_some();
+    if ui
+        .checkbox(&mut enabled, "Override Post Processing")
+        .on_hover_text("Layer these overrides over the project display settings.")
+        .changed()
+    {
+        *post = enabled.then(Default::default);
+        changed = true;
+    }
+    if let Some(settings) = post.as_mut() {
+        changed |= post_process_fields(ui, settings);
+        if ui.button("Clear Post Overrides").clicked() {
+            *post = None;
+            changed = true;
+        }
+        ui.small("Checked values override the project grade. Preview and movie export share the same evaluation.");
+    } else {
+        ui.weak("Uses the project tone curve, exposure, bloom, vignette and grain.");
+    }
+    changed
+}
+
+fn post_process_fields(
+    ui: &mut egui::Ui,
+    post: &mut crate::project::PostProcessSettings,
+) -> bool {
+    let mut changed = false;
+    changed |= optional_number(ui, "Contrast", &mut post.contrast, 1., 0.25..=4., 0.01);
+    changed |= optional_number(ui, "Saturation", &mut post.saturation, 1., 0. ..=4., 0.01);
+    changed |= optional_number(ui, "Vignette", &mut post.vignette, 0.5, 0. ..=2., 0.01);
+    changed |= optional_number(ui, "Film Grain", &mut post.film_grain, 0.5, 0. ..=2., 0.01);
+    changed |= optional_number(ui, "Bloom Intensity", &mut post.bloom, 1., 0. ..=8., 0.01);
+    changed |= optional_number(ui, "Bloom Threshold", &mut post.bloom_threshold, 1., 0.01..=64., 0.05);
+    changed |= optional_number(ui, "Lens Flare Intensity", &mut post.lens_flare, 0.5, 0. ..=4., 0.01);
+    changed |= optional_number(ui, "Lens Flare Threshold", &mut post.lens_flare_threshold, 2., 0.01..=64., 0.05);
+    changed |= optional_number(ui, "Chromatic Aberration", &mut post.chromatic_aberration, 0., 0. ..=1., 0.01);
+    changed |= optional_number(ui, "Temperature", &mut post.temperature, 0., -1. ..=1., 0.01);
+    changed |= optional_number(ui, "Tint", &mut post.tint, 0., -1. ..=1., 0.01);
+    changed |= optional_number(ui, "Gamma", &mut post.gamma, 1., 0.1..=4., 0.01);
+    changed |= optional_number(ui, "Sharpen", &mut post.sharpen, 0., 0. ..=1., 0.01);
+    changed |= optional_number(ui, "Lens Distortion", &mut post.lens_distortion, 0., -1. ..=1., 0.01);
+    changed |= optional_color(ui, "Color Lift", &mut post.color_lift, [0.; 3], -1. ..=1.);
+    changed |= optional_color(ui, "Color Gain", &mut post.color_gain, [1.; 3], 0. ..=2.);
+    changed |= optional_number(ui, "Color Wheel Gamma", &mut post.color_wheel_gamma, 1., 0.1..=4., 0.01);
+    changed |= optional_number(ui, "Film Toe", &mut post.film_toe, 0., -1. ..=4., 0.01);
+    changed |= optional_number(ui, "Film Shoulder", &mut post.film_shoulder, 0., -1. ..=4., 0.01);
+    changed |= optional_number(ui, "Black Clip", &mut post.film_black_clip, 0., 0. ..=1., 0.005);
+    changed |= optional_number(ui, "White Clip", &mut post.film_white_clip, 1., 0. ..=4., 0.01);
+    changed |= optional_color(ui, "Shadows Gain", &mut post.shadows_gain, [1.; 3], 0. ..=4.);
+    changed |= optional_color(ui, "Midtones Gain", &mut post.midtones_gain, [1.; 3], 0. ..=4.);
+    changed |= optional_color(ui, "Highlights Gain", &mut post.highlights_gain, [1.; 3], 0. ..=4.);
+    changed |= optional_number(ui, "Auto Exposure", &mut post.auto_exposure, 0., 0. ..=1., 0.01);
+    changed |= optional_number(ui, "SSR", &mut post.ssr, 0., 0. ..=1., 0.01);
+    changed |= optional_number(ui, "SSR Max Roughness", &mut post.ssr_max_roughness, 0.6, 0. ..=1., 0.01);
+    changed |= optional_number(ui, "AO Radius", &mut post.ao_radius, 0.42, 0. ..=10., 0.01);
+    changed |= optional_number(ui, "AO Intensity", &mut post.ao_intensity, 0.65, 0. ..=4., 0.01);
     changed
 }
 

@@ -305,6 +305,20 @@ pub struct PostProcessSettings {
     pub ao_radius: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ao_intensity: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub film_toe: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub film_shoulder: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub film_black_clip: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub film_white_clip: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadows_gain: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midtones_gain: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlights_gain: Option<[f32; 3]>,
 }
 
 impl PostProcessSettings {
@@ -333,6 +347,13 @@ impl PostProcessSettings {
             && self.ssr_max_roughness.is_none()
             && self.ao_radius.is_none()
             && self.ao_intensity.is_none()
+            && self.film_toe.is_none()
+            && self.film_shoulder.is_none()
+            && self.film_black_clip.is_none()
+            && self.film_white_clip.is_none()
+            && self.shadows_gain.is_none()
+            && self.midtones_gain.is_none()
+            && self.highlights_gain.is_none()
     }
 
     pub(crate) fn valid(self) -> bool {
@@ -362,6 +383,13 @@ impl PostProcessSettings {
             && inside(self.ssr_max_roughness, 0. ..=1.)
             && inside(self.ao_radius, 0. ..=10.)
             && inside(self.ao_intensity, 0. ..=4.)
+            && inside(self.film_toe, -1. ..=4.)
+            && inside(self.film_shoulder, -1. ..=4.)
+            && inside(self.film_black_clip, 0. ..=1.)
+            && inside(self.film_white_clip, 0. ..=4.)
+            && rgb(self.shadows_gain, 0. ..=4.)
+            && rgb(self.midtones_gain, 0. ..=4.)
+            && rgb(self.highlights_gain, 0. ..=4.)
     }
 
     /// Layer the authored overrides over an already-resolved project grade.
@@ -399,7 +427,57 @@ impl PostProcessSettings {
         if let Some(v) = self.ssr_max_roughness { grade.ssr_max_roughness = v; }
         if let Some(v) = self.ao_radius { grade.ao_radius = v; }
         if let Some(v) = self.ao_intensity { grade.ao_intensity = v; }
+        if let Some(v) = self.film_toe { grade.film_toe = v; }
+        if let Some(v) = self.film_shoulder { grade.film_shoulder = v; }
+        if let Some(v) = self.film_black_clip { grade.film_black_clip = v; }
+        if let Some(v) = self.film_white_clip { grade.film_white_clip = v; }
+        if let Some(v) = self.shadows_gain { grade.shadows = v; }
+        if let Some(v) = self.midtones_gain { grade.midtones = v; }
+        if let Some(v) = self.highlights_gain { grade.highlights = v; }
         grade
+    }
+
+    /// Apply these overrides to `grade` and keep `weight` of the difference.
+    /// Shared by post-process volumes in preview and movie export.
+    pub(crate) fn blend_into(self, grade: &mut crate::viewport::DisplayGrade, weight: f32) {
+        let target = self.apply(*grade);
+        let t = weight.clamp(0.0, 1.0);
+        grade.contrast += (target.contrast - grade.contrast) * t;
+        grade.saturation += (target.saturation - grade.saturation) * t;
+        grade.vignette += (target.vignette - grade.vignette) * t;
+        grade.film_grain += (target.film_grain - grade.film_grain) * t;
+        grade.bloom += (target.bloom - grade.bloom) * t;
+        grade.bloom_threshold += (target.bloom_threshold - grade.bloom_threshold) * t;
+        grade.lens_flare += (target.lens_flare - grade.lens_flare) * t;
+        grade.lens_flare_threshold +=
+            (target.lens_flare_threshold - grade.lens_flare_threshold) * t;
+        grade.chromatic_aberration +=
+            (target.chromatic_aberration - grade.chromatic_aberration) * t;
+        grade.temperature += (target.temperature - grade.temperature) * t;
+        grade.tint += (target.tint - grade.tint) * t;
+        grade.gamma += (target.gamma - grade.gamma) * t;
+        grade.sharpen += (target.sharpen - grade.sharpen) * t;
+        grade.lens_distortion += (target.lens_distortion - grade.lens_distortion) * t;
+        for i in 0..3 {
+            grade.lift[i] += (target.lift[i] - grade.lift[i]) * t;
+            grade.gain[i] += (target.gain[i] - grade.gain[i]) * t;
+            grade.shadows[i] += (target.shadows[i] - grade.shadows[i]) * t;
+            grade.midtones[i] += (target.midtones[i] - grade.midtones[i]) * t;
+            grade.highlights[i] += (target.highlights[i] - grade.highlights[i]) * t;
+        }
+        grade.wheel_gamma += (target.wheel_gamma - grade.wheel_gamma) * t;
+        grade.auto_exposure += (target.auto_exposure - grade.auto_exposure) * t;
+        grade.ssr += (target.ssr - grade.ssr) * t;
+        grade.ssr_max_roughness += (target.ssr_max_roughness - grade.ssr_max_roughness) * t;
+        grade.ao_radius += (target.ao_radius - grade.ao_radius) * t;
+        grade.ao_intensity += (target.ao_intensity - grade.ao_intensity) * t;
+        grade.film_toe += (target.film_toe - grade.film_toe) * t;
+        grade.film_shoulder += (target.film_shoulder - grade.film_shoulder) * t;
+        grade.film_black_clip += (target.film_black_clip - grade.film_black_clip) * t;
+        grade.film_white_clip += (target.film_white_clip - grade.film_white_clip) * t;
+        if t > 0.5 {
+            grade.neutral_lut = target.neutral_lut;
+        }
     }
 }
 
@@ -2985,6 +3063,58 @@ fn camera_post_overrides_layer_over_project_grade_and_validate() -> anyhow::Resu
     let roundtrip: CameraSettings = serde_json::from_slice(&serde_json::to_vec(&camera)?)?;
     assert_eq!(roundtrip, camera);
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn film_curve_and_range_grades_apply_blend_and_validate() {
+    use crate::viewport::DisplayGrade;
+    let post = PostProcessSettings {
+        film_toe: Some(1.2),
+        film_shoulder: Some(0.8),
+        film_black_clip: Some(0.02),
+        film_white_clip: Some(1.5),
+        shadows_gain: Some([0.8, 1.0, 1.2]),
+        midtones_gain: Some([1.0, 1.1, 0.9]),
+        highlights_gain: Some([1.3, 1.2, 1.0]),
+        ..Default::default()
+    };
+    assert!(post.valid());
+    assert!(!post.is_empty());
+    let graded = post.apply(DisplayGrade::default());
+    assert_eq!(graded.film_toe, 1.2);
+    assert_eq!(graded.film_shoulder, 0.8);
+    assert_eq!(graded.film_black_clip, 0.02);
+    assert_eq!(graded.film_white_clip, 1.5);
+    assert_eq!(graded.shadows, [0.8, 1.0, 1.2]);
+    assert_eq!(graded.midtones, [1.0, 1.1, 0.9]);
+    assert_eq!(graded.highlights, [1.3, 1.2, 1.0]);
+
+    // A half-weight volume lands halfway between the base and the override.
+    let base = DisplayGrade::default();
+    let full = post.apply(base);
+    let mut half = base;
+    post.blend_into(&mut half, 0.5);
+    for (a, b) in half.shadows.iter().zip(full.shadows.iter()) {
+        assert!((a - (1. + b) * 0.5).abs() < 1e-6);
+    }
+    assert!((half.film_toe - 0.6).abs() < 1e-6);
+    let mut untouched = base;
+    post.blend_into(&mut untouched, 0.);
+    assert_eq!(untouched, base);
+    assert_eq!(post.apply(DisplayGrade::default()), full);
+
+    for bad in [
+        PostProcessSettings { film_toe: Some(-2.), ..Default::default() },
+        PostProcessSettings { film_black_clip: Some(-0.1), ..Default::default() },
+        PostProcessSettings { shadows_gain: Some([-1., 1., 1.]), ..Default::default() },
+        PostProcessSettings { highlights_gain: Some([1., f32::NAN, 1.]), ..Default::default() },
+    ] {
+        assert!(!bad.valid());
+    }
+    let roundtrip: PostProcessSettings =
+        serde_json::from_slice(&serde_json::to_vec(&post).unwrap()).unwrap();
+    assert_eq!(roundtrip, post);
 }
 
 #[cfg(test)]

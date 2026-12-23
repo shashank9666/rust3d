@@ -1,4 +1,4 @@
-//! Place Actors commands, inspector controls and camera pilot.
+﻿//! Place Actors commands, inspector controls and camera pilot.
 use super::{add_menu::AddItem, modes::Shape, *};
 use crate::project::{Actor, SceneActor, SceneActorKind};
 use glam::{Mat4, Quat};
@@ -525,9 +525,16 @@ impl Editor {
                         .show(ui, |ui| {
                             ui.menu_button("Filmback Preset", |ui| {
                                 for (label, width, height) in [
-                                    ("16:9 Digital Film", 23.76, 13.365),
-                                    ("Super 35", 24.89, 18.66),
-                                    ("35mm Full Frame", 36., 24.),
+                                    ("16:9 Digital Film / Video", 23.76, 13.365),
+                                    ("Super 16mm", 12.52, 7.41),
+                                    ("Super 35mm", 24.89, 18.66),
+                                    ("Academy 35mm", 22.0, 16.0),
+                                    ("35mm Full Frame", 36.0, 24.0),
+                                    ("35mm Anamorphic", 20.96, 17.485),
+                                    ("65mm (ALEXA 65)", 54.12, 25.59),
+                                    ("65mm / IMAX (5-perf)", 54.12, 25.58),
+                                    ("IMAX 70mm (15-perf)", 70.41, 52.63),
+                                    ("70mm Film", 70.0, 51.0),
                                 ] {
                                     if ui.button(label).clicked() {
                                         lens.sensor_width_mm = width;
@@ -578,6 +585,14 @@ impl Editor {
                         lens.min_focal_mm..=lens.max_focal_mm,
                         0.25, default_lens.focal_length(defaults.fov_deg),
                     );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Lens Preset");
+                        for preset in [18.0_f32, 24.0, 35.0, 50.0, 65.0, 85.0, 100.0, 135.0] {
+                            if ui.small_button(format!("{preset:.0}mm")).clicked() {
+                                focal = preset.clamp(lens.min_focal_mm, lens.max_focal_mm);
+                            }
+                        }
+                    });
                     let enabled_gate = camera.lens.is_some_and(|l| !l.unconstrained);
                     let mut gate = enabled_gate;
                     if checkbox(ui, "Constrain Aspect Ratio", &mut gate, !default_lens.unconstrained) {
@@ -590,7 +605,8 @@ impl Editor {
                         camera.lens = Some(lens);
                         changed = true;
                     }
-                    ui.small(format!("Vertical Field of View: {:.2}°", camera.fov_deg));
+                    let hfov = (2.0 * ((camera.fov_deg.to_radians() * 0.5).tan() * lens.aspect())).atan().to_degrees();
+                    ui.small(format!("Vertical FOV: {:.2} deg | Horizontal FOV: {:.2} deg | Sensor Aspect: {:.3}", camera.fov_deg, hfov, lens.aspect()));
                 } else {
                     changed |= number(ui, "Field of View", &mut camera.fov_deg, 5. ..=170., 0.3, defaults.fov_deg);
                 }
@@ -798,7 +814,7 @@ impl Editor {
                                 1. ..=24., 0.1, defaults.focus_blur_scale);
                             let evaluated = self.resolved_scene_camera_at(index).map(|(_, settings)| settings).unwrap_or(*camera);
                             if let Some(focus) = evaluated.focus_blur() {
-                                ui.weak(format!("Infinity blur radius at 1080p: {:.2} px. 1× is optical.", focus.normalized_radius * 1080.));
+                                ui.weak(format!("Infinity blur radius at 1080p: {:.2} px. 1Ã— is optical.", focus.normalized_radius * 1080.));
                             }
                         }
                     });
@@ -1304,7 +1320,7 @@ fn shadow_optics_control(ui: &mut egui::Ui, light: &mut crate::project::LightSet
     let mut source = light.shadow_source_size.unwrap_or(0.);
     let mut length = light.contact_shadow_length.unwrap_or(0.);
     let (label, max, speed) = if directional {
-        ("Shadow Source Angle (°)", 12., 0.1)
+        ("Shadow Source Angle (Â°)", 12., 0.1)
     } else {
         ("Shadow Source Radius (m)", 1., 0.01)
     };

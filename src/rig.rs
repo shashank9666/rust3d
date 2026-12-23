@@ -964,6 +964,37 @@ pub struct Span {
     pub morphs: [Vec<[Vec3; 2]>; crate::mouth::MORPH_COUNT],
 }
 
+/// Per-vertex influence in flat GPU palette space: joint indices already
+/// include the owning skin's offset.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct GpuInfluence {
+    pub joints: [u32; 4],
+    pub weights: [f32; 4],
+}
+
+/// One palette entry: the skinning matrix for positions and its
+/// inverse-transpose for normals, as WGSL mat4x4 columns.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct GpuJoint {
+    pub point: [f32; 16],
+    pub normal: [f32; 16],
+}
+
+/// Static inputs for GPU skinning; only the palette and morph weights
+/// change per frame. Morphs are sparse: each vertex has a range of entries
+/// in `morph_entries`, each naming a morph and its delta in `morph_deltas`
+/// (six floats: position xyz then normal xyz).
+pub(crate) struct GpuSkinData {
+    pub rest: Vec<Vertex>,
+    pub influences: Vec<GpuInfluence>,
+    pub joints: usize,
+    pub morph_ranges: Vec<[u32; 2]>,
+    pub morph_entries: Vec<[u32; 2]>,
+    pub morph_deltas: Vec<f32>,
+}
+
 #[path = "face_bones.rs"]
 pub(crate) mod face_bones;
 #[path = "body_pose.rs"]
@@ -2103,10 +2134,7 @@ impl Rig {
             })
             .collect();
         let mut out = self.source.clone();
-        let weights = std::array::from_fn::<_, { crate::mouth::MORPH_COUNT }, _>(|i| {
-            let w = if i < 5 { sample.mouth[i] } else { sample.face[i - 5] };
-            if self.binary_morphs[i] { if w >= 0.5 { 1. } else { 0. } } else { w }
-        });
+        let weights = self.morph_weights(sample);
         for span in &self.spans {
             let matrices = &palettes[span.skin];
             let expanded = out.get_mut(span.first..span.first + span.vertices.len())?;
@@ -2150,6 +2178,103 @@ impl Rig {
             }
         }
         Some(out)
+    }
+
+    pub(crate) fn morph_weights(&self, sample: Sample) -> [f32; crate::mouth::MORPH_COUNT] {
+        std::array::from_fn(|i| {
+            let w = if i < 5 { sample.mouth[i] } else { sample.face[i - 5] };
+            if self.binary_morphs[i] { if w >= 0.5 { 1. } else { 0. } } else { w }
+        })
+    }
+
+    fn skin_offsets(&self) -> Vec<usize> {
+        let mut offsets = Vec::with_capacity(self.skins.len());
+        let mut total = 0;
+        for skin in &self.skins {
+            offsets.push(total);
+            total += skin.joints.len();
+        }
+        offsets
+    }
+
+    /// Static per-vertex inputs for GPU skinning: the rest vertices the CPU
+    /// path would skin, and influences whose joint indices address one flat
+    /// palette across every skin of the rig. None when the CPU path would
+    /// also reject the mesh.
+    pub(crate) fn gpu_skin_data(&self) -> Option<GpuSkinData> {
+        if self.source.is_empty() {
+            return None;
+        }
+        let offsets = self.skin_offsets();
+        let joints = self.skins.iter().map(|skin| skin.joints.len()).sum();
+        let mut rest = self.source.clone();
+        let mut influences = vec![GpuInfluence::default(); rest.len()];
+        let mut morph_ranges = vec![[0u32; 2]; rest.len()];
+        let mut morph_entries = Vec::new();
+        let mut morph_deltas = Vec::new();
+        for span in &self.spans {
+            let offset = *offsets.get(span.skin)?;
+            let skin = &self.skins[span.skin];
+            let end = span.first.checked_add(span.vertices.len())?;
+            let rest = rest.get_mut(span.first..end)?;
+            let influences = influences.get_mut(span.first..end)?;
+            for ((v, out), influence) in rest.iter_mut().zip(influences).zip(&span.vertices) {
+                v.position = influence.position.to_array();
+                v.normal = influence.normal.to_array();
+                for k in 0..4 {
+                    let weight = influence.weights[k];
+                    if weight <= 0. {
+                        continue;
+                    }
+                    let joint = usize::from(influence.joints[k]);
+                    if joint >= skin.joints.len() {
+                        return None;
+                    }
+                    out.joints[k] = (offset + joint) as u32;
+                    out.weights[k] = weight;
+                }
+            }
+            let ranges = morph_ranges.get_mut(span.first..end)?;
+            for (i, range) in ranges.iter_mut().enumerate() {
+                let start = morph_entries.len() as u32;
+                for (morph, deltas) in span.morphs.iter().enumerate() {
+                    let Some([delta, normal]) = deltas.get(i) else {
+                        continue;
+                    };
+                    morph_entries.push([morph as u32, (morph_deltas.len() / 6) as u32]);
+                    morph_deltas.extend_from_slice(&[
+                        delta.x, delta.y, delta.z, normal.x, normal.y, normal.z,
+                    ]);
+                }
+                *range = [start, morph_entries.len() as u32 - start];
+            }
+        }
+        Some(GpuSkinData {
+            rest,
+            influences,
+            joints,
+            morph_ranges,
+            morph_entries,
+            morph_deltas,
+        })
+    }
+
+    /// Per-joint palette for a sample, in the flat order
+    /// [`Self::gpu_skin_data`] resolves indices against.
+    pub(crate) fn gpu_skin_palette(&self, sample: Sample) -> Option<Vec<GpuJoint>> {
+        let (_, global) = self.solved_pose(sample);
+        let mut palette = Vec::with_capacity(self.skins.iter().map(|skin| skin.joints.len()).sum());
+        for skin in &self.skins {
+            for (&joint, &bind) in skin.joints.iter().zip(&skin.inverse_bind) {
+                let point = *global.get(joint)? * bind;
+                let normal = point.inverse().transpose();
+                palette.push(GpuJoint {
+                    point: point.to_cols_array(),
+                    normal: normal.to_cols_array(),
+                });
+            }
+        }
+        Some(palette)
     }
 }
 

@@ -388,6 +388,23 @@ pub struct GpuMesh {
     vertices: wgpu::Buffer,
     count: u32,
     textured: Option<TexturedMesh>,
+    skin: Option<GpuSkin>,
+}
+
+/// GPU skinning state of a posed variant: the palette is rewritten every
+/// frame and the compute pass poses `GpuMesh::vertices` from the rest mesh.
+#[derive(Clone)]
+struct GpuSkin {
+    palette: wgpu::Buffer,
+    weights: wgpu::Buffer,
+    group: wgpu::BindGroup,
+    joints: usize,
+}
+
+static NEXT_MESH: AtomicU64 = AtomicU64::new(1);
+
+fn next_mesh_id() -> u64 {
+    NEXT_MESH.fetch_add(1, Ordering::Relaxed)
 }
 
 impl GpuMesh {
@@ -2295,6 +2312,68 @@ pub(crate) struct CapturePipelineSeed {
     lake_pass: Option<LakePass>,
 }
 
+/// Lazily created compute program that poses skinned meshes on the GPU.
+struct SkinProgram {
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+}
+
+impl SkinProgram {
+    fn new(device: &wgpu::Device) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gpu skinning"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/skin.wgsl").into()),
+        });
+        let storage = |binding, read_only| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let weights = wgpu::BindGroupLayoutEntry {
+            binding: 4,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(64),
+            },
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gpu skinning"),
+            entries: &[
+                storage(0, true),
+                storage(1, true),
+                storage(2, true),
+                storage(3, false),
+                weights,
+                storage(5, true),
+                storage(6, true),
+                storage(7, true),
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gpu skinning"),
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gpu skinning"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("skin"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        Self { pipeline, layout }
+    }
+}
+
 pub struct Viewport {
     pub(crate) work: ViewportWork,
     state: egui_wgpu::RenderState,
@@ -2373,6 +2452,7 @@ pub struct Viewport {
     last_scene_effects: Option<SceneEffects>,
     instance_buffer: wgpu::Buffer,
     instances_allocated: usize,
+    skin: Option<SkinProgram>,
     target: Target,
     texture: Option<TextureId>,
     last_view: Option<(
@@ -3093,6 +3173,7 @@ impl Viewport {
             last_scene_effects: None,
             instance_buffer: make_instance_buffer(device, 32),
             instances_allocated: 32,
+            skin: None,
             target,
             texture,
             last_view: None,
@@ -3169,10 +3250,10 @@ impl Viewport {
         if variant.count as usize != vertices.len() {
             return false;
         }
-        static NEXT_GEOMETRY_KEY: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(1);
-        variant.shadow_geometry_key = NEXT_GEOMETRY_KEY
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // A new revision invalidates instance caches and shadow casters that
+        // compare mesh ids instead of vertex contents.
+        variant.id = next_mesh_id();
+        variant.shadow_geometry_key = variant.id;
         self.state.queue.write_buffer(
             &variant.vertices,
             0,
@@ -3180,6 +3261,147 @@ impl Viewport {
         );
         refresh_variant_bounds(variant, vertices);
         true
+    }
+
+    /// GPU-skinned posed variant: `base` supplies materials, UVs and draw
+    /// sections, while positions/normals are posed by [`Self::skin_variant`].
+    pub(crate) fn gpu_skin_variant(
+        &mut self,
+        base: &GpuMesh,
+        data: &crate::rig::GpuSkinData,
+    ) -> Option<GpuMesh> {
+        if data.rest.is_empty()
+            || data.rest.len() != data.influences.len()
+            || data.rest.len() != base.count as usize
+        {
+            return None;
+        }
+        let layout = self.skin_program().layout.clone();
+        let device = &self.state.device;
+        let rest = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("skin rest"),
+            contents: bytemuck::cast_slice(&data.rest),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let influences = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("skin influences"),
+            contents: bytemuck::cast_slice(&data.influences),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let storage = |label, contents: &[u8]| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents,
+                usage: wgpu::BufferUsages::STORAGE,
+            })
+        };
+        let zero = [0u32; 4];
+        let morph_ranges = if data.morph_ranges.is_empty() {
+            storage("skin morph ranges", bytemuck::cast_slice(&zero))
+        } else {
+            storage("skin morph ranges", bytemuck::cast_slice(&data.morph_ranges))
+        };
+        let morph_entries = if data.morph_entries.is_empty() {
+            storage("skin morph entries", bytemuck::cast_slice(&zero))
+        } else {
+            storage("skin morph entries", bytemuck::cast_slice(&data.morph_entries))
+        };
+        let morph_deltas = if data.morph_deltas.is_empty() {
+            storage("skin morph deltas", bytemuck::cast_slice(&[0.0f32; 6]))
+        } else {
+            storage("skin morph deltas", bytemuck::cast_slice(&data.morph_deltas))
+        };
+        let palette = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("skin palette"),
+            size: (data.joints * std::mem::size_of::<crate::rig::GpuJoint>()).max(16) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let weights = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("skin morph weights"),
+            size: 64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let posed = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("skinned character"),
+            size: (data.rest.len() * std::mem::size_of::<Vertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX
+                | wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gpu skinning"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: rest.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: influences.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: palette.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: posed.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: weights.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: morph_ranges.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: morph_entries.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: morph_deltas.as_entire_binding() },
+            ],
+        });
+        let mut variant = base.clone();
+        variant.id = next_mesh_id();
+        variant.shadow_geometry_key = variant.id;
+        // Posed bounds are only known after skinning; skipping the cull keeps
+        // moving limbs from being clipped by the rest-pose box.
+        variant.draw_bounds = None;
+        variant.vertices = posed;
+        variant.skin = Some(GpuSkin { palette, weights, group, joints: data.joints });
+        Some(variant)
+    }
+
+    /// Skin one posed variant on the GPU, publishing its palette and morph
+    /// weights. Returns false when the variant was not built by
+    /// [`Self::gpu_skin_variant`].
+    pub(crate) fn skin_variant(
+        &mut self,
+        variant: &mut GpuMesh,
+        palette: &[crate::rig::GpuJoint],
+        weights: &[f32; crate::mouth::MORPH_COUNT],
+    ) -> bool {
+        let Some(skin) = variant.skin.as_ref() else {
+            return false;
+        };
+        if palette.len() != skin.joints || variant.count == 0 {
+            return false;
+        }
+        let (group, palette_buffer, weights_buffer) =
+            (skin.group.clone(), skin.palette.clone(), skin.weights.clone());
+        let pipeline = self.skin_program().pipeline.clone();
+        let mut padded = [0.0f32; 16];
+        padded[..weights.len()].copy_from_slice(weights);
+        self.state.queue.write_buffer(&palette_buffer, 0, bytemuck::cast_slice(palette));
+        self.state.queue.write_buffer(&weights_buffer, 0, bytemuck::cast_slice(&padded));
+        let mut encoder = self.state.device.create_command_encoder(
+            &wgpu::CommandEncoderDescriptor { label: Some("gpu skinning") },
+        );
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("gpu skinning"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(variant.count.div_ceil(64), 1, 1);
+        }
+        self.state.queue.submit([encoder.finish()]);
+        variant.id = next_mesh_id();
+        variant.shadow_geometry_key = variant.id;
+        true
+    }
+
+    fn skin_program(&mut self) -> &SkinProgram {
+        if self.skin.is_none() {
+            self.skin = Some(SkinProgram::new(&self.state.device));
+        }
+        self.skin.as_ref().expect("skin program was just created")
     }
 
     pub fn upload_landscape(&self, mesh: &Mesh, stage: bool) -> GpuMesh {
@@ -4239,7 +4461,6 @@ fn upload_vertices(device: &wgpu::Device, vertices: &[Vertex], label: &str) -> G
     } else {
         vertices
     };
-    static NEXT_MESH: AtomicU64 = AtomicU64::new(1);
     let mut shadow_key = crate::light_bake::Fingerprint::new();
     shadow_key.integer(vertices.len() as u64);
     for vertex in vertices {
@@ -4255,11 +4476,14 @@ fn upload_vertices(device: &wgpu::Device, vertices: &[Vertex], label: &str) -> G
         surface: 0.0,
         terrain_half_extent: [0.; 2],
         textured: None,
-        id: NEXT_MESH.fetch_add(1, Ordering::Relaxed),
+        skin: None,
+        id: next_mesh_id(),
         vertices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label),
             contents: bytemuck::cast_slice(data),
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::VERTEX
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::STORAGE,
         }),
         count: vertices.len() as u32,
     }
@@ -4293,6 +4517,10 @@ mod environment_tests;
 #[cfg(test)]
 #[path = "viewport_capture_seed_tests.rs"]
 mod capture_seed_tests;
+
+#[cfg(test)]
+#[path = "viewport_skin_tests.rs"]
+mod skin_tests;
 
 #[cfg(test)]
 mod tests {

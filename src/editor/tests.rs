@@ -2650,6 +2650,30 @@ fn profile_vrm_smooth_demo_frame_cost() -> Result<()> {
         evaluated += t.elapsed();
         rigs.push((rig.clone(), sample));
     }
+    for (n, (rig, _)) in rigs.iter().enumerate() {
+        let span_vertices: usize = rig.spans.iter().map(|s| s.vertices.len()).sum();
+        let morph_entries: usize = rig
+            .spans
+            .iter()
+            .map(|s| s.morphs.iter().map(Vec::len).sum::<usize>())
+            .sum();
+        eprintln!(
+            "rig {n}: {} spans, {span_vertices} span vertices, source {}, morph entries {morph_entries} ({:.2} MiB)",
+            rig.spans.len(),
+            rig.source.len(),
+            morph_entries as f64 * 24.0 / (1024.0 * 1024.0),
+        );
+    }
+    let mut distinct = 0;
+    for (n, (rig, sample)) in rigs.iter().enumerate() {
+        if !rigs[..n]
+            .iter()
+            .any(|(r, s)| std::sync::Arc::ptr_eq(r, rig) && s == sample)
+        {
+            distinct += 1;
+        }
+    }
+    eprintln!("{} live rigs, {distinct} distinct (rig, sample) poses", rigs.len());
     let vertices_total: u64 = rigs
         .iter()
         .filter_map(|(rig, sample)| rig.skin_sample(*sample))

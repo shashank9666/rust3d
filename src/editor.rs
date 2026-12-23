@@ -1299,11 +1299,42 @@ impl Editor {
             }
             jobs.push((i, rig.clone(), sample, key));
         }
-        // Skinning is independent per live rig; spread it over the cores and
-        // keep GPU uploads serial afterwards.
+        // Pose the live rigs: on the GPU when the sample's morphs are inert,
+        // otherwise on the CPU (spread over the cores, uploads serial).
+        let mut cpu = Vec::new();
+        for (i, rig, sample, key) in jobs {
+            let matching = self.posed_meshes.get(&i).is_some_and(|old| {
+                old.original == key && std::sync::Arc::ptr_eq(&old.rig, &rig)
+            });
+            if let Some(palette) = rig.gpu_skin_palette(sample) {
+                let weights = rig.morph_weights(sample);
+                if matching {
+                    let old = self.posed_meshes.get_mut(&i).expect("checked above");
+                    if self.gpu.skin_variant(&mut old.mesh, &palette, &weights) {
+                        old.sample = sample;
+                        continue;
+                    }
+                } else if let Some(data) = rig.gpu_skin_data() {
+                    let base = self
+                        .asset_modes
+                        .mesh_for(&self.project, selected, i)
+                        .or_else(|| self.meshes.get(self.project.actors[i].asset));
+                    if let Some(base) = base {
+                        if let Some(mut mesh) = self.gpu.gpu_skin_variant(base, &data) {
+                            if self.gpu.skin_variant(&mut mesh, &palette, &weights) {
+                                self.posed_meshes
+                                    .insert(i, PosedMesh { original: key, rig, sample, mesh });
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            cpu.push((i, rig, sample, key));
+        }
         let posed: Vec<(usize, std::sync::Arc<crate::rig::Rig>, crate::rig::Sample, u64, Option<Vec<crate::mesh::Vertex>>)> =
             std::thread::scope(|scope| {
-                let handles: Vec<_> = jobs
+                let handles: Vec<_> = cpu
                     .into_iter()
                     .map(|(i, rig, sample, key)| {
                         scope.spawn(move || {

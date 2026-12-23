@@ -2888,8 +2888,39 @@ impl Editor {
                 let bloom_taps = performance.bloom_taps();
                 let preview_dof = post_show.depth_of_field;
                 self.gpu.display_grade = if bloom_taps > 0 {
-                    let grade = camera_settings
+                    let mut grade = camera_settings
                         .map_or_else(|| self.display_grade(), |settings| settings.apply_post(self.display_grade()));
+                    // Post-process volumes (unbound or camera-inside bounds), sorted by priority.
+                    let cam_pos = self.camera.target;
+                    let mut volumes: Vec<(f32, f32, crate::project::PostProcessSettings)> = Vec::new();
+                    for actor in &self.project.actors {
+                        let Some(crate::project::SceneActor::Volume(v)) = &actor.scene else { continue; };
+                        let Some(post) = v.post else { continue; };
+                        if v.blend_weight <= 0.0 { continue; }
+                        let inside = v.unbound || {
+                            let local = glam::Quat::from_euler(glam::EulerRot::YXZ, actor.rotation.y.to_radians(), actor.rotation.x.to_radians(), actor.rotation.z.to_radians()).inverse() * (cam_pos - actor.position);
+                            local.x.abs() <= v.size.x * 0.5 && local.y.abs() <= v.size.y * 0.5 && local.z.abs() <= v.size.z * 0.5
+                        };
+                        if inside { volumes.push((v.priority, v.blend_weight, post)); }
+                    }
+                    volumes.sort_by(|a,b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                    for (_, w, post) in volumes {
+                        let g = post.apply(grade);
+                        let t = w.clamp(0.0, 1.0);
+                        grade.contrast += (g.contrast - grade.contrast) * t;
+                        grade.saturation += (g.saturation - grade.saturation) * t;
+                        grade.vignette += (g.vignette - grade.vignette) * t;
+                        grade.film_grain += (g.film_grain - grade.film_grain) * t;
+                        grade.bloom += (g.bloom - grade.bloom) * t;
+                        grade.bloom_threshold += (g.bloom_threshold - grade.bloom_threshold) * t;
+                        grade.lens_flare += (g.lens_flare - grade.lens_flare) * t;
+                        grade.lens_flare_threshold += (g.lens_flare_threshold - grade.lens_flare_threshold) * t;
+                        grade.chromatic_aberration += (g.chromatic_aberration - grade.chromatic_aberration) * t;
+                        grade.temperature += (g.temperature - grade.temperature) * t;
+                        grade.tint += (g.tint - grade.tint) * t;
+                        grade.gamma += (g.gamma - grade.gamma) * t;
+                        grade.sharpen += (g.sharpen - grade.sharpen) * t;
+                    }
                     crate::viewport::DisplayGrade { bloom_taps, ..post_show.apply(grade) }
                 } else {
                     Default::default()

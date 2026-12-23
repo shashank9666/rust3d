@@ -138,6 +138,10 @@ impl SceneActorKind {
             K::Volume => SceneActor::Volume(VolumeSettings {
                 size: Vec3::splat(6.),
                 room_lighting: false,
+                unbound: false,
+                priority: 0.0,
+                blend_weight: 1.0,
+                post: None,
             }),
         }
     }
@@ -851,7 +855,17 @@ pub struct VolumeSettings {
     pub size: Vec3,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) room_lighting: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unbound: bool,
+    #[serde(default)]
+    pub priority: f32,
+    #[serde(default = "default_volume_blend_weight")]
+    pub blend_weight: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post: Option<PostProcessSettings>,
 }
+
+fn default_volume_blend_weight() -> f32 { 1.0 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(
@@ -969,6 +983,9 @@ impl SceneActor {
                 v.size.is_finite()
                     && v.size.min_element() >= 0.01
                     && v.size.max_element() <= 10_000.
+                    && v.priority.is_finite()
+                    && (0.0..=1.0).contains(&v.blend_weight)
+                    && v.post.is_none_or(PostProcessSettings::valid)
             }
         }
     }

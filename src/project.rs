@@ -76,6 +76,7 @@ impl SceneActorKind {
             look_at: None,
             focus_tracking: None,
             near_clip_m: None,
+            far_clip_m: None,
             exposure_ev: None,
             motion_blur: false,
             shutter_angle_deg: 180.,
@@ -172,6 +173,9 @@ pub struct CameraSettings {
     /// Optional per-shot clipping distance for better depth precision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub near_clip_m: Option<f32>,
+    /// Optional far clip distance. Unset uses the viewport default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub far_clip_m: Option<f32>,
     /// A fixed camera exposure, in stops. Unset inherits the viewport/export EV.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exposure_ev: Option<f32>,
@@ -588,6 +592,7 @@ impl CameraSettings {
             fov_deg: self.fov_deg,
             projection: crate::viewport::Projection::Perspective,
             near_clip: self.near_clip_m.or(fallback.near_clip),
+            far_clip: self.far_clip_m.or(fallback.far_clip),
             ..fallback
         }
     }
@@ -1020,6 +1025,8 @@ impl SceneActor {
                     && (0.01..=100_000.).contains(&c.focus_distance)
                     && (1. ..=24.).contains(&c.focus_blur_scale)
                     && c.near_clip_m.is_none_or(|near| (0.001..=10.).contains(&near))
+                    && c.far_clip_m.is_none_or(|far| (0.1..=1_000_000.).contains(&far))
+                    && c.near_clip_m.zip(c.far_clip_m).is_none_or(|(n, f)| n < f)
                     && c.exposure_ev.is_none_or(|ev| CAMERA_EXPOSURE_RANGE.contains(&ev))
                     && c.lens.is_none_or(CineLens::valid)
                     && c.post.is_none_or(crate::project::PostProcessSettings::valid)

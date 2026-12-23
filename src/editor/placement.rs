@@ -611,6 +611,15 @@ impl Editor {
                         changed |= number(ui, "Near Clip (m)", near, 0.001..=10., 0.005, 0.10);
                         ui.weak("Higher values separate distant surfaces more precisely, but clip objects near the camera.");
                     }
+                    let mut custom_far = camera.far_clip_m.is_some();
+                    if checkbox(ui, "Override Far Clip", &mut custom_far, false) {
+                        camera.far_clip_m = custom_far.then_some(10000.0);
+                        changed = true;
+                    }
+                    if let Some(far) = &mut camera.far_clip_m {
+                        changed |= number(ui, "Far Clip (m)", far, 0.1..=1_000_000., 1.0, 10000.0);
+                        ui.weak("Lower values can improve depth precision; keep it beyond the shot's furthest visible surface.");
+                    }
                 }
                 egui::CollapsingHeader::new("Exposure")
                     .show(ui, |ui| {

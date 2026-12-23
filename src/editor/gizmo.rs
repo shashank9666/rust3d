@@ -50,27 +50,47 @@ pub(super) struct Gizmo {
     ik_drag: Option<IkDrag>,
 }
 
-/// Draggable IK widgets: an ankle target or its knee pole.
+/// Draggable IK widgets: a limb target or its pole.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum IkHandle {
     FootTarget(usize),
     FootPole(usize),
+    HandTarget(usize),
+    HandPole(usize),
 }
 
 impl IkHandle {
     fn slot(self) -> usize {
         match self {
-            Self::FootTarget(slot) | Self::FootPole(slot) => slot,
+            Self::FootTarget(slot)
+            | Self::FootPole(slot)
+            | Self::HandTarget(slot)
+            | Self::HandPole(slot) => slot,
         }
     }
 
     fn pole(self) -> bool {
-        matches!(self, Self::FootPole(_))
+        matches!(self, Self::FootPole(_) | Self::HandPole(_))
+    }
+
+    fn hand(self) -> bool {
+        matches!(self, Self::HandTarget(_) | Self::HandPole(_))
+    }
+
+    /// Stable id for test widgets and per-handle state.
+    fn key(self) -> (usize, bool, bool) {
+        (self.slot(), self.pole(), self.hand())
     }
 
     fn label(self) -> String {
         let side = if self.slot() == 0 { "Left" } else { "Right" };
-        format!("{side} Foot {}", if self.pole() { "Knee Pole" } else { "IK Target" })
+        let limb = if self.hand() { "Hand" } else { "Foot" };
+        let part = if self.pole() {
+            "Pole"
+        } else {
+            "IK Target"
+        };
+        format!("{side} {limb} {part}")
     }
 }
 
@@ -649,6 +669,36 @@ impl Editor {
                 handles.push((IkHandle::FootPole(foot.slot()), world.transform_point3(pole)));
             }
         }
+        for right in [false, true] {
+            if !(if right { rig.supports_right_hand() } else { rig.supports_left_hand() }) {
+                continue;
+            }
+            let (target_keys, pole_keys) = if right {
+                (&actor.right_hand_keys, &actor.right_hand_pole_keys)
+            } else {
+                (&actor.left_hand_keys, &actor.left_hand_pole_keys)
+            };
+            let mut body = sample;
+            if right {
+                body.right_hand = None;
+            } else {
+                body.left_hand = None;
+            }
+            let original = if right {
+                rig.right_hand_position(body)
+            } else {
+                rig.left_hand_position(body)
+            };
+            let target =
+                crate::pose_ik::sample_hand(target_keys, frame as f32).or(original);
+            let slot = usize::from(right);
+            if let Some(target) = target {
+                handles.push((IkHandle::HandTarget(slot), world.transform_point3(target)));
+            }
+            if let Some(pole) = crate::pose_ik::sample_hand(pole_keys, frame as f32) {
+                handles.push((IkHandle::HandPole(slot), world.transform_point3(pole)));
+            }
+        }
         handles
     }
 
@@ -679,15 +729,34 @@ impl Editor {
                 }
                 self.gizmo.ik_drag = Some(drag);
             } else if drag.model != drag.start {
-                let foot = crate::pose_ik::Foot::ALL[drag.handle.slot().min(1)];
-                self.edit_foot_ik_target(
-                    drag.actor,
-                    foot,
-                    drag.frame,
-                    Some(drag.model),
-                    false,
-                    drag.handle.pole(),
-                );
+                let slot = drag.handle.slot().min(1);
+                match drag.handle {
+                    IkHandle::FootTarget(_) | IkHandle::FootPole(_) => {
+                        let foot = crate::pose_ik::Foot::ALL[slot];
+                        self.edit_foot_ik_target(
+                            drag.actor,
+                            foot,
+                            drag.frame,
+                            Some(drag.model),
+                            false,
+                            drag.handle.pole(),
+                        );
+                    }
+                    IkHandle::HandTarget(_) | IkHandle::HandPole(_) => {
+                        let right = slot == 1;
+                        if drag.handle.pole() {
+                            self.edit_hand_pole(drag.actor, drag.frame, Some(drag.model), right);
+                        } else {
+                            self.edit_hand_target(
+                                drag.actor,
+                                drag.frame,
+                                Some(drag.model),
+                                false,
+                                right,
+                            );
+                        }
+                    }
+                }
             }
             return true;
         }
@@ -797,7 +866,7 @@ impl Editor {
             }
             #[cfg(test)]
             ui.ctx().data_mut(|d| {
-                d.insert_temp(egui::Id::new(("test-ik-handle", handle.slot(), handle.pole())), pos)
+                d.insert_temp(egui::Id::new(("test-ik-handle", handle.key())), pos)
             });
         }
     }
@@ -1010,6 +1079,10 @@ mod tests {
         crate::rig::test_foot_avatar(&file)?;
         let asset = project.import(&file)?;
         let actor = project.place(asset)?;
+        let hand_file = dir.path().join("hand.vrm");
+        crate::rig::test_hand_avatar(&hand_file)?;
+        let hand_asset = project.import(&hand_file)?;
+        let hand_actor = project.place(hand_asset)?;
         let mut app = Editor::from_project(Viewport::new(&state), project)?;
         app.selected_actor = Some(actor);
         app.drawer_open = false;
@@ -1046,7 +1119,7 @@ mod tests {
             frame(&mut app, vec![]);
         }
         let rect = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new("test-viewport-rect"))).unwrap();
-        let handle_id = |pole: bool| egui::Id::new(("test-ik-handle", 0usize, pole));
+        let handle_id = |pole: bool| egui::Id::new(("test-ik-handle", (0usize, pole, false)));
         let target = ctx.data(|d| d.get_temp::<Pos2>(handle_id(false))).expect("ankle handle");
         assert!(rect.contains(target));
         let camera = app.camera;
@@ -1077,6 +1150,21 @@ mod tests {
         let moved_pole = app.project.actors[actor].foot_pole_keys[&Foot::Left][&0];
         assert_ne!(moved_pole, Vec3::new(0., 1., 1.));
         assert_ne!(moved_pole, keyed, "pole drag writes the pole track only");
+
+        // Hand handles use the same pick/drag path on an arm rig.
+        app.selected_actor = Some(hand_actor);
+        for _ in 0..2 {
+            frame(&mut app, vec![]);
+        }
+        let hand_id = egui::Id::new(("test-ik-handle", (0usize, false, true)));
+        let hand = ctx.data(|d| d.get_temp::<Pos2>(hand_id)).expect("hand handle");
+        let end = hand + egui::vec2(28., 16.);
+        frame(&mut app, button(hand, true));
+        frame(&mut app, move_mouse(end));
+        frame(&mut app, button(end, false));
+        assert!(app.project.actors[hand_actor].left_hand_keys.contains_key(&0));
+        app.selected_actor = Some(actor);
+
         assert!(app.save());
         let reopened = Project::open(&app.project.root)?;
         assert_eq!(reopened.actors[actor].foot_pole_keys[&Foot::Left][&0], moved_pole);

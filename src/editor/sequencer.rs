@@ -1029,15 +1029,10 @@ impl Editor {
         ui.ctx().data_mut(|d| d.insert_temp(pole_id, pole));
         ui.horizontal_wrapped(|ui| {
             if ui.button("Set Pole Key").clicked() {
-                let before = self.history_snapshot();
-                let map = if right { &mut self.project.actors[actor].right_hand_pole_keys } else { &mut self.project.actors[actor].left_hand_pole_keys };
-                map.insert(frame, pole);
-                self.record_edit(if right { "Edit Right Hand IK" } else { "Edit Left Hand IK" }, before);
+                self.edit_hand_pole(actor, frame, Some(pole), right);
             }
             if ui.button("Delete Pole Key").clicked() {
-                let before = self.history_snapshot();
-                let map = if right { &mut self.project.actors[actor].right_hand_pole_keys } else { &mut self.project.actors[actor].left_hand_pole_keys };
-                if map.remove(&frame).is_some() { self.record_edit(if right { "Edit Right Hand IK" } else { "Edit Left Hand IK" }, before); }
+                self.edit_hand_pole(actor, frame, None, right);
             }
             if ui.button("Clear Pole Track").clicked() {
                 let before = self.history_snapshot();
@@ -1045,6 +1040,15 @@ impl Editor {
                 if !map.is_empty() { map.clear(); self.record_edit(if right { "Edit Right Hand IK" } else { "Edit Left Hand IK" }, before); }
             }
         });
+    }
+
+    pub(super) fn edit_hand_pole(&mut self, index: usize, frame: u32, pole: Option<Vec3>, right: bool) -> bool {
+        if frame > self.project.sequence.last_frame() || pole.is_some_and(|v| !crate::pose_ik::valid_target(v)) || !self.project.actors.get(index).and_then(|a| self.project.assets.get(a.asset)).and_then(|a| a.mesh.rig.as_ref()).is_some_and(|r| if right { r.supports_right_hand() } else { r.supports_left_hand() }) { return false; }
+        let before = self.history_snapshot();
+        let map = if right { &mut self.project.actors[index].right_hand_pole_keys } else { &mut self.project.actors[index].left_hand_pole_keys };
+        let changed = if let Some(p) = pole { map.insert(frame, p) != Some(p) } else { map.remove(&frame).is_some() };
+        if changed { self.transport.pause(); self.dirty = true; self.record_edit(if right { "Edit Right Hand IK" } else { "Edit Left Hand IK" }, before); }
+        changed
     }
     pub(super) fn edit_hand_target(&mut self, index: usize, frame: u32, target: Option<Vec3>, clear: bool, right: bool) -> bool {
         if frame > self.project.sequence.last_frame()

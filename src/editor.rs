@@ -3004,7 +3004,9 @@ impl Editor {
                         rect.right_top() + Vec2::new(0., 0.5)], Stroke::new(1_f32, BLUE));
                 }
                 if !self.window_ui.hide_viewport_ui && !cinematic && !piloting && self.chrome.show.stats {
-                    let fps = 1. / ctx.input(|i| i.stable_dt).max(0.001);
+                    let dt = ctx.input(|i| i.stable_dt).max(0.001);
+                    let fps = 1. / dt;
+                    let frame_ms = dt * 1000.0;
                     let [rw, rh] = self.gpu.drawable_extent();
                     let [dw, dh] = performance.display_px;
                     let work = self.gpu.work;
@@ -3015,7 +3017,7 @@ impl Editor {
                     let tex = self.gpu.texture_memory();
                     let mib = |bytes| bytes as f64 / (1024. * 1024.);
                     let info = format!(
-                        "{fps:.0} UI FPS | {label}\nRender {rw}x{rh} / Display {dw}x{dh}\n{} geometry draws | {} triangles | Bloom: {bloom}\nMaterial textures (estimate, not VRAM): {:.2} MiB | {} maps\nBase {:.2} + mips {:.2} MiB | Peak {:.2} | Uploaded {:.2} MiB",
+                        "FPS: {fps:.1} | Frame: {frame_ms:.2} ms | {label}\nRender {rw}x{rh} / Display {dw}x{dh}\nDraw calls (geometry): {} | Triangles: {} | Bloom: {bloom}\nMaterial textures (estimate, not VRAM): {:.2} MiB | {} maps\nBase {:.2} + mips {:.2} MiB | Peak {:.2} | Uploaded {:.2} MiB",
                         work.mesh_draws, work.triangles, mib(tex.live.bytes()), tex.live.textures,
                         mib(tex.live.base_bytes), mib(tex.live.mip_bytes), mib(tex.peak_bytes), mib(tex.uploaded_bytes)
                     );

@@ -962,7 +962,7 @@ impl Editor {
         let keyed = item.left_hand_keys.contains_key(&frame);
         let has_keys = !item.left_hand_keys.is_empty();
         ui.strong(format!("Left Hand IK / {frame:04}"));
-        ui.weak("Model-space wrist position.");
+        ui.weak("Model-space wrist position. IK/FK blend: 0 = FK, 1 = IK.");
         ui.horizontal(|ui| {
             for i in 0..3 {
                 ui.add(egui::DragValue::new(&mut target[i]).speed(0.003)
@@ -993,6 +993,47 @@ impl Editor {
                 ui.ctx().data_mut(|d| d.remove::<Vec3>(draft_id));
             }
         }
+
+        // IK/FK blend + pole target (v1)
+        let blend_keys = &self.project.actors[actor].left_hand_ik_blend;
+        let mut blend = blend_keys.get(&frame).copied().or_else(|| blend_keys.range(..=frame).next_back().map(|(_,v)|*v)).unwrap_or(1.0);
+        ui.horizontal(|ui| {
+            ui.label("IK/FK Blend");
+            if ui.add(egui::DragValue::new(&mut blend).range(0.0..=1.0).speed(0.01)).changed() {
+                let before = self.history_snapshot();
+                self.project.actors[actor].left_hand_ik_blend.insert(frame, blend.clamp(0.0,1.0));
+                self.record_edit("Edit Left Hand IK", before);
+            }
+            if ui.small_button("Delete Blend Key").clicked() {
+                let before = self.history_snapshot();
+                if self.project.actors[actor].left_hand_ik_blend.remove(&frame).is_some() { self.record_edit("Edit Left Hand IK", before); }
+            }
+        });
+        let pole_cur = crate::pose_ik::sample_hand(&self.project.actors[actor].left_hand_pole_keys, frame as f32).unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+        let pole_id = ui.id().with(("body-hand-pole", &self.project.root, actor, frame, pole_cur.to_array().map(f32::to_bits)));
+        let mut pole = ui.ctx().data(|d| d.get_temp::<Vec3>(pole_id)).unwrap_or(pole_cur);
+        ui.label("Pole Target (model-space)");
+        ui.horizontal(|ui| {
+            for i in 0..3 {
+                ui.add(egui::DragValue::new(&mut pole[i]).speed(0.003).range(-100_000.0..=100_000.0).max_decimals(4).prefix(format!("{} ", ["X", "Y", "Z"][i])));
+            }
+        });
+        ui.ctx().data_mut(|d| d.insert_temp(pole_id, pole));
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Set Pole Key").clicked() {
+                let before = self.history_snapshot();
+                self.project.actors[actor].left_hand_pole_keys.insert(frame, pole);
+                self.record_edit("Edit Left Hand IK", before);
+            }
+            if ui.button("Delete Pole Key").clicked() {
+                let before = self.history_snapshot();
+                if self.project.actors[actor].left_hand_pole_keys.remove(&frame).is_some() { self.record_edit("Edit Left Hand IK", before); }
+            }
+            if ui.button("Clear Pole Track").clicked() {
+                let before = self.history_snapshot();
+                if !self.project.actors[actor].left_hand_pole_keys.is_empty() { self.project.actors[actor].left_hand_pole_keys.clear(); self.record_edit("Edit Left Hand IK", before); }
+            }
+        });
     }
 
     pub(super) fn edit_hand_target(&mut self, index: usize, frame: u32, target: Option<Vec3>, clear: bool) -> bool {
@@ -1002,15 +1043,18 @@ impl Editor {
                 .and_then(|a| a.mesh.rig.as_ref()).is_some_and(|r| r.supports_left_hand())
         { return false; }
         let before = self.history_snapshot();
-        let keys = &mut self.project.actors[index].left_hand_keys;
         let changed = if clear {
-            let changed = !keys.is_empty();
-            keys.clear();
+            let actor = &mut self.project.actors[index];
+            let mut changed = !actor.left_hand_keys.is_empty();
+            actor.left_hand_keys.clear();
+            if !actor.left_hand_pole_keys.is_empty() { actor.left_hand_pole_keys.clear(); changed = true; }
+            if !actor.left_hand_ik_blend.is_empty() { actor.left_hand_ik_blend.clear(); changed = true; }
             changed
         } else if let Some(target) = target {
+            let keys = &mut self.project.actors[index].left_hand_keys;
             keys.insert(frame, target) != Some(target)
         } else {
-            keys.remove(&frame).is_some()
+            self.project.actors[index].left_hand_keys.remove(&frame).is_some()
         };
         if changed {
             self.transport.pause();

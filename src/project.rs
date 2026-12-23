@@ -281,6 +281,18 @@ pub struct PostProcessSettings {
     pub sharpen: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lens_distortion: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_lift: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_gain: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_wheel_gamma: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neutral_lut: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_exposure: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub convolution_bloom: Option<bool>,
 }
 
 impl PostProcessSettings {
@@ -299,12 +311,19 @@ impl PostProcessSettings {
             && self.gamma.is_none()
             && self.sharpen.is_none()
             && self.lens_distortion.is_none()
+            && self.color_lift.is_none()
+            && self.color_gain.is_none()
+            && self.color_wheel_gamma.is_none()
+            && self.neutral_lut.is_none()
+            && self.auto_exposure.is_none()
+            && self.convolution_bloom.is_none()
     }
 
     pub(crate) fn valid(self) -> bool {
         let inside = |value: Option<f32>, range: std::ops::RangeInclusive<f32>| {
             value.is_none_or(|v| v.is_finite() && range.contains(&v))
         };
+        let rgb = |v: Option<[f32;3]>, r: std::ops::RangeInclusive<f32>| v.is_none_or(|c| c.iter().all(|v| v.is_finite() && r.contains(v)));
         inside(self.contrast, 0.25..=4.)
             && inside(self.saturation, 0. ..=4.)
             && inside(self.vignette, 0. ..=2.)
@@ -319,6 +338,10 @@ impl PostProcessSettings {
             && inside(self.gamma, 0.1..=4.)
             && inside(self.sharpen, 0. ..=1.)
             && inside(self.lens_distortion, -1. ..=1.)
+            && rgb(self.color_lift, -1. ..=1.)
+            && rgb(self.color_gain, 0. ..=2.)
+            && inside(self.color_wheel_gamma, 0.1..=4.)
+            && inside(self.auto_exposure, 0. ..=1.)
     }
 
     /// Layer the authored overrides over an already-resolved project grade.
@@ -344,6 +367,14 @@ impl PostProcessSettings {
         if let Some(v) = self.gamma { grade.gamma = v; }
         if let Some(v) = self.sharpen { grade.sharpen = v; }
         if let Some(v) = self.lens_distortion { grade.lens_distortion = v; }
+        if let Some(v) = self.color_lift { grade.lift = v; }
+        if let Some(v) = self.color_gain { grade.gain = v; }
+        if let Some(v) = self.color_wheel_gamma { grade.wheel_gamma = v; }
+        if let Some(v) = self.neutral_lut { grade.neutral_lut = v; }
+        if let Some(v) = self.auto_exposure { grade.auto_exposure = v; }
+        if let Some(true) = self.convolution_bloom {
+            if grade.bloom > 0.0 { grade.bloom_taps = grade.bloom_taps.max(24); }
+        }
         grade
     }
 }

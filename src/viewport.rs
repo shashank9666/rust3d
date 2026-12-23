@@ -858,6 +858,11 @@ pub struct DisplayGrade {
     pub gamma: f32,
     pub sharpen: f32,
     pub lens_distortion: f32,
+    pub lift: [f32; 3],
+    pub gain: [f32; 3],
+    pub wheel_gamma: f32,
+    pub neutral_lut: bool,
+    pub auto_exposure: f32,
     pub edge_aa: bool,
     pub fxaa: bool,
 }
@@ -882,6 +887,11 @@ impl Default for DisplayGrade {
             gamma: 1.,
             sharpen: 0.,
             lens_distortion: 0.,
+            lift: [0., 0., 0.],
+            gain: [1., 1., 1.],
+            wheel_gamma: 1.,
+            neutral_lut: false,
+            auto_exposure: 0.,
             edge_aa: false,
             fxaa: false,
         }
@@ -903,7 +913,7 @@ pub(crate) use viewport_velocity_blur::Motion as VelocityMotion;
 
 const DISPLAY_SHADER: &str = r#"
 @group(0) @binding(0) var scene: texture_2d<f32>;
-struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec4<f32>, bloom: vec4<f32>, flare: vec4<f32>, color: vec4<f32> };
+struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec4<f32>, bloom: vec4<f32>, flare: vec4<f32>, color: vec4<f32>, wheels0: vec4<f32>, wheels1: vec4<f32> };
 @group(0) @binding(1) var<uniform> display: Display;
 @group(0) @binding(2) var scene_depth: texture_depth_2d;
 @group(1) @binding(0) var aces_lut: texture_3d<f32>;
@@ -1140,6 +1150,14 @@ fn pixel_noise(pixel: vec2<u32>, frame: u32) -> f32 {
 fn apply_grade(source: vec3<f32>, pixel: vec2<f32>) -> vec4<f32> {
     let grade = display.grade;
     var rgb = source;
+    // Auto exposure (simple global approximation; strength in display.color.w).
+    let auto_exp = clamp(display.color.w, 0.0, 1.0);
+    if auto_exp > 0.0001 {
+        let luma0 = max(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0001);
+        let target = 0.18;
+        let adapt = clamp(target / luma0, 0.25, 4.0);
+        rgb *= mix(1.0, adapt, auto_exp);
+    }
     if grade.y != 1.0 {
         rgb = 0.18 * pow(rgb / 0.18, vec3<f32>(grade.y));
     }
@@ -1149,13 +1167,22 @@ fn apply_grade(source: vec3<f32>, pixel: vec2<f32>) -> vec4<f32> {
     if abs(wb_t) > 0.0001 || abs(wb_g) > 0.0001 {
         rgb = max(rgb * vec3<f32>(1.0 + wb_t * 0.25, 1.0 - wb_g * 0.15, 1.0 - wb_t * 0.25), vec3<f32>(0.0));
     }
+    // Color grading wheels (lift/gamma/gain).
+    let lift = display.wheels0.xyz;
+    let wheel_gamma = max(display.wheels0.w, 0.1);
+    let gain = display.wheels1.xyz;
+    rgb = max(rgb * gain + lift, vec3<f32>(0.0));
+    if abs(wheel_gamma - 1.0) > 0.0001 {
+        rgb = pow(max(rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / wheel_gamma));
+    }
     let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     rgb = max(mix(vec3<f32>(luma), rgb, grade.z), vec3<f32>(0.0));
     let sharp = display.flare.w;
     if sharp > 0.0001 {
         rgb = max(mix(vec3<f32>(luma), rgb, 1.0 + sharp * 0.5), vec3<f32>(0.0));
     }
-    if grade.x > 1.5 {
+    let lut_mode = display.wheels1.w;
+    if grade.x > 1.5 && lut_mode < 0.5 {
         rgb = aces_sdr(rgb);
     } else if grade.x > 0.5 {
         // Neutral film-style shoulder, using the peak channel to preserve hue.
@@ -2685,7 +2712,7 @@ impl Viewport {
         };
         let grade_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("display grade"),
-            size: 96,
+            size: 144,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -3932,7 +3959,9 @@ impl Viewport {
             ],
             [grade.bloom, grade.bloom_threshold, f32::from(grade.bloom_taps), grade.gamma],
             [grade.lens_flare, grade.lens_flare_threshold, grade.chromatic_aberration, grade.sharpen],
-            [grade.temperature, grade.tint, grade.lens_distortion, 0.0],
+            [grade.temperature, grade.tint, grade.lens_distortion, grade.auto_exposure.clamp(0.0, 1.0)],
+            [grade.lift[0], grade.lift[1], grade.lift[2], grade.wheel_gamma],
+            [grade.gain[0], grade.gain[1], grade.gain[2], if grade.neutral_lut { 1.0 } else { 0.0 }],
         ];
         queue.write_buffer(&self.grade_buffer, 0, bytemuck::cast_slice(&display_values));
         let bloom_group = self.bloom_filter.encode(

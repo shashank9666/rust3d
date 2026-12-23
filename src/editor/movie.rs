@@ -789,6 +789,10 @@ impl MovieScene {
             grade.gamma += (g.gamma - grade.gamma) * t;
             grade.sharpen += (g.sharpen - grade.sharpen) * t;
             grade.lens_distortion += (g.lens_distortion - grade.lens_distortion) * t;
+            for i in 0..3 { grade.lift[i] += (g.lift[i]-grade.lift[i])*t; grade.gain[i] += (g.gain[i]-grade.gain[i])*t; }
+            grade.wheel_gamma += (g.wheel_gamma - grade.wheel_gamma) * t;
+            grade.auto_exposure += (g.auto_exposure - grade.auto_exposure) * t;
+            if t > 0.5 { grade.neutral_lut = g.neutral_lut; }
         }
         viewport.display_grade = grade;
         viewport.finish_frame = frame;
@@ -1415,7 +1419,22 @@ fn render_frames(
         let shot = edit.as_ref().map(|map| {
             map.at(frame, scene.sequence.camera_cuts()).context("Missing shot at export frame")
         }).transpose()?;
-        if opts.shutter.vector_mode() {
+        let camera_index = shot.map_or_else(|| scene.sequence.cut_at(frame), |record| record.camera);
+        let cam_settings = camera_index.and_then(|idx| scene.actors.get(idx)).and_then(|a| match &a.scene {
+            Some(crate::project::SceneActor::Camera(s)) | Some(crate::project::SceneActor::CineCamera(s)) => Some(*s),
+            _ => None,
+        });
+        let mut shutter = opts.shutter;
+        if let Some(s) = cam_settings {
+            if s.motion_blur {
+                shutter.angle = s.shutter_angle_deg.clamp(0.0, 360.0);
+                if shutter.samples < 2 && shutter.angle > 0.0 { shutter.samples = 2; }
+            } else {
+                shutter.angle = 0.0;
+                shutter.samples = 1;
+            }
+        }
+        if shutter.vector_mode() {
             if frame == opts.first {
                 progress.samples.store(1, Relaxed);
                 progress.sample.store(1, Relaxed);
@@ -1423,7 +1442,7 @@ fn render_frames(
             let source = shot.map_or(frame, |record| record.source);
             let camera = shot.map_or_else(|| scene.sequence.cut_at(frame), |record| record.camera);
             let fallback = shot.map_or(frame as f32, |record| record.source_sample(record.subframe));
-            let window = opts.shutter.vector_exposure(&scene.sequence, frame, shot);
+            let window = shutter.vector_exposure(&scene.sequence, frame, shot);
             let center = window.map_or(fallback, |(_, _, center)| center);
             scene.render_at_camera_with_velocity(
                 viewport, size, source, center, camera, None,
@@ -1433,8 +1452,8 @@ fn render_frames(
             progress.written.fetch_add(1, Relaxed);
             continue;
         }
-        let exposure = shot.map_or_else(|| opts.shutter.times(&scene.sequence, frame), |time| opts.shutter.edit_times(time));
-        let (times, n) = preserve_export_coverage(exposure, opts.shutter.samples);
+        let exposure = shot.map_or_else(|| shutter.times(&scene.sequence, frame), |time| shutter.edit_times(time));
+        let (times, n) = preserve_export_coverage(exposure, shutter.samples);
         if frame == opts.first {
             progress.samples.store(n as u32, Relaxed);
         }

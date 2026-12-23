@@ -2922,6 +2922,10 @@ impl Editor {
                         grade.gamma += (g.gamma - grade.gamma) * t;
                         grade.sharpen += (g.sharpen - grade.sharpen) * t;
                         grade.lens_distortion += (g.lens_distortion - grade.lens_distortion) * t;
+                        for i in 0..3 { grade.lift[i] += (g.lift[i]-grade.lift[i])*t; grade.gain[i] += (g.gain[i]-grade.gain[i])*t; }
+                        grade.wheel_gamma += (g.wheel_gamma - grade.wheel_gamma) * t;
+                        grade.auto_exposure += (g.auto_exposure - grade.auto_exposure) * t;
+                        if t > 0.5 { grade.neutral_lut = g.neutral_lut; }
                     }
                     crate::viewport::DisplayGrade { bloom_taps, ..post_show.apply(grade) }
                 } else {

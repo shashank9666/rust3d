@@ -863,6 +863,10 @@ pub struct DisplayGrade {
     pub wheel_gamma: f32,
     pub neutral_lut: bool,
     pub auto_exposure: f32,
+    pub ssr: f32,
+    pub ssr_max_roughness: f32,
+    pub ao_radius: f32,
+    pub ao_intensity: f32,
     pub edge_aa: bool,
     pub fxaa: bool,
 }
@@ -892,6 +896,10 @@ impl Default for DisplayGrade {
             wheel_gamma: 1.,
             neutral_lut: false,
             auto_exposure: 0.,
+            ssr: 0.,
+            ssr_max_roughness: 0.6,
+            ao_radius: 1.0,
+            ao_intensity: 1.0,
             edge_aa: false,
             fxaa: false,
         }
@@ -913,7 +921,7 @@ pub(crate) use viewport_velocity_blur::Motion as VelocityMotion;
 
 const DISPLAY_SHADER: &str = r#"
 @group(0) @binding(0) var scene: texture_2d<f32>;
-struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec4<f32>, bloom: vec4<f32>, flare: vec4<f32>, color: vec4<f32>, wheels0: vec4<f32>, wheels1: vec4<f32> };
+struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec4<f32>, bloom: vec4<f32>, flare: vec4<f32>, color: vec4<f32>, wheels0: vec4<f32>, wheels1: vec4<f32>, extra: vec4<f32> };
 @group(0) @binding(1) var<uniform> display: Display;
 @group(0) @binding(2) var scene_depth: texture_depth_2d;
 @group(1) @binding(0) var aces_lut: texture_3d<f32>;
@@ -1147,6 +1155,57 @@ fn pixel_noise(pixel: vec2<u32>, frame: u32) -> f32 {
     return f32((n ^ (n >> 16u)) & 65535u) / 65535.0 - 0.5;
 }
 
+fn depth_at(pixel: vec2<i32>) -> f32 {
+    let dims = textureDimensions(scene_depth);
+    let p = clamp(pixel, vec2<i32>(0), vec2<i32>(dims) - 1);
+    return textureLoad(scene_depth, p, 0);
+}
+
+fn view_pos(pixel: vec2<i32>, depth: f32) -> vec3<f32> {
+    let uv = (vec2<f32>(pixel) + 0.5) / max(display.gate.zw, vec2<f32>(1.0));
+    let ndc = vec3<f32>(uv * 2.0 - 1.0, depth);
+    // Approximate view-space reconstruction for screen-space effects.
+    let near = max(display.lens.x, 0.0001);
+    let far = max(display.lens.y, near + 0.001);
+    let z = (near * far) / max(far - depth * (far - near), 0.0001);
+    return vec3<f32>((ndc.x) * z, (-ndc.y) * z, -z);
+}
+
+fn ssr(pixel: vec2<i32>, color: vec3<f32>) -> vec3<f32> {
+    let strength = clamp(display.extra.x, 0.0, 1.0);
+    if strength <= 0.0001 { return color; }
+    let d = depth_at(pixel);
+    if d <= 0.0 || d >= 1.0 { return color; }
+    let p = view_pos(pixel, d);
+    let px = view_pos(pixel + vec2<i32>(1,0), depth_at(pixel + vec2<i32>(1,0)));
+    let py = view_pos(pixel + vec2<i32>(0,1), depth_at(pixel + vec2<i32>(0,1)));
+    var n = normalize(cross(px - p, py - p));
+    if length(n) < 0.0001 { return color; }
+    let v = normalize(-p);
+    let r = reflect(-v, n);
+    var hit = vec3<f32>(0.0);
+    var found = false;
+    var step = 0.02 * max(abs(p.z), 1.0);
+    var ray = p + r * step;
+    for (var i: i32 = 0; i < 24; i = i + 1) {
+        let uv = vec2<f32>(ray.x / max(-ray.z, 0.0001) * 0.5 + 0.5, -ray.y / max(-ray.z, 0.0001) * 0.5 + 0.5);
+        if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) { break; }
+        let sp = vec2<i32>(display.gate.xy + uv * display.gate.zw);
+        let sd = depth_at(sp);
+        let spv = view_pos(sp, sd);
+        if ray.z < spv.z && abs(ray.z - spv.z) < step * 2.0 {
+            hit = max(textureLoad(scene, clamp(sp, vec2<i32>(display.gate.xy), vec2<i32>(display.gate.xy + display.gate.zw) - 1), 0).rgb, vec3<f32>(0.0));
+            found = true;
+            break;
+        }
+        step *= 1.2;
+        ray += r * step;
+    }
+    if !found { return color; }
+    let fres = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 3.0);
+    return mix(color, hit, clamp(strength * (0.2 + 0.8 * fres), 0.0, 0.5));
+}
+
 fn apply_grade(source: vec3<f32>, pixel: vec2<f32>) -> vec4<f32> {
     let grade = display.grade;
     var rgb = source;
@@ -1214,7 +1273,8 @@ fn apply_grade(source: vec3<f32>, pixel: vec2<f32>) -> vec4<f32> {
 @fragment
 fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(p.xy);
-    return apply_grade(spatial_edge(pixel, scene_with_focus(pixel)) + bloom_light(pixel) + lens_ghosts(pixel), p.xy);
+    let base = ssr(pixel, spatial_edge(pixel, scene_with_focus(pixel)));
+    return apply_grade(base + bloom_light(pixel) + lens_ghosts(pixel), p.xy);
 }
 
 @fragment
@@ -2712,7 +2772,7 @@ impl Viewport {
         };
         let grade_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("display grade"),
-            size: 144,
+            size: 160,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -3962,6 +4022,7 @@ impl Viewport {
             [grade.temperature, grade.tint, grade.lens_distortion, grade.auto_exposure.clamp(0.0, 1.0)],
             [grade.lift[0], grade.lift[1], grade.lift[2], grade.wheel_gamma],
             [grade.gain[0], grade.gain[1], grade.gain[2], if grade.neutral_lut { 1.0 } else { 0.0 }],
+            [grade.ssr, grade.ssr_max_roughness, grade.ao_radius, grade.ao_intensity],
         ];
         queue.write_buffer(&self.grade_buffer, 0, bytemuck::cast_slice(&display_values));
         let bloom_group = self.bloom_filter.encode(

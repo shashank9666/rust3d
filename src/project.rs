@@ -293,6 +293,14 @@ pub struct PostProcessSettings {
     pub auto_exposure: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub convolution_bloom: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssr: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssr_max_roughness: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ao_radius: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ao_intensity: Option<f32>,
 }
 
 impl PostProcessSettings {
@@ -317,6 +325,10 @@ impl PostProcessSettings {
             && self.neutral_lut.is_none()
             && self.auto_exposure.is_none()
             && self.convolution_bloom.is_none()
+            && self.ssr.is_none()
+            && self.ssr_max_roughness.is_none()
+            && self.ao_radius.is_none()
+            && self.ao_intensity.is_none()
     }
 
     pub(crate) fn valid(self) -> bool {
@@ -342,6 +354,10 @@ impl PostProcessSettings {
             && rgb(self.color_gain, 0. ..=2.)
             && inside(self.color_wheel_gamma, 0.1..=4.)
             && inside(self.auto_exposure, 0. ..=1.)
+            && inside(self.ssr, 0. ..=1.)
+            && inside(self.ssr_max_roughness, 0. ..=1.)
+            && inside(self.ao_radius, 0. ..=10.)
+            && inside(self.ao_intensity, 0. ..=4.)
     }
 
     /// Layer the authored overrides over an already-resolved project grade.
@@ -375,6 +391,10 @@ impl PostProcessSettings {
         if let Some(true) = self.convolution_bloom {
             if grade.bloom > 0.0 { grade.bloom_taps = grade.bloom_taps.max(24); }
         }
+        if let Some(v) = self.ssr { grade.ssr = v; }
+        if let Some(v) = self.ssr_max_roughness { grade.ssr_max_roughness = v; }
+        if let Some(v) = self.ao_radius { grade.ao_radius = v; }
+        if let Some(v) = self.ao_intensity { grade.ao_intensity = v; }
         grade
     }
 }

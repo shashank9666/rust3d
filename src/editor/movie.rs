@@ -792,6 +792,10 @@ impl MovieScene {
             for i in 0..3 { grade.lift[i] += (g.lift[i]-grade.lift[i])*t; grade.gain[i] += (g.gain[i]-grade.gain[i])*t; }
             grade.wheel_gamma += (g.wheel_gamma - grade.wheel_gamma) * t;
             grade.auto_exposure += (g.auto_exposure - grade.auto_exposure) * t;
+            grade.ssr += (g.ssr - grade.ssr) * t;
+            grade.ssr_max_roughness += (g.ssr_max_roughness - grade.ssr_max_roughness) * t;
+            grade.ao_radius += (g.ao_radius - grade.ao_radius) * t;
+            grade.ao_intensity += (g.ao_intensity - grade.ao_intensity) * t;
             if t > 0.5 { grade.neutral_lut = g.neutral_lut; }
         }
         viewport.display_grade = grade;

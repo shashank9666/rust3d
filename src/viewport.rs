@@ -852,6 +852,7 @@ pub struct DisplayGrade {
     pub bloom_taps: u8,
     pub lens_flare: f32,
     pub lens_flare_threshold: f32,
+    pub chromatic_aberration: f32,
     pub edge_aa: bool,
     pub fxaa: bool,
 }
@@ -870,6 +871,7 @@ impl Default for DisplayGrade {
             bloom_taps: 16,
             lens_flare: 0.,
             lens_flare_threshold: 2.,
+            chromatic_aberration: 0.,
             edge_aa: false,
             fxaa: false,
         }
@@ -924,10 +926,19 @@ fn circle_radius(pixel: vec2<i32>) -> f32 {
 }
 
 fn scene_with_focus(pixel: vec2<i32>) -> vec3<f32> {
-    let color = max(textureLoad(scene, pixel, 0).rgb, vec3<f32>(0.0));
-    if display.lens.w <= 0.0 { return color; }
+    var color = max(textureLoad(scene, pixel, 0).rgb, vec3<f32>(0.0));
+    let ca = display.flare.z;
     let gate_min = vec2<i32>(display.gate.xy);
     let gate_max = gate_min + vec2<i32>(display.gate.zw) - 1;
+    if ca > 0.0 && all(pixel >= gate_min) && all(pixel <= gate_max) {
+        let center = vec2<f32>(gate_min) + 0.5 * display.gate.zw;
+        let dir = (vec2<f32>(pixel) - center) / max(display.gate.zw * 0.5, vec2<f32>(1.0));
+        let shift = vec2<i32>(round(dir * ca * 4.0));
+        let pr = clamp(pixel + shift, gate_min, gate_max);
+        let pb = clamp(pixel - shift, gate_min, gate_max);
+        color = max(vec3<f32>(textureLoad(scene, pr, 0).r, color.g, textureLoad(scene, pb, 0).b), vec3<f32>(0.0));
+    }
+    if display.lens.w <= 0.0 { return color; }
     if any(pixel < gate_min) || any(pixel > gate_max) { return color; }
     let z = linear_depth(textureLoad(scene_depth, pixel, 0));
     let focus = display.lens.z;
@@ -3883,7 +3894,7 @@ impl Viewport {
                 if grade.fxaa { 2. } else { f32::from(grade.edge_aa) },
             ],
             [grade.bloom, grade.bloom_threshold, f32::from(grade.bloom_taps), 0.],
-            [grade.lens_flare, grade.lens_flare_threshold, 0., 0.],
+            [grade.lens_flare, grade.lens_flare_threshold, grade.chromatic_aberration, 0.],
         ];
         queue.write_buffer(&self.grade_buffer, 0, bytemuck::cast_slice(&display_values));
         let bloom_group = self.bloom_filter.encode(

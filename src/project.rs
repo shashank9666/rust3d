@@ -330,6 +330,16 @@ pub struct PostProcessSettings {
     pub highlights_gain: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tone_mapper: Option<ToneMapper>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gi: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gi_radius: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_min_ev: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_max_ev: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chromatic_aberration_start: Option<f32>,
 }
 
 impl PostProcessSettings {
@@ -366,6 +376,11 @@ impl PostProcessSettings {
             && self.midtones_gain.is_none()
             && self.highlights_gain.is_none()
             && self.tone_mapper.is_none()
+            && self.gi.is_none()
+            && self.gi_radius.is_none()
+            && self.exposure_min_ev.is_none()
+            && self.exposure_max_ev.is_none()
+            && self.chromatic_aberration_start.is_none()
     }
 
     pub(crate) fn valid(self) -> bool {
@@ -402,6 +417,11 @@ impl PostProcessSettings {
             && rgb(self.shadows_gain, 0. ..=4.)
             && rgb(self.midtones_gain, 0. ..=4.)
             && rgb(self.highlights_gain, 0. ..=4.)
+            && inside(self.gi, 0. ..=1.)
+            && inside(self.gi_radius, 1. ..=64.)
+            && inside(self.exposure_min_ev, -8. ..=8.)
+            && inside(self.exposure_max_ev, -8. ..=8.)
+            && inside(self.chromatic_aberration_start, 0. ..=1.)
     }
 
     /// Layer the authored overrides over an already-resolved project grade.
@@ -439,6 +459,11 @@ impl PostProcessSettings {
         if let Some(v) = self.ssr_max_roughness { grade.ssr_max_roughness = v; }
         if let Some(v) = self.ao_radius { grade.ao_radius = v; }
         if let Some(v) = self.ao_intensity { grade.ao_intensity = v; }
+        if let Some(v) = self.gi { grade.gi = v; }
+        if let Some(v) = self.gi_radius { grade.gi_radius = v; }
+        if let Some(v) = self.exposure_min_ev { grade.exposure_min_ev = v; }
+        if let Some(v) = self.exposure_max_ev { grade.exposure_max_ev = v; }
+        if let Some(v) = self.chromatic_aberration_start { grade.chromatic_aberration_start = v; }
         if let Some(v) = self.film_toe { grade.film_toe = v; }
         if let Some(v) = self.film_shoulder { grade.film_shoulder = v; }
         if let Some(v) = self.film_black_clip { grade.film_black_clip = v; }
@@ -490,6 +515,12 @@ impl PostProcessSettings {
         grade.ssr_max_roughness += (target.ssr_max_roughness - grade.ssr_max_roughness) * t;
         grade.ao_radius += (target.ao_radius - grade.ao_radius) * t;
         grade.ao_intensity += (target.ao_intensity - grade.ao_intensity) * t;
+        grade.gi += (target.gi - grade.gi) * t;
+        grade.gi_radius += (target.gi_radius - grade.gi_radius) * t;
+        grade.exposure_min_ev += (target.exposure_min_ev - grade.exposure_min_ev) * t;
+        grade.exposure_max_ev += (target.exposure_max_ev - grade.exposure_max_ev) * t;
+        grade.chromatic_aberration_start +=
+            (target.chromatic_aberration_start - grade.chromatic_aberration_start) * t;
         grade.film_toe += (target.film_toe - grade.film_toe) * t;
         grade.film_shoulder += (target.film_shoulder - grade.film_shoulder) * t;
         grade.film_black_clip += (target.film_black_clip - grade.film_black_clip) * t;
@@ -3156,6 +3187,27 @@ fn film_curve_and_range_grades_apply_blend_and_validate() {
     let roundtrip: PostProcessSettings =
         serde_json::from_slice(&serde_json::to_vec(&post).unwrap()).unwrap();
     assert_eq!(roundtrip, post);
+
+    let lens = PostProcessSettings {
+        gi: Some(0.4),
+        gi_radius: Some(20.),
+        exposure_min_ev: Some(-3.),
+        exposure_max_ev: Some(3.),
+        chromatic_aberration_start: Some(0.35),
+        ..Default::default()
+    };
+    assert!(lens.valid());
+    let graded = lens.apply(DisplayGrade::default());
+    assert_eq!((graded.gi, graded.gi_radius), (0.4, 20.));
+    assert_eq!((graded.exposure_min_ev, graded.exposure_max_ev), (-3., 3.));
+    assert_eq!(graded.chromatic_aberration_start, 0.35);
+    for bad in [
+        PostProcessSettings { gi: Some(2.), ..Default::default() },
+        PostProcessSettings { gi_radius: Some(0.), ..Default::default() },
+        PostProcessSettings { chromatic_aberration_start: Some(1.5), ..Default::default() },
+    ] {
+        assert!(!bad.valid());
+    }
 }
 
 #[cfg(test)]

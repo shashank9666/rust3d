@@ -17,7 +17,7 @@ fn film_curve_and_range_grades_change_rendered_pixels() -> Result<()> {
     let mut view = Viewport::new(&state);
     let model = crate::import::load(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("fixtures/import/material-panels.glb"),
+            .join("fixtures/demo/Studio sculpture.obj"),
     )?;
     let mesh = view.upload(&model);
     let camera = OrbitCamera { target: Vec3::ZERO, distance: 4.5, yaw: 0., pitch: 0. };
@@ -54,6 +54,23 @@ fn film_curve_and_range_grades_change_rendered_pixels() -> Result<()> {
         DisplayGrade { film_black_clip: 0.2, film_white_clip: 0.8, ..Default::default() },
     )?;
     assert_ne!(base, clipped, "black/white clip must reach the picture");
+    let bounced = draw(
+        &mut view,
+        DisplayGrade { gi: 1.0, gi_radius: 32., ..Default::default() },
+    )?;
+    assert_ne!(base, bounced, "screen-space GI must reach the picture");
+    let pinned = draw(
+        &mut view,
+        DisplayGrade {
+            auto_exposure: 1.0,
+            exposure_min_ev: 0.0,
+            exposure_max_ev: 0.0,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(pinned, base, "a zero EV window pins auto exposure to 1");
+    let auto = draw(&mut view, DisplayGrade { auto_exposure: 1.0, ..Default::default() })?;
+    assert_ne!(base, auto, "auto exposure must reach the picture");
 
     // A custom .cube LUT replaces the ACES volume and can be cleared again.
     let brightness = |bytes: &[u8]| {

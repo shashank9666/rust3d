@@ -1327,6 +1327,11 @@ fn post_process_fields(
     changed |= optional_number(ui, "SSR Max Roughness", &mut post.ssr_max_roughness, 0.6, 0. ..=1., 0.01);
     changed |= optional_number(ui, "AO Radius", &mut post.ao_radius, 0.42, 0. ..=10., 0.01);
     changed |= optional_number(ui, "AO Intensity", &mut post.ao_intensity, 0.65, 0. ..=4., 0.01);
+    changed |= optional_number(ui, "Screen-Space GI", &mut post.gi, 0.35, 0. ..=1., 0.01);
+    changed |= optional_number(ui, "GI Radius (px)", &mut post.gi_radius, 12., 1. ..=64., 0.5);
+    changed |= optional_number(ui, "Auto Exposure Min EV", &mut post.exposure_min_ev, -2., -8. ..=8., 0.1);
+    changed |= optional_number(ui, "Auto Exposure Max EV", &mut post.exposure_max_ev, 2., -8. ..=8., 0.1);
+    changed |= optional_number(ui, "Chromatic Aberration Start", &mut post.chromatic_aberration_start, 0., 0. ..=1., 0.01);
     ui.horizontal(|ui| {
         use crate::project::ToneMapper;
         ui.label("Tone Mapper");

@@ -873,6 +873,8 @@ pub struct DisplayGrade {
     pub lens_flare: f32,
     pub lens_flare_threshold: f32,
     pub chromatic_aberration: f32,
+    /// Normalized radius where chromatic aberration starts fading in.
+    pub chromatic_aberration_start: f32,
     pub temperature: f32,
     pub tint: f32,
     pub gamma: f32,
@@ -897,6 +899,12 @@ pub struct DisplayGrade {
     pub ssr_max_roughness: f32,
     pub ao_radius: f32,
     pub ao_intensity: f32,
+    /// Screen-space one-bounce GI gather strength and pixel radius.
+    pub gi: f32,
+    pub gi_radius: f32,
+    /// Auto-exposure adaptation limits in stops around the metered value.
+    pub exposure_min_ev: f32,
+    pub exposure_max_ev: f32,
     pub edge_aa: bool,
     pub fxaa: bool,
 }
@@ -916,6 +924,7 @@ impl Default for DisplayGrade {
             lens_flare: 0.,
             lens_flare_threshold: 2.,
             chromatic_aberration: 0.,
+            chromatic_aberration_start: 0.,
             temperature: 0.,
             tint: 0.,
             gamma: 1.,
@@ -937,6 +946,10 @@ impl Default for DisplayGrade {
             ssr_max_roughness: 0.6,
             ao_radius: 0.42,
             ao_intensity: 0.65,
+            gi: 0.,
+            gi_radius: 12.,
+            exposure_min_ev: -2.,
+            exposure_max_ev: 2.,
             edge_aa: false,
             fxaa: false,
         }
@@ -957,11 +970,11 @@ mod viewport_velocity_blur;
 pub(crate) use viewport_velocity_blur::Motion as VelocityMotion;
 
 // One vec4 per member of the WGSL Display uniform.
-type DisplayValues = [[f32; 4]; 14];
+type DisplayValues = [[f32; 4]; 16];
 const DISPLAY_BUFFER_SIZE: u64 = std::mem::size_of::<DisplayValues>() as u64;
 const DISPLAY_SHADER: &str = r#"
 @group(0) @binding(0) var scene: texture_2d<f32>;
-struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec4<f32>, bloom: vec4<f32>, flare: vec4<f32>, color: vec4<f32>, wheels0: vec4<f32>, wheels1: vec4<f32>, extra: vec4<f32>, film: vec4<f32>, shadows: vec4<f32>, midtones: vec4<f32>, highlights: vec4<f32> };
+struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec4<f32>, bloom: vec4<f32>, flare: vec4<f32>, color: vec4<f32>, wheels0: vec4<f32>, wheels1: vec4<f32>, extra: vec4<f32>, film: vec4<f32>, shadows: vec4<f32>, midtones: vec4<f32>, highlights: vec4<f32>, extra2: vec4<f32>, extra3: vec4<f32> };
 @group(0) @binding(1) var<uniform> display: Display;
 @group(0) @binding(2) var scene_depth: texture_depth_2d;
 @group(1) @binding(0) var aces_lut: texture_3d<f32>;
@@ -1014,7 +1027,9 @@ fn scene_with_focus(pixel: vec2<i32>) -> vec3<f32> {
     if ca > 0.0 && all(src_pixel >= gate_min) && all(src_pixel <= gate_max) {
         let center = vec2<f32>(gate_min) + 0.5 * display.gate.zw;
         let dir = (vec2<f32>(src_pixel) - center) / max(display.gate.zw * 0.5, vec2<f32>(1.0));
-        let shift = vec2<i32>(round(dir * ca * 4.0));
+        let start = clamp(display.extra3.x, 0.0, 0.999);
+        let fade = smoothstep(start, 1.0, length(dir));
+        let shift = vec2<i32>(round(dir * ca * 4.0 * fade));
         let pr = clamp(src_pixel + shift, gate_min, gate_max);
         let pb = clamp(src_pixel - shift, gate_min, gate_max);
         color = max(vec3<f32>(textureLoad(scene, pr, 0).r, color.g, textureLoad(scene, pb, 0).b), vec3<f32>(0.0));
@@ -1273,15 +1288,77 @@ fn range_grade(rgb: vec3<f32>, shadows: vec3<f32>, midtones: vec3<f32>, highligh
     );
 }
 
+// One-bounce screen-space GI: gather visible neighborhood radiance weighted
+// by hemisphere orientation and inverse distance. Off-screen light is lost.
+fn ssgi(pixel: vec2<i32>, color: vec3<f32>) -> vec3<f32> {
+    let strength = clamp(display.extra2.x, 0.0, 1.0);
+    if strength <= 0.0001 { return color; }
+    let center_depth = depth_at(pixel);
+    if center_depth <= 0.0 || center_depth >= 1.0 { return color; }
+    let center = view_pos(pixel, center_depth);
+    let px = view_pos(pixel + vec2<i32>(1, 0), depth_at(pixel + vec2<i32>(1, 0)));
+    let py = view_pos(pixel + vec2<i32>(0, 1), depth_at(pixel + vec2<i32>(0, 1)));
+    let raw_normal = cross(px - center, py - center);
+    if length(raw_normal) < 0.0001 { return color; }
+    let normal = normalize(raw_normal);
+    let radius = clamp(display.extra2.y, 1.0, 64.0);
+    let max_distance = max(abs(center.z) * 0.25, 0.25);
+    let low = vec2<i32>(display.gate.xy);
+    let high = vec2<i32>(display.gate.xy + display.gate.zw) - vec2<i32>(1);
+    var bounce = vec3<f32>(0.0);
+    var total = 0.0;
+    // Golden-angle spiral keeps successive taps decorrelated.
+    for (var k = 0; k < 8; k = k + 1) {
+        let angle = f32(k) * 2.3999632;
+        let reach = radius * sqrt((f32(k) + 0.5) / 8.0);
+        let offset = vec2<i32>(vec2<f32>(cos(angle), sin(angle)) * reach);
+        let sp = clamp(pixel + offset, low, high);
+        let d = depth_at(sp);
+        if d <= 0.0 || d >= 1.0 { continue; }
+        let sample_position = view_pos(sp, d);
+        let delta = sample_position - center;
+        let distance = length(delta);
+        if distance < 0.0001 || distance > max_distance { continue; }
+        let cosine = max(dot(delta / distance, normal), 0.0);
+        if cosine <= 0.0 { continue; }
+        let weight = cosine / (1.0 + distance * distance);
+        bounce += max(textureLoad(scene, sp, 0).rgb, vec3<f32>(0.0)) * weight;
+        total += weight;
+    }
+    if total <= 0.0001 { return color; }
+    return color + bounce / total * strength;
+}
+
+/// Average frame luminance from a fixed 4x4 stratified sample. Every pixel
+/// meters the same image, so exposure is global instead of local.
+fn metered_luminance() -> f32 {
+    let lo = vec2<i32>(display.gate.xy);
+    let hi = vec2<i32>(display.gate.xy + display.gate.zw) - vec2<i32>(1);
+    var total = 0.0;
+    for (var y = 0; y < 4; y = y + 1) {
+        for (var x = 0; x < 4; x = x + 1) {
+            let t = (vec2<f32>(f32(x), f32(y)) + 0.5) / 4.0;
+            let sp = clamp(vec2<i32>(display.gate.xy + t * display.gate.zw), lo, hi);
+            let rgb = clamp(textureLoad(scene, sp, 0).rgb, vec3<f32>(0.0), vec3<f32>(64.0));
+            total += log2(1.0 + 100.0 * dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)));
+        }
+    }
+    return max((exp2(total / 16.0) - 1.0) / 100.0, 0.0001);
+}
+
 fn apply_grade(source: vec3<f32>, pixel: vec2<f32>) -> vec4<f32> {
     let grade = display.grade;
     var rgb = source;
-    // Auto exposure (simple global approximation; strength in display.color.w).
+    // Auto exposure meters the whole frame, then clamps the adaptation in EV
+    // (strength in display.color.w).
     let auto_exp = clamp(display.color.w, 0.0, 1.0);
     if auto_exp > 0.0001 {
-        let luma0 = max(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0001);
         let target_luma = 0.18;
-        let adapt = clamp(target_luma / luma0, 0.25, 4.0);
+        let adapt = exp2(clamp(
+            log2(target_luma / metered_luminance()),
+            display.extra2.z,
+            display.extra2.w,
+        ));
         rgb *= mix(1.0, adapt, auto_exp);
     }
     if grade.y != 1.0 {
@@ -1354,7 +1431,8 @@ fn apply_grade(source: vec3<f32>, pixel: vec2<f32>) -> vec4<f32> {
 @fragment
 fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(p.xy);
-    let base = ssr(pixel, spatial_edge(pixel, scene_with_focus(pixel)));
+    let lit = ssgi(pixel, spatial_edge(pixel, scene_with_focus(pixel)));
+    let base = ssr(pixel, lit);
     return apply_grade(base + bloom_light(pixel) + lens_ghosts(pixel), p.xy);
 }
 
@@ -4403,6 +4481,8 @@ impl Viewport {
             [grade.shadows[0], grade.shadows[1], grade.shadows[2], self.custom_lut.map_or(0.0, |size| size as f32)],
             [grade.midtones[0], grade.midtones[1], grade.midtones[2], 0.0],
             [grade.highlights[0], grade.highlights[1], grade.highlights[2], 0.0],
+            [grade.gi, grade.gi_radius, grade.exposure_min_ev, grade.exposure_max_ev],
+            [grade.chromatic_aberration_start, 0.0, 0.0, 0.0],
         ];
         queue.write_buffer(&self.grade_buffer, 0, bytemuck::cast_slice(&display_values));
         let bloom_group = self.bloom_filter.encode(

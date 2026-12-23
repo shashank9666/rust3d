@@ -619,7 +619,8 @@ fn screen_ambient_visibility(world: vec3<f32>, normal: vec3<f32>) -> f32 {
     let uv = clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5;
     let size = vec2<f32>(textureDimensions(contact_depth_map));
     let ortho = camera.view_settings.x > 0.5;
-    let radius = 0.42;
+    let radius = max(scene.weather_ground.z, 0.01);
+    let ao_strength = clamp(scene.weather_ground.w, 0.0, 4.0);
     let receiver_depth = dot(world - eye, forward);
     let scale = select(max(receiver_depth, 0.01), 1.0, ortho);
     let radius_uv = radius * 0.5 / max(vec2<f32>(length(camera.ray_x.xyz), length(camera.ray_y.xyz)) * scale, vec2<f32>(0.0001));
@@ -644,7 +645,7 @@ fn screen_ambient_visibility(world: vec3<f32>, normal: vec3<f32>) -> f32 {
         }
         total += horizon;
     }
-    return 1.0 - 0.65 * total / 8.0;
+    return 1.0 - ao_strength * total / 8.0;
 }
 
 // Artistic thin water film, limited to upward-facing ground within 22 cm

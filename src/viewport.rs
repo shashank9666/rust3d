@@ -898,8 +898,8 @@ impl Default for DisplayGrade {
             auto_exposure: 0.,
             ssr: 0.,
             ssr_max_roughness: 0.6,
-            ao_radius: 1.0,
-            ao_intensity: 1.0,
+            ao_radius: 0.42,
+            ao_intensity: 0.65,
             edge_aa: false,
             fxaa: false,
         }
@@ -1809,7 +1809,8 @@ impl LakePass {
 impl SceneEffects {
     fn apply_weather(&mut self, weather: crate::weather::Sample) {
         self.aerial[3] = weather.flash;
-        self.weather_ground = [weather.conditions.wetness, weather.ground_height_m, 0., 0.];
+        self.weather_ground[0] = weather.conditions.wetness;
+        self.weather_ground[1] = weather.ground_height_m;
         if self.aerial[2] > 0. {
             self.fog[3] = weather.conditions.fog_density;
         }
@@ -3527,6 +3528,8 @@ impl Viewport {
         self.scene_effects.display[0] = mode as u8 as f32;
         let ao = self.screen_ambient_occlusion && !self.unlit && mode == ViewMode::Lit;
         self.scene_effects.display[3] = (((self.scene_effects.display[3] as u32) & 127) | (u32::from(ao) << 7)) as f32;
+        self.scene_effects.weather_ground[2] = self.display_grade.ao_radius.max(0.01);
+        self.scene_effects.weather_ground[3] = self.display_grade.ao_intensity.clamp(0.0, 4.0);
         self.scene_effects.display[1] = f32::from(self.outdoor);
         let camera_basis = camera.basis(config);
         let lake_count = if self.supports_lakes() {

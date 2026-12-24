@@ -453,7 +453,7 @@ impl Editor {
         let slot = super::workspace::DockPanel::Sequencer;
         let available = ctx.available_rect().height();
         let max = (available * 0.59).clamp(152., 540.);
-        let height = self.dock_size(slot, 205., 152., max);
+        let height = self.dock_size(slot, 240., 152., max);
         let response = egui::TopBottomPanel::bottom(slot.key())
             .resizable(false)
             .exact_height(height)
@@ -1522,6 +1522,14 @@ impl Editor {
 
     pub(super) fn sequencer_body(&mut self, ui: &mut egui::Ui) {
         self.sequencer_command_shortcuts(ui);
+        // Keep transport attached to the bottom edge even when the command row
+        // wraps or the track list is taller than a resized dock.
+        let body = ui.available_rect_before_wrap();
+        let transport_height = ui.spacing().interact_size.y.max(22.) + 8.;
+        let transport_rect = Rect::from_min_max(
+            Pos2::new(body.left(), (body.bottom() - transport_height).max(body.top())),
+            body.right_bottom(),
+        );
         let fps = self.project.sequence.fps;
         let frame = self.transport.frame();
         let selected = self.selected_actor;
@@ -1889,7 +1897,8 @@ impl Editor {
         let search = self.track_search.trim().to_lowercase();
         egui::ScrollArea::vertical()
             .id_salt("sequencer_tracks")
-            .max_height((ui.available_height() - 32.).max(22.))
+            .max_height((transport_rect.top() - ui.cursor().top() - ui.spacing().item_spacing.y).max(0.))
+            .min_scrolled_height(0.)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let mut shown = self.camera_cut_row(ui, time, x);
@@ -2535,8 +2544,12 @@ impl Editor {
             self.seek_sequence(frame);
         }
 
-        ui.separator();
-        ui.horizontal(|ui| {
+        let mut footer = ui.new_child(egui::UiBuilder::new()
+            .id_salt("sequencer-transport")
+            .max_rect(transport_rect));
+        footer.set_clip_rect(ui.clip_rect().intersect(transport_rect));
+        footer.separator();
+        footer.horizontal(|ui| {
             let frame = self.transport.frame();
             let keys = selected.and_then(|i| self.project.sequence.tracks.get(&i));
             let prev = keys.and_then(|k| k.range(..frame).next_back().map(|(&f, _)| f));

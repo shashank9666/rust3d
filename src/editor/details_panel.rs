@@ -27,9 +27,84 @@ impl DetailPage {
 }
 
 #[derive(Clone, Default)]
-struct DetailState {
+pub(super) struct DetailState {
     page: DetailPage,
     search: String,
+    favorites_only: bool,
+    favorites: std::collections::BTreeSet<String>,
+}
+
+const ACTIVE_DETAIL_ROOT: &str = "details-active-root";
+
+fn detail_state_id(root: &std::path::Path) -> egui::Id {
+    egui::Id::new(("details-tabs", root))
+}
+
+fn load_detail_state(ctx: &egui::Context, root: &std::path::Path) -> DetailState {
+    ctx.data(|d| d.get_temp::<DetailState>(detail_state_id(root)))
+        .unwrap_or_default()
+}
+
+pub(super) fn favorites_only(ctx: &egui::Context, root: &std::path::Path) -> bool {
+    load_detail_state(ctx, root).favorites_only
+}
+
+pub(super) fn has_any_favorite(ctx: &egui::Context, root: &std::path::Path, keys: &[&str]) -> bool {
+    let state = load_detail_state(ctx, root);
+    keys.iter().any(|k| state.favorites.contains(*k))
+}
+
+pub(super) fn toggle_favorite(ctx: &egui::Context, root: &std::path::Path, key: &str) {
+    let id = detail_state_id(root);
+    let mut state = load_detail_state(ctx, root);
+    if !state.favorites.remove(key) {
+        state.favorites.insert(key.to_owned());
+    }
+    ctx.data_mut(|d| d.insert_temp(id, state));
+}
+
+pub(super) fn star_button_for_root(
+    ui: &mut egui::Ui,
+    root: &std::path::Path,
+    key: &str,
+) -> egui::Response {
+    let starred = load_detail_state(ui.ctx(), root).favorites.contains(key);
+    let glyph = if starred { "★" } else { "☆" };
+    let color = if starred {
+        C::from_rgb(245, 197, 66)
+    } else {
+        DIM
+    };
+    let response = ui
+        .add_sized(
+            [16., 18.],
+            egui::Button::new(RichText::new(glyph).size(12.).color(color)).frame(false),
+        )
+        .on_hover_text(if starred {
+            "Unpin from Details Favorites"
+        } else {
+            "Pin to Details Favorites"
+        });
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            egui::Id::new(("test-details-favorite", key.to_owned())),
+            response.rect,
+        )
+    });
+    if response.clicked() {
+        toggle_favorite(ui.ctx(), root, key);
+    }
+    response
+}
+
+pub(super) fn active_detail_star(ui: &mut egui::Ui, key: &str) {
+    let root = ui
+        .ctx()
+        .data(|d| d.get_temp::<std::path::PathBuf>(egui::Id::new(ACTIVE_DETAIL_ROOT)));
+    if let Some(root) = root {
+        star_button_for_root(ui, &root, key);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -378,7 +453,7 @@ const WORLD_GROUPS: &[(&str, &str, &[(&str, Value)])] = &[
     ),
 ];
 
-fn matches(filter: &str, name: &str) -> bool {
+pub(super) fn matches(filter: &str, name: &str) -> bool {
     filter
         .split_whitespace()
         .all(|part| name.to_lowercase().contains(part))
@@ -392,8 +467,38 @@ fn section(
     rows: &[(&str, Value)],
     open: bool,
 ) {
-    let group = matches(filter, heading) && !filter.is_empty();
-    if !group && !rows.iter().any(|(name, _)| matches(filter, name)) {
+    section_inner(ui, None, id, heading, filter, rows, open);
+}
+
+fn detail_section(
+    ui: &mut egui::Ui,
+    root: &std::path::Path,
+    id: &str,
+    heading: &str,
+    filter: &str,
+    rows: &[(&str, Value)],
+    open: bool,
+) {
+    section_inner(ui, Some(root), id, heading, filter, rows, open);
+}
+
+fn section_inner(
+    ui: &mut egui::Ui,
+    fav_root: Option<&std::path::Path>,
+    id: &str,
+    heading: &str,
+    filter: &str,
+    rows: &[(&str, Value)],
+    open: bool,
+) {
+    let state = fav_root.map(|root| load_detail_state(ui.ctx(), root));
+    let fav_only = state.as_ref().is_some_and(|s| s.favorites_only);
+    let group = !fav_only && matches(filter, heading) && !filter.is_empty();
+    let row_visible = |name: &str| {
+        (group || matches(filter, name))
+            && (!fav_only || state.as_ref().is_some_and(|s| s.favorites.contains(name)))
+    };
+    if !rows.iter().any(|(name, _)| row_visible(name)) {
         return;
     }
     let width = (ui.available_width() * 0.47).clamp(90., 345.);
@@ -405,7 +510,7 @@ fn section(
             egui::CollapsingHeader::new(heading)
                 .id_salt(id)
                 .default_open(open)
-                .open((!filter.is_empty()).then_some(true))
+                .open((!filter.is_empty() || fav_only).then_some(true))
                 .show(ui, |ui| {
                     egui::Grid::new(id)
                         .num_columns(2)
@@ -413,14 +518,31 @@ fn section(
                         .spacing([5., 3.])
                         .show(ui, |ui| {
                             for &(label, value) in rows {
-                                if !group && !matches(filter, label) {
+                                if !row_visible(label) {
                                     continue;
                                 }
-                                ui.add_sized(
-                                    [width, 19.],
-                                    egui::Label::new(label).truncate().halign(egui::Align::LEFT),
-                                )
-                                .on_hover_text(label);
+                                if let Some(root) = fav_root {
+                                    ui.allocate_ui(egui::vec2(width, 19.), |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 2.;
+                                            star_button_for_root(ui, root, label);
+                                            ui.add(
+                                                egui::Label::new(label)
+                                                    .truncate()
+                                                    .halign(egui::Align::LEFT),
+                                            )
+                                            .on_hover_text(label);
+                                        });
+                                    });
+                                } else {
+                                    ui.add_sized(
+                                        [width, 19.],
+                                        egui::Label::new(label)
+                                            .truncate()
+                                            .halign(egui::Align::LEFT),
+                                    )
+                                    .on_hover_text(label);
+                                }
                                 ui.add_enabled_ui(false, |ui| match value {
                                     Check(mut checked) => {
                                         ui.checkbox(&mut checked, "");
@@ -495,11 +617,22 @@ impl Editor {
             .ctx()
             .data(|d| d.get_temp::<String>(id))
             .unwrap_or_default();
-        ui.add(
-            egui::TextEdit::singleline(&mut search)
-                .hint_text("Search")
-                .desired_width(f32::INFINITY),
-        );
+        ui.horizontal(|ui| {
+            let reserve = if search.is_empty() { 0. } else { 28. };
+            ui.add(
+                egui::TextEdit::singleline(&mut search)
+                    .hint_text("Search")
+                    .desired_width((ui.available_width() - reserve).max(60.)),
+            );
+            if !search.is_empty()
+                && ui
+                    .add_sized([22., 22.], egui::Button::new("×"))
+                    .on_hover_text("Clear search filter")
+                    .clicked()
+            {
+                search.clear();
+            }
+        });
         ui.ctx().data_mut(|d| d.insert_temp(id, search.clone()));
         let filter = search.trim().to_lowercase();
         egui::ScrollArea::vertical()
@@ -541,7 +674,13 @@ impl Editor {
         ui: &mut egui::Ui,
         index: usize,
     ) -> (DetailPage, String) {
-        let id = egui::Id::new(("details-tabs", &self.project.root));
+        let id = detail_state_id(&self.project.root);
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new(ACTIVE_DETAIL_ROOT),
+                self.project.root.clone(),
+            )
+        });
         let mut state = ui
             .ctx()
             .data(|d| d.get_temp::<DetailState>(id))
@@ -559,19 +698,54 @@ impl Editor {
                 self.open_mesh_editor(asset);
             }
         });
-        ui.add(
-            egui::TextEdit::singleline(&mut state.search)
-                .hint_text("Search")
-                .desired_width(f32::INFINITY),
-        );
+        ui.horizontal(|ui| {
+            let reserve = if state.search.is_empty() { 30. } else { 58. };
+            ui.add(
+                egui::TextEdit::singleline(&mut state.search)
+                    .hint_text("Search (or space-separated words)")
+                    .desired_width((ui.available_width() - reserve).max(60.)),
+            );
+            if !state.search.is_empty() {
+                let clear = ui
+                    .add_sized([22., 22.], egui::Button::new("×"))
+                    .on_hover_text("Clear search filter");
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(egui::Id::new("test-details-search-clear"), clear.rect)
+                });
+                if clear.clicked() {
+                    state.search.clear();
+                }
+            }
+            let star = ui
+                .add_sized(
+                    [24., 22.],
+                    egui::Button::new(
+                        RichText::new(if state.favorites_only { "★" } else { "☆" }).color(
+                            if state.favorites_only {
+                                C::from_rgb(245, 197, 66)
+                            } else {
+                                TEXT
+                            },
+                        ),
+                    )
+                    .fill(if state.favorites_only { BLUE } else { TOOL }),
+                )
+                .on_hover_text("Favorites only (click ☆ next to any property to pin it)");
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(egui::Id::new("test-details-favorites-toggle"), star.rect)
+            });
+            if star.clicked() {
+                state.favorites_only = !state.favorites_only;
+            }
+        });
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(4., 4.);
             for (page, label) in DetailPage::TABS {
-                let response = ui.add(egui::Button::new(label).fill(if state.page == page {
-                    BLUE
-                } else {
-                    TOOL
-                }));
+                let active = !state.favorites_only && state.page == page;
+                let response =
+                    ui.add(egui::Button::new(label).fill(if active { BLUE } else { TOOL }));
                 #[cfg(test)]
                 ui.ctx().data_mut(|d| {
                     d.insert_temp(
@@ -581,11 +755,17 @@ impl Editor {
                 });
                 if response.clicked() {
                     state.page = page;
+                    state.favorites_only = false;
                 }
             }
         });
         ui.separator();
-        let view = (state.page, state.search.trim().to_lowercase());
+        let effective_page = if state.favorites_only {
+            DetailPage::All
+        } else {
+            state.page
+        };
+        let view = (effective_page, state.search.trim().to_lowercase());
         ui.ctx().data_mut(|d| d.insert_temp(id, state));
         view
     }
@@ -597,6 +777,20 @@ impl Editor {
         page: DetailPage,
         filter: &str,
     ) {
+        let root = self.project.root.clone();
+        let state = load_detail_state(ui.ctx(), &root);
+        let fav_only = state.favorites_only;
+        if fav_only && state.favorites.is_empty() {
+            ui.add_space(6.);
+            ui.weak("No favorite properties pinned yet. Click ☆ beside any property to pin it.");
+            if ui.button("Show All Properties").clicked() {
+                let id = detail_state_id(&root);
+                let mut next = state;
+                next.favorites_only = false;
+                ui.ctx().data_mut(|d| d.insert_temp(id, next));
+            }
+            return;
+        }
         let show = |expected| page == expected || page == DetailPage::All;
         if show(DetailPage::Rendering)
             && matches!(
@@ -604,36 +798,50 @@ impl Editor {
                 Some(crate::project::SceneActor::DirectionalLight(_))
             )
         {
-            directional_reference(ui, filter);
+            directional_reference(ui, &root, filter);
         }
         if show(DetailPage::Actor) {
-            section(ui, "inspect-actor", "Actor", filter, ACTOR, true);
+            detail_section(ui, &root, "inspect-actor", "Actor", filter, ACTOR, true);
         }
         if show(DetailPage::Lod) {
-            section(ui, "inspect-lod", "LOD", filter, LOD, true);
-            section(ui, "inspect-hlod", "HLOD", filter, HLOD, true);
+            detail_section(ui, &root, "inspect-lod", "LOD", filter, LOD, true);
+            detail_section(ui, &root, "inspect-hlod", "HLOD", filter, HLOD, true);
         }
         if show(DetailPage::Misc) {
-            section(ui, "inspect-misc", "Misc", filter, MISC, true);
+            detail_section(ui, &root, "inspect-misc", "Misc", filter, MISC, true);
         }
         if show(DetailPage::Physics) {
             if actor.scene.is_none()
                 && self.project.assets[actor.asset].builtin.is_none()
-                && filter.is_empty()
+                && (filter.is_empty() || matches(filter, "Physics Collider"))
+                && (!fav_only || state.favorites.contains("Physics"))
             {
-                self.physics_controls(ui, actor);
+                ui.horizontal(|ui| {
+                    star_button_for_root(ui, &root, "Physics");
+                    self.physics_controls(ui, actor);
+                });
             }
-            section(ui, "inspect-physics", "Physics Body", filter, PHYSICS, true);
-            section(
+            detail_section(
                 ui,
+                &root,
+                "inspect-physics",
+                "Physics Body",
+                filter,
+                PHYSICS,
+                true,
+            );
+            detail_section(
+                ui,
+                &root,
                 "inspect-collision",
                 "Collision",
                 filter,
                 COLLISION,
                 true,
             );
-            section(
+            detail_section(
                 ui,
+                &root,
                 "inspect-collision-advanced",
                 "Advanced Collision",
                 filter,
@@ -642,17 +850,27 @@ impl Editor {
             );
         }
         if show(DetailPage::Streaming) {
-            section(ui, "inspect-stream-hlod", "HLOD", filter, ACTOR_HLOD, true);
-            section(
+            detail_section(
                 ui,
+                &root,
+                "inspect-stream-hlod",
+                "HLOD",
+                filter,
+                ACTOR_HLOD,
+                true,
+            );
+            detail_section(
+                ui,
+                &root,
                 "inspect-stream-partition",
                 "World Partition",
                 filter,
                 ACTOR_PARTITION,
                 true,
             );
-            section(
+            detail_section(
                 ui,
+                &root,
                 "inspect-stream-data",
                 "Data Layers",
                 filter,
@@ -661,97 +879,128 @@ impl Editor {
             );
         }
         if show(DetailPage::Rendering) {
-            if matches(filter, "Materials Element") {
-                egui::CollapsingHeader::new("Materials")
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        let slots: Vec<_> = self.project.assets[actor.asset]
-                            .mesh
-                            .materials
-                            .iter()
-                            .enumerate()
-                            .map(|(slot, m)| (slot, m.name.clone()))
-                            .collect();
-                        if slots.is_empty() {
-                            ui.weak("No assigned material slots.");
-                        }
-                        for (slot, name) in slots {
-                            ui.horizontal(|ui| {
-                                ui.label(format!("Element {slot}"));
-                                let r = ui.button(name).on_hover_text("Open Material Editor");
-                                if r.clicked() {
-                                    self.open_material_editor(actor.asset, slot);
-                                }
-                            });
-                        }
-                        ui.add_enabled(false, egui::Button::new("Bake Materials"))
-                            .on_disabled_hover_text("Material baking is not implemented.");
-                    });
+            if matches(filter, "Materials Element")
+                && (!fav_only || state.favorites.contains("Materials"))
+            {
+                ui.horizontal(|ui| {
+                    star_button_for_root(ui, &root, "Materials");
+                    egui::CollapsingHeader::new("Materials")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            let slots: Vec<_> = self.project.assets[actor.asset]
+                                .mesh
+                                .materials
+                                .iter()
+                                .enumerate()
+                                .map(|(slot, m)| (slot, m.name.clone()))
+                                .collect();
+                            if slots.is_empty() {
+                                ui.weak("No assigned material slots.");
+                            }
+                            for (slot, name) in slots {
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("Element {slot}"));
+                                    let r = ui.button(name).on_hover_text("Open Material Editor");
+                                    if r.clicked() {
+                                        self.open_material_editor(actor.asset, slot);
+                                    }
+                                });
+                            }
+                            ui.add_enabled(false, egui::Button::new("Bake Materials"))
+                                .on_disabled_hover_text("Material baking is not implemented.");
+                        });
+                });
             }
-            section(ui, "inspect-lighting", "Lighting", filter, LIGHTING, true);
-            section(
+            detail_section(ui, &root, "inspect-lighting", "Lighting", filter, LIGHTING, true);
+            detail_section(
                 ui,
+                &root,
                 "inspect-lighting-advanced",
                 "Advanced Lighting",
                 filter,
                 LIGHT_ADVANCED,
                 false,
             );
-            section(
+            detail_section(
                 ui,
+                &root,
                 "inspect-mesh-paint",
                 "Mesh Painting",
                 filter,
                 MESH_PAINT,
                 true,
             );
-            if matches(filter, "Visible") {
-                let visible = ui.checkbox(&mut actor.visible, "Visible");
-                #[cfg(test)]
-                ui.ctx().data_mut(|d| {
-                    d.insert_temp(egui::Id::new("test-details-render-visible"), visible.rect)
+            if matches(filter, "Visible") && (!fav_only || state.favorites.contains("Visible")) {
+                ui.horizontal(|ui| {
+                    star_button_for_root(ui, &root, "Visible");
+                    let visible = ui.checkbox(&mut actor.visible, "Visible");
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(egui::Id::new("test-details-render-visible"), visible.rect)
+                    });
+                    #[cfg(not(test))]
+                    let _ = visible;
                 });
-                #[cfg(not(test))]
-                let _ = visible;
             }
-            section(ui, "inspect-render", "Rendering", filter, RENDERING, true);
-            section(
+            detail_section(
                 ui,
+                &root,
+                "inspect-render",
+                "Rendering",
+                filter,
+                RENDERING,
+                true,
+            );
+            detail_section(
+                ui,
+                &root,
                 "inspect-vt",
                 "Virtual Texture",
                 filter,
                 VIRTUAL_TEXTURE,
                 true,
             );
-            section(
+            detail_section(
                 ui,
+                &root,
                 "inspect-vt-advanced",
                 "Advanced Virtual Texture",
                 filter,
                 VIRTUAL_ADVANCED,
                 false,
             );
-            section(ui, "inspect-ray", "Ray Tracing", filter, RAY_TRACING, false);
-            section(
+            detail_section(
                 ui,
+                &root,
+                "inspect-ray",
+                "Ray Tracing",
+                filter,
+                RAY_TRACING,
+                false,
+            );
+            detail_section(
+                ui,
+                &root,
                 "inspect-render-stream",
                 "Texture Streaming",
                 filter,
                 STREAMING,
                 false,
             );
-            section(
+            detail_section(
                 ui,
+                &root,
                 "inspect-param",
                 "Material Parameters",
                 filter,
                 MATERIAL_PARAMETERS,
                 false,
             );
-            section(ui, "inspect-mobile", "Mobile", filter, MOBILE, false);
+            detail_section(ui, &root, "inspect-mobile", "Mobile", filter, MOBILE, false);
         } else if show(DetailPage::Streaming) {
-            section(
+            detail_section(
                 ui,
+                &root,
                 "inspect-stream",
                 "Texture Streaming",
                 filter,
@@ -823,6 +1072,7 @@ mod tests {
                 DetailState {
                     page: DetailPage::Rendering,
                     search: "visible".into(),
+                    ..Default::default()
                 },
             )
         });
@@ -845,9 +1095,117 @@ mod tests {
             .any(|(name, _)| matches("contact shadow", name)));
         assert!(!matches("dynamic inset", "Far Shadow"));
     }
+
+    #[test]
+    fn details_multi_term_search_and_favorites_state() {
+        assert!(matches("loc rot", "Transform Location Position Rotation Scale"));
+        assert!(!matches("loc vis", "Transform Location Position Rotation Scale"));
+
+        let ctx = egui::Context::default();
+        let root_a = std::path::PathBuf::from("project_a");
+        let root_b = std::path::PathBuf::from("project_b");
+        assert!(!favorites_only(&ctx, &root_a));
+        toggle_favorite(&ctx, &root_a, "Location");
+        toggle_favorite(&ctx, &root_a, "Visible");
+        assert!(has_any_favorite(&ctx, &root_a, &["Mobility", "Location"]));
+        assert!(!has_any_favorite(&ctx, &root_b, &["Location"]));
+
+        toggle_favorite(&ctx, &root_a, "Location");
+        assert!(!has_any_favorite(&ctx, &root_a, &["Location"]));
+        assert!(has_any_favorite(&ctx, &root_a, &["Visible"]));
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            ctx.data_mut(|d| {
+                d.insert_temp(egui::Id::new(ACTIVE_DETAIL_ROOT), root_a.clone());
+            });
+            egui::CentralPanel::default().show(ctx, |ui| {
+                active_detail_star(ui, "Cast Shadows");
+            });
+        });
+        let p = ctx
+            .data(|d| d.get_temp::<Rect>(egui::Id::new(("test-details-favorite", "Cast Shadows".to_owned()))))
+            .expect("star toggle rendered")
+            .center();
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![
+                        egui::Event::PointerMoved(p),
+                        egui::Event::PointerButton {
+                            pos: p,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        active_detail_star(ui, "Cast Shadows");
+                    });
+                },
+            );
+        }
+        assert!(has_any_favorite(&ctx, &root_a, &["Cast Shadows"]));
+    }
+
+    #[test]
+    #[ignore = "requires a native wgpu adapter; exercises Details favorites filter across categories"]
+    fn details_panel_favorites_filter_across_categories() -> anyhow::Result<()> {
+        let state = super::super::tests::offscreen_gpu()?;
+        let ctx = egui::Context::default();
+        super::super::theme(&ctx);
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::create(dir.path(), "Favorites Studio")?;
+        let actor = project.create_terrain()?;
+        let mut app = Editor::from_project(Viewport::new(&state), project)?;
+        app.select_actor(actor);
+        let frame = |app: &mut Editor, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1560., 950.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.draw(ctx),
+            );
+        };
+        let click = |app: &mut Editor, id| {
+            let p = ctx
+                .data(|d| d.get_temp::<Rect>(id))
+                .expect("Details control is rendered")
+                .center();
+            for pressed in [true, false] {
+                frame(
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(p),
+                        egui::Event::PointerButton {
+                            pos: p,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            frame(app, vec![]);
+        };
+        for _ in 0..2 {
+            frame(&mut app, vec![]);
+        }
+        toggle_favorite(&ctx, &app.project.root, "Visible");
+        click(&mut app, egui::Id::new("test-details-favorites-toggle"));
+        assert!(favorites_only(&ctx, &app.project.root));
+        assert!(app.project.actors[actor].visible);
+        click(&mut app, egui::Id::new("test-details-render-visible"));
+        assert!(!app.project.actors[actor].visible);
+        Ok(())
+    }
 }
 
-fn directional_reference(ui: &mut egui::Ui, filter: &str) {
+fn directional_reference(ui: &mut egui::Ui, root: &std::path::Path, filter: &str) {
     use Value::{Check, Choice, Text};
     let groups: &[(&str, &str, &[(&str, Value)])] = &[
         (
@@ -974,7 +1332,7 @@ fn directional_reference(ui: &mut egui::Ui, filter: &str) {
                     });
             }
         } else {
-            section(ui, id, title, filter, rows, false);
+            detail_section(ui, root, id, title, filter, rows, false);
         }
     }
 }

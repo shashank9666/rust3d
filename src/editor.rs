@@ -24,6 +24,7 @@ mod modes;
 mod model_components;
 mod placement;
 mod project_settings;
+mod property_matrix;
 mod sequencer;
 mod shot_edit;
 mod set_dressing;
@@ -239,6 +240,7 @@ pub struct Editor {
     window_ui: window_menu::WindowUi,
     environment_mixer: environment_mixer::EnvironmentMixer,
     environment_probe_ui: environment_probe_ui::EnvironmentProbeUi,
+    property_matrix: property_matrix::PropertyMatrixUi,
     preferences: Option<EditorSettings>,
     preferences_error: Option<String>,
     project_settings: project_settings::ProjectSettingsUi,
@@ -866,6 +868,7 @@ impl Editor {
             window_ui: Default::default(),
             environment_mixer: Default::default(),
             environment_probe_ui: Default::default(),
+            property_matrix: Default::default(),
             preferences: None,
             preferences_error: None,
             project_settings: Default::default(),
@@ -1508,24 +1511,45 @@ impl Editor {
         let mut scene_changed = false;
         let mut portrait_focus = false;
         let mut toggle_pilot = false;
+        let mut key_pinned = false;
         let mut reset_pivot = false;
         let mut bake_pivot = false;
         egui::ScrollArea::vertical()
             .id_salt("object_details")
             .show(ui, |ui| {
                 use details_panel::DetailPage;
-                let transform_query = detail_filter.is_empty() ||
-                    ["transform","location","rotation","scale"].iter().any(|field|field.contains(&detail_filter));
-                if !matches!(detail_page,DetailPage::General|DetailPage::All) || !transform_query {
+                let fav_only = details_panel::favorites_only(ui.ctx(), &self.project.root);
+                let fav_transform = details_panel::has_any_favorite(
+                    ui.ctx(),
+                    &self.project.root,
+                    &[
+                        "Mobility",
+                        "Location",
+                        "Rotation (degrees)",
+                        "Scale (local axes)",
+                    ],
+                );
+                let transform_query = detail_filter.is_empty()
+                    || details_panel::matches(
+                        &detail_filter,
+                        "transform location position rotation scale mobility",
+                    );
+                if !matches!(detail_page, DetailPage::General | DetailPage::All)
+                    || !transform_query
+                    || (fav_only && !fav_transform)
+                {
                     let view = if detail_page == details_panel::DetailPage::General {
                         details_panel::DetailPage::All
-                    } else { detail_page };
-                    self.show_detail_category(ui,&mut actor,view,&detail_filter);
+                    } else {
+                        detail_page
+                    };
+                    self.show_detail_category(ui, &mut actor, view, &detail_filter);
                     return;
                 }
                 if matches!(actor.scene, None | Some(crate::project::SceneActor::DirectionalLight(_))) {
                     use crate::project::Mobility;
                     ui.horizontal_wrapped(|ui| {
+                        details_panel::active_detail_star(ui, "Mobility");
                         ui.small("Mobility");
                         ui.selectable_value(&mut actor.mobility, Mobility::Static, "Static")
                             .on_hover_text("Include in directional shadow baking when visible and unanimated.");
@@ -1583,6 +1607,10 @@ impl Editor {
                 ui.label(RichText::new("Transform").strong());
                 if self.auto_key_active() {
                     ui.small("Auto Key on · transform edits are keyed at the playhead");
+                } else if animated.is_some() && !is_selected {
+                    key_pinned = ui.button("Key Inspected Transform")
+                        .on_hover_text("Key the actor in this panel, not the viewport selection.")
+                        .clicked();
                 } else if animated.is_some() {
                     ui.small("Sequence preview · press I or Key Transform to keep edits");
                 }
@@ -1789,6 +1817,9 @@ impl Editor {
         }
         if actor_edit {
             self.record_edit("Edit Actor Details", before);
+        }
+        if key_pinned {
+            self.write_transform_key(index, Pose::capture(&actor));
         }
         if portrait_focus {
             self.focus_camera_on_character(index);
@@ -3832,6 +3863,7 @@ impl Editor {
         }
         self.draw_asset_editors(ctx);
         self.post_effects_window(ctx);
+        self.property_matrix_window(ctx);
         self.vrm_pose_panel(ctx);
         self.movie_export_ui(ctx);
         self.model_export_ui(ctx);
@@ -4024,6 +4056,7 @@ fn snapped(value: f32, step: Option<f32>, range: std::ops::RangeInclusive<f32>) 
 
 fn reset_vector_header(ui: &mut egui::Ui, label: &str, value: &mut Vec3, default: Vec3) -> bool {
     ui.horizontal(|ui| {
+        details_panel::active_detail_star(ui, label);
         ui.small(label);
         placement::reset_value(ui, label, value, default)
     }).inner

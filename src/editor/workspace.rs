@@ -273,7 +273,7 @@ pub(super) struct Workspace {
     folder_selected: Option<u32>,
     folder_rename: Option<(u32, String)>,
     actor_rename: Option<(usize, String)>,
-    group_selection: std::collections::BTreeSet<usize>,
+    pub(super) group_selection: std::collections::BTreeSet<usize>,
     outliner_only_selected: bool,
     outliner_hide_empty: bool,
     outliner_type: u8,
@@ -1636,6 +1636,14 @@ impl Editor {
                                                     action = Some(OutlinerAction::Pilot(i));
                                                     ui.close_menu();
                                                 }
+                                                if matches("Edit", "Property Matrix") {
+                                                    let matrix = ui.button("Property Matrix...");
+                                                    record(ui, "test-outliner-property-matrix", &matrix);
+                                                    if matrix.clicked() {
+                                                        action = Some(OutlinerAction::PropertyMatrix(i));
+                                                        ui.close_menu();
+                                                    }
+                                                }
                                                 if matches("Visibility", "Show Actor") || matches("Visibility", "Hide Actor") {
                                                     ui.menu_button("Visibility", |ui| {
                                                         for (label, visible) in [("Show Actor", true), ("Hide Actor", false)] {
@@ -2211,6 +2219,7 @@ enum OutlinerAction {
     Group(usize),
     Frame(usize),
     Pilot(usize),
+    PropertyMatrix(usize),
     Visibility(usize, bool),
     ResetTransform(usize, u8),
     MoveActor(usize, u32),
@@ -2489,6 +2498,9 @@ impl Editor {
                     self.follow_camera_cuts = false;
                     self.pilot_camera = Some(i);
                 }
+            }
+            OutlinerAction::PropertyMatrix(i) => {
+                self.open_property_matrix(Some(i));
             }
             OutlinerAction::Visibility(i, visible) => {
                 let before = self.history_snapshot();
@@ -4071,7 +4083,8 @@ fn details_lock_follows_the_pinned_actor_not_the_outliner_selection() -> anyhow:
     let mut project = Project::create(dir.path(), "Details Lock")?;
     use crate::project::SceneActorKind;
     let a = project.place_scene_actor(SceneActorKind::Empty, Vec3::ZERO)?;
-    let b = project.place_scene_actor(SceneActorKind::Empty, Vec3::X)?;
+    let b = project.place_scene_actor(SceneActorKind::DirectionalLight, Vec3::X)?;
+    project.actors[b].mobility = crate::project::Mobility::Static;
     let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
     app.select_actor(b);
     let ctx = egui::Context::default();
@@ -4100,6 +4113,10 @@ fn details_lock_follows_the_pinned_actor_not_the_outliner_selection() -> anyhow:
     click(&mut app, egui::Id::new(("test-outliner-actor", a)));
     assert_eq!(app.selected_actor, Some(a));
     assert_eq!(inspected(), Some(b));
+    let original_a = app.project.actors[a].mobility;
+    click(&mut app, egui::Id::new("test-mobility-movable"));
+    assert_eq!(app.project.actors[a].mobility, original_a);
+    assert_eq!(app.project.actors[b].mobility, crate::project::Mobility::Movable);
     click(&mut app, lock);
     assert_eq!(inspected(), Some(a));
     app.select_actor(b);

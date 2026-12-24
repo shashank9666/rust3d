@@ -437,6 +437,10 @@ impl Editor {
         self.record_scene_edit("Pilot Actor", before, merge)
     }
 
+    pub(super) fn record_bulk_edit(&mut self, before: Option<Snapshot>, merge: bool) -> bool {
+        self.record_scene_edit("Bulk Edit Properties", before, merge)
+    }
+
     fn record_scene_edit(&mut self, title: &'static str, before: Option<Snapshot>, merge: bool) -> bool {
         let Some((before, after)) = before.zip(self.history_snapshot()) else {
             self.command_ui.undo.clear();
@@ -475,7 +479,7 @@ impl Editor {
         }
         true
     }
-    fn scene_history(&mut self, redo: bool) {
+    pub(super) fn scene_history(&mut self, redo: bool) {
         let current = self.command_ui.undo.len();
         let target = if redo { current.checked_add(1) } else { current.checked_sub(1) };
         if let Some(target) = target {

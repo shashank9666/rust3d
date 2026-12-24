@@ -27,7 +27,7 @@ Tracks both the **UI/UX improvements** from this session and the **UE5 parity ga
 - [x] **Pilot any actor** (`#67`) — extended piloting beyond scene cameras to lights, meshes, and arbitrary actors (`Pilot Actor` in Details & Viewport `Pilot` menu, plus interactive RMB + WASD steering with undo).
 - [x] **Vertex & surface snapping** (`#68`) — `V`-hold / Vertex toggle snapping, Surface snap toggle + normal alignment during drag, and `End` key surface drop with undo.
 - [x] **Interactive pivot editing** (`#69`) — `Alt+Middle-Click` / `Edit Pivot` temporary pivot offsets for orbiting & scaling, plus `Reset Pivot` and `Bake Pivot` to a derived mesh copy.
-- [ ] **Property Matrix (bulk editor)** (`#77`) and **Details search/favorites** (`#78`).
+- [x] **Property Matrix (bulk editor)** (`#77`) and **Details search/favorites** (`#78`) — spreadsheet-style multi-actor batch editor ([property_matrix.rs](src/editor/property_matrix.rs), `Window > Property Matrix` & Outliner context menu) with atomic Undo/Redo, plus multi-term Details search/clear and pin-to-favorites across categories ([details_panel.rs](src/editor/details_panel.rs)).
 - [ ] **Asset tools** (`#79–82`) — Reference Viewer, Size Map, Asset Audit/Redirectors, Collections/Smart Filters, and file-watcher Auto-Reimport.
 - [ ] **Collaboration & large worlds** (`#72–76`) — Data Layers, Packed Level Instances (`#74` partial), World Partition, and One File Per Actor (OFPA) / source control.
 - [ ] **Disabled Window Menu entries** ([window_menu.rs](src/editor/window_menu.rs)) — `Layers`, `Light Mixer`, `Hierarchical LOD Outliner`, `Console Variables`, `Variant Manager`, `World Partition`, `Device Output Log`.

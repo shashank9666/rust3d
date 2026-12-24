@@ -102,6 +102,7 @@ impl Editor {
             egui::ScrollArea::vertical().id_salt("window-scroll").max_height(620.).show(ui, |ui| {
                 let level_matches = m(&["Level Editor", "Cinematics", "Sequencer", "Animation Editor", "Animation Blueprint",
                     "Sequence Validator", "Movie Render Queue", "Content Browser", "Content Drawer", "Details",
+                    "Property Matrix",
                     "Media", "Outliner", "Viewports", "World Partition", "Color Grading", "Post Effects", "Layers", "Levels",
                     "Place Actors", "World Settings", "Asset Editors", "Hierarchical LOD Outliner", "Light Mixer", "Environment Light Mixer",
                     "Console Variables", "Variant Manager", "Camera Shake Previewer", "Take Recorder", "Takes Browser",
@@ -148,6 +149,11 @@ impl Editor {
                             self.persist_layout_settings();
                         }
                     });
+                }
+                if m(&["Level Editor", "Details", "Property Matrix"])
+                    && button(ui, "Property Matrix", self.property_matrix.open, "window-property-matrix")
+                {
+                    self.open_property_matrix(None);
                 }
                 if m(&["Level Editor", "Media", "Media Plate", "Import Still Image"]) {
                     ui.menu_button("Media", |ui| {

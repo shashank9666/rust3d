@@ -19,7 +19,6 @@ impl Editor {
                 | CameraRigRail
                 | CineCameraRigRail
                 | LocalFogVolume
-                | PostProcessVolume
                 | BlockingVolume
         )
     }
@@ -89,7 +88,7 @@ impl Editor {
             SkyAtmosphere => SceneActorKind::SkyAtmosphere,
             VolumetricCloud => SceneActorKind::VolumetricCloud,
             WaterLake => SceneActorKind::WaterLake,
-            BoundsVolume => SceneActorKind::Volume,
+            BoundsVolume | PostProcessVolume => SceneActorKind::Volume,
             ParticleEmitter => SceneActorKind::ParticleEmitter,
             _ => return false,
         };
@@ -113,15 +112,30 @@ impl Editor {
         let before = history.then(|| self.history_snapshot()).flatten();
         match self.project.place_scene_actor(kind, position) {
             Ok(index) => {
-                let actor = &mut self.project.actors[index];
-                if camera_kind {
-                    actor.rotation = rotation;
-                } else if matches!(kind, SceneActorKind::SpotLight | SceneActorKind::RectLight) {
-                    actor.rotation = Vec3::new(-65., 0., 0.);
-                } else if kind == SceneActorKind::DirectionalLight {
-                    actor.rotation = Vec3::new(-42., 32., 0.);
+                if item == PostProcessVolume {
+                    let mut name = "Post Process Volume".to_owned();
+                    let mut suffix = 2;
+                    while self.project.actors.iter().enumerate().any(|(i, a)| i != index && a.name == name) {
+                        name = format!("Post Process Volume {suffix}");
+                        suffix += 1;
+                    }
+                    let actor = &mut self.project.actors[index];
+                    actor.name = name;
+                    if let Some(SceneActor::Volume(volume)) = &mut actor.scene {
+                        volume.unbound = true;
+                        volume.post = Some(Default::default());
+                    }
+                } else {
+                    let actor = &mut self.project.actors[index];
+                    if camera_kind {
+                        actor.rotation = rotation;
+                    } else if matches!(kind, SceneActorKind::SpotLight | SceneActorKind::RectLight) {
+                        actor.rotation = Vec3::new(-65., 0., 0.);
+                    } else if kind == SceneActorKind::DirectionalLight {
+                        actor.rotation = Vec3::new(-42., 32., 0.);
+                    }
                 }
-                let asset = actor.asset;
+                let asset = self.project.actors[index].asset;
                 if asset == self.meshes.len() {
                     self.meshes
                         .push(self.gpu.upload(&self.project.assets[asset].mesh));
@@ -228,53 +242,75 @@ impl Editor {
     }
 
     fn main_post_overview(&mut self, ui: &mut egui::Ui) {
-        ui.strong("Main Viewport");
-        ui.small("Active in the last rendered frame. The camera inset and final export are separate.");
-        if let Some((grade, dof, ao, msaa, taa)) = self.gpu.post_preview_snapshot() {
-            let aa = if msaa { "4× MSAA" } else if grade.fxaa { "FXAA-style" }
-                else if grade.edge_aa { "Edge AA" } else { "Off" };
-            ui.label(format!("Anti-aliasing: {aa}{}", if taa { " + stationary temporal AA" } else { "" }));
-            let defaults = crate::viewport::DisplayGrade::default();
-            ui.label(format!("Tone mapping: {}", if grade.aces_sdr { "ACES Filmic" }
-                else if grade.filmic { "Filmic" } else { "Off" }));
-            ui.horizontal_wrapped(|ui| {
-                for (name, on) in [
-                    ("Depth of Field", dof), ("Ambient Occlusion", ao),
-                    ("Bloom", grade.bloom > 0.), ("Vignette", grade.vignette > 0.),
-                    ("Film Grain", grade.film_grain > 0.), ("Outline", grade.outline > 0.),
-                    ("Lens Dirt", grade.lens_dirt > 0. && grade.bloom > 0.),
-                    ("Chromatic Aberration", grade.chromatic_aberration > 0.),
-                    ("Pixelation", grade.pixelation > 1.), ("Sharpen", grade.sharpen > 0.),
-                    ("Lens Distortion", grade.lens_distortion.abs() > 0.001),
-                    ("Lens Flare", grade.lens_flare > 0.), ("Reflections (SSR)", grade.ssr > 0.),
-                    ("Screen-space GI", grade.gi > 0.), ("Auto Exposure", grade.auto_exposure > 0.),
-                    ("Contrast / Saturation", grade.contrast != defaults.contrast || grade.saturation != defaults.saturation),
-                ] {
-                    let color = if on { egui::Color32::from_rgb(128, 213, 166) } else { ui.visuals().weak_text_color() };
-                    ui.colored_label(color, format!("{name}: {}", if on { "On" } else { "Off" }));
+        egui::CollapsingHeader::new("Viewport Render Status & Show Flags")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.small("Active in the last rendered frame. The camera inset and final export are separate.");
+                if let Some((grade, dof, ao, msaa, taa)) = self.gpu.post_preview_snapshot() {
+                    let aa = if msaa { "4× MSAA" } else if grade.fxaa { "FXAA-style" }
+                        else if grade.edge_aa { "Edge AA" } else { "Off" };
+                    ui.label(format!("Anti-aliasing: {aa}{}", if taa { " + stationary temporal AA" } else { "" }));
+                    let defaults = crate::viewport::DisplayGrade::default();
+                    ui.label(format!("Tone mapping: {}", if grade.aces_sdr { "ACES Filmic" }
+                        else if grade.filmic { "Filmic" } else { "Off" }));
+                    ui.horizontal_wrapped(|ui| {
+                        for (name, on) in [
+                            ("Depth of Field", dof), ("Ambient Occlusion", ao),
+                            ("Bloom", grade.bloom > 0.), ("Vignette", grade.vignette > 0.),
+                            ("Film Grain", grade.film_grain > 0.), ("Outline", grade.outline > 0.),
+                            ("Lens Dirt", grade.lens_dirt > 0. && grade.bloom > 0.),
+                            ("Chromatic Aberration", grade.chromatic_aberration > 0.),
+                            ("Pixelation", grade.pixelation > 1.), ("Sharpen", grade.sharpen > 0.),
+                            ("Lens Distortion", grade.lens_distortion.abs() > 0.001),
+                            ("Lens Flare", grade.lens_flare > 0.), ("Reflections (SSR)", grade.ssr > 0.),
+                            ("Screen-space GI", grade.gi > 0.), ("Auto Exposure", grade.auto_exposure > 0.),
+                            ("Contrast / Saturation", grade.contrast != defaults.contrast || grade.saturation != defaults.saturation),
+                        ] {
+                            let color = if on { egui::Color32::from_rgb(128, 213, 166) } else { ui.visuals().weak_text_color() };
+                            ui.colored_label(color, format!("{name}: {}", if on { "On" } else { "Off" }));
+                        }
+                    });
+                } else {
+                    ui.weak("No viewport frame yet.");
                 }
+                self.chrome.performance.draw_msaa_toggle(ui, self.gpu.hardware_msaa_supported());
+                ui.separator();
+                ui.strong("Viewport Visibility Toggles");
+                let post = &mut self.chrome.show.post;
+                for (label, flag) in [
+                    ("Depth of Field", &mut post.depth_of_field),
+                    ("Ambient Occlusion", &mut post.ambient_occlusion),
+                    ("Bloom", &mut post.bloom),
+                    ("Tone Mapper", &mut post.tonemapper),
+                    ("Contrast / Saturation", &mut post.color_grading),
+                    ("Film Grain", &mut post.film_grain),
+                    ("Vignette", &mut post.vignette),
+                ] {
+                    ui.checkbox(flag, label);
+                }
+                ui.small("These visibility switches do not change the exported shot.");
             });
-        } else {
-            ui.weak("No viewport frame yet.");
+    }
+
+    fn post_target_candidate(&self) -> Option<usize> {
+        let is_post_target = |index: usize| {
+            matches!(
+                self.project.actors.get(index).and_then(|actor: &Actor| actor.scene),
+                Some(SceneActor::Volume(_) | SceneActor::CineCamera(_) | SceneActor::Camera(_))
+            )
+        };
+        if let Some(selected) = self.selected_actor.filter(|&i| is_post_target(i)) {
+            return Some(selected);
         }
-        self.chrome.performance.draw_msaa_toggle(ui, self.gpu.hardware_msaa_supported());
-        ui.collapsing("Viewport visibility toggles", |ui| {
-            let post = &mut self.chrome.show.post;
-            for (label, flag) in [
-                ("Depth of Field", &mut post.depth_of_field),
-                ("Ambient Occlusion", &mut post.ambient_occlusion),
-                ("Bloom", &mut post.bloom),
-                ("Tone Mapper", &mut post.tonemapper),
-                ("Contrast / Saturation", &mut post.color_grading),
-                ("Film Grain", &mut post.film_grain),
-                ("Vignette", &mut post.vignette),
-            ] {
-                ui.checkbox(flag, label);
-            }
-            ui.small("These visibility switches do not change the exported shot.");
-        });
-        ui.separator();
-        ui.strong("Cine Camera Settings");
+        if let Some(volume) = (0..self.project.actors.len()).find(|&i| {
+            matches!(self.project.actors[i].scene, Some(SceneActor::Volume(v)) if v.post.is_some())
+        }) {
+            return Some(volume);
+        }
+        if let Some(cine) = self.portrait_camera_candidate() {
+            return Some(cine);
+        }
+        (0..self.project.actors.len()).find(|&i| is_post_target(i))
     }
 
     pub(super) fn post_effects_window(&mut self, ctx: &egui::Context) {
@@ -283,61 +319,128 @@ impl Editor {
         let mut open = ctx.data(|data| data.get_temp::<bool>(open_id)).unwrap_or(false);
         if !open { return; }
         let mut index = ctx.data(|data| data.get_temp::<usize>(camera_id)).filter(|&i| {
-            matches!(self.project.actors.get(i).and_then(|actor| actor.scene), Some(SceneActor::CineCamera(_)))
-        }).or_else(|| self.portrait_camera_candidate());
+            matches!(
+                self.project.actors.get(i).and_then(|actor| actor.scene),
+                Some(SceneActor::Volume(_) | SceneActor::CineCamera(_) | SceneActor::Camera(_))
+            )
+        }).or_else(|| self.post_target_candidate());
+        let mut close_for_settings = false;
         egui::Window::new("Post Effects")
             .id(egui::Id::new("camera-post-effects-window"))
             .open(&mut open)
-            .default_width(350.)
-            .default_height(450.)
+            .default_width(430.)
+            .default_height(580.)
             .vscroll(true)
             .show(ctx, |ui| {
                 self.main_post_overview(ui);
-                egui::ComboBox::from_label("Cine Camera")
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("+ Add Post Process Volume").on_hover_text("Create an Unbound Post Process Volume that applies across the whole level.").clicked() {
+                        if self.place_add_item(AddItem::PostProcessVolume, None) {
+                            index = self.selected_actor;
+                        }
+                    }
+                    if ui.button("Project Defaults...").on_hover_text("Open Edit > Project Settings > Rendering > Default Postprocessing.").clicked() {
+                        close_for_settings = true;
+                    }
+                });
+                ui.add_space(2.);
+                egui::ComboBox::from_label("Target")
                     .selected_text(index.and_then(|i| self.project.actors.get(i))
-                        .map_or("Select a camera", |actor| actor.name.as_str()))
+                        .map_or("Select a volume or camera", |actor| actor.name.as_str()))
                     .show_ui(ui, |ui| {
                         for (i, actor) in self.project.actors.iter().enumerate() {
-                            if matches!(actor.scene, Some(SceneActor::CineCamera(_))) {
-                                ui.selectable_value(&mut index, Some(i), format!("{} ({})", actor.name, i + 1));
-                            }
+                            let kind_tag = match actor.scene {
+                                Some(SceneActor::Volume(_)) => "Volume",
+                                Some(SceneActor::CineCamera(_)) => "Cine Camera",
+                                Some(SceneActor::Camera(_)) => "Camera",
+                                _ => continue,
+                            };
+                            ui.selectable_value(&mut index, Some(i), format!("{} [{kind_tag}]", actor.name));
                         }
                     });
                 let Some(i) = index else {
-                    ui.weak("Add a Cine Camera to use shot-specific post effects.");
+                    ui.weak("Click \"+ Add Post Process Volume\" above or place a Cine Camera to edit all UE5-style post-processing controls.");
                     return;
                 };
-                let Some(SceneActor::CineCamera(mut lens)) = self.project.actors[i].scene else { return };
-                let original = lens;
-                if self.active_camera_index() != Some(i) && ui.button("Pilot Camera").clicked() {
-                    self.follow_camera_cuts = false;
-                    self.pilot_camera = Some(i);
-                }
-                ui.separator();
-                ui.strong("Depth of Field");
-                checkbox(ui, "Enable Depth of Field", &mut lens.depth_of_field, false);
-                if lens.depth_of_field {
-                    number(ui, "Aperture (f-stop)", &mut lens.aperture, 0.7..=32., 0.1, 2.8);
-                    number(ui, "Blur Amount", &mut lens.focus_blur_scale, 1. ..=24., 0.1, 1.);
-                    number(ui, "Manual Focus Distance (m)", &mut lens.focus_distance, 0.01..=10_000., 0.1, 10.);
-                    if let Some(track) = lens.focus_tracking.filter(|target| target.enabled) {
-                        let subject = track.target.and_then(|i| self.project.actors.get(i))
-                            .map_or("no target", |actor| actor.name.as_str());
-                        ui.weak(format!("Tracking {subject}. Set the target in the camera’s Focus Settings."));
-                    } else {
-                        ui.weak("For eye focus, select the VRM and click Focus Camera on Character in Details.");
+                match self.project.actors[i].scene {
+                    Some(SceneActor::CineCamera(mut lens)) => {
+                        let original = lens;
+                        if self.active_camera_index() != Some(i) && ui.button("Pilot Camera").clicked() {
+                            self.follow_camera_cuts = false;
+                            self.pilot_camera = Some(i);
+                        }
+                        ui.separator();
+                        egui::CollapsingHeader::new("Depth of Field")
+                            .default_open(lens.depth_of_field)
+                            .show(ui, |ui| {
+                                checkbox(ui, "Enable Depth of Field", &mut lens.depth_of_field, false);
+                                if lens.depth_of_field {
+                                    number(ui, "Aperture (f-stop)", &mut lens.aperture, 0.7..=32., 0.1, 2.8);
+                                    number(ui, "Blur Amount", &mut lens.focus_blur_scale, 1. ..=24., 0.1, 1.);
+                                    number(ui, "Manual Focus Distance (m)", &mut lens.focus_distance, 0.01..=10_000., 0.1, 10.);
+                                    if let Some(track) = lens.focus_tracking.filter(|target| target.enabled) {
+                                        let subject = track.target.and_then(|i| self.project.actors.get(i))
+                                            .map_or("no target", |actor| actor.name.as_str());
+                                        ui.weak(format!("Tracking {subject}. Set the target in the camera’s Focus Settings."));
+                                    } else {
+                                        ui.weak("For eye focus, select the VRM and click Focus Camera on Character in Details.");
+                                    }
+                                }
+                            });
+                        ui.separator();
+                        post_process_editor(ui, &mut lens.post);
+                        let edited = SceneActor::CineCamera(lens);
+                        if lens != original && edited.valid() {
+                            let before = self.history_snapshot();
+                            self.project.actors[i].scene = Some(edited);
+                            self.dirty = true;
+                            self.record_edit("Edit Camera Post Effects", before);
+                        }
                     }
-                }
-                ui.separator();
-                post_process_editor(ui, &mut lens.post);
-                let edited = SceneActor::CineCamera(lens);
-                if lens != original && edited.valid() {
-                    let before = self.history_snapshot();
-                    self.project.actors[i].scene = Some(edited);
-                    self.dirty = true;
-                    self.record_edit("Edit Camera Post Effects", before);
+                    Some(SceneActor::Camera(mut cam)) => {
+                        let original = cam;
+                        if self.active_camera_index() != Some(i) && ui.button("Pilot Camera").clicked() {
+                            self.follow_camera_cuts = false;
+                            self.pilot_camera = Some(i);
+                        }
+                        ui.separator();
+                        post_process_editor(ui, &mut cam.post);
+                        let edited = SceneActor::Camera(cam);
+                        if cam != original && edited.valid() {
+                            let before = self.history_snapshot();
+                            self.project.actors[i].scene = Some(edited);
+                            self.dirty = true;
+                            self.record_edit("Edit Camera Post Effects", before);
+                        }
+                    }
+                    Some(SceneActor::Volume(mut volume)) => {
+                        let original = volume;
+                        egui::CollapsingHeader::new("Post Process Volume Settings")
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                checkbox(ui, "Infinite Extent (Unbound)", &mut volume.unbound, false);
+                                number(ui, "Priority", &mut volume.priority, -100. ..=100., 0.5, 0.);
+                                number(ui, "Blend Weight", &mut volume.blend_weight, 0. ..=1., 0.01, 1.);
+                                number(ui, "Blend Radius (m)", &mut volume.blend_radius, 0. ..=100., 0.05, 0.);
+                            });
+                        ui.separator();
+                        post_process_editor(ui, &mut volume.post);
+                        let edited = SceneActor::Volume(volume);
+                        if volume != original && edited.valid() {
+                            let before = self.history_snapshot();
+                            self.project.actors[i].scene = Some(edited);
+                            self.dirty = true;
+                            self.record_edit("Edit Post Process Volume", before);
+                        }
+                    }
+                    _ => {}
                 }
             });
+        if close_for_settings {
+            open = false;
+            self.open_color_grading_settings();
+        }
         ctx.data_mut(|data| {
             data.insert_temp(open_id, open);
             if let Some(index) = index { data.insert_temp(camera_id, index); }
@@ -1151,7 +1254,7 @@ impl Editor {
                 changed |= number(ui, "Blend Radius (m)", &mut volume.blend_radius, 0. ..=100., 0.05, defaults.blend_radius);
                 ui.small("Volumes affect the active camera eye; higher priority resolves last.");
                 egui::CollapsingHeader::new("Post Process Overrides")
-                    .default_open(false)
+                    .default_open(volume.post.is_some())
                     .show(ui, |ui| changed |= post_process_editor(ui, &mut volume.post));
             }
             (SceneActor::ParticleEmitter(emitter), SceneActor::ParticleEmitter(defaults)) => {
@@ -1411,19 +1514,39 @@ fn optional_number(
 ) -> bool {
     let mut changed = false;
     let mut enabled = value.is_some();
-    if ui.checkbox(&mut enabled, label).changed() {
-        *value = enabled.then_some(default);
-        changed = true;
-    }
-    if let Some(v) = value.as_mut() {
-        ui.horizontal(|ui| {
-            ui.add_space(18.);
+    ui.horizontal_wrapped(|ui| {
+        if ui.checkbox(&mut enabled, label).changed() {
+            *value = enabled.then_some(default);
+            changed = true;
+        }
+        if let Some(v) = value.as_mut() {
             changed |= ui
                 .add(egui::DragValue::new(v).range(range.clone()).speed(speed))
                 .changed()
                 | reset_value(ui, label, v, default);
-        });
-    }
+        }
+    });
+    changed
+}
+
+fn optional_bool(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut Option<bool>,
+    default: bool,
+) -> bool {
+    let mut changed = false;
+    let mut enabled = value.is_some();
+    ui.horizontal_wrapped(|ui| {
+        if ui.checkbox(&mut enabled, label).changed() {
+            *value = enabled.then_some(default);
+            changed = true;
+        }
+        if let Some(flag) = value.as_mut() {
+            changed |= ui.checkbox(flag, if *flag { "On" } else { "Off" }).changed()
+                | reset_value(ui, label, flag, default);
+        }
+    });
     changed
 }
 
@@ -1441,7 +1564,7 @@ fn optional_color(
         changed = true;
     }
     if let Some(v) = value.as_mut() {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add_space(18.);
             for (axis, component) in ["R", "G", "B"].into_iter().zip(v.iter_mut()) {
                 changed |= ui
@@ -1477,6 +1600,7 @@ fn post_process_editor(
     }
     if let Some(settings) = post.as_mut() {
         changed |= post_process_fields(ui, settings);
+        ui.add_space(4.);
         if ui.button("Clear Post Overrides").clicked() {
             *post = None;
             changed = true;
@@ -1493,67 +1617,179 @@ fn post_process_fields(
     post: &mut crate::project::PostProcessSettings,
 ) -> bool {
     let mut changed = false;
-    changed |= optional_number(ui, "Contrast", &mut post.contrast, 1., 0.25..=4., 0.01);
-    changed |= optional_number(ui, "Saturation", &mut post.saturation, 1., 0. ..=4., 0.01);
-    changed |= optional_number(ui, "Vignette", &mut post.vignette, 0.5, 0. ..=2., 0.01);
-    changed |= optional_number(ui, "Film Grain", &mut post.film_grain, 0.5, 0. ..=2., 0.01);
-    changed |= optional_number(ui, "Bloom Intensity", &mut post.bloom, 1., 0. ..=8., 0.01);
-    changed |= optional_number(ui, "Bloom Threshold", &mut post.bloom_threshold, 1., 0.01..=64., 0.05);
-    changed |= optional_number(ui, "Lens Dirt (uses bloom)", &mut post.lens_dirt, 0.45, 0. ..=2., 0.01);
-    changed |= optional_number(ui, "Pixelation (px at 1080p)", &mut post.pixelation, 16., 0. ..=128., 1.);
-    changed |= optional_number(ui, "Outline Intensity", &mut post.outline, 0.65, 0. ..=1., 0.01);
-    changed |= optional_number(ui, "Lens Flare Intensity", &mut post.lens_flare, 0.5, 0. ..=4., 0.01);
-    changed |= optional_number(ui, "Lens Flare Threshold", &mut post.lens_flare_threshold, 2., 0.01..=64., 0.05);
-    changed |= optional_number(ui, "Chromatic Aberration", &mut post.chromatic_aberration, 0., 0. ..=1., 0.01);
-    changed |= optional_number(ui, "Temperature", &mut post.temperature, 0., -1. ..=1., 0.01);
-    changed |= optional_number(ui, "Tint", &mut post.tint, 0., -1. ..=1., 0.01);
-    changed |= optional_number(ui, "Gamma", &mut post.gamma, 1., 0.1..=4., 0.01);
-    changed |= optional_number(ui, "Sharpen", &mut post.sharpen, 0., 0. ..=1., 0.01);
-    changed |= optional_number(ui, "Lens Distortion", &mut post.lens_distortion, 0., -1. ..=1., 0.01);
-    changed |= optional_color(ui, "Color Lift", &mut post.color_lift, [0.; 3], -1. ..=1.);
-    changed |= optional_color(ui, "Color Gain", &mut post.color_gain, [1.; 3], 0. ..=2.);
-    changed |= optional_number(ui, "Color Wheel Gamma", &mut post.color_wheel_gamma, 1., 0.1..=4., 0.01);
-    changed |= optional_number(ui, "Film Toe", &mut post.film_toe, 0., -1. ..=4., 0.01);
-    changed |= optional_number(ui, "Film Shoulder", &mut post.film_shoulder, 0., -1. ..=4., 0.01);
-    changed |= optional_number(ui, "Black Clip", &mut post.film_black_clip, 0., 0. ..=1., 0.005);
-    changed |= optional_number(ui, "White Clip", &mut post.film_white_clip, 1., 0. ..=4., 0.01);
-    changed |= optional_color(ui, "Shadows Gain", &mut post.shadows_gain, [1.; 3], 0. ..=4.);
-    changed |= optional_color(ui, "Midtones Gain", &mut post.midtones_gain, [1.; 3], 0. ..=4.);
-    changed |= optional_color(ui, "Highlights Gain", &mut post.highlights_gain, [1.; 3], 0. ..=4.);
-    changed |= optional_number(ui, "Auto Exposure", &mut post.auto_exposure, 0., 0. ..=1., 0.01);
-    changed |= optional_number(ui, "SSR", &mut post.ssr, 0., 0. ..=1., 0.01);
-    changed |= optional_number(ui, "SSR Max Roughness", &mut post.ssr_max_roughness, 0.6, 0. ..=1., 0.01);
-    changed |= optional_number(ui, "AO Radius", &mut post.ao_radius, 0.42, 0. ..=10., 0.01);
-    changed |= optional_number(ui, "AO Intensity", &mut post.ao_intensity, 0.65, 0. ..=4., 0.01);
-    changed |= optional_number(ui, "Screen-Space GI", &mut post.gi, 0.35, 0. ..=1., 0.01);
-    changed |= optional_number(ui, "GI Radius (px)", &mut post.gi_radius, 12., 1. ..=64., 0.5);
-    changed |= optional_number(ui, "Auto Exposure Min EV", &mut post.exposure_min_ev, -2., -8. ..=8., 0.1);
-    changed |= optional_number(ui, "Auto Exposure Max EV", &mut post.exposure_max_ev, 2., -8. ..=8., 0.1);
-    changed |= optional_number(ui, "Chromatic Aberration Start", &mut post.chromatic_aberration_start, 0., 0. ..=1., 0.01);
+    let search_id = ui.id().with("post-process-search");
+    let mut query = ui.ctx().data(|d| d.get_temp::<String>(search_id)).unwrap_or_default();
     ui.horizontal(|ui| {
-        use crate::project::ToneMapper;
-        ui.label("Tone Mapper");
-        let text = match post.tone_mapper {
-            None => "Inherit",
-            Some(ToneMapper::Filmic) => "Filmic",
-            Some(ToneMapper::Aces) => "ACES 1.3 SDR",
-            Some(ToneMapper::Neutral) => "Neutral",
-        };
-        egui::ComboBox::from_id_salt(ui.id().with("post-tone-mapper"))
-            .selected_text(text)
-            .show_ui(ui, |ui| {
-                changed |= ui.selectable_value(&mut post.tone_mapper, None, "Inherit").clicked();
-                for (mapper, label) in [
-                    (ToneMapper::Filmic, "Filmic"),
-                    (ToneMapper::Aces, "ACES 1.3 SDR"),
-                    (ToneMapper::Neutral, "Neutral"),
-                ] {
-                    changed |= ui
-                        .selectable_value(&mut post.tone_mapper, Some(mapper), label)
-                        .clicked();
-                }
-            });
+        ui.add(
+            egui::TextEdit::singleline(&mut query)
+                .hint_text("Search post settings (e.g. bloom, exposure, ssr, ao, lut)...")
+                .desired_width((ui.available_width() - 32.).max(120.)),
+        );
+        if !query.is_empty() && ui.small_button("×").on_hover_text("Clear search").clicked() {
+            query.clear();
+        }
     });
+    ui.ctx().data_mut(|d| d.insert_temp(search_id, query.clone()));
+    let q = query.trim().to_ascii_lowercase();
+    let matches = |labels: &[&str]| -> bool {
+        q.is_empty() || labels.iter().any(|l| l.to_ascii_lowercase().contains(&q))
+    };
+    let show = |label: &str| q.is_empty() || label.to_ascii_lowercase().contains(&q);
+    let searching = !q.is_empty();
+
+    let lens_labels = [
+        "Lens", "Bloom Intensity", "Bloom Threshold", "Convolution Bloom",
+        "Auto Exposure", "Auto Exposure Min EV", "Auto Exposure Max EV",
+        "Chromatic Aberration", "Chromatic Aberration Start",
+        "Lens Flare Intensity", "Lens Flare Threshold", "Lens Dirt (uses bloom)",
+        "Vignette", "Lens Distortion", "Sharpen",
+    ];
+    if matches(&lens_labels) {
+        let mut header = egui::CollapsingHeader::new("Lens").default_open(true);
+        if searching { header = header.open(Some(true)); }
+        header.show(ui, |ui| {
+            if matches(&["Bloom", "Bloom Intensity", "Bloom Threshold", "Convolution Bloom"]) {
+                ui.weak("Bloom");
+                if show("Bloom Intensity") { changed |= optional_number(ui, "Bloom Intensity", &mut post.bloom, 1., 0. ..=8., 0.01); }
+                if show("Bloom Threshold") { changed |= optional_number(ui, "Bloom Threshold", &mut post.bloom_threshold, 1., 0.01..=64., 0.05); }
+                if show("Convolution Bloom") { changed |= optional_bool(ui, "Convolution Bloom", &mut post.convolution_bloom, true); }
+            }
+            if matches(&["Exposure", "Auto Exposure", "Auto Exposure Min EV", "Auto Exposure Max EV"]) {
+                ui.weak("Exposure");
+                if show("Auto Exposure") { changed |= optional_number(ui, "Auto Exposure", &mut post.auto_exposure, 0.5, 0. ..=1., 0.01); }
+                if show("Auto Exposure Min EV") { changed |= optional_number(ui, "Auto Exposure Min EV", &mut post.exposure_min_ev, -2., -8. ..=8., 0.1); }
+                if show("Auto Exposure Max EV") { changed |= optional_number(ui, "Auto Exposure Max EV", &mut post.exposure_max_ev, 2., -8. ..=8., 0.1); }
+            }
+            if matches(&["Chromatic Aberration", "Chromatic Aberration Start"]) {
+                ui.weak("Chromatic Aberration");
+                if show("Chromatic Aberration") { changed |= optional_number(ui, "Chromatic Aberration", &mut post.chromatic_aberration, 0.15, 0. ..=1., 0.01); }
+                if show("Chromatic Aberration Start") { changed |= optional_number(ui, "Chromatic Aberration Start", &mut post.chromatic_aberration_start, 0., 0. ..=1., 0.01); }
+            }
+            if matches(&["Lens Flares", "Lens Flare Intensity", "Lens Flare Threshold", "Lens Dirt (uses bloom)"]) {
+                ui.weak("Lens Flares & Dirt");
+                if show("Lens Flare Intensity") { changed |= optional_number(ui, "Lens Flare Intensity", &mut post.lens_flare, 0.5, 0. ..=4., 0.01); }
+                if show("Lens Flare Threshold") { changed |= optional_number(ui, "Lens Flare Threshold", &mut post.lens_flare_threshold, 2., 0.01..=64., 0.05); }
+                if show("Lens Dirt (uses bloom)") { changed |= optional_number(ui, "Lens Dirt (uses bloom)", &mut post.lens_dirt, 0.45, 0. ..=2., 0.01); }
+            }
+            if matches(&["Image Effects", "Vignette", "Lens Distortion", "Sharpen"]) {
+                ui.weak("Image Effects");
+                if show("Vignette") { changed |= optional_number(ui, "Vignette", &mut post.vignette, 0.5, 0. ..=2., 0.01); }
+                if show("Lens Distortion") { changed |= optional_number(ui, "Lens Distortion", &mut post.lens_distortion, 0., -1. ..=1., 0.01); }
+                if show("Sharpen") { changed |= optional_number(ui, "Sharpen", &mut post.sharpen, 0.25, 0. ..=1., 0.01); }
+            }
+        });
+    }
+
+    let grading_labels = [
+        "Color Grading", "Temperature", "Tint", "Contrast", "Saturation", "Gamma",
+        "Color Lift", "Color Gain", "Color Wheel Gamma",
+        "Shadows Gain", "Midtones Gain", "Highlights Gain", "Tone Mapper", "Neutral LUT",
+    ];
+    if matches(&grading_labels) {
+        let mut header = egui::CollapsingHeader::new("Color Grading").default_open(true);
+        if searching { header = header.open(Some(true)); }
+        header.show(ui, |ui| {
+            if matches(&["Temperature", "Tint"]) {
+                ui.weak("Temperature");
+                if show("Temperature") { changed |= optional_number(ui, "Temperature", &mut post.temperature, 0., -1. ..=1., 0.01); }
+                if show("Tint") { changed |= optional_number(ui, "Tint", &mut post.tint, 0., -1. ..=1., 0.01); }
+            }
+            if matches(&["Global", "Contrast", "Saturation", "Gamma", "Color Lift", "Color Gain", "Color Wheel Gamma"]) {
+                ui.weak("Global");
+                if show("Contrast") { changed |= optional_number(ui, "Contrast", &mut post.contrast, 1., 0.25..=4., 0.01); }
+                if show("Saturation") { changed |= optional_number(ui, "Saturation", &mut post.saturation, 1., 0. ..=4., 0.01); }
+                if show("Gamma") { changed |= optional_number(ui, "Gamma", &mut post.gamma, 1., 0.1..=4., 0.01); }
+                if show("Color Lift") { changed |= optional_color(ui, "Color Lift", &mut post.color_lift, [0.; 3], -1. ..=1.); }
+                if show("Color Gain") { changed |= optional_color(ui, "Color Gain", &mut post.color_gain, [1.; 3], 0. ..=2.); }
+                if show("Color Wheel Gamma") { changed |= optional_number(ui, "Color Wheel Gamma", &mut post.color_wheel_gamma, 1., 0.1..=4., 0.01); }
+            }
+            if matches(&["Shadows Gain", "Midtones Gain", "Highlights Gain"]) {
+                ui.weak("Shadows / Midtones / Highlights");
+                if show("Shadows Gain") { changed |= optional_color(ui, "Shadows Gain", &mut post.shadows_gain, [1.; 3], 0. ..=4.); }
+                if show("Midtones Gain") { changed |= optional_color(ui, "Midtones Gain", &mut post.midtones_gain, [1.; 3], 0. ..=4.); }
+                if show("Highlights Gain") { changed |= optional_color(ui, "Highlights Gain", &mut post.highlights_gain, [1.; 3], 0. ..=4.); }
+            }
+            if matches(&["Misc", "Tone Mapper", "Neutral LUT"]) {
+                ui.weak("Misc");
+                if show("Tone Mapper") {
+                    ui.horizontal(|ui| {
+                        use crate::project::ToneMapper;
+                        ui.label("Tone Mapper");
+                        let text = match post.tone_mapper {
+                            None => "Inherit",
+                            Some(ToneMapper::Filmic) => "Filmic",
+                            Some(ToneMapper::Aces) => "ACES 1.3 SDR",
+                            Some(ToneMapper::Neutral) => "Neutral",
+                        };
+                        egui::ComboBox::from_id_salt(ui.id().with("post-tone-mapper"))
+                            .selected_text(text)
+                            .show_ui(ui, |ui| {
+                                changed |= ui.selectable_value(&mut post.tone_mapper, None, "Inherit").clicked();
+                                for (mapper, label) in [
+                                    (ToneMapper::Filmic, "Filmic"),
+                                    (ToneMapper::Aces, "ACES 1.3 SDR"),
+                                    (ToneMapper::Neutral, "Neutral"),
+                                ] {
+                                    changed |= ui
+                                        .selectable_value(&mut post.tone_mapper, Some(mapper), label)
+                                        .clicked();
+                                }
+                            });
+                    });
+                }
+                if show("Neutral LUT") { changed |= optional_bool(ui, "Neutral LUT", &mut post.neutral_lut, false); }
+            }
+        });
+    }
+
+    let film_labels = ["Film", "Film Toe", "Film Shoulder", "Black Clip", "White Clip"];
+    if matches(&film_labels) {
+        let mut header = egui::CollapsingHeader::new("Film").default_open(false);
+        if searching { header = header.open(Some(true)); }
+        header.show(ui, |ui| {
+            if show("Film Toe") { changed |= optional_number(ui, "Film Toe", &mut post.film_toe, 0., -1. ..=4., 0.01); }
+            if show("Film Shoulder") { changed |= optional_number(ui, "Film Shoulder", &mut post.film_shoulder, 0., -1. ..=4., 0.01); }
+            if show("Black Clip") { changed |= optional_number(ui, "Black Clip", &mut post.film_black_clip, 0., 0. ..=1., 0.005); }
+            if show("White Clip") { changed |= optional_number(ui, "White Clip", &mut post.film_white_clip, 1., 0. ..=4., 0.01); }
+        });
+    }
+
+    let gi_ssr_labels = [
+        "Global Illumination & Reflections", "Screen-Space GI", "GI Radius (px)",
+        "SSR", "SSR Max Roughness",
+    ];
+    if matches(&gi_ssr_labels) {
+        let mut header = egui::CollapsingHeader::new("Global Illumination & Reflections").default_open(false);
+        if searching { header = header.open(Some(true)); }
+        header.show(ui, |ui| {
+            if show("Screen-Space GI") { changed |= optional_number(ui, "Screen-Space GI", &mut post.gi, 0.35, 0. ..=1., 0.01); }
+            if show("GI Radius (px)") { changed |= optional_number(ui, "GI Radius (px)", &mut post.gi_radius, 12., 1. ..=64., 0.5); }
+            if show("SSR") { changed |= optional_number(ui, "SSR", &mut post.ssr, 0.5, 0. ..=1., 0.01); }
+            if show("SSR Max Roughness") { changed |= optional_number(ui, "SSR Max Roughness", &mut post.ssr_max_roughness, 0.6, 0. ..=1., 0.01); }
+        });
+    }
+
+    let ao_labels = ["Ambient Occlusion", "AO Intensity", "AO Radius"];
+    if matches(&ao_labels) {
+        let mut header = egui::CollapsingHeader::new("Ambient Occlusion").default_open(false);
+        if searching { header = header.open(Some(true)); }
+        header.show(ui, |ui| {
+            if show("AO Intensity") { changed |= optional_number(ui, "AO Intensity", &mut post.ao_intensity, 0.65, 0. ..=4., 0.01); }
+            if show("AO Radius") { changed |= optional_number(ui, "AO Radius", &mut post.ao_radius, 0.42, 0. ..=10., 0.01); }
+        });
+    }
+
+    let fx_labels = ["Rendering Features", "Film Grain", "Outline Intensity", "Pixelation (px at 1080p)"];
+    if matches(&fx_labels) {
+        let mut header = egui::CollapsingHeader::new("Rendering Features & Stylization").default_open(false);
+        if searching { header = header.open(Some(true)); }
+        header.show(ui, |ui| {
+            if show("Film Grain") { changed |= optional_number(ui, "Film Grain", &mut post.film_grain, 0.5, 0. ..=2., 0.01); }
+            if show("Outline Intensity") { changed |= optional_number(ui, "Outline Intensity", &mut post.outline, 0.65, 0. ..=1., 0.01); }
+            if show("Pixelation (px at 1080p)") { changed |= optional_number(ui, "Pixelation (px at 1080p)", &mut post.pixelation, 16., 0. ..=128., 1.); }
+        });
+    }
+
     changed
 }
 

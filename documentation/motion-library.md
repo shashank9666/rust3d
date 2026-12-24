@@ -20,3 +20,7 @@ The **+** on a Sequencer **Animation** track is also available:
 - [ACCAD Open Motion Project](https://accad.osu.edu/research/motion-lab/mocap-system-and-data), The Ohio State University: CC BY 3.0, with attribution. Check download formats for each collection.
 
 These are upstream assets, not a mirror of KinemIQ. No third-party dataset is bundled.
+
+For an in-place walk without travel keys, select its strip in **Animation Mode > Sequence Clips** and click **Walk Forward**. It measures the target avatar’s gait and adds two editable Transform keys in its facing direction. It does not overwrite existing Transform keys; for an existing straight, level path, use **Fit Walk to Path** instead. For a take with original travel, enable **Include Hip Motion** before adding it, or bake its travel to the Transform track. These tools do not infer turns, terrain, or obstacles.
+
+If you already added rotation-only BVH or GLB motion and there are no actor Transform keys yet, **Sequence Clips > Recover Source Travel** reuses the local source takes without importing them again. Supported non-looping strips contribute their original horizontal travel; overlapping strips blend it. This keeps backward and side movement and leaves the original body clips intact.

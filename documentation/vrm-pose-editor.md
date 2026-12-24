@@ -77,3 +77,7 @@ makes some bones optional, and [VRoid export](https://vroid.pixiv.help/hc/en-us/
 can remove bones. Rust3D shows editable mapped joints present in the avatar, not handles for
 every hair, clothing, or other auxiliary bone. The controls are independent of the licensed
 [VRM Posing Desktop](https://vpd.achioki.com/) application and do not read its code or pose library.
+
+### Auto Blink preview
+
+In **Eyes & Gaze > Eye Behavior**, enable **Auto Blink** and **Live Preview While Paused** to see the selected avatar blink without moving the playhead. Use **Blink Now** to check the eyelid morphs. Turn paused preview off when judging an exact held frame. Playback and movie export still use timeline-driven blink timing; the preview never adds keys.

@@ -287,6 +287,21 @@ impl Editor {
             ui.weak("No body clips on this actor yet.");
             return;
         }
+        if ui.button("Recover Source Travel")
+            .on_hover_text("Use the original root movement from already-added, non-looping library clips. Adds editable horizontal keys without replacing an existing Transform track.").clicked()
+        {
+            let before = self.history_snapshot();
+            match self.project.recover_source_travel(actor) {
+                Ok((clips, metres)) => {
+                    self.transport.pause();
+                    self.dirty = true;
+                    self.record_edit("Recover Source Travel", before);
+                    self.status = (true, format!("Recovered {metres:.2} m of editable travel from {clips} clips"));
+                }
+                Err(err) => self.status = (false, format!("Source travel not added: {err}")),
+            }
+            return;
+        }
         let mut selected = self.selected_animation_section
             .filter(|(a, _)| *a == actor)
             .and_then(|(_, s)| sections.iter().position(|clip| *clip == s));
@@ -310,12 +325,35 @@ impl Editor {
             self.transport.pause();
             self.seek_sequence(section.start());
         }
+        ui.horizontal_wrapped(|ui| {
+            let travel = ui.button("Walk Forward")
+                .on_hover_text("Create a new straight Transform path for this in-place walk. Uses the avatar’s facing and measured foot speed.");
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-walk-forward"), travel.rect));
+            if travel.clicked() { self.create_walk_forward(actor, i); }
+            if ui.button("Fit Walk to Path")
+                .on_hover_text("Match an in-place walk to the actor’s existing straight, level Transform keys.").clicked()
+            {
+                let world = |t| self.project.actors[actor].authored_transform(self.project.sequence.sample_subframe(actor, t), None);
+                match rig.fit_walk(section, self.project.sequence.fps, world) {
+                    Ok(fit) => {
+                        let mut changed = section;
+                        changed.playback.walk = Some(fit);
+                        if self.set_skeletal_section(actor, Some(i), Some(changed), false) {
+                            self.selected_animation_section = Some((actor, changed));
+                        }
+                    }
+                    Err(err) => self.status = (false, format!("Walk not fitted: {err}")),
+                }
+            }
+        });
+        if self.project.actors[actor].animation_sections.get(i) != Some(&section) { return; }
         let mut edited = section;
         let mut start = section.start();
         let mut last_frame = section.end - 1;
         let start_change = ui.add(egui::DragValue::new(&mut start).range(0..=last_frame).prefix("Start "));
         let end_change = ui.add(egui::DragValue::new(&mut last_frame).range(start..=last).prefix("Last "));
-        let rate = ui.add(egui::DragValue::new(&mut edited.playback.speed).range(0.05..=8.).speed(0.02).prefix("Speed "));
+        let rate = ui.add(egui::DragValue::new(&mut edited.playback.speed).range(0.05..=4.).speed(0.02).prefix("Speed "));
         let repeat = ui.checkbox(&mut edited.playback.repeat, "Loop clip");
         if start_change.changed() || end_change.changed() || rate.changed() || repeat.changed() {
             edited.playback.phase_frames = if start >= section.start() {
@@ -352,6 +390,21 @@ impl Editor {
                 self.set_skeletal_section(actor, Some(i), None, false);
             }
         });
+    }
+
+    fn create_walk_forward(&mut self, actor: usize, section: usize) {
+        let before = self.history_snapshot();
+        match self.project.add_straight_walk_travel(actor, section) {
+            Ok(metres) => {
+                let clip = self.project.actors[actor].animation_sections[section];
+                self.selected_animation_section = Some((actor, clip));
+                self.transport.pause();
+                self.dirty = true;
+                self.record_edit("Walk Forward", before);
+                self.status = (true, format!("Added {metres:.2} m of editable Transform travel"));
+            }
+            Err(err) => self.status = (false, format!("Walk travel not added: {err}")),
+        }
     }
 
     fn retarget_section(&mut self, actor: usize, source: usize, clip: usize, hips: bool) -> anyhow::Result<Section> {

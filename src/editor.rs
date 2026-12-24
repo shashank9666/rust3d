@@ -272,6 +272,10 @@ pub struct Editor {
     blueprint_ui: blueprint_ui::BlueprintUi,
     widget_ui: widget_ui::WidgetUi,
     follow_camera_cuts: bool,
+    // Editor-only clock, independent of playhead, project data and render export.
+    paused_blink_enabled: bool,
+    paused_blink_since: Option<(usize, u32, f64)>,
+    paused_blink_sample: Option<(usize, f32)>,
     transport: Transport,
     dialogue_preview: crate::audio::preview::Preview,
     track_search: String,
@@ -904,6 +908,9 @@ impl Editor {
             blueprint_ui: Default::default(),
             widget_ui: Default::default(),
             follow_camera_cuts: false,
+            paused_blink_enabled: true,
+            paused_blink_since: None,
+            paused_blink_sample: None,
             transport: Transport::with_last_frame(last_frame),
             dialogue_preview: Default::default(),
             track_search: String::new(),
@@ -1358,6 +1365,10 @@ impl Editor {
             let actor = &self.project.actors[i];
             let world = self.widget_ui.actor_transform(i, self.actor_visual_transform(i, actor));
             let mut sample = actor.evaluated_rig_sample_for_eye(rig, frame as f32, fps, || world, camera_eye);
+            if let Some((owner, weight)) = self.paused_blink_sample.filter(|(owner, _)| *owner == i) {
+                debug_assert_eq!(i, owner);
+                actor.apply_face_animation(&mut sample, rig, frame as f32, fps, Some(weight));
+            }
             self.apply_ik_draft(i, frame, world, &mut sample);
             if let Some((channel, value)) = self.fk_draft(i, frame) {
                 sample.body_offsets[channel as usize] = value;
@@ -3600,6 +3611,7 @@ impl Editor {
             self.sequencer(ctx);
             self.shot_edit_window(ctx);
         }
+        self.tick_paused_blink(ctx);
         self.sync_dialogue_preview();
         self.refresh_physics();
         self.viewport(

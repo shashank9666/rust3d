@@ -550,8 +550,8 @@ impl Editor {
         let asset = actor.asset;
         let name = actor.name.clone();
         let has_mesh = actor.scene.is_none() && self.project.assets[asset].builtin.is_none();
-        ui.horizontal(|ui| {
-            ui.strong(name);
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::Label::new(RichText::new(name).strong()).wrap());
             if ui
                 .add_enabled(has_mesh, egui::Button::new("Asset Editor"))
                 .clicked()
@@ -565,7 +565,7 @@ impl Editor {
                 .desired_width(f32::INFINITY),
         );
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.;
+            ui.spacing_mut().item_spacing = egui::vec2(5., 5.);
             for (page, label) in DetailPage::TABS {
                 let response = ui.add(egui::Button::new(label).fill(if state.page == page {
                     BLUE

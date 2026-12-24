@@ -1402,28 +1402,11 @@ impl Actor {
     ) -> crate::rig::Sample {
         let mut sample = rig.sample(self.playback, &self.animation_sections, frame, fps);
         sample.mouth = crate::mouth::sample(&self.mouth_keys, frame);
-        for (&face, keys) in &self.face_keys {
-            sample.face[face.slot()] = crate::mouth::face_value(keys, frame, self.smooth_face);
-        }
+        self.apply_face_animation(&mut sample, rig, frame, fps, None);
         for (&slot, keys) in &self.raw_morph_keys {
             if slot < sample.raw.len() {
                 sample.raw[slot] = crate::mouth::sample_raw(keys, frame);
             }
-        }
-        let auto_blink = self.eye_motion.map_or(0., |eye| eye.blink_weight(frame, fps));
-        if auto_blink > 0. {
-            use crate::mouth::Face::*;
-            for channel in if rig.supports_face(Blink) { [Some(Blink), None] }
-                else { [Some(BlinkLeft), Some(BlinkRight)] }.into_iter().flatten()
-            {
-                if rig.supports_face(channel) {
-                    let weight = &mut sample.face[channel.slot()];
-                    *weight = weight.max(auto_blink);
-                }
-            }
-        }
-        if self.smooth_face || auto_blink > 0. {
-            rig.blink_rules.apply(&mut sample.face, &rig.binary_morphs);
         }
         for (&channel, keys) in &self.face_bone_keys {
             sample.face_angles[channel as usize] = crate::mouth::face_value(keys, frame, true);
@@ -1459,6 +1442,33 @@ impl Actor {
             }
         };
         sample
+    }
+
+    /// Set the authored face weights with either deterministic timeline blink or
+    /// an explicit editor-only eyelid preview. Body, mouth, gaze and keys stay untouched.
+    pub(crate) fn apply_face_animation(
+        &self, sample: &mut crate::rig::Sample, rig: &crate::rig::Rig,
+        frame: f32, fps: u32, blink_preview: Option<f32>,
+    ) {
+        sample.face.fill(0.);
+        for (&face, keys) in &self.face_keys {
+            sample.face[face.slot()] = crate::mouth::face_value(keys, frame, self.smooth_face);
+        }
+        let auto_blink = blink_preview.unwrap_or_else(|| self.eye_motion.map_or(0., |eye| eye.blink_weight(frame, fps)));
+        if auto_blink > 0. {
+            use crate::mouth::Face::*;
+            for channel in if rig.supports_face(Blink) { [Some(Blink), None] }
+                else { [Some(BlinkLeft), Some(BlinkRight)] }.into_iter().flatten()
+            {
+                if rig.supports_face(channel) {
+                    let weight = &mut sample.face[channel.slot()];
+                    *weight = weight.max(auto_blink);
+                }
+            }
+        }
+        if self.smooth_face || auto_blink > 0. {
+            rig.blink_rules.apply(&mut sample.face, &rig.binary_morphs);
+        }
     }
 
     /// Evaluate the same authored body, face and IK layers at any timeline time.

@@ -460,7 +460,10 @@ impl Editor {
         egui::ScrollArea::vertical()
             .id_salt(("character-controls", page as u8))
             .auto_shrink([false, true])
-            .show(ui, |ui| self.character_page(ui, page, docked));
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                self.character_page(ui, page, docked);
+            });
     }
 
     fn character_page(&mut self, ui: &mut egui::Ui, page: RigPage, docked: bool) {
@@ -492,7 +495,7 @@ impl Editor {
         };
         let frame = self.transport.frame();
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(&item.name).strong());
+            ui.add(egui::Label::new(RichText::new(&item.name).strong()).wrap());
             ui.weak(format!("Frame {frame:04}"));
         });
         ui.weak("Sliders key the current frame over the underlying clip.");
@@ -515,7 +518,7 @@ impl Editor {
             let search_id = ui.id().with("body-bone-search");
             let choice_id = ui.id().with(("body-bone-choice", actor, item.asset));
             let mut search = ctx.data(|d| d.get_temp::<String>(search_id)).unwrap_or_default();
-            ui.add(egui::TextEdit::singleline(&mut search).hint_text("Find a bone: spine, hand, index…"));
+            ui.add(egui::TextEdit::singleline(&mut search).hint_text("Find a bone: spine, hand, index…").desired_width(ui.available_width()));
             ctx.data_mut(|d| d.insert_temp(search_id, search.clone()));
             let q = search.to_lowercase();
             let visible: Vec<_> = available.into_iter().filter(|j| {
@@ -626,7 +629,7 @@ impl Editor {
                 if rig.raw_names.is_empty() { ui.weak("This avatar exposes no extra raw blend shapes."); }
                 let search_id = ui.id().with("shape-search");
                 let mut search = ctx.data(|d| d.get_temp::<String>(search_id)).unwrap_or_default();
-                ui.add(egui::TextEdit::singleline(&mut search).hint_text("Find a blend shape"));
+                ui.add(egui::TextEdit::singleline(&mut search).hint_text("Find a blend shape").desired_width(ui.available_width()));
                 ctx.data_mut(|d| d.insert_temp(search_id, search.clone()));
                 let query = search.to_lowercase();
                 let mut visible = 0;

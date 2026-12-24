@@ -285,6 +285,9 @@ pub(super) struct Workspace {
     #[cfg(test)]
     layout_name: String,
     pub(super) log_open: bool,
+    log_floating: bool,
+    outliner_floating: bool,
+    details_floating: bool,
     last: Option<(bool, String)>,
     pub(super) log: std::collections::VecDeque<(bool, String)>,
 }
@@ -356,7 +359,21 @@ impl Editor {
                 let color = if active { ACCENT } else { DIM };
                 let dir = if across { Vec2::Y } else { Vec2::X };
                 for n in -1..=1 {
-                    ui.painter().circle_filled(rect.center() + dir * (n as f32 * 5.), 1.25, color);
+                    ui.painter().circle_filled(rect.center() + dir * (n as f32 * 5.), 1.5, color);
+                }
+                if active {
+                    let edge = ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::new(("dock-edge-line", panel.key())),
+                    ));
+                    let stroke = Stroke::new(2.0_f32, ACCENT);
+                    let r = response.rect;
+                    match panel {
+                        DockPanel::Inspector | DockPanel::BrowserRight => { edge.vline(r.left(), r.y_range(), stroke); }
+                        DockPanel::BrowserLeft => { edge.vline(r.right(), r.y_range(), stroke); }
+                        DockPanel::Sequencer | DockPanel::BrowserBottom => { edge.hline(r.x_range(), r.top(), stroke); }
+                        DockPanel::BrowserTop => { edge.hline(r.x_range(), r.bottom(), stroke); }
+                    }
                 }
                 handle.on_hover_cursor(if across { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical })
                     .on_hover_text("Drag to resize. Double-click for the default size.")
@@ -1329,6 +1346,43 @@ impl Editor {
                 self.actors_search.clear();
             }
         }
+        let dock_outliner = !self.window_ui.hide_outliner && !self.chrome.outliner_floating;
+        let dock_details = !self.window_ui.hide_details && !self.chrome.details_floating;
+        if !self.window_ui.hide_outliner && self.chrome.outliner_floating {
+            let mut open = true;
+            egui::Window::new("Outliner")
+                .id(egui::Id::new("floating-outliner"))
+                .default_size([320., 420.])
+                .min_size([220., 180.])
+                .resizable(true)
+                .collapsible(false)
+                .open(&mut open)
+                .frame(surface(TAB, 4))
+                .show(ctx, |ui| self.outliner_body(ui, None, reveal));
+            if !open {
+                self.window_ui.hide_outliner = true;
+                self.persist_layout_settings();
+            }
+        }
+        if !self.window_ui.hide_details && self.chrome.details_floating {
+            let mut open = true;
+            egui::Window::new(if self.chrome.world { "World Settings" } else { "Details" })
+                .id(egui::Id::new("floating-details"))
+                .default_size([360., 500.])
+                .min_size([240., 220.])
+                .resizable(true)
+                .collapsible(false)
+                .open(&mut open)
+                .frame(surface(TAB, 4))
+                .show(ctx, |ui| self.details_body(ui));
+            if !open {
+                self.window_ui.hide_details = true;
+                self.persist_layout_settings();
+            }
+        }
+        if !dock_outliner && !dock_details {
+            return;
+        }
         let panel = DockPanel::Inspector;
         let max_width = (ctx.screen_rect().width() * 0.50).clamp(235., 720.);
         let default_width = (ctx.screen_rect().width() * 0.265).clamp(235., 560.);
@@ -1345,12 +1399,60 @@ impl Editor {
             .show(ctx, |ui| {
                 let mut body = dock_body(ui);
                 let ui = &mut body;
-                ui.spacing_mut().item_spacing.y = 0.;
                 let region_height = ui.available_height();
                 let split = self.chrome.outliner_fraction.unwrap_or(0.38);
+                if dock_outliner {
+                    let list_height = if !dock_details {
+                        (region_height - OUTLINER_CHROME).max(55.)
+                    } else {
+                        (region_height * split - OUTLINER_CHROME).clamp(55., (region_height - 158.).max(55.))
+                    };
+                    self.outliner_body(ui, Some(list_height), reveal);
+                }
+                if dock_outliner && dock_details {
+                let (divider, drag) =
+                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 10.), Sense::click_and_drag());
+                let drag = drag.on_hover_cursor(egui::CursorIcon::ResizeVertical)
+                    .on_hover_text("Drag to resize Outliner and Details. Double-click to reset.");
+                ui.painter()
+                    .rect_filled(divider, 0., if drag.hovered() || drag.dragged() { COLUMN } else { BG });
+                ui.painter().hline(divider.center().x - 12. ..=divider.center().x + 12.,
+                    divider.center().y, Stroke::new(1_f32, if drag.hovered() || drag.dragged() { ACCENT } else { DIM }));
+                if drag.double_clicked() {
+                    self.chrome.outliner_fraction = None;
+                    self.persist_layout_settings();
+                    ui.ctx().request_repaint();
+                } else if drag.dragged() && region_height > 0. {
+                    if let (Some(pointer), Some(origin)) =
+                        (drag.interact_pointer_pos(), ui.input(|i| i.pointer.press_origin())) {
+                        let (anchor, initial) = ui.ctx().data_mut(|d| {
+                            if drag.drag_started() { d.insert_temp(drag.id, (origin.y, split)); }
+                            *d.get_temp_mut_or_insert_with(drag.id, || (origin.y, split))
+                        });
+                        self.chrome.outliner_fraction =
+                            Some((initial + (pointer.y - anchor) / region_height).clamp(0.30, 0.78));
+                    }
+                    ui.ctx().request_repaint();
+                } else if drag.drag_stopped() {
+                    ui.ctx().data_mut(|d| d.remove::<(f32, f32)>(drag.id));
+                    self.persist_layout_settings();
+                }
+                #[cfg(test)]
+                record(ui, "test-outliner-divider", &drag);
+                }
+                if dock_details {
+                    self.details_body(ui);
+                }
+            }).response;
+        self.dock_grip(panel, &response, 205., max_width);
+    }
+
+    fn outliner_body(&mut self, ui: &mut egui::Ui, list_height: Option<f32>, reveal: Option<usize>) {
+        let ctx = ui.ctx().clone();
+        ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.;
                 let type_x = ui.max_rect().left() + (ui.available_width() * 0.735).max(120.);
                 ui.spacing_mut().interact_size.y = OUTLINER_ROW;
-                if !self.window_ui.hide_outliner {
                 strip(ui, STRIP, OUTLINER_HEADER, |ui| {
                     glyph(ui, Icon::Scene, 13., TEXT);
                     let title = ui.label(RichText::new("Outliner").strong());
@@ -1358,6 +1460,12 @@ impl Editor {
                         title.rect.left_bottom() + egui::vec2(-20., 2.),
                         title.rect.right_bottom() + egui::vec2(7., 2.),
                     ], Stroke::new(1_f32, BLUE));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = if self.chrome.outliner_floating { "Dock" } else { "Undock" };
+                        if ui.small_button(label).clicked() {
+                            self.chrome.outliner_floating = !self.chrome.outliner_floating;
+                        }
+                    });
                 });
 
                 strip(ui, TAB, OUTLINER_SEARCH, |ui| {
@@ -1390,11 +1498,7 @@ impl Editor {
                     record(ui, "test-outliner-type-header", &kind);
                 });
                 let filter = self.actors_search.trim().to_lowercase();
-                let height = if self.window_ui.hide_details {
-                    (region_height - OUTLINER_CHROME).max(55.)
-                } else {
-                    (region_height * split - OUTLINER_CHROME).clamp(55., (region_height - 158.).max(55.))
-                };
+                let height = list_height.unwrap_or_else(|| (ui.available_height() - OUTLINER_COUNT - 4.).max(100.));
                 egui::Frame::new().fill(C::from_gray(26)).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     egui::ScrollArea::vertical()
@@ -1682,39 +1786,10 @@ impl Editor {
                     };
                     ui.label(format!("{total} ({detail})"));
                 });
-                if !self.window_ui.hide_details {
-                let (divider, drag) =
-                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 10.), Sense::click_and_drag());
-                let drag = drag.on_hover_cursor(egui::CursorIcon::ResizeVertical)
-                    .on_hover_text("Drag to resize Outliner and Details. Double-click to reset.");
-                ui.painter()
-                    .rect_filled(divider, 0., if drag.hovered() || drag.dragged() { COLUMN } else { BG });
-                ui.painter().hline(divider.center().x - 12. ..=divider.center().x + 12.,
-                    divider.center().y, Stroke::new(1_f32, if drag.hovered() || drag.dragged() { ACCENT } else { DIM }));
-                if drag.double_clicked() {
-                    self.chrome.outliner_fraction = None;
-                    self.persist_layout_settings();
-                    ui.ctx().request_repaint();
-                } else if drag.dragged() && region_height > 0. {
-                    if let (Some(pointer), Some(origin)) =
-                        (drag.interact_pointer_pos(), ui.input(|i| i.pointer.press_origin())) {
-                        let (anchor, initial) = ui.ctx().data_mut(|d| {
-                            if drag.drag_started() { d.insert_temp(drag.id, (origin.y, split)); }
-                            *d.get_temp_mut_or_insert_with(drag.id, || (origin.y, split))
-                        });
-                        self.chrome.outliner_fraction =
-                            Some((initial + (pointer.y - anchor) / region_height).clamp(0.30, 0.78));
-                    }
-                    ui.ctx().request_repaint();
-                } else if drag.drag_stopped() {
-                    ui.ctx().data_mut(|d| d.remove::<(f32, f32)>(drag.id));
-                    self.persist_layout_settings();
-                }
-                #[cfg(test)]
-                record(ui, "test-outliner-divider", &drag);
-                }
-                }
-                if !self.window_ui.hide_details {
+        });
+    }
+
+    fn details_body(&mut self, ui: &mut egui::Ui) {
                 strip(ui, STRIP, 25., |ui| {
                     if tab(ui, "Details", !self.chrome.world).clicked() {
                         self.chrome.world = false;
@@ -1724,18 +1799,21 @@ impl Editor {
                     if r.clicked() {
                         self.chrome.world = true;
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = if self.chrome.details_floating { "Dock" } else { "Undock" };
+                        if ui.small_button(label).clicked() {
+                            self.chrome.details_floating = !self.chrome.details_floating;
+                        }
+                    });
                 });
                 egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 5.;
+                    ui.spacing_mut().item_spacing = egui::vec2(7., 6.);
                     if self.chrome.world {
                         self.world_settings_details(ui);
                     } else {
                         self.actor_details(ui);
                     }
                 });
-                }
-            }).response;
-        self.dock_grip(panel, &response, 205., max_width);
     }
 
     pub(super) fn workspace_error_messages(&self) -> Vec<String> {
@@ -1786,24 +1864,48 @@ impl Editor {
                 });
             });
         if self.chrome.log_open {
-            egui::TopBottomPanel::bottom("workspace_log")
-                .resizable(true)
-                .default_height(110.)
-                .show(ctx, |ui| {
+            let draw_log = |ui: &mut egui::Ui, floating: &mut bool| {
+                ui.horizontal(|ui| {
                     ui.strong("Output Log");
-                    ui.separator();
-                    egui::ScrollArea::vertical()
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            for (ok, msg) in &self.chrome.log {
-                                ui.label(RichText::new(msg).monospace().color(if *ok {
-                                    TEXT
-                                } else {
-                                    ERROR
-                                }));
-                            }
-                        });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button(if *floating { "Dock" } else { "Undock" }).clicked() {
+                            *floating = !*floating;
+                        }
+                    });
                 });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for (ok, msg) in &self.chrome.log {
+                            ui.label(RichText::new(msg).monospace().color(if *ok {
+                                TEXT
+                            } else {
+                                ERROR
+                            }));
+                        }
+                    });
+            };
+            if self.chrome.log_floating {
+                let mut open = self.chrome.log_open;
+                let mut floating = self.chrome.log_floating;
+                egui::Window::new("Output Log")
+                    .id(egui::Id::new("floating-output-log"))
+                    .default_size([560., 220.])
+                    .min_size([260., 120.])
+                    .resizable(true)
+                    .collapsible(false)
+                    .open(&mut open)
+                    .frame(surface(PANEL, 6))
+                    .show(ctx, |ui| draw_log(ui, &mut floating));
+                self.chrome.log_open = open;
+                self.chrome.log_floating = floating;
+            } else {
+                egui::TopBottomPanel::bottom("workspace_log")
+                    .resizable(true)
+                    .default_height(110.)
+                    .show(ctx, |ui| draw_log(ui, &mut self.chrome.log_floating));
+            }
         }
         r.response.rect
     }

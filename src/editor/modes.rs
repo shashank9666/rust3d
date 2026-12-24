@@ -481,8 +481,8 @@ impl Editor {
             return;
         }
         egui::SidePanel::left("editor_mode_tools")
-            .default_width(216.)
-            .width_range(184. ..=340.)
+            .default_width(280.)
+            .width_range(184. ..=520.)
             .frame(surface(PANEL, 5))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {

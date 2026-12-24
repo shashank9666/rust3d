@@ -29,6 +29,10 @@ fn lateral(rig: &Rig) -> Option<Vec3> {
     (shoulders + hips).try_normalize()
 }
 
+pub(super) fn forward(rig: &Rig) -> Option<Vec3> {
+    lateral(rig)?.cross(Vec3::Y).try_normalize()
+}
+
 pub(super) fn source_basis(source: &Rig, target: &Rig) -> Quat {
     let (Some(from), Some(to)) = (lateral(source), lateral(target)) else {
         return Quat::IDENTITY;

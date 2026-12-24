@@ -137,8 +137,9 @@ impl AddItem {
             | CineCameraRigRail => "This camera tool is not available in this build.",
             MediaPlate => "Video playback and media textures are not available yet.",
             WaterLake => "This graphics backend cannot render lakes. On Windows use DirectX 12.",
-            ExponentialHeightFog | LocalFogVolume | SkyAtmosphere | VolumetricCloud
-            | PostProcessVolume => "This per-actor rendering effect is not available yet.",
+            ExponentialHeightFog | LocalFogVolume | SkyAtmosphere | VolumetricCloud => {
+                "This per-actor rendering effect is not available yet."
+            }
             _ => "This actor is not available in this build.",
         }
     }

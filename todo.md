@@ -1,0 +1,68 @@
+# Rust3D Roadmap & TODO
+
+Tracks both the **UI/UX improvements** from this session and the **UE5 parity gaps** compiled from [ue5_gap_analysis_checklist.md](documentation/ue5_gap_analysis_checklist.md), [ue5-gap-progress.md](documentation/ue5-gap-progress.md), and [window_menu.rs](src/editor/window_menu.rs).
+
+---
+
+## Completed
+
+- [x] **Global theme & spacing overhaul** ([src/editor.rs](src/editor.rs)) — increased `button_padding`, `item_spacing`, `interact_size`, checkbox/radio icon sizing, `menu_margin`, scrollbar width, and widget/menu corner rounding.
+- [x] **Loosened tight menu/page spacing** — updated [add_menu.rs](src/editor/add_menu.rs), [camera_menu.rs](src/editor/camera_menu.rs), [modes.rs](src/editor/modes.rs), and [project_settings.rs](src/editor/project_settings.rs).
+- [x] **Cleaned stale release executables** — removed 15 old `rust3d-*.exe` binaries in `target/release/`, keeping `rust3d.exe`.
+- [x] **Fixed Windows MinGW `clock_gettime64` DLL mismatch** — synced `libgcc_s_seh-1.dll`, `libstdc++-6.dll`, and `libwinpthread-1.dll` into `target/debug/` and `target/release/`.
+- [x] **UE5-style Post Processing Panel & `Post Process Volume`** ([placement.rs](src/editor/placement.rs), [add_menu.rs](src/editor/add_menu.rs)) — enabled `Post Process Volume` placement (default Unbound), organized all 40 post-processing controls into searchable UE5 categories (`Lens`, `Color Grading`, `Film`, `Global Illumination & Reflections`, `Ambient Occlusion`, `Rendering Features & Stylization`), and made `Post Effects` work with Volumes, Cine Cameras, or Cameras.
+- [x] **Fixed Animation sidebar overflow gap** ([modes.rs](src/editor/modes.rs), [vrm_pose_panel.rs](src/editor/vrm_pose_panel.rs), [face_controls.rs](src/editor/face_controls.rs)) — widened `editor_mode_tools` width range (`184..=520`), constrained `ScrollArea` width, wrapped long actor names, and wrapped `Manual gaze keys`.
+- [x] **Phase 1 UI / UX, Theme & Dockable Panels complete**:
+  - [x] **Panel spacing & contrast audit** ([workspace.rs](src/editor/workspace.rs), [details_panel.rs](src/editor/details_panel.rs)) — increased Details item spacing and category tab spacing, and wrapped long actor headers.
+  - [x] **Resize grip feedback** ([workspace.rs](src/editor/workspace.rs)) — `dock_grip` now renders a 2px accent edge highlight across the full panel boundary on hover/drag.
+  - [x] **Draggable / floatable panels** ([workspace.rs](src/editor/workspace.rs)) — Outliner, Details/World Settings, and Output Log now support `Undock` / `Dock` into draggable, resizable floating windows (alongside Content Browser and Sequencer).
+  - [x] **Release build & test verification** — verified with `cargo test --locked` and `cargo build --release --locked`.
+
+---
+
+## Phase 2: Viewport & Level Editor (UE5 Parity)
+
+*(Checklist items already complete: `#64` Bookmarks & Camera Speed, `#66` Game/Immersive View, `#70` Measure Tool, `#121` Undo History.)*
+
+- [ ] **Pilot any actor** (`#67` partial → complete) — extend camera piloting beyond scene cameras to arbitrary actors and lights.
+- [ ] **Vertex & surface snapping** (`#68`) — `V`-hold vertex-to-vertex snapping and surface-normal alignment during drag.
+- [ ] **Interactive pivot editing** (`#69`) — temporary and baked pivot offsets in the viewport.
+- [ ] **Property Matrix (bulk editor)** (`#77`) and **Details search/favorites** (`#78`).
+- [ ] **Asset tools** (`#79–82`) — Reference Viewer, Size Map, Asset Audit/Redirectors, Collections/Smart Filters, and file-watcher Auto-Reimport.
+- [ ] **Collaboration & large worlds** (`#72–76`) — Data Layers, Packed Level Instances (`#74` partial), World Partition, and One File Per Actor (OFPA) / source control.
+- [ ] **Disabled Window Menu entries** ([window_menu.rs](src/editor/window_menu.rs)) — `Layers`, `Light Mixer`, `Hierarchical LOD Outliner`, `Console Variables`, `Variant Manager`, `World Partition`, `Device Output Log`.
+
+---
+
+## Phase 3: Cinematics, Sequencer & Export
+
+- [ ] **Full Curve Editor** (`#45` partial → complete) — Bézier/weighted tangents, auto-tangents, infinity/extrapolation curves, and simultaneous multi-channel view.
+- [ ] **Dope Sheet & Time Dilation** (`#46` partial → complete) — add time-dilation tracks and non-transform key retiming.
+- [ ] **Camera Crane IK & Sequencer Tracks** (`#47–49`) — full IK crane rig, event tracks, and shot-scoped spawnable actors.
+- [ ] **Takes & Take Recorder** (`#44`, disabled in [window_menu.rs](src/editor/window_menu.rs)) — record live puppeteering/takes directly into Sequencer, plus `Camera Shake Previewer`.
+- [ ] **Movie Render Queue (MRQ) passes** (`#50` partial → complete) — multi-pass EXR/AOV exports (depth, normals, object IDs, motion vectors) and batch CLI/farm queues.
+- [ ] **Timecode, Genlock & Composure** (`#58–59`).
+
+---
+
+## Phase 4: Character Authoring, Animation & Audio
+
+- [ ] **Skeleton & Sockets completion** (`#1–3, #61`) — shared mesh skin data, auto socket updates, bone reduction/LODs, and editable skeleton joint hierarchy.
+- [ ] **FBX & Blendshape parity** (`#5, #7–8`) — full yaw/root-lock extraction, arbitrary glTF/FBX morph names, and native FBX skeletal/morph/camera import without Blender bridge.
+- [ ] **Control Rig & IK Retargeting** (`#22–26, #30–33, #62`) — node-based Control Rig graph, Full-Body IK, space switching, visual IK Rig & side-by-side Retargeter with contact preservation, and general viewport constraints.
+- [ ] **Motion Trails & Onion Skinning polish** (`#56–57`) — editable joint motion paths and rigged character ghosting validation.
+- [ ] **Animation Blueprint (AnimBP) Runtime** (`#9–21, #60`) — Event/Anim graphs, State Machines, inertialization, 1D/2D Blend Spaces, Aim Offsets, Layered Blend Per Bone, Montages, Notifies, Sync Groups, and Motion Matching.
+- [ ] **Character Physics & Deformers** (`#34–38, #51–53`) — PhAT ragdoll editor, Physical Animation, Chaos Cloth, strand Groom, auto terrain foot placement with heel/toe roll, ML Deformer, Deformer Graph, and Alembic caches.
+- [ ] **Audio & Lip Sync** (`#39–42, #119`) — auto audio-to-lip-sync, Live Link capture, multi-track mixer, MetaSounds, and macOS/Linux audio playback.
+
+---
+
+## Phase 5: World Building, Materials, VFX & Gameplay
+
+- [ ] **Modeling Mode & UVs** (`#83–89`) — bevel, loop cut, knife, booleans, dynamic mesh sculpting, UV unwrap/UDIMs, vertex-color brush, remeshing, and UCX/convex collision authoring.
+- [ ] **Landscape, Foliage & PCG** (`#90–95`) — Landscape Splines, non-destructive edit layers (`#91` partial), Foliage Paint Mode, node-based PCG, and spline Ocean/Lake/River water with buoyancy/foam.
+- [ ] **Node-Based Material Graph** (`#96–99`) — visual shader graph, Material Instances, Material Functions, and Substrate layering.
+- [ ] **Niagara-Style VFX** (`#100–103`) — programmable GPU/CPU emitter stacks, mesh/ribbon/beam emitters, scene collision/events (`#102` partial), and fluid/pyro sims.
+- [ ] **Lighting & Post-Processing** (`#113–117`) — localized Reflection Captures, Volumetric Fog volumes, Deferred Decals, Light Functions, and IES profiles.
+- [ ] **Physics & Destruction** (`#108–111`) — triangle-mesh and convex-hull colliders, full 6-DOF stacking, physics joints/constraints, and mesh fracture/destruction.
+- [ ] **Gameplay Framework & Extensibility** (`#71, #104–107, #112, #118, #120, #122–124`) — PIE/SIE, full Blueprints, Enhanced Input, triggers, UMG/CommonUI runtime binding, Python/Editor Utility Widgets, Localization/DataTables, Packaging/Cooking, and Plugins.

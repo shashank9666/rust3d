@@ -36,21 +36,6 @@ impl Rig {
             play.valid(self) && section.end > section.start() && fps > 0,
             "Select a valid walk section"
         );
-        let [Some(l), Some(r)] = self.legs else {
-            anyhow::bail!("The rig needs two mapped legs")
-        };
-        let hip = *self
-            .humanoid
-            .get("hips")
-            .context("The rig needs mapped hips")?;
-        let clip = &self.clips[play.clip];
-        ensure!(
-            play.hips_in_place || !clip
-                .channels
-                .iter()
-                .any(|c| c.node == hip && c.kind == Property::Translation),
-            "Use a rotation-only in-place walk. Disable Include Hip Motion when retargeting."
-        );
         let span = (section.end - section.start()) as f32;
         let a = section.start() as f32 + span * 0.2;
         let b = a + span * 0.6;
@@ -71,6 +56,38 @@ impl Rig {
             "Walk fit needs a level path"
         );
         let speed = horizontal.length() * fps as f32 / (b - a);
+        let ratio = speed / self.walk_step_speed(play, forward)?;
+        let cadence = ratio.sqrt().clamp(0.72, 1.2);
+        let fit = WalkFit {
+            forward,
+            stride: ratio / cadence,
+            cadence,
+        };
+        ensure!(
+            fit.valid(),
+            "Path speed is too far from this walk. Adjust clip speed or distance."
+        );
+        Ok(fit)
+    }
+
+    /// Derive forward speed from the alternating stance feet, in target model space.
+    fn walk_step_speed(&self, play: Playback, forward: Vec3) -> Result<f32> {
+        ensure!(play.valid(self), "Select a valid walk section");
+        let [Some(l), Some(r)] = self.legs else {
+            anyhow::bail!("The rig needs two mapped legs")
+        };
+        let hip = *self
+            .humanoid
+            .get("hips")
+            .context("The rig needs mapped hips")?;
+        let clip = &self.clips[play.clip];
+        ensure!(
+            play.hips_in_place || !clip
+                .channels
+                .iter()
+                .any(|c| c.node == hip && c.kind == Property::Translation),
+            "Use a rotation-only in-place walk. Disable Include Hip Motion when retargeting."
+        );
         let (from, to) = play.source_range(clip.duration).context("Bad walk trim")?;
         let dt = (to - from) / 96.;
         ensure!(dt > 1e-6, "Walk clip is too short");
@@ -107,18 +124,20 @@ impl Rig {
             "Need alternating forward steps on both feet"
         );
         receding.sort_by(f32::total_cmp);
-        let ratio = speed / (receding[receding.len() / 2] * play.speed);
-        let cadence = ratio.sqrt().clamp(0.72, 1.2);
-        let fit = WalkFit {
-            forward,
-            stride: ratio / cadence,
-            cadence,
+        Ok(receding[receding.len() / 2] * play.speed)
+    }
+
+    pub(crate) fn straight_walk_delta(&self, play: Playback, fps: u32, span: u32) -> Result<(Vec3, u32)> {
+        let forward = super::retarget_facing::forward(self).context("Could not resolve this avatar's forward direction")?;
+        let speed = self.walk_step_speed(play, forward)?;
+        ensure!(fps > 0 && speed.is_finite() && speed > 0.001, "No usable forward walk speed");
+        let count = if play.repeat { span } else {
+            let (from, to) = play.source_range(self.clips[play.clip].duration).context("Bad walk trim")?;
+            ((to - from) * fps as f32 / play.speed).ceil().max(0.) as u32
         };
-        ensure!(
-            fit.valid(),
-            "Path speed is too far from this walk. Adjust clip speed or distance."
-        );
-        Ok(fit)
+        let count = if play.repeat { count } else { count.saturating_sub(play.phase_frames).min(span) };
+        ensure!(count > 0, "The source walk is already at its end");
+        Ok((forward * (speed * count as f32 / fps as f32), count))
     }
 
     /// Modify only this clip's sampled pose. User-authored plants and hand IK

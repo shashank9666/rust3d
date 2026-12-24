@@ -85,7 +85,7 @@ Select a rigged actor and open **Sequencer > Blend Shapes**. Rust3D lists morph 
 
 ## Pose library
 
-Open **Sequencer > Pose Library** on a selected rigged actor. **Capture Pose** saves the current body layers at the playhead (pelvis/head body pose, hand IK targets/poles/blends, foot contacts/poles/blends) as a named preset in the project. **Apply** keys that preset into the actor at the playhead. Use the star to mark favorites and **Delete** to remove a preset. The library is saved with the project and included in undo/redo.
+Open **Sequencer > Pose Library** on a selected rigged actor. **Capture Pose** saves the current body layers at the playhead (pelvis/head body pose, hand IK targets/poles/blends, foot contacts/poles/blends) as a named preset in the project. **Apply** keys that preset into the actor at the playhead. Use the star to mark favorites and **Delete** to remove a preset. Recapturing the same named preset updates it in place and keeps its favorite flag. The library is saved with the project and included in undo/redo. See the [VRM Posing Desktop comparison plan](vrm-posing-desktop-reference.md).
 
 ## Eye aim and jaw keys
 

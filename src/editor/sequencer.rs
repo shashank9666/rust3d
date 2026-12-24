@@ -2662,15 +2662,14 @@ impl Editor {
         let sample = item.evaluated_rig_sample(rig, frame as f32, fps, || world);
         let mut preset = crate::pose_library::PosePreset::capture(rig, &sample);
         preset.name = format!("Pose {actor} @{frame:04}");
-        if !preset.valid() || self.project.pose_library.poses.len() >= crate::pose_library::MAX_POSES {
+        let before = self.history_snapshot();
+        if !self.project.pose_library.upsert(preset) {
+            self.status = (false, "Could not capture pose: library is full or pose data is invalid.".into());
             return false;
         }
-        let before = self.history_snapshot();
-        let library = &mut self.project.pose_library;
-        library.push(preset);
         self.transport.playing = false;
         self.dirty = true;
-        self.record_edit("Add Pose", before);
+        self.record_edit("Capture Pose", before);
         self.status = (true, format!("Captured pose at frame {frame:04}"));
         true
     }

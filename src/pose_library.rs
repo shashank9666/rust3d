@@ -110,17 +110,20 @@ impl PoseLibrary {
         self.poses.is_empty()
     }
 
-    pub fn push(&mut self, preset: PosePreset) {
-        let name = preset.name.clone();
-        let index = self
-            .poses
-            .iter()
-            .position(|existing| existing.name == name)
-            .unwrap_or(self.poses.len());
-        if index >= MAX_POSES {
-            return;
+    pub fn upsert(&mut self, mut preset: PosePreset) -> bool {
+        if !preset.valid() {
+            return false;
         }
-        self.poses.insert(index, preset);
+        if let Some(existing) = self.poses.iter_mut().find(|entry| entry.name == preset.name) {
+            preset.favorite = existing.favorite;
+            *existing = preset;
+            return true;
+        }
+        if self.poses.len() >= MAX_POSES {
+            return false;
+        }
+        self.poses.push(preset);
+        true
     }
 
     pub fn remove(&mut self, index: usize) {
@@ -143,7 +146,7 @@ mod tests {
     #[test]
     fn pose_library_round_trips_through_json() {
         let mut library = PoseLibrary::default();
-        library.push(PosePreset {
+        library.upsert(PosePreset {
             name: "Wave".into(),
             favorite: true,
             pelvis: Some(Vec3::new(0.5, 0.0, 0.0)),
@@ -153,7 +156,7 @@ mod tests {
             left_foot: None,
             right_foot: None,
         });
-        library.push(PosePreset {
+        library.upsert(PosePreset {
             name: "Hands".into(),
             favorite: false,
             pelvis: None,
@@ -174,10 +177,40 @@ mod tests {
         assert!(restored.poses[1].left_hand.as_ref().unwrap().target.is_some());
         assert!(!restored.poses[1].favorite);
         assert!(!restored.poses[1].pelvis.is_some());
-        assert!(!restored.poses[1].head.is_some());
+        // An explicitly keyed neutral offset is different from an omitted channel.
+        assert_eq!(restored.poses[0].head, None);
+        assert_eq!(restored.poses[1].head, Some(Vec3::ZERO));
         assert!(PoseLibrary::default().is_empty());
         assert!(restored.poses[0].valid());
         assert!(restored.poses[1].valid());
+    }
+
+    #[test]
+    fn recapture_replaces_in_place_and_preserves_favorite_even_at_capacity() {
+        let mut library = PoseLibrary::default();
+        for i in 0..MAX_POSES {
+            assert!(library.upsert(PosePreset {
+                name: format!("Pose {i}"),
+                favorite: i == 1,
+                ..PosePreset::default()
+            }));
+        }
+        assert!(!library.upsert(PosePreset {
+            name: "An additional pose".into(),
+            ..PosePreset::default()
+        }));
+        assert!(library.upsert(PosePreset {
+            name: "Pose 1".into(),
+            head: Some(Vec3::X),
+            ..PosePreset::default()
+        }));
+        let restored: PoseLibrary =
+            serde_json::from_value(serde_json::to_value(library).unwrap()).unwrap();
+        assert_eq!(restored.poses.len(), MAX_POSES);
+        assert_eq!(restored.poses[1].name, "Pose 1");
+        assert_eq!(restored.poses[1].head, Some(Vec3::X));
+        assert!(restored.poses[1].favorite);
+        assert_eq!(restored.poses[2].name, "Pose 2");
     }
 }
 

@@ -505,6 +505,15 @@ fn machine_inspector(
     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-blueprint-parameter-panel"), parameter.header_response.rect));
     #[cfg(not(test))]
     let _ = parameter;
+    let add = ui.add_enabled(clips.is_some() && machine.states.len() < MAX_STATES, egui::Button::new("Add state"));
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-blueprint-add-state"), add.rect));
+    if add.clicked() {
+        if let Some(list) = clips {
+            let clip = (0..list.len()).find(|&i| !machine.states.iter().any(|s| s.clip == i)).unwrap_or(0);
+            edit.machine_state = machine.push_state(clip).map(|slot| (id, slot));
+        }
+    }
     if !machine.states.is_empty() {
         let labels = machine.states.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
         ui.label("Entry state");
@@ -541,54 +550,75 @@ fn machine_inspector(
             ui.weak("Bind a clip-ready actor.");
         }
         ui.checkbox(&mut state.repeat, "Repeat clip");
-        ui.label("Transition after");
-        let mut destination = state.transition.map(|edge| edge.to);
-        egui::ComboBox::from_id_salt(("machine-next", id)).width(156.)
-            .selected_text(destination.map_or("Stay in this state", |i| labels[i].as_str()))
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut destination, None, "Stay in this state");
-                for (i, label) in labels.iter().enumerate().filter(|(i, _)| *i != slot) {
-                    ui.selectable_value(&mut destination, Some(i), label);
-                }
-            });
-        state.transition = destination.map(|to| Transition {
-            to, ..state.transition.unwrap_or(Transition { to, after: 1., fade: 0.2, guard: None })
-        });
-        if let Some(edge) = state.transition.as_mut() {
-            ui.add(egui::DragValue::new(&mut edge.after).range(MIN_TIME..=MAX_TIME).speed(0.04)
-                .prefix("After ").suffix(" s"));
-            ui.add(egui::DragValue::new(&mut edge.fade).range(0. ..=MAX_FADE).speed(0.03)
-                .prefix("Fade ").suffix(" s"));
-            let mut compare = edge.guard.map(|guard| guard.comparison);
-            egui::ComboBox::from_id_salt(("state-guard", id, slot)).width(156.)
-                .selected_text(compare.map_or("Timer only", Comparison::label))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut compare, None, "Timer only");
-                    for comparison in [Comparison::AtLeast, Comparison::Below] {
-                        ui.selectable_value(&mut compare, Some(comparison), comparison.label());
-                    }
-                });
-            edge.guard = compare.map(|comparison| Guard {
-                comparison, threshold: edge.guard.map_or(0.5, |old| old.threshold),
-            });
-            if let Some(guard) = &mut edge.guard {
-                ui.add(egui::DragValue::new(&mut guard.threshold).speed(0.05)
-                    .range(-PARAMETER_LIMIT..=PARAMETER_LIMIT).prefix("Threshold "));
-                ui.weak("After is the minimum time in this state.");
+        ui.label("Transitions").on_hover_text("The earliest eligible transition wins. If two become eligible together, the top row wins.");
+        let original_edges = state.transitions().collect::<Vec<_>>();
+        let mut edges = original_edges.clone();
+        let free = (0..labels.len()).find(|&to| to != slot && !edges.iter().any(|e| e.to == to));
+        let add_edge = ui.add_enabled(free.is_some(), egui::Button::new("Add transition"));
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-blueprint-add-transition"), add_edge.rect));
+        if add_edge.clicked() {
+            if let Some(to) = free {
+                edges.push(Transition { to, after: 1., fade: 0.2, guard: None });
             }
         }
+        if edges.is_empty() {
+            ui.weak("Stay in this state until a transition is added.");
+        }
+        let mut remove = None;
+        let mut reorder = None;
+        for row in 0..edges.len() {
+            let current = edges[row].to;
+            let options = (0..labels.len()).filter(|&to| to != slot &&
+                (to == current || !edges.iter().any(|edge| edge.to == to))).collect::<Vec<_>>();
+            let count = edges.len();
+            let edge = &mut edges[row];
+            egui::CollapsingHeader::new(format!("{}. {}", row + 1, labels[edge.to]))
+                .id_salt(("state-edge", id, slot, row))
+                .default_open(row == 0)
+                .show(ui, |ui| {
+                    egui::ComboBox::from_id_salt(("machine-next", id, slot, row)).width(156.)
+                        .selected_text(&labels[edge.to])
+                        .show_ui(ui, |ui| {
+                            for to in options { ui.selectable_value(&mut edge.to, to, &labels[to]); }
+                        });
+                    ui.add(egui::DragValue::new(&mut edge.after).range(MIN_TIME..=MAX_TIME).speed(0.04)
+                        .prefix("After ").suffix(" s")).on_hover_text("Minimum time in this state");
+                    ui.add(egui::DragValue::new(&mut edge.fade).range(0. ..=MAX_FADE).speed(0.03)
+                        .prefix("Fade ").suffix(" s"));
+                    let mut compare = edge.guard.map(|guard| guard.comparison);
+                    egui::ComboBox::from_id_salt(("state-guard", id, slot, row)).width(156.)
+                        .selected_text(compare.map_or("Timer only", Comparison::label))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut compare, None, "Timer only");
+                            for comparison in [Comparison::AtLeast, Comparison::Below] {
+                                ui.selectable_value(&mut compare, Some(comparison), comparison.label());
+                            }
+                        });
+                    edge.guard = compare.map(|comparison| Guard {
+                        comparison, threshold: edge.guard.map_or(0.5, |old| old.threshold),
+                    });
+                    if let Some(guard) = &mut edge.guard {
+                        ui.add(egui::DragValue::new(&mut guard.threshold).speed(0.05)
+                            .range(-PARAMETER_LIMIT..=PARAMETER_LIMIT).prefix("Threshold "));
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(row > 0, egui::Button::new("Up")).clicked() {
+                            reorder = Some((row, row - 1));
+                        }
+                        if ui.add_enabled(row + 1 < count, egui::Button::new("Down")).clicked() {
+                            reorder = Some((row, row + 1));
+                        }
+                        if ui.small_button("Remove transition").clicked() { remove = Some(row); }
+                    });
+                });
+        }
+        if let Some(row) = remove { edges.remove(row); }
+        else if let Some((a, b)) = reorder { edges.swap(a, b); }
+        if edges != original_edges { state.replace_transitions(edges); }
         if ui.small_button("Remove state").clicked() {
             machine.remove_state(slot);
             edit.machine_state = None;
-        }
-    }
-    let add = ui.add_enabled(clips.is_some() && machine.states.len() < MAX_STATES, egui::Button::new("Add state"));
-    #[cfg(test)]
-    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-blueprint-add-state"), add.rect));
-    if add.clicked() {
-        if let Some(list) = clips {
-            let clip = (0..list.len()).find(|&i| !machine.states.iter().any(|s| s.clip == i)).unwrap_or(0);
-            edit.machine_state = machine.push_state(clip).map(|slot| (id, slot));
         }
     }
     if binding == actor && machine == original { return false; }

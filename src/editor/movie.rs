@@ -2711,6 +2711,7 @@ mod tests {
         let mut machine = project.blueprint.state_machines[&node].clone();
         machine.push_state(0);
         machine.states[0].name = "Gesture".into();
+        machine.push_state(1);
         project.blueprint.set_state_machine(node, Some(actor), machine, project.actors.len())?;
 
         let ctx = egui::Context::default();
@@ -2737,19 +2738,34 @@ mod tests {
         click(&mut app, egui::Id::new(("test-blueprint-node", node)));
         click(&mut app, egui::Id::new("test-blueprint-add-state"));
         let mut config = app.project.blueprint.state_machines[&node].clone();
-        assert_eq!(config.states.len(), 2, "native inspector added a state");
-        assert_eq!(config.states[1].clip, 1, "new state picked an unused clip");
+        assert_eq!(config.states.len(), 3, "native inspector added a state");
+        assert_eq!(config.states[2].clip, 0, "both available clips were already used");
+        config.entry = 2;
         config.states[1].name = "Settle".into();
         config.states[1].repeat = false;
-        config.states[0].transition = Some(Transition {
+        config.states[2].transition = Some(Transition {
             to: 1, after: 0.25, fade: 0.5,
             guard: Some(Guard { comparison: Comparison::AtLeast, threshold: 0.5 }),
         });
         app.project.blueprint.set_state_machine(node, Some(actor), config, app.project.actors.len())?;
+        click(&mut app, egui::Id::new("test-blueprint-add-transition"));
+        let mut config = app.project.blueprint.state_machines[&node].clone();
+        assert_eq!(config.states[2].branches.len(), 1, "inspector appended a second transition");
+        assert_eq!(config.states[2].branches[0].to, 0);
+        app.run_command(&ctx, crate::editor::commands::Action::Undo);
+        assert!(app.project.blueprint.state_machines[&node].states[2].branches.is_empty());
+        app.run_command(&ctx, crate::editor::commands::Action::Redo);
+        assert_eq!(app.project.blueprint.state_machines[&node].states[2].branches.len(), 1);
+        config.states[2].branches[0].after = 1.25;
+        app.project.blueprint.set_state_machine(node, Some(actor), config, app.project.actors.len())?;
         let fps = app.project.sequence.fps;
-        let before = app.project.blueprint.state_machines[&node].at_frame(f64::from(fps), fps).unwrap();
-        assert_eq!(before.current.index, 0, "timer alone cannot exit a gated state");
+        let machine = &app.project.blueprint.state_machines[&node];
+        assert_eq!(machine.at_frame(f64::from(fps), fps).unwrap().current.index, 2,
+            "timer alone cannot exit a gated state");
+        assert_eq!(machine.at_frame(f64::from(fps) * 1.25, fps).unwrap().current.index, 0,
+            "the second transition is the timer fallback");
         app.transport.seek(fps * 3 / 4);
+        click(&mut app, egui::Id::new(("test-blueprint-node", node)));
         click(&mut app, egui::Id::new("test-blueprint-parameter-panel"));
         click(&mut app, egui::Id::new("test-blueprint-parameter-key-one"));
         let config = app.project.blueprint.state_machines[&node].clone();

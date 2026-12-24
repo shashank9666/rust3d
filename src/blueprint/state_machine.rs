@@ -50,6 +50,34 @@ pub(crate) struct State {
     pub repeat: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition: Option<Transition>,
+    // Keep the legacy single-edge field as the first priority on disk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branches: Vec<Transition>,
+}
+
+impl State {
+    pub(crate) fn transitions(&self) -> impl Iterator<Item = Transition> + '_ {
+        self.transition.into_iter().chain(self.branches.iter().copied())
+    }
+
+    pub(crate) fn replace_transitions(&mut self, edges: impl IntoIterator<Item = Transition>) {
+        let mut edges = edges.into_iter();
+        self.transition = edges.next();
+        self.branches = edges.collect();
+    }
+
+    fn first_exit(&self, mut time: impl FnMut(Transition) -> Option<f64>) -> Option<(Transition, f64)> {
+        let mut best = None;
+        for edge in self.transitions() {
+            if let Some(at) = time(edge) {
+                // Equal-time branches respect their explicit list order.
+                if best.is_none_or(|(_, prior)| at < prior) {
+                    best = Some((edge, at));
+                }
+            }
+        }
+        best
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -90,8 +118,12 @@ impl StateMachine {
                 && state.name.chars().count() <= 48 && !state.name.chars().any(char::is_control),
                 "State names must contain 1 to 48 visible characters");
             ensure!(names.insert(state.name.to_lowercase()), "State names must be unique");
-            if let Some(edge) = state.transition {
+            ensure!(state.branches.len() < MAX_STATES, "Too many transitions from one state");
+            let mut destinations = [false; MAX_STATES];
+            for edge in state.transitions() {
                 ensure!(edge.to < self.states.len() && edge.to != index, "Invalid transition destination");
+                ensure!(!std::mem::replace(&mut destinations[edge.to], true),
+                    "Only one transition to each destination is supported");
                 ensure!((MIN_TIME..=MAX_TIME).contains(&edge.after), "Invalid transition time");
                 ensure!((0. ..=MAX_FADE).contains(&edge.fade), "Invalid fade duration");
                 ensure!(edge.guard.is_none_or(|guard| (-PARAMETER_LIMIT..=PARAMETER_LIMIT).contains(&guard.threshold)),
@@ -120,7 +152,7 @@ impl StateMachine {
             !self.states.iter().any(|state| state.name.eq_ignore_ascii_case(name))
         })?;
         let slot = self.states.len();
-        self.states.push(State { name, clip, repeat: true, transition: None });
+        self.states.push(State { name, clip, repeat: true, transition: None, branches: Vec::new() });
         Some(slot)
     }
 
@@ -129,9 +161,10 @@ impl StateMachine {
         self.states.remove(slot);
         self.entry = if self.entry == slot { 0 } else { self.entry - usize::from(self.entry > slot) };
         for state in &mut self.states {
-            state.transition = state.transition.filter(|edge| edge.to != slot).map(|edge| Transition {
+            let edges = state.transitions().filter(|edge| edge.to != slot).map(|edge| Transition {
                 to: edge.to - usize::from(edge.to > slot), ..edge
-            });
+            }).collect::<Vec<_>>();
+            state.replace_transitions(edges);
         }
     }
 
@@ -140,7 +173,7 @@ impl StateMachine {
     /// No hidden playback state or per-frame replay is used.
     pub(crate) fn at_frame(&self, frame: f64, fps: u32) -> Option<PoseAt> {
         let fps = f64::from(fps.max(1));
-        if self.states.iter().all(|s| s.transition.is_none_or(|t| t.guard.is_none())) {
+        if self.states.iter().all(|s| s.transitions().all(|t| t.guard.is_none())) {
             return self.at(frame / fps);
         }
         if !frame.is_finite() || frame < 0. || self.states.len() > MAX_STATES { return None; }
@@ -183,7 +216,7 @@ impl StateMachine {
                 }
                 visited[index] = Some((segment, entry));
             }
-            let exit = state.transition.and_then(|edge| Some((edge, edge_time(edge, entry)?)));
+            let exit = state.first_exit(|edge| edge_time(edge, entry));
             if let Some((edge, time)) = exit.filter(|(_, time)| *time <= frame) {
                 previous = Some((index, time - entry, edge.fade));
                 index = edge.to;
@@ -227,7 +260,8 @@ impl StateMachine {
                     visits[slot] = Some(left);
                 }
             }
-            let step = state.transition.filter(|edge| (MIN_TIME..=MAX_TIME).contains(&edge.after));
+            let step = state.first_exit(|edge| (MIN_TIME..=MAX_TIME).contains(&edge.after)
+                .then_some(f64::from(edge.after))).map(|(edge, _)| edge);
             if let Some(edge) = step.filter(|edge| left >= f64::from(edge.after)) {
                 left -= f64::from(edge.after);
                 previous = Some((slot, edge));
@@ -250,6 +284,54 @@ impl StateMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn branches_choose_earliest_frame_and_use_priority_only_for_ties() -> Result<()> {
+        let mut machine = StateMachine::default();
+        for clip in 0..3 { machine.push_state(clip); }
+        let guarded = Transition {
+            to: 1, after: 0.25, fade: 0.5,
+            guard: Some(Guard { comparison: Comparison::AtLeast, threshold: 1. }),
+        };
+        let fallback = Transition { to: 2, after: 0.75, fade: 0., guard: None };
+        machine.states[0].replace_transitions([guarded, fallback]);
+        machine.validate()?;
+        assert_eq!(machine.at_frame(18., 24).unwrap().current.index, 2);
+
+        machine.set_parameter(18, 1.)?;
+        assert_eq!(machine.at_frame(17.999, 24).unwrap().current.index, 0);
+        assert_eq!(machine.at_frame(18., 24).unwrap().current.index, 1);
+        let during = machine.at_frame(21.5, 24).unwrap();
+        assert!(during.blend_from.is_some());
+        assert_eq!(machine.at_frame(40., 24).unwrap().current.index, 1);
+        assert_eq!(machine.at_frame(21.5, 24), Some(during));
+        machine.states[0].replace_transitions([fallback, guarded]);
+        assert_eq!(machine.at_frame(18., 24).unwrap().current.index, 2);
+
+        machine.set_parameter(16, 1.)?;
+        assert_eq!(machine.at_frame(16., 24).unwrap().current.index, 1,
+            "an earlier lower-priority exit still wins");
+        let restored: StateMachine = serde_json::from_slice(&serde_json::to_vec(&machine)?)?;
+        assert_eq!(restored, machine);
+        machine.remove_state(2);
+        assert_eq!(machine.states[0].transitions().collect::<Vec<_>>(), vec![guarded]);
+        machine.states[0].branches.push(guarded);
+        assert!(machine.validate().is_err(), "duplicate destination");
+        Ok(())
+    }
+
+    #[test]
+    fn timer_only_branches_choose_the_shortest_delay() -> Result<()> {
+        let mut machine = StateMachine::default();
+        for clip in 0..3 { machine.push_state(clip); }
+        let late = Transition { to: 1, after: 2., fade: 0., guard: None };
+        let early = Transition { to: 2, after: 0.5, fade: 0., guard: None };
+        machine.states[0].replace_transitions([late, early]);
+        machine.validate()?;
+        assert_eq!(machine.at(0.499).unwrap().current.index, 0);
+        assert_eq!(machine.at(0.5).unwrap().current.index, 2);
+        Ok(())
+    }
 
     #[test]
     fn keyed_conditions_wait_for_hold_keys_and_preserve_subframe_fades() -> Result<()> {

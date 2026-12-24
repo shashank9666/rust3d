@@ -18,17 +18,17 @@ Use **Window → Animation Blueprint → + Node → Animation State Machine** to
 
 1. **Add state** and give each state a distinct name, for example Gesture and Settle. Assign a clip and choose whether it repeats or holds its final pose.
 2. Set the **Entry state**. Frame 0 starts that state at the beginning of its clip.
-3. Select a state in **Edit state**. Set its next state, the time **After** its own entry at which to transition, and a **Fade** duration. **Stay in this state** has no outgoing edge. Make a cycle by linking two or more states back together.
+3. Select a state in **Edit state**, then use **Add transition**. Set a destination, an **After** time measured from entry, and a **Fade** duration. Add more destinations when needed. A state with no outgoing transitions stays put. Make a cycle by linking states back together.
 4. Scrub the playhead. The inspector shows the active state or fade percentage; the same pose path drives preview and movie rendering. Save the project to retain the machine.
 
 During a fade the destination starts at its own clip time zero and the outgoing clip continues playing. The fade cannot run past the destination's next transition. Removing a state removes incoming links to it. Existing Sequencer clip sections override the whole machine, including gaps. Like the Blend node, this does not bake travel or replace authored IK/facial tracks.
 
-This machine is timeline-driven, not a gameplay state graph. It supports one outgoing edge per state, repeatable loops, and out-of-order seeking. Event conditions, arbitrary Blueprint signals, concurrent states, phase synchronization, and inertialization are not included. The design uses Epic's [State Machines reference](https://dev.epicgames.com/documentation/en-us/unreal-engine/state-machines-in-unreal-engine) as a workflow reference, not a parity claim.
+This machine is timeline-driven, not a gameplay state graph. It supports one outgoing transition per destination, repeatable loops, and out-of-order seeking. Event conditions, arbitrary Blueprint signals, concurrent states, phase synchronization, and inertialization are not included. The design uses Epic's [State Machines reference](https://dev.epicgames.com/documentation/en-us/unreal-engine/state-machines-in-unreal-engine) as a workflow reference, not a parity claim.
 
 
 ### Gate a transition with a keyed parameter
 
-On a state with an outgoing edge, choose **Parameter at least** or **Parameter below**, then enter a **Threshold**. **After** remains the minimum residence time. The state exits at that time if its condition is true, otherwise at the next key that satisfies it. **Timer only** keeps the previous behavior.
+On a state with an outgoing edge, choose **Parameter at least** or **Parameter below**, then enter a **Threshold**. **After** remains the minimum residence time. A transition becomes eligible at that time if its condition is true, otherwise at the next key that satisfies it. The earliest eligible transition wins. For simultaneous transitions, use **Up** and **Down** to set priority: the higher row wins. A later **Timer only** transition can serve as a fallback.
 
 Open **State parameter**, move the Sequencer playhead, and use **Key value at playhead** or **Key 0 / Key 1**. Enter a numeric value before keying if you need more than a switch. The single parameter is shared by the machine's transitions; it is 0 before the first key and holds the last key between edits. **Remove key here** removes only the current frame's value. A machine accepts up to 256 keys. For idle → moving → idle, use opposite threshold comparisons on each edge and key 0 → 1 → 0 at the desired beats.
 

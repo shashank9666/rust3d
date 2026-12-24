@@ -314,8 +314,8 @@ impl Editor {
 
     pub(super) fn add_menu_popup(&mut self, ui: &mut egui::Ui, request_focus: bool) {
         ui.set_width(247.);
-        ui.spacing_mut().item_spacing.y = 1.;
-        ui.spacing_mut().interact_size.y = 24.;
+        ui.spacing_mut().item_spacing.y = 5.;
+        ui.spacing_mut().interact_size.y = 26.;
         paint_search(
             ui,
             &mut self.add_menu.query,
@@ -393,7 +393,7 @@ impl Editor {
         for category in AddCategory::ALL {
             let r = ui.menu_button(format!("      {}", category.label()), |ui| {
                 ui.set_width(218.);
-                ui.spacing_mut().item_spacing.y = 1.;
+                ui.spacing_mut().item_spacing.y = 5.;
                 let items = filtered_items(category, &[]);
                 let chosen = egui::ScrollArea::vertical()
                     .id_salt(("add-submenu", category.label()))

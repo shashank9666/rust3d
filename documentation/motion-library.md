@@ -1,7 +1,9 @@
 
 # Motion Library
 
-Select a humanoid VRM or a supported rigged GLB. In Sequencer, use the **+** on its **Animation** track:
+Switch to **Animation Mode → Motion Library** to browse **Installed Packs** or **Project Takes** directly in the resizable sidebar. Select a humanoid VRM or supported rigged GLB to insert a motion at the playhead. Opening a multi-take pack switches to its individual takes, ready to select. In the same sidebar, **Bones**, **Expressions**, **Eyes & Gaze**, **Hands**, and **Pose Library** edit the selected avatar. Edits use the main viewport and existing sequence; there is no second timeline to sync.
+
+The **+** on a Sequencer **Animation** track is also available:
 - **Project Motion Library** searches previously imported motions and shows each take and its duration.
 - **Local Motion Library** scans `Downloads/Rust3D Motion Library` and the existing Mixamo shelf. Set `RUST3D_MOTION_LIBRARY` to a different folder. Sort packs into subfolders and click **Refresh** after adding clips.
 - Import `.bvh`, `.vrma`, or animated humanoid `.glb` through the normal Import dialog or by dropping the file. A single-take shelf file goes straight to the playhead; a multi-take GLB is imported first, then you choose its take in Project Motion Library.

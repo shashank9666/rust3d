@@ -423,7 +423,7 @@ impl Editor {
 
     pub(super) fn mode_menu_contents(&mut self, ui: &mut egui::Ui) {
         ui.set_width(234.);
-        ui.spacing_mut().item_spacing.y = 1.;
+        ui.spacing_mut().item_spacing.y = 4.;
         for (i, mode) in EditorMode::ALL.into_iter().enumerate() {
             let selected = self.modes.active == mode;
             let (rect, r) = ui.allocate_exact_size(Vec2::new(234., 26.), Sense::click());
@@ -500,6 +500,10 @@ impl Editor {
                     });
                 });
                 ui.separator();
+                if mode == EditorMode::Animation {
+                    self.animation_panel(ui);
+                    return;
+                }
                 egui::ScrollArea::vertical()
                     .id_salt(mode.name())
                     .auto_shrink([false; 2])
@@ -513,7 +517,7 @@ impl Editor {
                             EditorMode::Modeling => self.modeling_panel(ui),
                             EditorMode::Fracture => self.fracture_panel(ui),
                             EditorMode::BrushEditing => self.brush_panel(ui),
-                            EditorMode::Animation => self.animation_panel(ui),
+                            EditorMode::Animation => {}
                             EditorMode::Pcg => self.pcg_panel(ui),
                         }
                     });
@@ -993,7 +997,7 @@ impl Editor {
     }
 
     fn animation_panel(&mut self, ui: &mut egui::Ui) {
-        ui.strong("Transform animation");
+        ui.strong("Animation Workspace");
         if ui
             .selectable_label(self.show_sequencer, "Sequencer")
             .clicked()
@@ -1007,7 +1011,8 @@ impl Editor {
             self.project.sequence.fps,
             self.project.sequence.tracks.len()
         ));
-        ui.small("Select a scene actor, add its transform track in Sequencer, then scrub and set keyframes.");
+        ui.separator();
+        self.character_controls(ui, true);
     }
 
     fn author_mesh(

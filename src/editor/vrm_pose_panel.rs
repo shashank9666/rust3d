@@ -18,7 +18,9 @@ enum RigPage {
     #[default]
     Face,
     Hands,
+    Eyes,
     Library,
+    Motion,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -26,7 +28,6 @@ enum FacePage {
     #[default]
     Expressions,
     BlendShapes,
-    Eyes,
 }
 
 const RIG_PAGE: &str = "vrm-rig-page";
@@ -421,304 +422,348 @@ impl Editor {
             .resizable(true)
             .collapsible(false)
             .open(&mut open)
-            .show(ctx, |ui| {
-                let Some(actor) = self.selected_actor else { ui.weak("Select a rigged character."); return; };
-                let item = &self.project.actors[actor];
-                let Some(rig) = self.project.assets[item.asset].mesh.rig.clone() else {
-                    ui.weak("Select a rigged GLB or VRM character.");
-                    return;
-                };
-                let frame = self.transport.frame();
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(&item.name).strong());
-                    ui.weak(format!("Frame {frame:04}"));
-                });
-                ui.weak("Sliders key the current frame over the underlying clip.");
-                let page_id = egui::Id::new(RIG_PAGE);
-                let mut page = ctx.data(|d| d.get_temp::<RigPage>(page_id)).unwrap_or_default();
-                ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut page, RigPage::Body, "Body");
-                    ui.selectable_value(&mut page, RigPage::Face, "Face");
-                    ui.selectable_value(&mut page, RigPage::Hands, "Hands");
-                    ui.selectable_value(&mut page, RigPage::Library, "Pose Library");
-                });
-                ctx.data_mut(|d| d.insert_temp(page_id, page));
-                ui.separator();
-                let mut changed = None;
-                let mut batch = None;
-                let mut smooth_face = item.smooth_face;
-
-                let mut import = false;
-                let face_id = ui.id().with("face-page");
-                let mut face = ctx.data(|d| d.get_temp::<FacePage>(face_id)).unwrap_or_default();
-                egui::ScrollArea::vertical().auto_shrink([false, false])
-                    .max_height(ui.available_height().max(80.)).show(ui, |ui| {
-                    if page == RigPage::Body { ui.group(|ui| {
-                        let available: Vec<_> = Body::ALL.into_iter().filter(|&j| rig.body_pose.supports(j)).collect();
-                        ui.small(format!("{} pose controls mapped on this avatar", available.len()));
-                        ui.weak("Bone rotations layer over the clip. Hand and foot IK take priority when active.");
-                        let search_id = ui.id().with("body-bone-search");
-                        let choice_id = ui.id().with(("body-bone-choice", actor, item.asset));
-                        let mut search = ctx.data(|d| d.get_temp::<String>(search_id)).unwrap_or_default();
-                        ui.add(egui::TextEdit::singleline(&mut search).hint_text("Find a bone: spine, hand, index…"));
-                        ctx.data_mut(|d| d.insert_temp(search_id, search.clone()));
-                        let q = search.to_lowercase();
-                        let visible: Vec<_> = available.into_iter().filter(|j| {
-                            j.label().to_lowercase().contains(&q) || j.role().to_lowercase().contains(&q)
-                        }).collect();
-                        let previous = ctx.data(|d| d.get_temp::<Body>(choice_id));
-                        let marker = self.animation_workspace.joint
-                            .filter(|&(selected, _)| selected == actor)
-                            .and_then(|(_, node)| rig.body_pose.skeleton.iter().find(|j| j.node == node))
-                            .and_then(|j| j.role.as_deref())
-                            .and_then(|role| previous.filter(|p| p.role() == role).or_else(|| Body::from_role(role)));
-                        let mut joint = marker.or(previous).filter(|j| visible.contains(j))
-                            .or_else(|| visible.first().copied());
-                        let mut picked = false;
-                        egui::ComboBox::from_id_salt("rig-bone-select")
-                            .selected_text(joint.map_or("No matching bone", Body::label))
-                            .show_ui(ui, |ui| {
-                                for j in visible { picked |= ui.selectable_value(&mut joint, Some(j), j.label()).clicked(); }
-                            });
-                        if let Some(joint) = joint {
-                            if picked {
-                                if let Some(matched) = rig.body_pose.skeleton.iter().find(|j| j.role.as_deref() == Some(joint.role())) {
-                                    self.animation_workspace.joint = Some((actor, matched.node));
-                                }
-                            }
-                            ctx.data_mut(|d| d.insert_temp(choice_id, joint));
-                            ui.push_id(joint, |ui| {
-                            ui.strong(joint.label());
-                            let mut value = body_pose::sample(&item.body_pose_keys, joint, frame as f32);
-                            for (i, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
-                                let response = ui.add(egui::Slider::new(&mut value[i], -joint.limit()..=joint.limit())
-                                    .text(axis).max_decimals(2));
-                                clear_pose_gesture(&response, actor, frame);
-                                if response.changed() {
-                                    changed = Some((PoseValue::Body { joint, value: Some(value.to_array()) }, response));
-                                }
-                            }
-                            ui.horizontal(|ui| {
-                                let zero = ui.button("Key Neutral");
-                                if zero.clicked() {
-                                    changed = Some((PoseValue::Body { joint, value: Some([0.; 3]) }, zero));
-                                }
-                                let keyed = item.body_pose_keys.get(&joint).is_some_and(|keys| keys.contains_key(&frame));
-                                let remove = ui.add_enabled(keyed, egui::Button::new("Remove Key"));
-                                if remove.clicked() {
-                                    changed = Some((PoseValue::Body { joint, value: None }, remove));
-                                }
-                            });
-                            });
-                        } else { ui.weak("No supported joint matches this filter."); }
-                    }); }
-                    if page == RigPage::Face {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.selectable_value(&mut face, FacePage::Expressions, "Expressions");
-                            ui.selectable_value(&mut face, FacePage::BlendShapes, "Blend Shapes");
-                            ui.selectable_value(&mut face, FacePage::Eyes, "Eyes & Jaw");
-                        });
-                        ctx.data_mut(|d| d.insert_temp(face_id, face));
-                    }
-                    if page == RigPage::Face && face == FacePage::Expressions { ui.group(|ui| {
-                        ui.checkbox(&mut smooth_face, "Smooth expressions")
-                            .on_hover_text("Ease expression keys and honor VRM blink blending.");
-                        use Face::*;
-                        let emotions = [Happy, Angry, Sad, Relaxed, Surprised];
-                        ui.horizontal_wrapped(|ui| {
-                            for preset in std::iter::once(None).chain(emotions.map(Some)) {
-                                let name = preset.map_or("Neutral", Face::label);
-                                let enabled = preset.is_none_or(|f| rig.supports_face(f))
-                                    && emotions.iter().any(|&f| rig.supports_face(f));
-                                if ui.add_enabled(enabled, egui::Button::new(name))
-                                    .on_hover_text("Key expression weights without changing blink or eye motion").clicked() {
-                                    batch = Some((emotions.into_iter().filter(|&shape| rig.supports_face(shape))
-                                        .map(|shape| PoseValue::Expression { shape, value: Some(if Some(shape) == preset { 1. } else { 0. }) })
-                                        .collect::<Vec<_>>(), None));
-                                }
-                            }
-                        });
-                        if !Face::ALL.into_iter().any(|shape| rig.supports_face(shape)) {
-                            ui.weak("This model has no supported expression presets. Check Raw Blend Shapes.");
-                        }
-                        for shape in Face::ALL.into_iter().filter(|&f| rig.supports_face(f)) {
-                            let mut v = item.face_keys.get(&shape).map_or(0., |k|
-                                mouth::face_value(k, frame as f32, item.smooth_face));
-                            let response = ui.add(egui::Slider::new(&mut v, 0. ..=1.).text(shape.label()).max_decimals(2));
-                                clear_pose_gesture(&response, actor, frame);
-                            #[cfg(test)]
-                            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("test-vrm-expression", shape.slot())), response.rect));
-                            if response.changed() {
-                                changed = Some((PoseValue::Expression { shape, value: Some(v) }, response));
-                            }
-                        }
-                    }); }
-                    if page == RigPage::Face && face == FacePage::Eyes { ui.group(|ui| {
-                        if !Joint::ALL.into_iter().any(|joint| rig.face_bones.range(joint).is_some()) {
-                            ui.weak("This avatar has no mapped eye or jaw rotations.");
-                        }
-                        for joint in Joint::ALL {
-                            let Some(range) = rig.face_bones.range(joint) else { continue; };
-                            let mut v = item.face_bone_keys.get(&joint).map_or(0., |k| mouth::face_value(k, frame as f32, true));
-                            let response = ui.add(egui::Slider::new(&mut v, range).text(joint.label()).max_decimals(2));
-                                clear_pose_gesture(&response, actor, frame);
-                            if response.changed() {
-                                changed = Some((PoseValue::EyeJaw { joint, value: Some(v) }, response));
-                            }
-                        }
-                    }); }
-                    if page == RigPage::Face && face == FacePage::BlendShapes {
-                        ui.group(|ui| {
-                            if rig.raw_names.is_empty() { ui.weak("This avatar exposes no extra raw blend shapes."); }
-                            let search_id = ui.id().with("shape-search");
-                            let mut search = ctx.data(|d| d.get_temp::<String>(search_id)).unwrap_or_default();
-                            ui.add(egui::TextEdit::singleline(&mut search).hint_text("Find a blend shape"));
-                            ctx.data_mut(|d| d.insert_temp(search_id, search.clone()));
-                            let query = search.to_lowercase();
-                            let mut visible = 0;
-
-                            for (slot, shape) in rig.raw_names.iter().enumerate() {
-                                if rig.raw_names.iter().filter(|name| *name == shape).take(2).count() != 1 { continue; }
-                                if !shape.to_lowercase().contains(&query) { continue; }
-                                visible += 1;
-                                let mut v = item.raw_morph_keys.get(&slot).map_or(0., |k| mouth::sample_raw(k, frame as f32));
-                                let response = ui.add(egui::Slider::new(&mut v, 0. ..=1.).text(shape).max_decimals(2));
-                                clear_pose_gesture(&response, actor, frame);
-                                if response.changed() {
-                                    changed = Some((PoseValue::BlendShape { shape: shape.clone(), value: Some(v) }, response));
-                                }
-                            }
-                            if visible == 0 && !rig.raw_names.is_empty() { ui.weak("No uniquely named shapes match."); }
-                        });
-                    }
-                    if page == RigPage::Hands {
-                        let side_id = ui.id().with("hand-side");
-                        let mut right = ctx.data(|d| d.get_temp::<bool>(side_id)).unwrap_or(false);
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(&mut right, false, "Left Hand");
-                            ui.selectable_value(&mut right, true, "Right Hand");
-                        });
-                        ctx.data_mut(|d| d.insert_temp(side_id, right));
-                        ui.push_id(right, |ui| {
-                            type CachedAxes = (std::sync::Weak<crate::rig::Rig>, CurlAxes);
-                            let axis_id = ui.id().with("hand-curl-axes");
-                            let weak = std::sync::Arc::downgrade(&rig);
-                            let axes = ctx.data(|d| d.get_temp::<CachedAxes>(axis_id))
-                                .filter(|(cached, _)| cached.ptr_eq(&weak)).map(|(_, axes)| axes)
-                                .unwrap_or_else(|| {
-                                    let axes = hand_curl_axes(&rig, right);
-                                    ctx.data_mut(|d| d.insert_temp(axis_id, (weak, axes)));
-                                    axes
-                                });
-                            let available = axes.map(|digit| digit.into_iter().any(|axis| axis.is_some()));
-                            if !available.into_iter().any(|v| v) {
-                                ui.weak("No editable finger chains or usable palm orientation on this hand.");
-                            } else {
-                                ui.weak("Curl offsets layer over the clip. Open applies zero extra curl.");
-                                ui.horizontal_wrapped(|ui| {
-                                    for (label, curls, must_map) in [
-                                        ("Open", [0.; 5], None),
-                                        ("Relaxed", [0.15, 0.18, 0.28, 0.33, 0.40], None),
-                                        ("Fist", [0.72, 1., 1., 1., 1.], None),
-                                        ("Point", [0.62, 0., 0.92, 0.97, 1.], Some(1_usize)),
-                                        ("Peace", [0.64, 0., 0., 0.95, 1.], Some(2_usize)),
-                                    ] {
-                                        let enabled = must_map.is_none_or(|i| available[1] && available[i]);
-                                        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
-                                            batch = Some((hand_keys(&item.body_pose_keys, right, &axes, frame, curls.map(Some)), None));
-                                        }
-                                    }
-                                });
-                            }
-                            for (digit, label) in DIGITS.into_iter().enumerate() {
-                                let mut curl = hand_curl_value(&item.body_pose_keys, right, digit, &axes, frame);
-                                let response = ui.add_enabled(available[digit], egui::Slider::new(&mut curl, 0. ..=1.).text(label).max_decimals(2));
-                                #[cfg(test)]
-                                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("test-vrm-finger", right, digit)), response.rect));
-                                clear_pose_gesture(&response, actor, frame);
-                                if response.changed() {
-                                    let mut values = [None; 5];
-                                    values[digit] = Some(curl);
-                                    batch = Some((hand_keys(&item.body_pose_keys, right, &axes, frame, values), Some(response)));
-                                }
-                            }
-                        });
-                    }
-                    ui.separator();
-                    #[cfg(target_os = "windows")]
-                    { import = ui.button("Import Pose Keys (JSON)…").clicked(); }
-                });
-                if smooth_face != self.project.actors[actor].smooth_face {
-                    let before = self.history_snapshot();
-                    self.project.actors[actor].smooth_face = smooth_face;
-                    self.transport.pause();
-                    self.dirty = true;
-                    self.record_edit("Smooth Expressions", before);
-                }
-                if let Some((value, response)) = changed {
-                    batch = Some((vec![value], Some(response)));
-                }
-                if let Some((values, response)) = batch {
-                    let keys: Vec<_> = values.into_iter().map(|value| PoseKey { frame, value }).collect();
-                    if let Some(response) = response {
-                    let gesture = response.id.with((actor, frame, "pose-drag"));
-                    let merge = response.dragged() && !response.drag_started()
-                        && ctx.data(|d| d.get_temp::<bool>(gesture)).unwrap_or(false);
-                    match self.apply_pose_keys(actor, &keys, merge) {
-                        Ok(n) => {
-                            ctx.data_mut(|d| d.insert_temp(gesture, response.dragged() && (merge || n > 0)));
-                        }
-                        Err(err) => self.status = (false, format!("{err:#}")),
-                    }
-                    } else if let Err(err) = self.apply_pose_keys(actor, &keys, false) {
-                        self.status = (false, format!("{err:#}"));
-                    }
-                }
-                if page == RigPage::Face && face == FacePage::Eyes {
-                    ui.collapsing("Eye Behavior", |ui| self.eye_motion_menu(ui, actor, frame));
-                }
-                if page == RigPage::Hands {
-                    ui.collapsing("Hand IK", |ui| {
-                        ui.menu_button("Left Hand", |ui| self.hand_target_menu(ui, actor, frame, false));
-                        ui.menu_button("Right Hand", |ui| self.hand_target_menu(ui, actor, frame, true));
-                    });
-                }
-                if page == RigPage::Body {
-                    ui.collapsing("Foot IK", |ui| {
-                        use crate::pose_ik::Foot;
-                        ui.menu_button("Left Foot", |ui| self.foot_target_menu(ui, actor, frame, Foot::Left));
-                        ui.menu_button("Right Foot", |ui| self.foot_target_menu(ui, actor, frame, Foot::Right));
-                    });
-                }
-                if page == RigPage::Library {
-                    ui.menu_button("Browse poses", |ui| self.pose_library_menu(ui, actor));
-                }
-                #[cfg(target_os = "windows")]
-                if import {
-                    if let Some(path) = rfd::FileDialog::new().set_title("Import Rust3D pose keys")
-                        .add_filter("Pose-key JSON", &["json"]).pick_file() {
-                        self.status = match self.apply_pose_key_file(actor, &path) {
-                            Ok(n) => (true, format!("Applied {n} pose keys")),
-                            Err(err) => (false, format!("Pose import failed: {err:#}")),
-                        };
-                    }
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    let id = ui.id().with("pose-key-path");
-                    let mut path = ctx.data(|d| d.get_temp::<String>(id)).unwrap_or_default();
-                    ui.text_edit_singleline(&mut path).on_hover_text("Local pose-key JSON path");
-                    ctx.data_mut(|d| d.insert_temp(id, path.clone()));
-                    if ui.button("Import Pose Keys (JSON)").clicked() && !path.trim().is_empty() {
-                        self.status = match self.apply_pose_key_file(actor, std::path::Path::new(path.trim())) {
-                            Ok(n) => (true, format!("Applied {n} pose keys")),
-                            Err(err) => (false, format!("Pose import failed: {err:#}")),
-                        };
-                    }
-                    let _ = &mut import;
-                }
-            });
+            .show(ctx, |ui| self.character_controls(ui, false));
         ctx.data_mut(|d| d.insert_temp(id, open));
+    }
+
+    pub(super) fn character_controls(&mut self, ui: &mut egui::Ui, docked: bool) {
+        let ctx = ui.ctx().clone();
+        let page_id = egui::Id::new(RIG_PAGE);
+        let mut page = ctx.data(|d| d.get_temp::<RigPage>(page_id))
+            .unwrap_or(if docked { RigPage::Motion } else { RigPage::default() });
+        ui.horizontal_wrapped(|ui| {
+            for (tab, label) in [
+                (RigPage::Motion, "Motion Library"),
+                (RigPage::Body, "Bones"),
+                (RigPage::Face, "Expressions"),
+                (RigPage::Eyes, "Eyes & Gaze"),
+                (RigPage::Hands, "Hands"),
+                (RigPage::Library, "Pose Library"),
+            ] {
+                let button = ui.selectable_value(&mut page, tab, label);
+                #[cfg(test)]
+                if docked {
+                    ctx.data_mut(|d| d.insert_temp(egui::Id::new(("test-animation-page", label)), button.rect));
+                }
+                #[cfg(not(test))]
+                let _ = button;
+            }
+        });
+        ctx.data_mut(|d| d.insert_temp(page_id, page));
+        ui.separator();
+        if page == RigPage::Motion {
+            if docked { self.animation_motion_library(ui); }
+            else { egui::ScrollArea::vertical().show(ui, |ui| self.animation_motion_library(ui)); }
+            return;
+        }
+        if page == RigPage::Body && docked {
+            let mut fk = self.gizmo.fk_enabled;
+            if ui.checkbox(&mut fk, "FK Bone Gizmos").changed() {
+                self.gizmo.fk_user_choice = Some(fk);
+                self.update_auto_rig_gizmos();
+            }
+            let mut ik = !self.gizmo.ik_hidden;
+            if ui.checkbox(&mut ik, "IK Targets & Poles").changed() {
+                self.gizmo.ik_hidden = !ik;
+            }
+        }
+        let Some(actor) = self.selected_actor else { ui.weak("Select a rigged character."); return; };
+        let item = &self.project.actors[actor];
+        let Some(rig) = self.project.assets[item.asset].mesh.rig.clone() else {
+            ui.weak("Select a rigged GLB or VRM character.");
+            return;
+        };
+        let frame = self.transport.frame();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(&item.name).strong());
+            ui.weak(format!("Frame {frame:04}"));
+        });
+        ui.weak("Sliders key the current frame over the underlying clip.");
+        let mut changed = None;
+        let mut batch = None;
+        let mut smooth_face = item.smooth_face;
+        let mut spring_bones = item.spring_bones;
+        let mut spring_changed = false;
+
+        let mut import = false;
+        let face_id = ui.id().with("face-page");
+        let mut face = ctx.data(|d| d.get_temp::<FacePage>(face_id)).unwrap_or_default();
+        let mut contents = |ui: &mut egui::Ui| {
+            if page == RigPage::Body && rig.spring_link_count() > 0 {
+                spring_changed = ui.checkbox(&mut spring_bones, "Spring Bones").changed();
+            }
+            if page == RigPage::Body { ui.group(|ui| {
+                let available: Vec<_> = Body::ALL.into_iter().filter(|&j| rig.body_pose.supports(j)).collect();
+                ui.small(format!("{} pose controls mapped on this avatar", available.len()));
+                ui.weak("Bone rotations layer over the clip. Hand and foot IK take priority when active.");
+                let search_id = ui.id().with("body-bone-search");
+                let choice_id = ui.id().with(("body-bone-choice", actor, item.asset));
+                let mut search = ctx.data(|d| d.get_temp::<String>(search_id)).unwrap_or_default();
+                ui.add(egui::TextEdit::singleline(&mut search).hint_text("Find a bone: spine, hand, index…"));
+                ctx.data_mut(|d| d.insert_temp(search_id, search.clone()));
+                let q = search.to_lowercase();
+                let visible: Vec<_> = available.into_iter().filter(|j| {
+                    j.label().to_lowercase().contains(&q) || j.role().to_lowercase().contains(&q)
+                }).collect();
+                let previous = ctx.data(|d| d.get_temp::<Body>(choice_id));
+                let marker = self.animation_workspace.joint
+                    .filter(|&(selected, _)| selected == actor)
+                    .and_then(|(_, node)| rig.body_pose.skeleton.iter().find(|j| j.node == node))
+                    .and_then(|j| j.role.as_deref())
+                    .and_then(|role| previous.filter(|p| p.role() == role).or_else(|| Body::from_role(role)));
+                let mut joint = marker.or(previous).filter(|j| visible.contains(j))
+                    .or_else(|| visible.first().copied());
+                let mut picked = false;
+                egui::ComboBox::from_id_salt("rig-bone-select")
+                    .selected_text(joint.map_or("No matching bone", Body::label))
+                    .show_ui(ui, |ui| {
+                        for j in visible { picked |= ui.selectable_value(&mut joint, Some(j), j.label()).clicked(); }
+                    });
+                if let Some(joint) = joint {
+                    if picked {
+                        if let Some(matched) = rig.body_pose.skeleton.iter().find(|j| j.role.as_deref() == Some(joint.role())) {
+                            self.animation_workspace.joint = Some((actor, matched.node));
+                        }
+                    }
+                    ctx.data_mut(|d| d.insert_temp(choice_id, joint));
+                    ui.push_id(joint, |ui| {
+                    ui.strong(joint.label());
+                    let mut value = body_pose::sample(&item.body_pose_keys, joint, frame as f32);
+                    for (i, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
+                        let response = ui.add(egui::Slider::new(&mut value[i], -joint.limit()..=joint.limit())
+                            .text(axis).max_decimals(2));
+                        clear_pose_gesture(&response, actor, frame);
+                        if response.changed() {
+                            changed = Some((PoseValue::Body { joint, value: Some(value.to_array()) }, response));
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        let zero = ui.button("Key Neutral");
+                        if zero.clicked() {
+                            changed = Some((PoseValue::Body { joint, value: Some([0.; 3]) }, zero));
+                        }
+                        let keyed = item.body_pose_keys.get(&joint).is_some_and(|keys| keys.contains_key(&frame));
+                        let remove = ui.add_enabled(keyed, egui::Button::new("Remove Key"));
+                        if remove.clicked() {
+                            changed = Some((PoseValue::Body { joint, value: None }, remove));
+                        }
+                    });
+                    });
+                } else { ui.weak("No supported joint matches this filter."); }
+            }); }
+            if page == RigPage::Face {
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut face, FacePage::Expressions, "Expressions");
+                    ui.selectable_value(&mut face, FacePage::BlendShapes, "Blend Shapes");
+                });
+                ctx.data_mut(|d| d.insert_temp(face_id, face));
+            }
+            if page == RigPage::Face && face == FacePage::Expressions { ui.group(|ui| {
+                ui.checkbox(&mut smooth_face, "Smooth expressions")
+                    .on_hover_text("Ease expression keys and honor VRM blink blending.");
+                use Face::*;
+                let emotions = [Happy, Angry, Sad, Relaxed, Surprised];
+                ui.horizontal_wrapped(|ui| {
+                    for preset in std::iter::once(None).chain(emotions.map(Some)) {
+                        let name = preset.map_or("Neutral", Face::label);
+                        let enabled = preset.is_none_or(|f| rig.supports_face(f))
+                            && emotions.iter().any(|&f| rig.supports_face(f));
+                        if ui.add_enabled(enabled, egui::Button::new(name))
+                            .on_hover_text("Key expression weights without changing blink or eye motion").clicked() {
+                            batch = Some((emotions.into_iter().filter(|&shape| rig.supports_face(shape))
+                                .map(|shape| PoseValue::Expression { shape, value: Some(if Some(shape) == preset { 1. } else { 0. }) })
+                                .collect::<Vec<_>>(), None));
+                        }
+                    }
+                });
+                if !Face::ALL.into_iter().any(|shape| rig.supports_face(shape)) {
+                    ui.weak("This model has no supported expression presets. Check Raw Blend Shapes.");
+                }
+                for shape in Face::ALL.into_iter().filter(|&f| rig.supports_face(f)) {
+                    let mut v = item.face_keys.get(&shape).map_or(0., |k|
+                        mouth::face_value(k, frame as f32, item.smooth_face));
+                    let response = ui.add(egui::Slider::new(&mut v, 0. ..=1.).text(shape.label()).max_decimals(2));
+                        clear_pose_gesture(&response, actor, frame);
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("test-vrm-expression", shape.slot())), response.rect));
+                    if response.changed() {
+                        changed = Some((PoseValue::Expression { shape, value: Some(v) }, response));
+                    }
+                }
+            }); }
+            if page == RigPage::Eyes { ui.group(|ui| {
+                if !Joint::ALL.into_iter().any(|joint| rig.face_bones.range(joint).is_some()) {
+                    ui.weak("This avatar has no mapped eye or jaw rotations.");
+                }
+                for joint in Joint::ALL {
+                    let Some(range) = rig.face_bones.range(joint) else { continue; };
+                    let mut v = item.face_bone_keys.get(&joint).map_or(0., |k| mouth::face_value(k, frame as f32, true));
+                    let response = ui.add(egui::Slider::new(&mut v, range).text(joint.label()).max_decimals(2));
+                        clear_pose_gesture(&response, actor, frame);
+                    if response.changed() {
+                        changed = Some((PoseValue::EyeJaw { joint, value: Some(v) }, response));
+                    }
+                }
+            }); }
+            if page == RigPage::Face && face == FacePage::BlendShapes {
+                ui.group(|ui| {
+                    if rig.raw_names.is_empty() { ui.weak("This avatar exposes no extra raw blend shapes."); }
+                    let search_id = ui.id().with("shape-search");
+                    let mut search = ctx.data(|d| d.get_temp::<String>(search_id)).unwrap_or_default();
+                    ui.add(egui::TextEdit::singleline(&mut search).hint_text("Find a blend shape"));
+                    ctx.data_mut(|d| d.insert_temp(search_id, search.clone()));
+                    let query = search.to_lowercase();
+                    let mut visible = 0;
+
+                    for (slot, shape) in rig.raw_names.iter().enumerate() {
+                        if rig.raw_names.iter().filter(|name| *name == shape).take(2).count() != 1 { continue; }
+                        if !shape.to_lowercase().contains(&query) { continue; }
+                        visible += 1;
+                        let mut v = item.raw_morph_keys.get(&slot).map_or(0., |k| mouth::sample_raw(k, frame as f32));
+                        let response = ui.add(egui::Slider::new(&mut v, 0. ..=1.).text(shape).max_decimals(2));
+                        clear_pose_gesture(&response, actor, frame);
+                        if response.changed() {
+                            changed = Some((PoseValue::BlendShape { shape: shape.clone(), value: Some(v) }, response));
+                        }
+                    }
+                    if visible == 0 && !rig.raw_names.is_empty() { ui.weak("No uniquely named shapes match."); }
+                });
+            }
+            if page == RigPage::Hands {
+                let side_id = ui.id().with("hand-side");
+                let mut right = ctx.data(|d| d.get_temp::<bool>(side_id)).unwrap_or(false);
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut right, false, "Left Hand");
+                    ui.selectable_value(&mut right, true, "Right Hand");
+                });
+                ctx.data_mut(|d| d.insert_temp(side_id, right));
+                ui.push_id(right, |ui| {
+                    type CachedAxes = (std::sync::Weak<crate::rig::Rig>, CurlAxes);
+                    let axis_id = ui.id().with("hand-curl-axes");
+                    let weak = std::sync::Arc::downgrade(&rig);
+                    let axes = ctx.data(|d| d.get_temp::<CachedAxes>(axis_id))
+                        .filter(|(cached, _)| cached.ptr_eq(&weak)).map(|(_, axes)| axes)
+                        .unwrap_or_else(|| {
+                            let axes = hand_curl_axes(&rig, right);
+                            ctx.data_mut(|d| d.insert_temp(axis_id, (weak, axes)));
+                            axes
+                        });
+                    let available = axes.map(|digit| digit.into_iter().any(|axis| axis.is_some()));
+                    if !available.into_iter().any(|v| v) {
+                        ui.weak("No editable finger chains or usable palm orientation on this hand.");
+                    } else {
+                        ui.weak("Curl offsets layer over the clip. Open applies zero extra curl.");
+                        ui.horizontal_wrapped(|ui| {
+                            for (label, curls, must_map) in [
+                                ("Open", [0.; 5], None),
+                                ("Relaxed", [0.15, 0.18, 0.28, 0.33, 0.40], None),
+                                ("Fist", [0.72, 1., 1., 1., 1.], None),
+                                ("Point", [0.62, 0., 0.92, 0.97, 1.], Some(1_usize)),
+                                ("Peace", [0.64, 0., 0., 0.95, 1.], Some(2_usize)),
+                            ] {
+                                let enabled = must_map.is_none_or(|i| available[1] && available[i]);
+                                if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                                    batch = Some((hand_keys(&item.body_pose_keys, right, &axes, frame, curls.map(Some)), None));
+                                }
+                            }
+                        });
+                    }
+                    for (digit, label) in DIGITS.into_iter().enumerate() {
+                        let mut curl = hand_curl_value(&item.body_pose_keys, right, digit, &axes, frame);
+                        let response = ui.add_enabled(available[digit], egui::Slider::new(&mut curl, 0. ..=1.).text(label).max_decimals(2));
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("test-vrm-finger", right, digit)), response.rect));
+                        clear_pose_gesture(&response, actor, frame);
+                        if response.changed() {
+                            let mut values = [None; 5];
+                            values[digit] = Some(curl);
+                            batch = Some((hand_keys(&item.body_pose_keys, right, &axes, frame, values), Some(response)));
+                        }
+                    }
+                });
+            }
+            ui.separator();
+            #[cfg(target_os = "windows")]
+            { import = ui.button("Import Pose Keys (JSON)…").clicked(); }
+        };
+        if docked { contents(ui); }
+        else { egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, contents); }
+        if spring_changed {
+            let before = self.history_snapshot();
+            self.project.actors[actor].spring_bones = spring_bones;
+            self.dirty = true;
+            self.record_edit("Spring Bones", before);
+        }
+        if smooth_face != self.project.actors[actor].smooth_face {
+            let before = self.history_snapshot();
+            self.project.actors[actor].smooth_face = smooth_face;
+            self.transport.pause();
+            self.dirty = true;
+            self.record_edit("Smooth Expressions", before);
+        }
+        if let Some((value, response)) = changed {
+            batch = Some((vec![value], Some(response)));
+        }
+        if let Some((values, response)) = batch {
+            let keys: Vec<_> = values.into_iter().map(|value| PoseKey { frame, value }).collect();
+            if let Some(response) = response {
+            let gesture = response.id.with((actor, frame, "pose-drag"));
+            let merge = response.dragged() && !response.drag_started()
+                && ctx.data(|d| d.get_temp::<bool>(gesture)).unwrap_or(false);
+            match self.apply_pose_keys(actor, &keys, merge) {
+                Ok(n) => {
+                    ctx.data_mut(|d| d.insert_temp(gesture, response.dragged() && (merge || n > 0)));
+                }
+                Err(err) => self.status = (false, format!("{err:#}")),
+            }
+            } else if let Err(err) = self.apply_pose_keys(actor, &keys, false) {
+                self.status = (false, format!("{err:#}"));
+            }
+        }
+        if page == RigPage::Eyes {
+            ui.collapsing("Eye Behavior", |ui| self.eye_motion_menu(ui, actor, frame));
+        }
+        if page == RigPage::Hands {
+            ui.collapsing("Hand IK", |ui| {
+                ui.menu_button("Left Hand", |ui| self.hand_target_menu(ui, actor, frame, false));
+                ui.menu_button("Right Hand", |ui| self.hand_target_menu(ui, actor, frame, true));
+            });
+        }
+        if page == RigPage::Body {
+            ui.collapsing("Foot IK", |ui| {
+                use crate::pose_ik::Foot;
+                ui.menu_button("Left Foot", |ui| self.foot_target_menu(ui, actor, frame, Foot::Left));
+                ui.menu_button("Right Foot", |ui| self.foot_target_menu(ui, actor, frame, Foot::Right));
+            });
+        }
+        if page == RigPage::Library {
+            if docked { self.pose_library_menu(ui, actor); }
+            else { ui.menu_button("Browse poses", |ui| self.pose_library_menu(ui, actor)); }
+        }
+        #[cfg(target_os = "windows")]
+        if import {
+            if let Some(path) = rfd::FileDialog::new().set_title("Import Rust3D pose keys")
+                .add_filter("Pose-key JSON", &["json"]).pick_file() {
+                self.status = match self.apply_pose_key_file(actor, &path) {
+                    Ok(n) => (true, format!("Applied {n} pose keys")),
+                    Err(err) => (false, format!("Pose import failed: {err:#}")),
+                };
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let id = ui.id().with("pose-key-path");
+            let mut path = ctx.data(|d| d.get_temp::<String>(id)).unwrap_or_default();
+            ui.text_edit_singleline(&mut path).on_hover_text("Local pose-key JSON path");
+            ctx.data_mut(|d| d.insert_temp(id, path.clone()));
+            if ui.button("Import Pose Keys (JSON)").clicked() && !path.trim().is_empty() {
+                self.status = match self.apply_pose_key_file(actor, std::path::Path::new(path.trim())) {
+                    Ok(n) => (true, format!("Applied {n} pose keys")),
+                    Err(err) => (false, format!("Pose import failed: {err:#}")),
+                };
+            }
+            let _ = &mut import;
+        }
     }
 }
 

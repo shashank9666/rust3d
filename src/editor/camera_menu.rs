@@ -352,8 +352,8 @@ impl Editor {
 
     pub(super) fn camera_view_popup(&mut self, ui: &mut egui::Ui) {
         ui.set_width(263.);
-        ui.spacing_mut().item_spacing.y = 2.;
-        ui.spacing_mut().interact_size.y = 20.;
+        ui.spacing_mut().item_spacing.y = 5.;
+        ui.spacing_mut().interact_size.y = 26.;
         let r = ui.add(
             egui::TextEdit::singleline(&mut self.camera_menu.search)
                 .id_salt("viewport-camera-menu-search")

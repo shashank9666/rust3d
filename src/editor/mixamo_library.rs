@@ -65,15 +65,21 @@ fn scan(root: &Path) -> Vec<Entry> {
 }
 
 pub(super) fn menu(ui: &mut egui::Ui) -> Option<PathBuf> {
+    browse(ui, true, true)
+}
+
+/// Shared by the sequencer popup and the docked Animation workspace.
+pub(super) fn browse(ui: &mut egui::Ui, can_add: bool, popup: bool) -> Option<PathBuf> {
     let id = egui::Id::new("rust3d-local-motion-shelf");
+    let query_id = if popup { id.with("query") } else { ui.id().with("query") };
     let folders = folders();
     let mut cached = ui.ctx().data(|d| d.get_temp::<(Vec<(PathBuf, &'static str)>, std::sync::Arc<Vec<Entry>>)>(id));
-    let mut query = ui.ctx().data(|d| d.get_temp::<String>(id.with("query"))).unwrap_or_default();
-    ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut query).hint_text("Find walk, talk, sit…").desired_width(220.));
+    let mut query = ui.ctx().data(|d| d.get_temp::<String>(query_id)).unwrap_or_default();
+    ui.horizontal_wrapped(|ui| {
+        ui.add(egui::TextEdit::singleline(&mut query).hint_text("Find a motion or pack").desired_width(145.));
         if ui.button("Refresh").clicked() { cached = None; }
     });
-    ui.ctx().data_mut(|d| d.insert_temp(id.with("query"), query.clone()));
+    ui.ctx().data_mut(|d| d.insert_temp(query_id, query.clone()));
     let entries = if let Some((_, entries)) = cached.filter(|(roots, _)| roots == &folders) {
         entries
     } else {
@@ -98,16 +104,24 @@ pub(super) fn menu(ui: &mut egui::Ui) -> Option<PathBuf> {
     let query = query.to_lowercase();
     let mut selected = None;
     let mut matches = 0;
-    egui::ScrollArea::vertical().max_height(330.).show(ui, |ui| {
+    let mut results = |ui: &mut egui::Ui| {
         for entry in entries.iter().filter(|e| query.split_whitespace().all(|term| e.terms.contains(term))) {
             matches += 1;
-            if ui.button(&entry.label).clicked() {
+            let row = ui.add_enabled(can_add, egui::Button::new(&entry.label).wrap())
+                .on_hover_text("Add at the playhead, or open the pack’s takes.");
+            #[cfg(test)]
+            if !popup {
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("test-animation-motion-file", &entry.path)), row.rect));
+            }
+            if row.clicked() {
                 selected = Some(entry.path.clone());
-                ui.close_menu();
+                if popup { ui.close_menu(); }
             }
         }
         if matches == 0 { ui.weak("No matching motions."); }
-    });
+    };
+    if popup { egui::ScrollArea::vertical().max_height(330.).show(ui, results); }
+    else { results(ui); }
     selected
 }
 

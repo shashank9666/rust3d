@@ -418,7 +418,7 @@ impl Editor {
                                 ui.add_space(8.);
                                 ui.label(RichText::new(format!("Project defaults are saved in {FILE}.")).color(TEXT));
                                 ui.add_space(7.);
-                                ui.spacing_mut().item_spacing.y = 1.;
+                                ui.spacing_mut().item_spacing.y = 6.;
                                 draw_page(ui, state);
                             });
                         });

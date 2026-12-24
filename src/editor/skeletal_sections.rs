@@ -89,7 +89,7 @@ impl Editor {
         }
     }
 
-    fn add_library_motion(&mut self, actor: usize, path: &std::path::Path, hips: bool) -> anyhow::Result<()> {
+    fn add_library_motion(&mut self, actor: usize, path: &std::path::Path, hips: bool) -> anyhow::Result<Option<usize>> {
         use anyhow::{Context, ensure};
         let target = self.project.actors.get(actor).context("Choose a humanoid actor")?.asset;
         ensure!(self.project.assets[target].mesh.rig.as_ref().is_some_and(|rig| rig.retarget_destination()),
@@ -125,7 +125,7 @@ impl Editor {
         ensure!(takes > 0, "No compatible humanoid takes in this motion file");
         if takes > 1 {
             self.status = (true, format!("Imported {takes} takes from {}. Choose one in Project Motion Library.", name.to_string_lossy()));
-            return Ok(());
+            return Ok(Some(source));
         }
         let index = self.project.install_retargeted_clip(target, source, 0, hips)?;
         self.dirty = true;
@@ -144,7 +144,112 @@ impl Editor {
         ensure!(self.set_skeletal_section(actor, None, Some(section), false),
             "Motion is imported, but no section was added. Choose an available playhead frame.");
         self.status = (true, format!("Added {} at frame {frame}", name.to_string_lossy()));
-        Ok(())
+        Ok(None)
+    }
+
+    pub(super) fn animation_motion_library(&mut self, ui: &mut egui::Ui) {
+        let tab = ui.id().with("motion-source");
+        let mut pack = ui.ctx().data(|d| d.get_temp::<usize>(tab));
+        let project = ui.id().with("project-motion-tab");
+        let mut in_project = ui.ctx().data(|d| d.get_temp::<bool>(project)).unwrap_or(false);
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut in_project, false, "Installed Packs");
+            if ui.selectable_value(&mut in_project, true, "Project Takes").clicked() {
+                pack = None;
+            }
+        });
+
+        let destination = self.selected_actor.and_then(|actor| {
+            let target = self.project.actors.get(actor)?.asset;
+            let rig = self.project.assets.get(target)?.mesh.rig.as_ref()?;
+            rig.retarget_destination().then_some((actor, target, rig.hierarchy()))
+        });
+        let mut hips = self.chrome.retarget_hip_motion;
+        if let Some((_, _, hierarchy)) = &destination {
+            let shared = self.project.sequence.skeletons.iter().find(|p| &p.hierarchy == hierarchy);
+            if let Some(profile) = shared { hips = profile.hip_motion; }
+            let response = ui.add_enabled(shared.is_none(), egui::Checkbox::new(&mut hips, "Include Hip Motion"))
+                .on_hover_text("Transfer relative hip translation. Off transfers rotations only.");
+            if response.changed() { self.chrome.retarget_hip_motion = hips; }
+        } else {
+            ui.weak("Select a humanoid VRM or GLB to add a motion.");
+        }
+
+        if in_project {
+            if let Some(i) = pack {
+                if let Some(asset) = self.project.assets.get(i) {
+                    ui.strong(&asset.name);
+                    if ui.small_button("Show all project takes").clicked() { pack = None; }
+                } else { pack = None; }
+            }
+            let search_id = ui.id().with("animation-motion-search");
+            let mut search = ui.ctx().data(|d| d.get_temp::<String>(search_id)).unwrap_or_default();
+            ui.add(egui::TextEdit::singleline(&mut search).hint_text("Find a take"));
+            ui.ctx().data_mut(|d| d.insert_temp(search_id, search.clone()));
+            let search = search.to_lowercase();
+            let mut selected = None;
+            let mut found = false;
+            for (source, asset) in self.project.assets.iter().enumerate() {
+                if pack.is_some_and(|i| i != source) ||
+                    destination.as_ref().is_some_and(|(_, target, _)| *target == source) ||
+                    !(asset.file.ends_with(".glb") || asset.animation_only()) { continue; }
+                let Some(rig) = asset.mesh.rig.as_ref() else { continue; };
+                for (clip, info) in rig.retarget_sources().iter().enumerate() {
+                    let title = format!("{} / {} ({:.1}s)", asset.name, info.name, info.duration);
+                    let text = title.to_lowercase();
+                    if !search.split_whitespace().all(|word| text.contains(word)) { continue; }
+                    found = true;
+                    let row = ui.add_enabled(destination.is_some(), egui::Button::new(title).wrap())
+                        .on_hover_text("Add this take at the playhead");
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("test-animation-project-take", source, clip)), row.rect));
+                    if row.clicked() {
+                        selected = Some((source, clip));
+                    }
+                }
+            }
+            if !found { ui.weak("No matching takes. Browse Installed Packs or import a motion file."); }
+            if let (Some((actor, _, _)), Some((source, clip))) = (&destination, selected) {
+                let result = self.retarget_section(*actor, source, clip, hips);
+                self.status = match result {
+                    Ok(section) if self.set_skeletal_section(*actor, None, Some(section), false) =>
+                        (true, format!("Added motion at frame {}", section.start())),
+                    Ok(_) => (false, "Motion not added. Choose an available playhead frame.".into()),
+                    Err(err) => (false, format!("Retargeting failed: {err:#}")),
+                };
+            }
+        } else if let Some(path) = mixamo_library::browse(ui, destination.is_some(), false) {
+            if let Some((actor, _, _)) = destination {
+                match self.add_library_motion(actor, &path, hips) {
+                    Ok(Some(source)) => {
+                        pack = Some(source);
+                        in_project = true;
+                        ui.ctx().data_mut(|d| d.remove::<String>(ui.id().with("animation-motion-search")));
+                        ui.ctx().request_repaint();
+                    }
+                    Ok(None) => {}
+                    Err(err) => self.status = (false, format!("Motion library: {err:#}")),
+                }
+            }
+        }
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(tab, pack);
+            d.insert_temp(project, in_project);
+        });
+    }
+
+    fn retarget_section(&mut self, actor: usize, source: usize, clip: usize, hips: bool) -> anyhow::Result<Section> {
+        let target = self.project.actors[actor].asset;
+        let index = self.project.install_retargeted_clip(target, source, clip, hips)?;
+        self.dirty = true;
+        self.posed_meshes.retain(|i, _| self.project.actors.get(*i).is_some_and(|a| a.asset != target));
+        let installed = self.project.assets[target].mesh.rig.as_ref().unwrap();
+        let frame = self.transport.frame();
+        let length = (installed.clips[index].duration * self.project.sequence.fps as f32).ceil().max(1.) as u32;
+        Ok(Section {
+            playback: Playback { start_frame: frame, repeat: false, ..Playback::new(index) },
+            end: frame.saturating_add(length).min(self.project.sequence.duration_frames()),
+        })
     }
 
     fn set_skeletal_section(&mut self, actor: usize, edit: Option<usize>, value: Option<Section>, merge: bool) -> bool {
@@ -191,7 +296,6 @@ impl Editor {
         actor: usize,
     ) {
         let item = &self.project.actors[actor];
-        let target = item.asset;
         let rig = self.project.assets[item.asset]
             .mesh
             .rig
@@ -610,17 +714,8 @@ impl Editor {
             }
         }
         if let Some((source, clip, hip_motion)) = retarget {
-            match self.project.install_retargeted_clip(target, source, clip, hip_motion) {
-                Ok(index) => {
-                    let installed = self.project.assets[target].mesh.rig.as_ref().unwrap();
-                    self.dirty = true;
-                    self.posed_meshes.retain(|i, _| self.project.actors.get(*i).is_some_and(|a| a.asset != target));
-                    let length = (installed.clips[index].duration * rate as f32).ceil().max(1.) as u32;
-                    add = Some(Section {
-                        playback: Playback { start_frame: frame, repeat: false, ..Playback::new(index) },
-                        end: frame.saturating_add(length).min(last_frame + 1),
-                    });
-                }
+            match self.retarget_section(actor, source, clip, hip_motion) {
+                Ok(section) => add = Some(section),
                 Err(err) => self.status = (false, format!("Retargeting failed: {err:#}")),
             }
         }

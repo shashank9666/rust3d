@@ -818,6 +818,8 @@ pub(crate) use shot_sequence::{Shot, ShotEditMap, ShotTake, ShotTime, MAX_SPEED,
 pub struct Sequence {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) skeletons: Vec<crate::skeleton::Skeleton>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) socket_attachments: BTreeMap<usize, crate::skeleton::LiveSocket>,
     pub fps: u32,
     #[serde(default = "default_duration", skip_serializing_if = "is_default_duration")]
     duration_frames: u32,
@@ -856,6 +858,7 @@ impl Default for Sequence {
         Self {
             fps: 24,
             skeletons: Vec::new(),
+            socket_attachments: BTreeMap::new(),
             duration_frames: DEFAULT_DURATION_FRAMES,
             tracks: BTreeMap::new(),
             rail_tracks: BTreeMap::new(),
@@ -942,6 +945,7 @@ impl Sequence {
 
     pub fn validate(&self, actors: &[Actor]) -> Result<()> {
         crate::skeleton::validate(&self.skeletons)?;
+        crate::skeleton::validate_live(self, actors)?;
         if let Some(probe) = &self.environment { probe.validate()?; }
         self.validate_duration(actors)?;
         anyhow::ensure!(self.weather.valid(), "Invalid weather settings");
@@ -1371,6 +1375,12 @@ impl Sequence {
 
     pub fn actor_removed(&mut self, removed: usize) {
         Shot::actor_removed(&mut self.shots, removed);
+        self.socket_attachments = std::mem::take(&mut self.socket_attachments).into_iter()
+            .filter_map(|(target, mut link)| {
+                if target == removed || link.owner == removed { return None; }
+                link.owner -= usize::from(link.owner > removed);
+                Some((target - usize::from(target > removed), link))
+            }).collect();
         self.camera_cuts.retain(|_, camera| {
             if *camera == removed {
                 return false;

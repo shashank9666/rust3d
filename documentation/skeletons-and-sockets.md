@@ -11,6 +11,14 @@
 
 The bake preserves the prop's sampled scale. Existing keys inside the range block the operation unless **Replace existing keys in range** is checked. Keys outside the interval remain in place. Interpolation into and out of the interval can change. A failed bake leaves the target unchanged. The prop needs another bake after changing the socket, source clip or character movement.
 
+## Follow a socket live
+
+Under **Attach to socket**, choose an imported static mesh prop without physics, then click **Follow socket live**. The prop snaps to the socket, follows the evaluated character during viewport playback and movie rendering, and keeps its own scale and existing Transform keys. Changes to the saved socket offset and character animation take effect without baking. This binding spans the scene; for an attachment over only part of a shot, use a ranged bake instead.
+
+Click **Detach live prop** to return to the authored Transform. The link saves with the scene and attaches or detaches as one undoable edit. The linked prop is made Movable so static lighting does not freeze its placement; detaching does not change Mobility back. Detach before renaming or removing an in-use socket. Deleting the prop or driver removes the link automatically.
+
+Live links are one-way from a rig to a prop. Nested links, simulated props, live hand-to-hand IK, camera-driven head/eye sockets, joint editing, and USD attachment export are not part of this workflow. Use a bake for an editable range or external exporter. The workflow is informed by [Epic's Skeletal Mesh Sockets guide](https://dev.epicgames.com/documentation/unreal-engine/skeletal-mesh-sockets-in-unreal-engine).
+
 ## Aim a virtual bone
 
 Choose a second joint under **Virtual bone target**. The new frame starts at the parent and points positive X toward the second joint. Apply socket rotation after this alignment. The virtual frame has no independent twist control. Avoid coincident endpoints and an abrupt reversal through negative X.

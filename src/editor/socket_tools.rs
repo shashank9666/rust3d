@@ -131,6 +131,8 @@ impl Editor {
         let mut save = false;
         let mut remove = false;
         let mut bake = false;
+        let mut attach = false;
+        let mut detach = false;
         let mut update = false;
         let mut imported = None;
         ui.horizontal_wrapped(|ui| {
@@ -298,16 +300,43 @@ impl Editor {
                         d.end = last;
                     }
                     ui.checkbox(&mut d.replace, "Replace existing keys in range");
+                    let current = d.target.and_then(|target| seq.socket_attachments.get(&target));
+                    let follows_this = current.is_some_and(|link| {
+                        link.owner == owner && Some(link.profile) == slot && link.socket == d.socket.name
+                    });
+                    let live_target = d.target.and_then(|i| self.project.actors.get(i)).is_some_and(|a| {
+                        let asset = &self.project.assets[a.asset];
+                        a.scene.is_none() && a.physics.is_none() && asset.builtin.is_none() && asset.mesh.rig.is_none()
+                    });
+                    if follows_this {
+                        detach = ui.button("Detach live prop").clicked();
+                    } else {
+                        attach = ui.add_enabled(
+                            live_target && !d.hand && current.is_none(),
+                            egui::Button::new("Follow socket live"),
+                        ).on_hover_text("Snap the prop to the socket without writing transform keys.")
+                            .on_disabled_hover_text("Choose an imported static prop without physics or an existing live link.")
+                            .clicked();
+                    }
                     bake = ui
-                        .add_enabled(d.target.is_some(), egui::Button::new("Bake attachment"))
+                        .add_enabled(d.target.is_some() && current.is_none(), egui::Button::new("Bake attachment"))
                         .clicked();
                 });
-                ui.weak("Bakes one key per frame. Bake again after changing the source animation.");
+                ui.weak("Live props follow during preview and movie rendering. Detach to return to authored transforms.");
+                ui.weak("Bake attachment writes one key per frame for a chosen range.");
             }
         }
-        if save || remove || update || bake || imported.is_some() {
+        if save || remove || update || bake || attach || detach || imported.is_some() {
             let before = self.history_snapshot();
             let apply = || -> anyhow::Result<()> {
+                if attach {
+                    return skeleton::attach_live(&mut self.project, d.target.unwrap(), owner,
+                        slot.unwrap(), &d.socket.name);
+                }
+                if detach {
+                    self.project.sequence.socket_attachments.remove(&d.target.unwrap());
+                    return Ok(());
+                }
                 if bake {
                     return skeleton::bake(
                         &mut self.project,
@@ -336,6 +365,11 @@ impl Editor {
                 if remove || save {
                     if let Some(n) = d.selected {
                         anyhow::ensure!(n < profile.sockets.len(), "Select a saved socket");
+                        let prior_name = &profile.sockets[n].name;
+                        anyhow::ensure!((!remove && *prior_name == d.socket.name)
+                            || !self.project.sequence.socket_attachments.values().any(|link| {
+                                Some(link.profile) == slot && link.socket == *prior_name
+                            }), "Detach live props before removing or renaming this socket");
                         if remove {
                             profile.sockets.remove(n);
                         } else {
@@ -372,7 +406,11 @@ impl Editor {
                     self.pose_draft = None;
                     self.transport.pause();
                     self.dirty = true;
-                    let title = if bake {
+                    let title = if attach {
+                        "Attach live socket"
+                    } else if detach {
+                        "Detach live socket"
+                    } else if bake {
                         "Bake socket attachment"
                     } else {
                         "Edit skeleton profile"

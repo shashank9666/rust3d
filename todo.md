@@ -48,6 +48,7 @@ Tracks both the **UI/UX improvements** from this session and the **UE5 parity ga
 ## Phase 4: Character Authoring, Animation & Audio
 
 - [ ] **Skeleton & Sockets completion** (`#1–3, #61`) — shared mesh skin data, auto socket updates, bone reduction/LODs, and editable skeleton joint hierarchy.
+  - [x] Live prop-to-socket links update in viewport and movie playback without baking or overwriting Transform keys. Profile-wide mesh skin sharing, bone LOD and hierarchy editing remain open.
 - [ ] **FBX & Blendshape parity** (`#5, #7–8`) — full yaw/root-lock extraction, arbitrary glTF/FBX morph names, and native FBX skeletal/morph/camera import without Blender bridge.
 - [ ] **Control Rig & IK Retargeting** (`#22–26, #30–33, #62`) — node-based Control Rig graph, Full-Body IK, space switching, visual IK Rig & side-by-side Retargeter with contact preservation, and general viewport constraints.
 - [ ] **Motion Trails & Onion Skinning polish** (`#56–57`) — editable joint motion paths and rigged character ghosting validation.

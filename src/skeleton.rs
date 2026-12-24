@@ -35,6 +35,72 @@ pub(crate) struct Skeleton {
     pub sockets: Vec<Socket>,
 }
 
+/// A persistent prop link. Targets are terminal nodes, not rig sources.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LiveSocket {
+    pub owner: usize,
+    pub profile: usize,
+    pub socket: String,
+}
+
+pub(crate) fn validate_live(seq: &crate::sequence::Sequence, actors: &[crate::project::Actor]) -> Result<()> {
+    ensure!(seq.socket_attachments.len() <= 64, "Too many live socket attachments");
+    for (&target, link) in &seq.socket_attachments {
+        ensure!(target != link.owner && actors.get(target).is_some_and(|a| a.scene.is_none())
+            && actors.get(link.owner).is_some_and(|a| a.scene.is_none())
+            && !seq.socket_attachments.contains_key(&link.owner),
+            "Invalid or nested live socket attachment");
+        ensure!(seq.skeletons.get(link.profile).is_some_and(|profile| {
+            profile.sockets.iter().any(|socket| socket.name == link.socket)
+        }), "Live attachment refers to a missing socket");
+    }
+    Ok(())
+}
+
+pub(crate) fn attach_live(project: &mut Project, target: usize, owner: usize, profile: usize, socket: &str) -> Result<()> {
+    let prop = project.actors.get(target).context("Choose a prop")?;
+    let asset = &project.assets[prop.asset];
+    ensure!(prop.scene.is_none() && prop.physics.is_none()
+        && asset.builtin.is_none() && asset.mesh.rig.is_none(),
+        "Live attachment requires a static mesh prop without physics");
+    let driver = project.actors.get(owner).context("Choose a character")?;
+    let rig = project.assets[driver.asset].mesh.rig.as_ref().context("Missing character rig")?;
+    ensure!(project.sequence.skeletons.get(profile).is_some_and(|p| p.hierarchy == rig.hierarchy()),
+        "Socket profile does not match the driving rig");
+    ensure!(!project.sequence.socket_attachments.contains_key(&target),
+        "Detach the prop's existing live socket first");
+    let link = LiveSocket { owner, profile, socket: socket.to_owned() };
+    project.sequence.socket_attachments.insert(target, link);
+    if let Err(error) = validate_live(&project.sequence, &project.actors) {
+        project.sequence.socket_attachments.remove(&target);
+        return Err(error);
+    }
+    project.actors[target].mobility = crate::project::Mobility::Movable;
+    Ok(())
+}
+
+pub(crate) fn live_transform(
+    seq: &crate::sequence::Sequence,
+    link: &LiveSocket,
+    owner: &crate::project::Actor,
+    rig: &crate::rig::Rig,
+    owner_world: Mat4,
+    prop_world: Mat4,
+    frame: f32,
+) -> Option<Mat4> {
+    let socket = seq.skeletons.get(link.profile)?.sockets.iter().find(|s| s.name == link.socket)?;
+    let sample = owner.evaluated_rig_sample(rig, frame, seq.fps, || owner_world);
+    let socket = joint_matrix(rig, sample, socket, owner_world)?;
+    let x = socket.x_axis.truncate().try_normalize()?;
+    let z = x.cross(socket.y_axis.truncate()).try_normalize()?;
+    let rotation = Quat::from_mat3(&glam::Mat3::from_cols(x, z.cross(x), z));
+    let scale = Vec3::new(prop_world.x_axis.truncate().length(),
+        prop_world.y_axis.truncate().length(), prop_world.z_axis.truncate().length());
+    let result = Mat4::from_scale_rotation_translation(scale, rotation, socket.w_axis.truncate());
+    result.is_finite().then_some(result)
+}
+
 fn name_valid(s: &str) -> bool {
     !s.is_empty() && s.trim() == s && s.len() <= 96 && !s.chars().any(char::is_control)
 }
@@ -162,15 +228,17 @@ pub(crate) fn socket_world(
         project.blueprint.adjustment(owner, frame, seq.fps).as_ref(),
     );
     let sample = a.evaluated_rig_sample(rig, frame as f32, seq.fps, || world);
-    let joint = rig
-        .socket_pose(sample, socket.joint, socket.aim)
-        .context("Missing joint or coincident virtual bone endpoints")?;
+    joint_matrix(rig, sample, socket, world)
+        .context("Missing joint or invalid socket transform")
+}
+
+fn joint_matrix(rig: &crate::rig::Rig, sample: crate::rig::Sample, socket: &Socket, world: Mat4)
+    -> Option<Mat4> {
+    let joint = rig.socket_pose(sample, socket.joint, socket.aim)?;
     let [x, y, z] = socket.degrees.to_array().map(f32::to_radians);
-    let result = world
-        * joint
+    let result = world * joint
         * Mat4::from_rotation_translation(Quat::from_euler(EulerRot::XYZ, x, y, z), socket.offset);
-    ensure!(result.is_finite(), "Invalid joint transform");
-    Ok(result)
+    result.is_finite().then_some(result)
 }
 
 pub(crate) fn bake(
@@ -379,6 +447,55 @@ mod tests {
             false,
         )
     }
+    #[test]
+    fn live_prop_follows_socket_at_subframes_and_preserves_target_keys() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::create(dir.path(), "Live socket")?;
+        let files = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import");
+        let source = project.import(&files.join("two-joint-arm.glb"))?;
+        let prop_asset = project.import(&files.join("triangle.glb"))?;
+        project.place_scene_actor(SceneActorKind::Empty, Vec3::ZERO)?;
+        let owner = project.place(source)?;
+        let prop = project.place(prop_asset)?;
+        let rig = project.assets[source].mesh.rig.clone().unwrap();
+        let h = rig.hierarchy();
+        let socket = Socket { name: "Grip".into(), joint: *h.joints.last().unwrap(), offset: Vec3::X * 0.24, ..Default::default() };
+        project.sequence.skeletons.push(Skeleton {
+            name: "Character".into(), hierarchy: h, hip_motion: false, sockets: vec![socket.clone()],
+        });
+        project.actors[owner].playback = Some(crate::rig::Playback::new(0));
+        project.actors[prop].scale = 2.;
+        let prop_pose = Pose::capture(&project.actors[prop]);
+        project.sequence.key(prop, 0, prop_pose)?;
+        attach_live(&mut project, prop, owner, 0, "Grip")?;
+        assert_eq!(project.sequence.tracks[&prop][&0], prop_pose);
+        assert_eq!(project.actors[prop].mobility, crate::project::Mobility::Movable);
+        assert!(attach_live(&mut project, owner, prop, 0, "Grip").is_err());
+        let resolve = |p: &Project, frame: f32| {
+            let seq = &p.sequence;
+            let actor = &p.actors[owner];
+            let owner_world = actor.authored_transform(seq.sample_subframe(owner, frame), None);
+            live_transform(seq, &seq.socket_attachments[&prop], actor, &rig,
+                owner_world, p.actors[prop].transform(), frame).unwrap()
+        };
+        let origin = resolve(&project, 0.);
+        let halfway = resolve(&project, 5.5);
+        assert!(origin.w_axis.truncate().distance(halfway.w_axis.truncate()) > 0.01);
+        assert!((halfway.x_axis.truncate().length() - 2.).abs() < 1e-5);
+        project.sequence.skeletons[0].sockets[0].offset = Vec3::X * 0.55;
+        let updated = resolve(&project, 5.5);
+        assert!(updated.w_axis.truncate().distance(halfway.w_axis.truncate()) > 0.2);
+        project.save()?;
+        let loaded = Project::open_existing(&project.root)?;
+        assert!(resolve(&loaded, 5.5).abs_diff_eq(updated, 1e-5));
+        let mut sequence = loaded.sequence;
+        sequence.actor_removed(0);
+        assert_eq!(sequence.socket_attachments[&(prop - 1)].owner, owner - 1);
+        sequence.actor_removed(owner - 1);
+        assert!(sequence.socket_attachments.is_empty());
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires RUST3D_CHARACTER pointing to a VRM with a humanoid left arm and right hand"]
     fn character_attachment_roundtrip() -> Result<()> {

@@ -756,7 +756,10 @@ fn movie_rigs(project: &crate::project::Project) -> Vec<Option<Arc<crate::rig::R
     }).collect();
     project.actors.iter().enumerate().map(|(index, actor)| {
         crate::editor::animated_rig(project, actor).cloned().or_else(|| {
-            if !actor.visible || actor.scene.is_some() || !focus_subjects.contains(&index) { return None; }
+            let socket_driver = project.sequence.socket_attachments.values().any(|link| link.owner == index);
+            if actor.scene.is_some() || !(socket_driver || (actor.visible && focus_subjects.contains(&index))) {
+                return None;
+            }
             project.assets.get(actor.asset)?.mesh.rig.clone()
         })
     }).collect()
@@ -876,14 +879,25 @@ impl MovieScene {
             let (map, terrain) = self.physics_ground.as_ref()?;
             map.height(terrain, x, z)
         });
-        (0..self.actors.len())
+        let mut transforms: Vec<_> = (0..self.actors.len())
             .map(|index| {
                 physics
                     .get(&index)
                     .copied()
                     .unwrap_or_else(|| self.transform(index, subframe, adjustments.get(&index)))
             })
-            .collect()
+            .collect();
+        for (&target, link) in &self.sequence.socket_attachments {
+            if self.actors.get(target).is_none_or(|actor| actor.physics.is_some()) { continue; }
+            let Some(rig) = self.rigs.get(link.owner).and_then(Option::as_ref) else { continue; };
+            if let Some(matrix) = crate::skeleton::live_transform(
+                &self.sequence, link, &self.actors[link.owner], rig,
+                transforms[link.owner], transforms[target], subframe,
+            ) {
+                transforms[target] = matrix;
+            }
+        }
+        transforms
     }
 
     fn render_at_camera_with_velocity(
@@ -896,9 +910,9 @@ impl MovieScene {
         temporal: Option<(usize, usize)>,
         velocity_window: Option<(f32, f32)>,
     ) -> Result<()> {
+        let transforms = self.transforms_at(subframe);
         let subframe = self.sequence.dilated_frame(subframe);
         let time = subframe / self.sequence.fps.max(1) as f32;
-        let transforms = self.transforms_at(subframe);
         let (camera, config) = self.view_at_camera(camera_index, subframe, &transforms);
         let shot = camera_index
             .and_then(|i| Some((i, self.actors.get(i)?.scene_at(subframe)?)));
@@ -2358,6 +2372,50 @@ mod tests {
         project::{Project, SceneActorKind, Starter},
     };
     use glam::Vec3;
+
+    #[test]
+    #[ignore = "requires a native adapter for viewport and movie socket parity"]
+    fn live_socket_prop_matches_viewport_and_movie() -> Result<()> {
+        let gpu = super::super::tests::offscreen_gpu()?;
+        let folder = tempfile::tempdir()?;
+        let mut project = Project::create(folder.path(), "Live grip")?;
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import");
+        let source = project.import(&fixtures.join("two-joint-arm.glb"))?;
+        let target = project.import(&fixtures.join("triangle.glb"))?;
+        let owner = project.place(source)?;
+        let prop = project.place(target)?;
+        let hierarchy = project.assets[source].mesh.rig.as_ref().unwrap().hierarchy();
+        let socket = crate::skeleton::Socket {
+            name: "Grip".into(),
+            joint: *hierarchy.joints.last().unwrap(),
+            offset: Vec3::new(0.25, 0.04, 0.),
+            ..Default::default()
+        };
+        project.sequence.skeletons.push(crate::skeleton::Skeleton {
+            name: "Character".into(), hierarchy, hip_motion: false, sockets: vec![socket],
+        });
+        project.actors[owner].playback = Some(crate::rig::Playback::new(0));
+        crate::skeleton::attach_live(&mut project, prop, owner, 0, "Grip")?;
+        project.save()?;
+        let project = Project::open_existing(&project.root)?;
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        app.show_sequencer = true;
+        let size = [320, 180];
+        let opts = Options::for_format(folder.path(), "live-grip", size, 0, 20, ExportFormat::PngSequence)?;
+        let scene = app.movie_snapshot(&opts)?;
+        let mut capture = Viewport::new_capture(&gpu);
+        for frame in [0, 8, 17] {
+            app.transport.seek(frame);
+            let editor_world = app.actor_visual_transform(prop, &app.project.actors[prop]);
+            assert!(editor_world.abs_diff_eq(scene.transforms_at(frame as f32)[prop], 1e-5));
+            scene.render(&mut capture, size, frame, frame as f32, None)?;
+        }
+        let a = scene.transforms_at(0.)[prop];
+        let b = scene.transforms_at(8.5)[prop];
+        assert!(a.w_axis.truncate().distance(b.w_axis.truncate()) > 0.01);
+        assert!(!app.project.sequence.tracks.contains_key(&prop));
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires adapter for native physics viewport and movie render"]

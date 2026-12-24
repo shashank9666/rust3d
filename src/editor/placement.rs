@@ -175,6 +175,25 @@ impl Editor {
     }
 
     pub(super) fn actor_visual_transform(&self, index: usize, actor: &Actor) -> Mat4 {
+        let world = self.actor_unattached_transform(index, actor);
+        let seq = &self.project.sequence;
+        if let Some(link) = seq.socket_attachments.get(&index).filter(|_| actor.physics.is_none()) {
+            if let Some(owner) = self.project.actors.get(link.owner) {
+                if let Some(rig) = self.project.assets[owner.asset].mesh.rig.as_ref() {
+                    let owner_world = self.actor_unattached_transform(link.owner, owner);
+                    let frame = self.transport.frame() as f32;
+                    if let Some(attached) =
+                        crate::skeleton::live_transform(seq, link, owner, rig, owner_world, world, frame)
+                    {
+                        return attached;
+                    }
+                }
+            }
+        }
+        world
+    }
+
+    fn actor_unattached_transform(&self, index: usize, actor: &Actor) -> Mat4 {
         if self.transport.playing && self.gizmo_pose(index).is_none() {
             if let Some(matrix) = self.physics_preview.transforms.get(&index) {
                 return *matrix;

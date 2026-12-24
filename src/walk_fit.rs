@@ -250,6 +250,7 @@ mod tests {
             left_arm: None,
             right_arm: None,
             vrm_humanoid: true,
+            bvh_source: false,
             embedded_count: 1,
         }
     }

@@ -379,6 +379,8 @@ impl Editor {
         }
         self.cancel_modeling_preview();
         self.modes.active = mode;
+        self.gizmo.fk_user_choice = None;
+        self.update_auto_rig_gizmos();
         self.modes.animation_opened_sequencer =
             mode == EditorMode::Animation && !self.show_sequencer;
         if self.modes.animation_opened_sequencer {

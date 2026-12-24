@@ -798,15 +798,8 @@ fn tool(ui: &mut egui::Ui, icon: Icon, label: &str, enabled: bool) -> egui::Resp
 impl Editor {
     pub(crate) fn from_project(mut gpu: Viewport, project: Project) -> anyhow::Result<Self> {
         gpu.outdoor = project.outdoor;
-        let camera = if project.outdoor {
-            if project.terrain_record().is_some_and(|terrain| terrain.reference_grid) {
-                OrbitCamera { target: Vec3::new(1., 0.8, -55.), distance: 48., yaw: 0.11, pitch: 0.28 }
-            } else {
-                OrbitCamera::outdoor()
-            }
-        } else {
-            OrbitCamera::default()
-        };
+        let opening = Self::opening_camera(&project);
+        let camera = opening.unwrap_or_default();
         let meshes = project
             .assets
             .iter()
@@ -921,9 +914,11 @@ impl Editor {
         if let Err(error) = editor.load_project_settings() {
             editor.status = (false, format!("{error:#}"));
         }
-        if !editor.project.outdoor && !editor.project.actors.is_empty() {
-            editor.selected_actor = Some(0);
-            editor.frame_selected();
+        if opening.is_none() {
+            if let Some(i) = editor.project.actors.iter().position(|a| a.visible && a.scene.is_none()) {
+                editor.selected_actor = Some(i);
+                editor.frame_selected();
+            }
         }
         Ok(editor)
     }
@@ -939,7 +934,7 @@ impl Editor {
                 );
                 if asset.animation_only() {
                     self.status = (true, format!(
-                        "Imported {} as motion. Select a humanoid, then Sequencer > Animation + > Imported glTF / GLB / VRMA. {}",
+                        "Imported {} as motion. Select a humanoid, then Sequencer > Animation + > Project Motion Library. {}",
                         asset.name, asset.mesh.warnings.join(" "),
                     ).trim_end().to_owned());
                 } else if !asset.mesh.warnings.is_empty() {
@@ -1002,8 +997,7 @@ impl Editor {
                         .fold(f32::INFINITY, f32::min);
                     self.project.actors[index].position = point - Vec3::Y * bottom;
                 }
-                self.selected_asset = Some(asset);
-                self.selected_actor = Some(index);
+                self.select_actor(index);
                 self.add_menu.record_placed_asset(asset);
                 self.record_edit("Place Actor", before);
                 self.actors_search.clear();
@@ -1018,6 +1012,54 @@ impl Editor {
             }
             Err(err) => self.status = (false, format!("{err:#}")),
         }
+    }
+
+    /// Frame actual authored ground, never the sky/lighting actor or a
+    /// hardcoded point tied to one terrain template.
+    fn opening_camera(project: &Project) -> Option<OrbitCamera> {
+        use crate::project::Builtin;
+        let authored = project.actors.iter().filter(|a| a.visible && a.scene.is_none() &&
+            project.assets[a.asset].builtin.is_none() && !project.assets[a.asset].animation_only());
+        let subject = authored.clone().find(|a| project.assets[a.asset].mesh.rig.is_some())
+            .or_else(|| authored.clone().next());
+        let subject_center = subject.map(|a| {
+            let (center, _) = project.assets[a.asset].mesh.center_radius();
+            a.transform().transform_point3(center)
+        });
+        let ground = [Builtin::Landscape, Builtin::Stage].into_iter().find_map(|kind| {
+            project.actors.iter().find(|a| a.visible && a.scene.is_none() &&
+                project.assets[a.asset].builtin == Some(kind)).map(|a| (a, kind))
+        });
+        if let Some((ground, kind)) = ground {
+            let (lo, hi) = project.assets[ground.asset].mesh.bounds()?;
+            let transform = ground.transform();
+            let local_center = lo.lerp(hi, 0.5);
+            let xz = subject_center.map(|p| transform.inverse().transform_point3(p))
+                .filter(|p| p.is_finite() && p.x >= lo.x && p.x <= hi.x && p.z >= lo.z && p.z <= hi.z)
+                .unwrap_or(local_center);
+            let y = if kind == Builtin::Landscape {
+                project.terrain_local_height(xz.x, xz.z).unwrap_or(local_center.y)
+            } else {
+                hi.y
+            };
+            let scale = ground.effective_scale();
+            let footprint = ((hi.x - lo.x) * scale.x).hypot((hi.z - lo.z) * scale.z);
+            let distance = if kind == Builtin::Landscape { (footprint * 0.20).clamp(12., 38.) }
+                else { (footprint * 0.30).clamp(7., 18.) };
+            return Some(OrbitCamera {
+                target: transform.transform_point3(Vec3::new(xz.x, y, xz.z)) + Vec3::Y * 0.8,
+                distance, yaw: 0.54, pitch: 0.32,
+            });
+        }
+        if project.outdoor {
+            let mut camera = OrbitCamera::default();
+            if let (Some(actor), Some(center)) = (subject, subject_center) {
+                let (_, radius) = project.assets[actor.asset].mesh.center_radius();
+                camera.frame(center, radius * actor.effective_scale().max_element());
+            }
+            return Some(camera);
+        }
+        None
     }
 
     fn frame_selected(&mut self) {
@@ -1047,11 +1089,7 @@ impl Editor {
                 radius * transform.x_axis.truncate().length(),
             );
         } else {
-            self.camera = if self.project.outdoor {
-                OrbitCamera::outdoor()
-            } else {
-                OrbitCamera::default()
-            };
+            self.camera = Self::opening_camera(&self.project).unwrap_or_default();
         }
     }
 
@@ -1173,7 +1211,7 @@ impl Editor {
                 .add_filter("glTF", &["glb", "gltf"])
                 .add_filter("FBX", &["fbx"])
                 .add_filter("VRM", &["vrm"])
-                .add_filter("VRM Animation", &["vrma"])
+                .add_filter("Motion capture", &["vrma", "bvh"])
                 .add_filter("OBJ", &["obj"])
                 .pick_files()
             {
@@ -2276,7 +2314,7 @@ impl Editor {
             ui.vertical_centered(|ui| {
                 ui.add_space(19.);
                 ui.label(RichText::new("Drop a model here, or choose Import").size(16.));
-                ui.small("Rigged glTF / GLB / VRM, VRM Animation, or static FBX / OBJ");
+                ui.small("Rigged glTF / GLB / VRM, BVH / VRMA motion, or static FBX / OBJ");
             });
             return;
         }
@@ -2447,7 +2485,7 @@ impl Editor {
                     p.text(
                         Pos2::new(r.center().x, r.top() + 72.),
                         egui::Align2::CENTER_CENTER,
-                        if asset.animation_only() { "VRM Animation".to_owned() } else { format!("{} triangles", asset.mesh.vertices.len() / 3) },
+                        if asset.animation_only() { if asset.file.ends_with(".bvh") { "BVH Motion" } else { "VRM Animation" }.to_owned() } else { format!("{} triangles", asset.mesh.vertices.len() / 3) },
                         egui::FontId::proportional(11.),
                         DIM,
                     );
@@ -3645,7 +3683,7 @@ impl Editor {
             } else {
                 "Import Mesh"
             });
-            ui.label("Enter a local path or drop a glTF, GLB, FBX, VRM, VRMA, or OBJ into the editor.");
+            ui.label("Enter a local path or drop a glTF, GLB, FBX, VRM, VRMA, BVH, or OBJ into the editor.");
             ui.add(
                 egui::TextEdit::singleline(&mut self.import_path)
                     .hint_text("Path to a model")

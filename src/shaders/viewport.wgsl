@@ -157,6 +157,31 @@ fn live_mask(in: DepthMask) {
     }
 }
 
+// Preserve the exact transform grouping used by the main geometry pass.
+@vertex
+fn selection_vs(in: Inputs) -> @builtin(position) vec4<f32> {
+    let model = mat4x4<f32>(in.model_x, in.model_y, in.model_z, in.model_w);
+    let world = model * vec4<f32>(in.position, 1.0);
+    return camera.view_projection * world;
+}
+
+@vertex
+fn selection_vs_textured(in: Inputs, @location(8) uv: vec2<f32>) -> DepthMask {
+    let model = mat4x4<f32>(in.model_x, in.model_y, in.model_z, in.model_w);
+    let world = model * vec4<f32>(in.position, 1.0);
+    return DepthMask(camera.view_projection * world, uv);
+}
+
+@fragment
+fn selection_solid() -> @location(0) f32 { return 1.0; }
+
+@fragment
+fn selection_textured(in: DepthMask) -> @location(0) f32 {
+    let alpha = textureSample(base_map, base_sampler, in.uv).a * material.base.a;
+    if alpha < max(material.flags.x, 0.03) { discard; }
+    return 1.0;
+}
+
 fn exposed(color: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(clamp(color * camera.view_settings.z, vec3<f32>(0.0), vec3<f32>(65500.0)), 1.0);
 }

@@ -2907,3 +2907,84 @@ fn vrm_playback_lands_on_recovered_landscape() -> Result<()> {
     assert_eq!(app.project.actors[actor].position, edited);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires native graphics; optional R3D_RIG_FOCUS_PROJECT and R3D_RIG_FOCUS_VRM"]
+fn project_opens_at_ground_and_animation_selection_shows_real_joint_markers() -> Result<()> {
+    let state = offscreen_gpu()?;
+    let temp = tempfile::tempdir()?;
+    let mut project = if let Some(path) = std::env::var_os("R3D_RIG_FOCUS_PROJECT") {
+        Project::open_existing(std::path::Path::new(&path))?
+    } else {
+        Project::create_with_starter(temp.path(), "Opening Focus", crate::project::Starter::Outdoor)?
+    };
+    let avatar = if let Some(path) = std::env::var_os("R3D_RIG_FOCUS_VRM") {
+        PathBuf::from(path)
+    } else {
+        let path = temp.path().join("Arm.vrm");
+        crate::rig::test_hand_avatar(&path)?;
+        path
+    };
+    // Local project import copies assets into Content. Use the original
+    // project only for a preview; never modify its assets or on-disk scene.
+    let real_project = std::env::var_os("R3D_RIG_FOCUS_PROJECT").is_some();
+    if real_project {
+        let mut app = Editor::from_project(Viewport::new(&state), project)?;
+        assert!(app.camera.target.abs().max_element() < 15. && app.camera.distance <= 18.1,
+            "rather than the large outdoor default: {:?}", app.camera);
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let size = [1470, 900];
+        let mut snap_textures = egui::TexturesDelta::default();
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            let out = ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO, Vec2::new(size[0] as f32, size[1] as f32))), ..Default::default() }, |ctx| app.draw(ctx));
+            snap_textures.append(out.textures_delta);
+            shapes = out.shapes;
+        }
+        if let Some(path) = std::env::var_os("R3D_OPENING_FOCUS_CAPTURE") {
+            snapshot(&state, &ctx, shapes, snap_textures, size, path)?;
+        }
+        project = Project::create_with_starter(temp.path(), "Rig Controls", crate::project::Starter::Outdoor)?;
+    }
+    let terrain = project.terrain_actor().context("Landscape")?;
+    project.actors[terrain].position.x = 43.;
+    project.actors[terrain].position.z = -28.;
+    let index = project.import(&avatar)?;
+    let actor = project.place(index)?;
+    project.actors[actor].position = Vec3::new(43., 0., -28.);
+    let mut app = Editor::from_project(Viewport::new(&state), project)?;
+    assert!((app.camera.target.x-43.).abs() < 2. && (app.camera.target.z+28.).abs() < 2. && app.camera.distance <= 38.);
+    app.select_actor(actor);
+    assert!(!app.gizmo.fk_enabled, "ordinary selection should still allow actor transform");
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let size = [1470, 900];
+    let textures = std::cell::RefCell::new(egui::TexturesDelta::default());
+    let draw = |app: &mut Editor, events| {
+        let out = ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(
+            Pos2::ZERO, Vec2::new(size[0] as f32, size[1] as f32))), events, ..Default::default() }, |ctx| app.draw(ctx));
+        textures.borrow_mut().append(out.textures_delta);
+        out.shapes
+    };
+    let enter_animation = egui::Event::Key { key: egui::Key::Num8, physical_key: None,
+        pressed: true, repeat: false, modifiers: egui::Modifiers::SHIFT };
+    draw(&mut app, vec![enter_animation]);
+    assert!(app.gizmo.fk_enabled, "Animation Mode should expose FK once a rig is selected");
+    app.select_actor(terrain);
+    assert!(!app.gizmo.fk_enabled);
+    app.select_actor(actor);
+    assert!(app.gizmo.fk_enabled);
+    app.frame_selected();
+    let mut shapes = Vec::new();
+    for _ in 0..3 { shapes = draw(&mut app, vec![]); }
+    let shown: usize = ctx.data(|d| d.get_temp(egui::Id::new("test-fk-marker-count"))).context("FK overlay drawn")?;
+    assert!(shown >= 3);
+    if std::env::var_os("R3D_RIG_FOCUS_VRM").is_some() { assert!(shown >= 40, "only {shown} joints"); }
+    println!("Visible FK markers: {shown}");
+    if let Some(path) = std::env::var_os("R3D_AUTO_RIG_CAPTURE") {
+        snapshot(&state, &ctx, shapes, textures.take(), size, path)?;
+    }
+    Ok(())
+}

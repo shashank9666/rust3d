@@ -12,7 +12,7 @@ use std::{
     sync::Arc,
 };
 
-pub const EXTENSIONS: &[&str] = &["glb", "gltf", "vrm", "vrma", "fbx", "obj"];
+pub const EXTENSIONS: &[&str] = &["glb", "gltf", "vrm", "vrma", "bvh", "fbx", "obj"];
 const VERTEX_LIMIT: usize = 3_000_000;
 const ALLOCATOR_LIMIT: usize = 256 * 1024 * 1024;
 const COLOR: [f32; 3] = [0.58, 0.68, 0.78];
@@ -25,7 +25,7 @@ pub fn load(path: &Path) -> Result<Mesh> {
         .to_ascii_lowercase();
     ensure!(
         EXTENSIONS.contains(&ext.as_str()),
-        "choose a GLB, glTF, VRM, VRMA, FBX, or OBJ file"
+        "choose a GLB, glTF, VRM, VRMA, BVH, FBX, or OBJ file"
     );
     let bytes = if ext == "gltf" {
         crate::gltf_package::pack(path)?
@@ -33,19 +33,27 @@ pub fn load(path: &Path) -> Result<Mesh> {
         let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         ensure!(file.metadata()?.is_file(), "choose a regular asset file");
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        if ext == "bvh" {
+            file.take(crate::rig::bvh::MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        } else {
+            file.read_to_end(&mut bytes)?;
+        }
         bytes
     };
     let mut mesh = Mesh::default();
     match ext.as_str() {
         "glb" | "gltf" | "vrm" => glb(&bytes, &mut mesh)?,
         "vrma" => vrma(&bytes, &mut mesh)?,
+        "bvh" => {
+            let label = path.file_stem().unwrap_or_default().to_string_lossy();
+            mesh.rig = Some(Arc::new(crate::rig::Rig::read_bvh(&bytes, &label)?));
+        }
         "fbx" => fbx_or_obj(&bytes, ufbx::FileFormat::Fbx, &mut mesh.vertices)?,
         "obj" => fbx_or_obj(&bytes, ufbx::FileFormat::Obj, &mut mesh.vertices)?,
         _ => unreachable!(),
     }
     ensure!(
-        ext == "vrma" || !mesh.vertices.is_empty(),
+        matches!(ext.as_str(), "vrma" | "bvh") || !mesh.vertices.is_empty(),
         "the asset contains no supported nondegenerate triangles"
     );
     mesh.name = path

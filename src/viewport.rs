@@ -2583,6 +2583,9 @@ impl SkinProgram {
     }
 }
 
+#[path = "viewport_selection.rs"]
+mod viewport_selection;
+
 pub struct Viewport {
     pub(crate) work: ViewportWork,
     state: egui_wgpu::RenderState,
@@ -2659,6 +2662,7 @@ pub struct Viewport {
     scene_effects: SceneEffects,
     lake_camera_layout: wgpu::BindGroupLayout,
     lake_pass: Option<LakePass>,
+    selection_outline: Option<viewport_selection::Selection>,
     pub(crate) particle_time: f32,
     pub(crate) cloud_time: f32,
     emitters: Vec<crate::particles::RenderInput>,
@@ -3326,6 +3330,7 @@ impl Viewport {
             scene_effects: SceneEffects::zeroed(),
             lake_camera_layout: camera_layout,
             lake_pass: seed.and_then(|s| s.lake_pass.clone()),
+            selection_outline: None,
             particle_time: 0.,
             cloud_time: 0.,
             emitters: Vec::new(),
@@ -4593,6 +4598,13 @@ impl Viewport {
             }
             pass.set_bind_group(1, &self.aces_lut_group, &[]);
             pass.draw(0..3, 0..1);
+        }
+        if !movie_jitter && (taa || temporal.is_none_or(|(i, count)| i + 1 == count))
+            && instances.iter().any(|item| item.selected) {
+            let outline = self.selection_outline.get_or_insert_with(|| viewport_selection::Selection::new(
+                device, &self.lake_camera_layout, &self.materials.layout,
+            ));
+            outline.draw(device, &mut encoder, &self.target, gate, &self.camera_group, &self.instance_buffer, instances);
         }
         let mut encoder = Some(encoder);
         if reduce_depth {

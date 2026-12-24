@@ -589,8 +589,19 @@ impl Editor {
         });
     }
 
+    pub(super) fn update_auto_rig_gizmos(&mut self) {
+        let rigged = self.selected_actor.and_then(|i| self.project.actors.get(i))
+            .and_then(|a| self.project.assets.get(a.asset))
+            .is_some_and(|a| a.mesh.rig.as_ref().is_some_and(|r| {
+                crate::rig::body_pose::Channel::ALL.into_iter().any(|channel| r.body_pose.supports(channel))
+            }));
+        self.gizmo.fk_enabled = self.gizmo.fk_user_choice
+            .unwrap_or(rigged && self.modes.active == super::modes::EditorMode::Animation);
+    }
+
     pub(super) fn clear_scene_selection(&mut self) {
         self.selected_actor = None;
+        self.update_auto_rig_gizmos();
         self.selected_asset = None;
         self.selected_animation_section = None;
         self.pose_draft = None;
@@ -607,6 +618,7 @@ impl Editor {
             self.pose_draft = None;
         }
         self.selected_actor = Some(i);
+        self.update_auto_rig_gizmos();
         self.chrome.landscape_proxy = None;
         self.chrome.hlod_selected = None;
         self.chrome.folder_selected = None;
@@ -749,8 +761,16 @@ impl Editor {
             self.open_character_rig(ui.ctx());
             if in_menu { ui.close_menu(); }
         }
-        ui.toggle_value(&mut self.gizmo.fk_enabled, "Rig Gizmos")
-            .on_hover_text("Show FK bones with the selected avatar's IK targets and poles. Shift-click a bone when it overlaps an IK handle.");
+        let mut show_joints = self.gizmo.fk_enabled;
+        if ui.toggle_value(&mut show_joints, "Rig Gizmos")
+            .on_hover_text("Show joint markers and rotation rings, in addition to IK targets. Shift-click a joint where it overlaps an IK handle.").changed() {
+            self.gizmo.fk_user_choice = Some(show_joints);
+            self.update_auto_rig_gizmos();
+        }
+        if in_menu && self.gizmo.fk_user_choice.is_some() && ui.button("Auto-show Rig Gizmos").clicked() {
+            self.gizmo.fk_user_choice = None;
+            self.update_auto_rig_gizmos();
+        }
         if self.gizmo.fk_enabled {
             if let Some(index) = self.selected_actor.filter(|&i| self.project.actors.get(i)
                 .and_then(|a| self.project.assets.get(a.asset))

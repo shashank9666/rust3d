@@ -1,0 +1,18 @@
+
+# Motion Library
+
+Select a humanoid VRM or a supported rigged GLB. In Sequencer, use the **+** on its **Animation** track:
+- **Project Motion Library** searches previously imported motions and shows each take and its duration.
+- **Local Motion Library** scans `Downloads/Rust3D Motion Library` and the existing Mixamo shelf. Set `RUST3D_MOTION_LIBRARY` to a different folder. Sort packs into subfolders and click **Refresh** after adding clips.
+- Import `.bvh`, `.vrma`, or animated humanoid `.glb` through the normal Import dialog or by dropping the file. A single-take shelf file goes straight to the playhead; a multi-take GLB is imported first, then you choose its take in Project Motion Library.
+- The source is copied into the project. You can reuse it on other actors, trim it, and use the existing timeline blends without the original library folder. Use Play or scrub the timeline to preview the result.
+
+**Include Hip Motion** transfers BVH pelvis translation relative to its first frame and scales it to the target. Off keeps the actor in place. The importer supports common Y-up humanoid BVH naming (including 100STYLE/XSens names), and preserves the source frame time and rotation channel order. It does not infer the skeleton of an arbitrary BVH, add foot locks, or turn on collision. Native animated FBX is not part of this workflow; convert a rigged animation to GLB first.
+
+## Original motion sources
+
+- [Quaternius Universal Animation Library 1](https://quaternius.com/packs/universalanimationlibrary.html) and [2](https://quaternius.com/packs/universalanimationlibrary2.html): CC0. The free second pack includes a subset of its full catalog.
+- [100STYLE](https://www.ianxmason.com/100style/) by Ian Mason, Sebastian Starke, and Taku Komura: CC BY 4.0. Keep attribution and note edits to any redistributed clips. The author's frame-cut list identifies T-pose and setup frames worth trimming.
+- [ACCAD Open Motion Project](https://accad.osu.edu/research/motion-lab/mocap-system-and-data), The Ohio State University: CC BY 3.0, with attribution. Check download formats for each collection.
+
+These are upstream assets, not a mirror of KinemIQ. No third-party dataset is bundled.

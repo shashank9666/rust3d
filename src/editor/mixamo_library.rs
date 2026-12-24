@@ -13,20 +13,28 @@ pub(super) struct Entry {
     terms: String,
 }
 
-fn root() -> Option<PathBuf> {
-    std::env::var_os("RUST3D_MIXAMO_LIBRARY").filter(|s| !s.is_empty()).map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
-                .map(|home| PathBuf::from(home).join("Downloads").join("Mixamo").join("Rust3D Library"))
-        })
+fn folders() -> Vec<(PathBuf, &'static str)> {
+    let downloads = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+        .map(|home| PathBuf::from(home).join("Downloads"));
+    let env = |name| std::env::var_os(name).filter(|s| !s.is_empty()).map(PathBuf::from);
+    let user = env("RUST3D_MOTION_LIBRARY").or_else(|| downloads.as_ref().map(|d| d.join("Rust3D Motion Library")));
+    let legacy = env("RUST3D_MIXAMO_LIBRARY").or_else(|| downloads.as_ref()
+        .map(|d| d.join("Mixamo").join("Rust3D Library")));
+    let mut roots = Vec::new();
+    if let Some(p) = user { roots.push((p, "Library")); }
+    if let Some(p) = legacy.filter(|p| !roots.iter().any(|(other, _)| p == other)) {
+        roots.push((p, "Mixamo"));
+    }
+    roots
 }
 
 pub(super) fn checked_motion_path(path: &Path) -> anyhow::Result<std::fs::Metadata> {
     anyhow::ensure!(path.extension().and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("glb")), "Expected a prepared Mixamo GLB");
+        .is_some_and(|ext| ["glb", "bvh", "vrma"].iter().any(|format| ext.eq_ignore_ascii_case(format))),
+        "Expected a BVH, VRMA, or animated humanoid GLB");
     let metadata = std::fs::symlink_metadata(path)?;
     anyhow::ensure!(metadata.is_file() && !metadata.file_type().is_symlink()
-        && metadata.len() <= MAX_MOTION_BYTES, "Expected a regular Mixamo motion under 16 MiB");
+        && metadata.len() <= MAX_MOTION_BYTES, "Expected a regular motion file under 16 MiB");
     Ok(metadata)
 }
 
@@ -57,28 +65,34 @@ fn scan(root: &Path) -> Vec<Entry> {
 }
 
 pub(super) fn menu(ui: &mut egui::Ui) -> Option<PathBuf> {
-    let id = egui::Id::new("rust3d-local-mixamo-shelf");
-    let Some(folder) = root() else {
-        ui.weak("Set RUST3D_MIXAMO_LIBRARY to a folder of prepared Mixamo motions.");
-        return None;
-    };
-    let mut cached = ui.ctx().data(|d| d.get_temp::<(PathBuf, std::sync::Arc<Vec<Entry>>)>(id));
+    let id = egui::Id::new("rust3d-local-motion-shelf");
+    let folders = folders();
+    let mut cached = ui.ctx().data(|d| d.get_temp::<(Vec<(PathBuf, &'static str)>, std::sync::Arc<Vec<Entry>>)>(id));
     let mut query = ui.ctx().data(|d| d.get_temp::<String>(id.with("query"))).unwrap_or_default();
     ui.horizontal(|ui| {
         ui.add(egui::TextEdit::singleline(&mut query).hint_text("Find walk, talk, sit…").desired_width(220.));
         if ui.button("Refresh").clicked() { cached = None; }
     });
     ui.ctx().data_mut(|d| d.insert_temp(id.with("query"), query.clone()));
-    let entries = if let Some((_, entries)) = cached.filter(|(path, _)| path == &folder) {
+    let entries = if let Some((_, entries)) = cached.filter(|(roots, _)| roots == &folders) {
         entries
     } else {
-        let entries = std::sync::Arc::new(scan(&folder));
-        ui.ctx().data_mut(|d| d.insert_temp(id, (folder.clone(), entries.clone())));
+        let mut merged = Vec::new();
+        for (folder, group) in &folders {
+            for mut entry in scan(folder).into_iter().take(MAX_ENTRIES - merged.len()) {
+                let ext = entry.path.extension().unwrap_or_default().to_string_lossy().to_uppercase();
+                entry.label = format!("{group} / {}  [{ext}]", entry.label);
+                entry.terms = format!("{} {} {}", group.to_lowercase(), entry.terms, ext.to_lowercase());
+                merged.push(entry);
+            }
+        }
+        let entries = std::sync::Arc::new(merged);
+        ui.ctx().data_mut(|d| d.insert_temp(id, (folders.clone(), entries.clone())));
         entries
     };
     if entries.is_empty() {
-        ui.weak("No prepared Mixamo motions found.");
-        ui.label(folder.display().to_string());
+        ui.weak("Put .bvh, .vrma, or animated .glb files in a motion folder and Refresh.");
+        for (folder, _) in &folders { ui.label(folder.display().to_string()); }
         return None;
     }
     let query = query.to_lowercase();

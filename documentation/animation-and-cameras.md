@@ -85,7 +85,7 @@ Select a rigged actor and open **Sequencer > Blend Shapes**. Rust3D lists morph 
 
 ## Character motion tools
 
-- [Local Mixamo library](mixamo-library.md): select a prepared FBX-to-GLB motion and retarget it at the playhead.
+- [Motion Library](motion-library.md): search and retarget BVH, VRMA, and animated GLB motions at the playhead.
 - [Pose & Expressions editor](vrm-pose-editor.md): key supported controls with sliders or a local rig-cue JSON file.
 - [Eye Motion](eye-motion.md): enable timeline-timed blinks, manual gaze, and camera gaze on supported VRMs.
 

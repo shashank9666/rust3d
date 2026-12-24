@@ -1024,6 +1024,8 @@ pub(crate) mod spring_bone;
 
 #[path = "retarget_facing.rs"]
 mod retarget_facing;
+#[path = "rig/bvh.rs"]
+pub(crate) mod bvh;
 
 #[derive(Clone, Debug)]
 pub struct Rig {
@@ -1047,6 +1049,7 @@ pub struct Rig {
     legs: [Option<[usize; 3]>; 2],
     humanoid: Bindings,
     vrm_humanoid: bool,
+    bvh_source: bool,
     embedded_count: usize,
 }
 
@@ -1306,6 +1309,7 @@ impl Rig {
             springs: Default::default(),
             humanoid: animation_bones.unwrap_or_default(),
             vrm_humanoid: false,
+            bvh_source: false,
             spans: Vec::new(),
             source: Vec::new(),
             binary_morphs: [false; crate::mouth::MORPH_COUNT],
@@ -1509,7 +1513,7 @@ impl Rig {
                 joint.common_parent_rotation = (basis * joint.common_parent_rotation).normalize();
             }
         }
-        if !source.animation_only() { self.align_arm_rest(source, clip, &mut rest, basis); }
+        if !source.animation_only() || source.bvh_source { self.align_arm_rest(source, clip, &mut rest, basis); }
         let map = clip_retarget::map_joints(&source.humanoid, &self.humanoid,
             &source_rest, &rest, None)?;
         let hip_scale = if hip_motion {
@@ -1531,7 +1535,7 @@ impl Rig {
                 let from = height(source, s);
                 let to = height(self, t);
                 ensure!(from > 1e-4 && to > 1e-4,
-                    "VRM Animation hip travel requires positive rest hip height on both rigs");
+                    "Hip travel requires positive rest hip height on both rigs");
                 ratio *= to / from;
             }
             ensure!((0.01..=100.).contains(&ratio), "Unsupported hips scale ratio");
@@ -1541,7 +1545,7 @@ impl Rig {
         };
         let mut channels = Vec::new();
         let mut has_hip_motion = false;
-        let mut budget = 65_536_usize;
+        let mut budget = if source.bvh_source { bvh::RETARGET_KEYS } else { 65_536 };
         let mut used = std::collections::HashSet::new();
         for channel in &clip.channels {
             let shift = hip_scale.filter(|(hips, _)| *hips == channel.node
@@ -1579,7 +1583,7 @@ impl Rig {
         ensure!(!channels.is_empty() && clip.duration.is_finite() && clip.duration > 0.,
             "Source clip has no compatible animated humanoid channels");
         let tag = if hip_motion { " (Hip Motion)" } else { "" };
-        let prefix = if source.animation_only() { "VRM Animation" } else { "Retargeted" };
+        let prefix = if source.bvh_source { "BVH" } else if source.animation_only() { "VRM Animation" } else { "Retargeted" };
         Ok(Clip { name: format!("{prefix}: {}{tag}", clip.name), duration: clip.duration, channels })
     }
 

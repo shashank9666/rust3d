@@ -1664,6 +1664,16 @@ pub struct Asset {
     pub builtin: Option<Builtin>,
 }
 
+fn set_bvh_name(mesh: &mut crate::mesh::Mesh, filename: &str) {
+    let name = std::path::Path::new(filename).file_stem().unwrap_or_default().to_string_lossy();
+    mesh.name = name.to_string();
+    if let Some(rig) = &mut mesh.rig {
+        if let Some(clip) = std::sync::Arc::make_mut(rig).clips.first_mut() {
+            clip.name = name.into_owned();
+        }
+    }
+}
+
 impl Asset {
     pub(crate) fn animation_only(&self) -> bool {
         self.mesh.rig.as_ref().is_some_and(|rig| rig.animation_only())
@@ -2086,6 +2096,7 @@ impl Project {
                 bail!("asset points outside project Content");
             }
             let mut mesh = import::load(&full).with_context(|| format!("load {}", item.name))?;
+            if item.file.ends_with(".bvh") { set_bvh_name(&mut mesh, &item.name); }
             for (&slot, &edits) in &item.material_overrides {
                 ensure!(edits.valid(), "invalid material settings in {}", item.name);
                 let material = mesh
@@ -2213,7 +2224,7 @@ impl Project {
             .unwrap_or("")
             .to_ascii_lowercase();
         if !import::EXTENSIONS.contains(&ext.as_str()) {
-            bail!("choose a .glb, .gltf, .vrm, .vrma, .fbx, or .obj file");
+            bail!("choose a .glb, .gltf, .vrm, .vrma, .bvh, .fbx, or .obj file");
         }
         let content = self.root.join("Content").canonicalize()?;
         if content.parent() != Some(self.root.as_path()) {
@@ -2231,9 +2242,18 @@ impl Project {
         } else {
             let mut input = fs::File::open(source).with_context(|| format!("open {name}"))?;
             ensure!(input.metadata()?.is_file(), "choose a regular asset file");
-            std::io::copy(&mut input, copy.as_file_mut())?;
+            if ext == "bvh" {
+                use std::io::Read as _;
+                let copied = std::io::copy(&mut input.take(crate::rig::bvh::MAX_BYTES + 1), copy.as_file_mut())?;
+                ensure!(copied <= crate::rig::bvh::MAX_BYTES, "BVH file exceeds 16 MiB");
+            } else {
+                std::io::copy(&mut input, copy.as_file_mut())?;
+            }
         }
-        let mesh = import::load(copy.path()).with_context(|| format!("import {name}"))?;
+        let mut mesh = import::load(copy.path()).with_context(|| format!("import {name}"))?;
+        if ext == "bvh" {
+            set_bvh_name(&mut mesh, &name);
+        }
         for i in 1..=10000 {
             let file = format!("asset-{i:04}.{saved_ext}");
             let dest = content.join(&file);
@@ -2418,7 +2438,7 @@ impl Project {
 
     pub fn place(&mut self, asset: usize) -> Result<usize> {
         let item = self.assets.get(asset).context("select an imported asset")?;
-        ensure!(!item.animation_only(), "VRM Animation is a motion source: add it through Sequencer on a humanoid actor");
+        ensure!(!item.animation_only(), "This asset is a motion source: add it through Sequencer on a humanoid actor");
         ensure!(
             item.builtin != Some(Builtin::SceneProxy),
             "choose a scene actor type to place"

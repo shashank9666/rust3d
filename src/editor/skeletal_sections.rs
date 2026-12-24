@@ -89,7 +89,7 @@ impl Editor {
         }
     }
 
-    fn add_mixamo_motion(&mut self, actor: usize, path: &std::path::Path, hips: bool) -> anyhow::Result<()> {
+    fn add_library_motion(&mut self, actor: usize, path: &std::path::Path, hips: bool) -> anyhow::Result<()> {
         use anyhow::{Context, ensure};
         let target = self.project.actors.get(actor).context("Choose a humanoid actor")?.asset;
         ensure!(self.project.assets[target].mesh.rig.as_ref().is_some_and(|rig| rig.retarget_destination()),
@@ -114,13 +114,19 @@ impl Editor {
         }
         let source = if let Some(i) = existing { i } else {
             let check = crate::import::load(path)?;
-            ensure!(check.rig.as_ref().is_some_and(|rig| rig.retarget_sources().len() == 1),
-                "Expected one humanoid take in this prepared file");
+            ensure!(check.rig.as_ref().is_some_and(|rig| !rig.retarget_sources().is_empty()),
+                "No compatible humanoid takes in this motion file");
             let i = self.project.import(path)?;
             self.meshes.push(self.gpu.upload(&self.project.assets[i].mesh));
             self.dirty = true;
             i
         };
+        let takes = self.project.assets[source].mesh.rig.as_ref().map_or(0, |r| r.retarget_sources().len());
+        ensure!(takes > 0, "No compatible humanoid takes in this motion file");
+        if takes > 1 {
+            self.status = (true, format!("Imported {takes} takes from {}. Choose one in Project Motion Library.", name.to_string_lossy()));
+            return Ok(());
+        }
         let index = self.project.install_retargeted_clip(target, source, 0, hips)?;
         self.dirty = true;
         self.posed_meshes.retain(|i, _| self.project.actors.get(*i).is_some_and(|a| a.asset != target));
@@ -251,7 +257,7 @@ impl Editor {
                     }
                     if rig.retarget_destination() {
                         ui.separator();
-                        ui.menu_button("Local Mixamo Library", |ui| {
+                        ui.menu_button("Local Motion Library", |ui| {
                             let hierarchy = rig.hierarchy();
                             let shared = self.project.sequence.skeletons.iter().find(|s| s.hierarchy == hierarchy);
                             let mut hips = shared.map_or(self.chrome.retarget_hip_motion, |s| s.hip_motion);
@@ -262,7 +268,7 @@ impl Editor {
                                 ui.close_menu();
                             }
                         });
-                        let submenu = ui.menu_button("Imported glTF / GLB / VRMA", |ui| {
+                        let submenu = ui.menu_button("Project Motion Library", |ui| {
                             let hierarchy = rig.hierarchy();
                             let shared = self.project.sequence.skeletons.iter().find(|s| s.hierarchy == hierarchy);
                             let mut include_hips = shared.map_or(self.chrome.retarget_hip_motion, |s| s.hip_motion);
@@ -279,15 +285,24 @@ impl Editor {
                             #[cfg(not(test))]
                             let _ = hip_motion;
                             ui.weak("Off: rotations only (in place).");
+                            let search_id = ui.id().with("project-motion-search");
+                            let mut search = ui.ctx().data(|d| d.get_temp::<String>(search_id)).unwrap_or_default();
+                            ui.add(egui::TextEdit::singleline(&mut search).hint_text("Find motion or source").desired_width(210.));
+                            ui.ctx().data_mut(|d| d.insert_temp(search_id, search.clone()));
+                            let search = search.to_lowercase();
                             let mut found = false;
+                            egui::ScrollArea::vertical().max_height(330.).show(ui, |ui| {
                             for (source, asset) in self.project.assets.iter().enumerate() {
                                 if source == item.asset || !(asset.file.ends_with(".glb") || asset.animation_only()) {
                                     continue;
                                 }
                                 let Some(source_rig) = asset.mesh.rig.as_ref() else { continue; };
                                 for (clip, info) in source_rig.retarget_sources().iter().enumerate() {
+                                    let title = format!("{} / {}  ({:.1}s)", asset.name, info.name, info.duration);
+                                    let terms = title.to_lowercase();
+                                    if !search.split_whitespace().all(|word| terms.contains(word)) { continue; }
                                     found = true;
-                                    let row = ui.button(format!("{} / {}", asset.name, info.name));
+                                    let row = ui.button(title);
                                     #[cfg(test)]
                                     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("test-retarget-source", source, clip)), row.rect));
                                     if row.clicked() {
@@ -296,8 +311,10 @@ impl Editor {
                                     }
                                 }
                             }
+                            });
                             if !found {
-                                ui.weak("Import a skinned humanoid glTF/GLB with embedded animation or a VRM Animation (.vrma) first.");
+                                ui.weak(if search.trim().is_empty() { "Import a BVH, VRMA, or animated humanoid GLB first." }
+                                    else { "No motions match this search." });
                             }
                         });
                         #[cfg(test)]
@@ -588,8 +605,8 @@ impl Editor {
             self.selected_animation_section = Some((actor, section));
         }
         if let Some((path, hips)) = mixamo {
-            if let Err(err) = self.add_mixamo_motion(actor, &path, hips) {
-                self.status = (false, format!("Mixamo motion: {err:#}"));
+            if let Err(err) = self.add_library_motion(actor, &path, hips) {
+                self.status = (false, format!("Motion library: {err:#}"));
             }
         }
         if let Some((source, clip, hip_motion)) = retarget {
@@ -671,7 +688,7 @@ fn mixamo_shelf_applies_real_walk_and_reopens_without_the_shelf() -> anyhow::Res
     let target = project.import(&vrm)?;
     let actor = project.place(target)?;
     let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
-    app.add_mixamo_motion(actor, &motion, false)?;
+    app.add_library_motion(actor, &motion, false)?;
     let sections = &app.project.actors[actor].animation_sections;
     let end = sections[0].end;
     assert!(end >= 12, "real walk should span several timeline frames");
@@ -684,7 +701,7 @@ fn mixamo_shelf_applies_real_walk_and_reopens_without_the_shelf() -> anyhow::Res
     }).count();
     assert!(moving > 150, "walk must move the avatar mesh, got {moving} vertices");
     app.transport.seek(end + 3);
-    app.add_mixamo_motion(actor, &motion, false)?;
+    app.add_library_motion(actor, &motion, false)?;
     assert_eq!(app.project.assets.len(), 2, "the same source should be reused");
     assert!(app.save());
     shelf.close()?;
@@ -961,5 +978,41 @@ fn sequencer_retargets_clip_from_imported_humanoid_glb() -> anyhow::Result<()> {
     let rig = project.assets[1].mesh.rig.as_ref().unwrap();
     assert_eq!(rig.clips[index].name, "Retargeted: Arm Test");
     assert_eq!(rig.clips[moved.playback.clip].name, "Retargeted: Arm Test (Hip Motion)");
+    Ok(())
+}
+
+#[test]
+#[ignore = "native GPU and R3D_BVH_TEST_VRM required; optional R3D_BVH_TEST_WALK"]
+fn motion_library_imports_bvh_and_reuses_it_after_shelf_removal() -> anyhow::Result<()> {
+    use anyhow::Context;
+    let vrm = PathBuf::from(std::env::var_os("R3D_BVH_TEST_VRM").context("VRM fixture")?);
+    let gpu = super::tests::offscreen_gpu()?;
+    let folder = tempfile::tempdir()?;
+    let shelf = tempfile::tempdir()?;
+    let external = std::env::var_os("R3D_BVH_TEST_WALK");
+    let motion = shelf.path().join("Library Motion.bvh");
+    if let Some(file) = &external { std::fs::copy(file, &motion)?; }
+    else { std::fs::write(&motion, crate::rig::bvh::TEST_MOTION)?; }
+    let mut project = Project::open(folder.path())?;
+    let asset = project.import(&vrm)?;
+    let a = project.place(asset)?;
+    let b = project.place(asset)?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    app.add_library_motion(a, &motion, false)?;
+    app.add_library_motion(b, &motion, false)?;
+    assert_eq!(app.project.assets.len(), 2);
+    let section = app.project.actors[a].animation_sections[0];
+    assert_eq!(app.project.actors[b].animation_sections, [section]);
+    assert!(app.save());
+    shelf.close()?;
+    let reopened = Project::open_existing(folder.path())?;
+    let rig = reopened.assets[asset].mesh.rig.as_ref().context("avatar rig")?;
+    assert_eq!(rig.clips[section.playback.clip].name, "BVH: Library Motion");
+    let at = |f| rig.skin_sample(reopened.actors[a].rig_sample(rig, f, reopened.sequence.fps)).unwrap();
+    let first = at(0.);
+    let last = (section.end - 1) as f32;
+    let changed = (1..=6).map(|i| at(last * i as f32 / 6.)).any(|pose|
+        first.iter().zip(pose).filter(|(a,b)| glam::Vec3::from(a.position).distance(glam::Vec3::from(b.position)) > 0.001).count() > 20);
+    assert!(changed, "Retargeted motion should visibly deform the VRM");
     Ok(())
 }

@@ -62,3 +62,18 @@ Open **Foot Pins** next to Rig Gizmos and use **Plant Current Foot** on either s
 its current position and ankle angle while posing the hips. **Release** blends back over
 four frames. This uses the existing world-space foot plant tracks; it does not remove any
 existing IK target or blend track, change scene physics, or stretch an out-of-reach leg.
+
+### What the visible rig controls mean
+
+Selecting a mapped character in Animation Mode shows FK joint markers automatically.
+Green joints rotate independently; blue hand and foot goals position a limb, and the cyan
+diamonds are its bend controls (poles). Shift-click a joint if an IK handle overlaps it.
+Press F to frame the avatar, then zoom into a hand to pick individual finger joints.
+Pelvis move and rotation remain separate from the actor transform. Eye, jaw and expression
+controls remain in the face panel.
+
+The [VRM humanoid spec](https://github.com/vrm-c/vrm-specification/blob/master/specification/VRMC_vrm-1.0/humanoid.md)
+makes some bones optional, and [VRoid export](https://vroid.pixiv.help/hc/en-us/articles/15760756822297-I-want-to-learn-more-about-the-VRM-export-feature)
+can remove bones. Rust3D shows editable mapped joints present in the avatar, not handles for
+every hair, clothing, or other auxiliary bone. The controls are independent of the licensed
+[VRM Posing Desktop](https://vpd.achioki.com/) application and do not read its code or pose library.

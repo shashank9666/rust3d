@@ -49,6 +49,7 @@ pub(super) struct Gizmo {
     ik_hover: Option<IkHandle>,
     ik_drag: Option<IkDrag>,
     pub(super) fk_enabled: bool,
+    pub(super) fk_user_choice: Option<bool>,
     pub(super) ik_hidden: bool,
     fk_hover: Option<usize>,
     fk_drag: Option<FkDrag>,
@@ -195,6 +196,11 @@ struct FkOverlay {
 struct FkMarker {
     channel: crate::rig::body_pose::Channel,
     node: usize, point: Pos2, depth: f32, pivot: Vec3, directions: [Vec3;3], small: bool,
+}
+impl FkMarker {
+    fn radius(&self, scale: f32) -> f32 {
+        (if self.small { 3.5 } else { 5.75 }) * scale
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -829,7 +835,7 @@ impl Editor {
         let Some(pointer) = pointer.filter(|p| rect.contains(*p) && !drawer_rect.is_some_and(|r|r.contains(*p))) else { return true; };
         let Some(overlay) = self.fk_pose_overlay(rect) else { return false; };
         let marker = overlay.markers.iter()
-            .filter(|m| m.point.distance(pointer) <= if m.small { 4.5 } else { 7. })
+            .filter(|m| m.point.distance(pointer) <= m.radius(self.chrome.gizmo_scale.unwrap_or(1.)) + 2.)
             .min_by(|a,b| a.point.distance(pointer).total_cmp(&b.point.distance(pointer))
                 .then(a.depth.total_cmp(&b.depth)));
         let pelvis_move = self.pelvis_move_mode(&overlay);
@@ -876,20 +882,39 @@ impl Editor {
 
     pub(super) fn paint_fk_gizmo(&self, ui: &egui::Ui, rect: Rect) {
         let Some(overlay) = self.fk_pose_overlay(rect) else { return; };
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-fk-marker-count"), overlay.markers.len()));
         let painter = ui.painter().with_clip_rect(rect);
         let pelvis_move = self.pelvis_move_mode(&overlay);
         for (a,b) in overlay.lines {
             painter.line_segment([a,b], Stroke::new(3_f32, C::from_black_alpha(190)));
             painter.line_segment([a,b], Stroke::new(1.4_f32, C::from_rgba_unmultiplied(117,214,225,180)));
         }
+        let marker_scale = self.chrome.gizmo_scale.unwrap_or(1.);
+        let hovered_joint = ui.input(|i| i.pointer.hover_pos())
+            .filter(|p| rect.contains(*p))
+            .filter(|_| self.gizmo.ik_hover.is_none() || ui.input(|i| i.modifiers.shift))
+            .and_then(|p| overlay.markers.iter()
+                .filter(|m| m.point.distance(p) <= m.radius(marker_scale) + 2.)
+                .min_by(|a,b| a.point.distance(p).total_cmp(&b.point.distance(p))
+                    .then(a.depth.total_cmp(&b.depth)))
+                .map(|m| (m.node, m.point, m.channel.label())));
         for m in overlay.markers {
             let selected = self.animation_workspace.joint == Some((overlay.actor, m.node));
-            let r = if m.small { 3. } else { 5. };
+            let r = m.radius(marker_scale);
             painter.circle_filled(m.point,r+1.4,C::from_black_alpha(220));
-            let color = if selected { C::GOLD } else if m.channel == crate::rig::body_pose::Channel::HipsRotation {
+            let color = if selected || hovered_joint.is_some_and(|(node, _, _)| node == m.node) {
+                C::GOLD
+            } else if m.channel == crate::rig::body_pose::Channel::HipsRotation {
                 C::from_rgb(250, 124, 92)
-            } else { C::from_rgb(95,210,227) };
+            } else { C::from_rgb(150, 223, 115) };
             painter.circle_filled(m.point, r, color);
+        }
+        if let Some((_, point, label)) = hovered_joint {
+            let galley = painter.layout_no_wrap(format!("{label}  /  FK"), egui::FontId::proportional(12.), C::WHITE);
+            let at = point + egui::vec2(11., -10. - galley.size().y);
+            painter.rect_filled(Rect::from_min_size(at, galley.size()).expand(3.), 3., C::from_black_alpha(205));
+            painter.galley(at, galley, C::WHITE);
         }
         if let Some((channel, _, live_guide)) = overlay.active {
             let drag = self.gizmo.fk_drag.as_ref();
@@ -1119,7 +1144,9 @@ impl Editor {
             let color = if hot {
                 C::from_rgb(255, 220, 92)
             } else if handle.pole() {
-                C::from_rgb(63, 155, 255)
+                C::from_rgb(81, 194, 230)
+            } else if self.gizmo.fk_enabled {
+                C::from_rgb(89, 135, 255)
             } else {
                 C::from_rgb(112, 210, 75)
             };

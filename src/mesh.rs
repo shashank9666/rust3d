@@ -173,7 +173,7 @@ fn material_params_legacy_project_defaults_to_identity_tiling() {
 }
 
 impl Mesh {
-    pub fn center_radius(&self) -> (glam::Vec3, f32) {
+    pub(crate) fn bounds(&self) -> Option<(glam::Vec3, glam::Vec3)> {
         let mut low = glam::Vec3::splat(f32::INFINITY);
         let mut high = glam::Vec3::splat(f32::NEG_INFINITY);
         for v in &self.vertices {
@@ -181,9 +181,11 @@ impl Mesh {
             low = low.min(p);
             high = high.max(p);
         }
-        if !low.is_finite() || !high.is_finite() {
-            return (glam::Vec3::ZERO, 1.);
-        }
+        (low.is_finite() && high.is_finite()).then_some((low, high))
+    }
+
+    pub fn center_radius(&self) -> (glam::Vec3, f32) {
+        let Some((low, high)) = self.bounds() else { return (glam::Vec3::ZERO, 1.); };
         (
             low * 0.5 + high * 0.5,
             ((high - low).length() * 0.5).max(0.01),

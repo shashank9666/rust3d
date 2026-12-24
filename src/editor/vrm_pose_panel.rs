@@ -131,11 +131,15 @@ impl Editor {
         if toggle.clicked() { ui.ctx().data_mut(|data| data.insert_temp(id, !open)); }
     }
 
-    pub(super) fn vrm_pose_panel(&mut self, ctx: &egui::Context) {
+    pub(in crate::editor) fn open_character_rig(&self, ctx: &egui::Context) {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(PANEL_OPEN), true));
+    }
+
+    pub(in crate::editor) fn vrm_pose_panel(&mut self, ctx: &egui::Context) {
         let id = egui::Id::new(PANEL_OPEN);
         let mut open = ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
         if !open { return; }
-        egui::Window::new("Pose & Expressions")
+        egui::Window::new("Character Rig & Face")
             .default_width(378.)
             .open(&mut open)
             .show(ctx, |ui| {
@@ -154,8 +158,29 @@ impl Editor {
                     .on_hover_text("Ease expression keys and honor VRM blink blending.");
                 let mut import = false;
                 egui::ScrollArea::vertical().max_height(460.).show(ui, |ui| {
-                    ui.collapsing("Body", |ui| {
-                        for joint in Body::ALL.into_iter().filter(|&j| rig.body_pose.supports(j)) {
+                    ui.collapsing("Body & Finger Rig", |ui| {
+                        let available: Vec<_> = Body::ALL.into_iter().filter(|&j| rig.body_pose.supports(j)).collect();
+                        ui.small(format!("{} pose controls mapped on this avatar", available.len()));
+                        ui.weak("Bone rotations layer over the clip. Hand and foot IK take priority when active.");
+                        let search_id = ui.id().with("body-bone-search");
+                        let choice_id = ui.id().with(("body-bone-choice", actor, item.asset));
+                        let mut search = ctx.data(|d| d.get_temp::<String>(search_id)).unwrap_or_default();
+                        ui.add(egui::TextEdit::singleline(&mut search).hint_text("Find a bone: spine, hand, index…"));
+                        ctx.data_mut(|d| d.insert_temp(search_id, search.clone()));
+                        let q = search.to_lowercase();
+                        let visible: Vec<_> = available.into_iter().filter(|j| {
+                            j.label().to_lowercase().contains(&q) || j.role().to_lowercase().contains(&q)
+                        }).collect();
+                        let mut joint = ctx.data(|d| d.get_temp::<Body>(choice_id))
+                            .filter(|j| visible.contains(j)).or_else(|| visible.first().copied());
+                        egui::ComboBox::from_id_salt("rig-bone-select")
+                            .selected_text(joint.map_or("No matching bone", Body::label))
+                            .show_ui(ui, |ui| {
+                                for j in visible { ui.selectable_value(&mut joint, Some(j), j.label()); }
+                            });
+                        if let Some(joint) = joint {
+                            ctx.data_mut(|d| d.insert_temp(choice_id, joint));
+                            ui.push_id(joint, |ui| {
                             ui.strong(joint.label());
                             let mut value = body_pose::sample(&item.body_pose_keys, joint, frame as f32);
                             for (i, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
@@ -166,9 +191,24 @@ impl Editor {
                                     changed = Some((PoseValue::Body { joint, value: Some(value.to_array()) }, response));
                                 }
                             }
-                        }
+                            ui.horizontal(|ui| {
+                                let zero = ui.button("Key Neutral");
+                                if zero.clicked() {
+                                    changed = Some((PoseValue::Body { joint, value: Some([0.; 3]) }, zero));
+                                }
+                                let keyed = item.body_pose_keys.get(&joint).is_some_and(|keys| keys.contains_key(&frame));
+                                let remove = ui.add_enabled(keyed, egui::Button::new("Remove Key"));
+                                if remove.clicked() {
+                                    changed = Some((PoseValue::Body { joint, value: None }, remove));
+                                }
+                            });
+                            });
+                        } else { ui.weak("No supported joint matches this filter."); }
                     });
-                    egui::CollapsingHeader::new("Expressions").default_open(true).show(ui, |ui| {
+                    egui::CollapsingHeader::new("Facial Expressions").default_open(true).show(ui, |ui| {
+                        if !Face::ALL.into_iter().any(|shape| rig.supports_face(shape)) {
+                            ui.weak("This model has no supported expression presets. Check Raw Blend Shapes.");
+                        }
                         for shape in Face::ALL.into_iter().filter(|&f| rig.supports_face(f)) {
                             let mut v = item.face_keys.get(&shape).map_or(0., |k|
                                 mouth::face_value(k, frame as f32, item.smooth_face));
@@ -227,9 +267,13 @@ impl Editor {
                         Err(err) => self.status = (false, format!("{err:#}")),
                     }
                 }
-                ui.collapsing("Hand IK", |ui| {
+                ui.collapsing("Eye Behavior", |ui| self.eye_motion_menu(ui, actor, frame));
+                ui.collapsing("Hand and Foot IK", |ui| {
                     ui.menu_button("Left Hand", |ui| self.hand_target_menu(ui, actor, frame, false));
                     ui.menu_button("Right Hand", |ui| self.hand_target_menu(ui, actor, frame, true));
+                    use crate::pose_ik::Foot;
+                    ui.menu_button("Left Foot", |ui| self.foot_target_menu(ui, actor, frame, Foot::Left));
+                    ui.menu_button("Right Foot", |ui| self.foot_target_menu(ui, actor, frame, Foot::Right));
                 });
                 #[cfg(target_os = "windows")]
                 if import {
@@ -332,4 +376,44 @@ mod tests {
         assert_eq!(project.actors[actor].face_keys[&Face::Happy][&24], 0.9);
         Ok(())
     }
+}
+
+#[test]
+#[ignore = "requires a native GPU and real R3D_RIG_TEST_VRM avatar"]
+fn real_vrm_humanoid_rotations_and_face_survive_reopen() -> anyhow::Result<()> {
+    use anyhow::Context;
+    let path=std::env::var_os("R3D_RIG_TEST_VRM").context("real VRM fixture")?;
+    let state=crate::editor::tests::offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;
+    let dir=tempfile::tempdir()?;
+    let mut project=crate::project::Project::open(dir.path())?;
+    let asset=project.import(std::path::Path::new(&path))?;
+    let actor=project.place(asset)?;
+    let mut app=Editor::from_project(crate::viewport::Viewport::new(&state),project)?;
+    let rig=app.project.assets[asset].mesh.rig.clone().context("humanoid rig")?;
+    let total=Body::ALL.into_iter().filter(|&joint| rig.body_pose.supports(joint)).count();
+    eprintln!("{total} mapped pose controls on real VRM");
+    assert!(total>=49);
+    let values=r#"{"version":1,"keys":[
+        {"frame":24,"value":{"channel":"body","joint":"Spine","value":[5,9,0]}},
+        {"frame":24,"value":{"channel":"body","joint":"LeftUpperArm","value":[-10,15,-32]}},
+        {"frame":24,"value":{"channel":"body","joint":"RightLowerLeg","value":[53,0,0]}},
+        {"frame":24,"value":{"channel":"body","joint":"LeftIndexIntermediate","value":[0,0,-51]}},
+        {"frame":24,"value":{"channel":"expression","shape":"Happy","value":0.62}}
+    ]}"#;
+    let keys:PoseKeyFile=serde_json::from_str(values)?;
+    let reference=rig.skin_sample(app.project.actors[actor].rig_sample(&rig,0.,24)).context("rest skin")?;
+    assert_eq!(app.apply_pose_keys(actor,&keys.keys,false)?,5);
+    let sample=app.project.actors[actor].rig_sample(&rig,24.,24);
+    let pose=rig.skin_sample(sample).context("edited skin")?;
+    assert!(reference.iter().zip(&pose).filter(|(a,b)|Vec3::from(a.position).distance(Vec3::from(b.position))>0.02).count()>300);
+    assert!(app.save());
+    let project=crate::project::Project::open_existing(dir.path())?;
+    let rig=project.assets[asset].mesh.rig.as_ref().context("reopened rig")?;
+    let reopened=project.actors[actor].rig_sample(rig,24.,24);
+    assert_eq!(reopened,sample);
+    let app=Editor::from_project(crate::viewport::Viewport::new(&state),project)?;
+    let ctx=egui::Context::default();
+    app.open_character_rig(&ctx);
+    assert!(ctx.data(|d|d.get_temp::<bool>(egui::Id::new(PANEL_OPEN))).unwrap_or(false));
+    Ok(())
 }

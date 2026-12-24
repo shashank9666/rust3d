@@ -44,7 +44,7 @@ impl Editor {
         let mut value = ui.ctx().data(|d| d.get_temp::<Vec3>(draft_id)).unwrap_or(previous);
         ui.weak(match channel {
             Channel::Pelvis => "Additive bind-space offset in model units.",
-            Channel::Head => "Additive local pitch, yaw and roll in degrees.",
+            _ => "Additive local pitch, yaw and roll in degrees.",
         });
         let limit = channel.limit();
         let speed = if channel == Channel::Pelvis { 0.005 } else { 0.25 };

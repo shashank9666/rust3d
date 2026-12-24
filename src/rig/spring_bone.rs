@@ -8,11 +8,11 @@ const STEPS: usize = 9;
 const STEP: f32 = 1. / 30.;
 const MAX_LINKS: usize = 128;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Driver {
     primary: Option<Moment>,
     blend: Option<(Moment, f32)>,
-    body: [Vec3; 2],
+    body: body_pose::Offsets,
     time: f32,
 }
 
@@ -134,7 +134,7 @@ impl Plan {
             if i > 0 && driver.time <= elapsed { continue; }
             let sample = Sample { primary: driver.primary, blend: driver.blend, ..Default::default() };
             let mut past_local = rig.blended_pose(sample);
-            rig.body_pose.apply(&mut past_local, driver.body);
+            rig.body_pose.apply(&mut past_local, &driver.body);
             let mut past_global = rig.global_poses(&past_local);
             rig.constraints.apply(&rig.parents, &rig.local, &mut past_local, &mut past_global);
             self.step(rig, &mut state, driver.time - elapsed, &mut past_local, &mut past_global);
@@ -202,7 +202,7 @@ impl Rig {
             Driver {
                 primary: sample.primary,
                 blend: sample.blend,
-                body: body_pose::Channel::ALL.map(|c| body_pose::sample(keys, c, frame)),
+                body: body_pose::offsets(keys, frame),
                 time,
             }
         });

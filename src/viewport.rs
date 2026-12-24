@@ -971,6 +971,8 @@ pub(crate) struct FocusBlur {
 
 #[path = "viewport_bloom.rs"]
 mod viewport_bloom;
+#[path = "viewport_msaa.rs"]
+mod viewport_msaa;
 #[path = "viewport_velocity_blur.rs"]
 mod viewport_velocity_blur;
 pub(crate) use viewport_velocity_blur::Motion as VelocityMotion;
@@ -2606,6 +2608,11 @@ pub struct Viewport {
     pub display_grade: DisplayGrade,
     pub(crate) focus_blur: Option<FocusBlur>,
     pub(crate) temporal_aa: bool,
+    pub(crate) msaa4: bool,
+    msaa4_supported: bool,
+    previous_msaa4: bool,
+    multisampled_scene: Option<viewport_msaa::Scene>,
+    multisampled_target: Option<viewport_msaa::Target>,
     pub(crate) occlusion_enabled: bool,
     occlusion: Option<Occlusion>,
     taa_samples: usize,
@@ -2996,74 +3003,11 @@ impl Viewport {
         // only after a pipeline (or an earlier resource group) actually completes.
         let completed_pipelines = std::cell::Cell::new(0_u8);
         let pipeline = |label, topology, fragment, writes_depth, sky, textured| {
-            let mut buffers = vec![
-                wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &MESH_ATTRIBUTES,
-                },
-                wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<InstanceData>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &INSTANCE_ATTRIBUTES,
-                },
-            ];
-            if textured {
-                buffers.push(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<TexCoords>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &UV_ATTRIBUTES,
-                });
-            }
-            let grid = fragment == "grid_fs";
-            if sky || grid {
-                buffers.clear();
-            }
-            let result = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(if textured { textured_layout.as_ref().unwrap() } else { layout.as_ref().unwrap() }),
-                vertex: wgpu::VertexState {
-                    module: shader.as_ref().unwrap(),
-                    entry_point: Some(if sky || grid {
-                        "sky_vs"
-                    } else if textured {
-                        "vs_textured"
-                    } else {
-                        "vs"
-                    }),
-                    compilation_options: Default::default(),
-                    buffers: &buffers,
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH,
-                    depth_write_enabled: writes_depth,
-                    depth_compare: if grid {
-                        wgpu::CompareFunction::Less
-                    } else {
-                        wgpu::CompareFunction::LessEqual
-                    },
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: shader.as_ref().unwrap(),
-                    entry_point: Some(fragment),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: HDR_FORMAT,
-                        blend: (grid || textured && !writes_depth)
-                            .then_some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview: None,
-                cache: None,
-            });
+            let result = viewport_msaa::scene_pipeline(
+                device, shader.as_ref().unwrap(), layout.as_ref().unwrap(),
+                textured_layout.as_ref().unwrap(), label, topology, fragment,
+                writes_depth, sky, textured, 1,
+            );
             let completed = completed_pipelines.get() + 1;
             completed_pipelines.set(completed);
             progress(35 + 6 * completed.min(8));
@@ -3335,6 +3279,11 @@ impl Viewport {
             focus_blur: None,
             last_focus_blur: None,
             temporal_aa: false,
+            msaa4: false,
+            msaa4_supported: viewport_msaa::supported(&state.adapter),
+            previous_msaa4: false,
+            multisampled_scene: None,
+            multisampled_target: None,
             occlusion_enabled: false,
             occlusion: None,
             taa_samples: 0,
@@ -3989,6 +3938,18 @@ impl Viewport {
             .is_some_and(|o| !o.failed && o.grid.is_none())
     }
 
+    pub(crate) fn hardware_msaa_supported(&self) -> bool { self.msaa4_supported }
+
+    /// The last composited main view, not the selected camera's authored overrides.
+    pub(crate) fn post_preview_snapshot(&self) -> Option<(DisplayGrade, bool, bool, bool, bool)> {
+        let grade = self.last_grade?;
+        let mode = self.active_view_mode();
+        let dof = self.last_focus_blur.is_some_and(|focus| focus.normalized_radius > 0.)
+            && !self.projection.is_orthographic() && !mode.diagnostic();
+        let ao = self.screen_ambient_occlusion && !self.unlit && mode == ViewMode::Lit && grade.ao_intensity > 0.;
+        Some((grade, dof, ao, self.previous_msaa4, self.previous_taa))
+    }
+
     pub(crate) fn needs_aa_samples(&self) -> bool {
         self.temporal_aa && (1..4).contains(&self.taa_samples)
     }
@@ -4113,7 +4074,9 @@ impl Viewport {
             self.material_quality,
             self.sensor_aspect,
         );
+        let msaa = self.msaa4 && self.msaa4_supported && !mode.diagnostic();
         let static_view = size == self.target.size
+            && self.previous_msaa4 == msaa
             && self.last_view == Some(view)
             && self.last_grade == Some(grade)
             && self.last_lut_revision == self.lut_revision
@@ -4175,6 +4138,17 @@ impl Viewport {
             ..ViewportWork::default()
         };
         self.previous_taa = taa;
+        self.previous_msaa4 = msaa;
+        if msaa {
+            let scene = self.multisampled_scene.get_or_insert_with(|| {
+                viewport_msaa::Scene::new(device, &self.lake_camera_layout, &self.materials.layout)
+            });
+            if self.multisampled_target.as_ref().is_none_or(|t| t.size != size) {
+                self.multisampled_target = Some(viewport_msaa::Target::new(device, size, &scene.depth_layout));
+            }
+        } else {
+            self.multisampled_target = None;
+        }
         let temporal = if taa {
             Some((self.taa_samples, 4))
         } else {
@@ -4327,12 +4301,14 @@ impl Viewport {
             &self.instance_buffer,
             instances,
         );
+        let msaa_target = self.multisampled_target.as_ref();
+        let msaa_scene = self.multisampled_scene.as_ref().filter(|_| msaa);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("viewport scene"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.target.hdr_view,
-                    resolve_target: None,
+                    view: msaa_target.map_or(&self.target.hdr_view, |t| &t.color),
+                    resolve_target: msaa_target.map(|_| &self.target.hdr_view),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(if self.sensor_aspect.is_some() {
                             wgpu::Color::BLACK
@@ -4348,7 +4324,7 @@ impl Viewport {
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.target.depth_view,
+                    view: msaa_target.map_or(&self.target.depth_view, |t| &t.depth),
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
@@ -4387,9 +4363,9 @@ impl Viewport {
                 pass.set_vertex_buffer(0, item.mesh.vertices.slice(..));
                 if let Some(mesh) = &item.mesh.textured {
                     pass.set_pipeline(if self.unlit {
-                        &self.textured_unlit
+                        msaa_scene.map_or(&self.textured_unlit, |s| &s.pipelines[3])
                     } else {
-                        &self.textured_meshes
+                        msaa_scene.map_or(&self.textured_meshes, |s| &s.pipelines[2])
                     });
                     pass.set_vertex_buffer(2, mesh.uv.slice(..));
                     for (section, (prim, center)) in mesh.primitives.iter().zip(&mesh.blend_centers).enumerate() {
@@ -4416,9 +4392,9 @@ impl Viewport {
                     }
                 } else {
                     pass.set_pipeline(if self.unlit {
-                        &self.unlit_meshes
+                        msaa_scene.map_or(&self.unlit_meshes, |s| &s.pipelines[1])
                     } else {
-                        &self.meshes
+                        msaa_scene.map_or(&self.meshes, |s| &s.pipelines[0])
                     });
 
                     if item.mesh.draw_sections.is_empty() {
@@ -4442,19 +4418,19 @@ impl Viewport {
                     || self.scene_effects.cloud_motion[3] > 0.
                     || self.environment.show_background())
             {
-                pass.set_pipeline(&self.sky);
+                pass.set_pipeline(msaa_scene.map_or(&self.sky, |s| &s.pipelines[6]));
                 pass.draw(0..3, 0..1);
             }
             if self.show_grid {
-                pass.set_pipeline(&self.grid);
+                pass.set_pipeline(msaa_scene.map_or(&self.grid, |s| &s.pipelines[7]));
                 pass.draw(0..3, 0..1);
             }
             if !transparent.is_empty() {
                 transparent.sort_by(|a, b| b.0.total_cmp(&a.0));
                 pass.set_pipeline(if self.unlit {
-                    &self.blended_unlit
+                    msaa_scene.map_or(&self.blended_unlit, |s| &s.pipelines[5])
                 } else {
-                    &self.blended_meshes
+                    msaa_scene.map_or(&self.blended_meshes, |s| &s.pipelines[4])
                 });
                 for (_, id, item, mesh, prim) in transparent {
                     if let Some(material) = mesh.materials.get(prim.material) {
@@ -4466,6 +4442,9 @@ impl Viewport {
                     }
                 }
             }
+        }
+        if let Some((scene, target)) = msaa_scene.zip(msaa_target) {
+            scene.resolve_depth(&mut encoder, target, &self.target.depth_view);
         }
         if lake_count > 0 && !mode.diagnostic() {
             let camera_layout = &self.lake_camera_layout;

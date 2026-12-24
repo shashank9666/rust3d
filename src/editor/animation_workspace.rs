@@ -170,10 +170,12 @@ impl Editor {
             let supported = match role {
                 Some("hips") => rig.body_pose.supports(crate::rig::body_pose::Channel::Pelvis),
                 Some("head") => rig.body_pose.supports(crate::rig::body_pose::Channel::Head),
-                Some("leftHand") => rig.supports_left_hand(),
+                Some("leftHand") => rig.supports_left_hand() || rig.body_pose.supports(crate::rig::body_pose::Channel::LeftHand),
+                Some("rightHand") => rig.supports_right_hand() || rig.body_pose.supports(crate::rig::body_pose::Channel::RightHand),
                 Some("leftFoot") => rig.supports_foot(crate::pose_ik::Foot::Left),
                 Some("rightFoot") => rig.supports_foot(crate::pose_ik::Foot::Right),
-                _ => false,
+                Some(role) => crate::rig::body_pose::Channel::from_role(role).is_some_and(|channel| rig.body_pose.supports(channel)),
+                None => false,
             };
             let controls = ui.add_enabled(supported,
                 egui::Button::new("Controls").selected(self.animation_workspace.pose_controls && supported));
@@ -212,18 +214,17 @@ impl Editor {
         let frame = self.transport.frame();
         let target = match role {
             "hips" => Some(Channel::Pelvis),
-            "head" => Some(Channel::Head),
-            _ => None,
+            _ => Channel::from_role(role),
         };
-        let hand = role == "leftHand";
+        let hand = match role { "leftHand" => Some(false), "rightHand" => Some(true), _ => None };
         let foot = match role { "leftFoot" => Some(Foot::Left), "rightFoot" => Some(Foot::Right), _ => None };
         ui.push_id(("skeleton-pose-panel", actor, node), |ui| {
-            if let Some(channel) = target { self.body_control_menu(ui, actor, frame, channel); }
-            else if hand { self.hand_target_menu(ui, actor, frame, false); }
-            else if let Some(foot) = foot {
+            if let Some(right) = hand { self.hand_target_menu(ui, actor, frame, right); }
+            if let Some(foot) = foot {
                 self.foot_plants_menu(ui, actor, frame, Some(foot));
                 self.foot_target_menu(ui, actor, frame, foot);
             }
+            if let Some(channel) = target { self.body_control_menu(ui, actor, frame, channel); }
         });
     }
 
@@ -346,6 +347,7 @@ impl Editor {
         preview.display_grade = grade;
         preview.finish_frame = self.transport.frame();
         preview.temporal_aa = performance.temporal_aa;
+        preview.msaa4 = performance.msaa4;
         preview.focus_blur = focus_blur;
         preview.particle_time = self.transport.frame() as f32 / project.sequence.fps.max(1) as f32;
         preview.cloud_time = preview.particle_time;

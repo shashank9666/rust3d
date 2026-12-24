@@ -2926,6 +2926,7 @@ impl Editor {
                 self.gpu.material_quality = performance.material as u8;
                 self.gpu.realtime = performance.realtime;
                 self.gpu.temporal_aa = performance.temporal_aa;
+                self.gpu.msaa4 = performance.msaa4;
                 self.gpu.occlusion_enabled = performance.occlusion_enabled;
                 self.gpu.draw_distance = performance.draw_distance;
                 if performance.realtime {
@@ -3240,6 +3241,7 @@ impl Editor {
                     preview.display_grade = inset_grade;
                     preview.finish_frame = self.gpu.finish_frame;
                     preview.temporal_aa = performance.temporal_aa;
+                    preview.msaa4 = performance.msaa4;
                     preview.focus_blur = preview_dof.then(|| lens_settings.focus_blur()).flatten();
                     preview.sensor_aspect = lens_settings
                         .lens
@@ -3568,6 +3570,7 @@ impl Editor {
         }
         self.draw_asset_editors(ctx);
         self.post_effects_window(ctx);
+        self.vrm_pose_panel(ctx);
         self.movie_export_ui(ctx);
         self.model_export_ui(ctx);
         self.blueprint_window(ctx);

@@ -133,6 +133,7 @@ pub(super) struct Performance {
     pub(super) temporal_aa: bool,
     pub(super) edge_aa: bool,
     pub(super) fxaa: bool,
+    pub(super) msaa4: bool,
     pub(super) occlusion_enabled: bool,
     pub(super) draw_distance: Option<f32>,
     pub(super) preset: PreviewQuality,
@@ -152,6 +153,7 @@ impl Default for Performance {
             temporal_aa: false,
             edge_aa: false,
             fxaa: false,
+            msaa4: false,
             occlusion_enabled: false,
             draw_distance: None,
             preset: PreviewQuality::Epic,
@@ -184,6 +186,16 @@ pub(super) fn spatial_aa_picker(ui: &mut egui::Ui, edge: &mut bool, fxaa: &mut b
 }
 
 impl Performance {
+    pub(super) fn draw_msaa_toggle(&mut self, ui: &mut egui::Ui, supported: bool) {
+        if ui.add_enabled(supported, egui::Checkbox::new(&mut self.msaa4, "4× MSAA (hardware)"))
+            .on_disabled_hover_text("This graphics adapter does not expose the required multisample formats.")
+            .changed() && self.msaa4 {
+            self.edge_aa = false;
+            self.fxaa = false;
+            self.temporal_aa = false;
+        }
+    }
+
     pub(super) fn bloom_taps(self) -> u8 {
         match self.post_quality {
             PreviewQuality::Low => 0,
@@ -202,12 +214,14 @@ impl Performance {
         self.override_percent.unwrap_or(self.preset.percent())
     }
     fn set_aa_tier(&mut self, tier: u8) {
+        self.msaa4 = false;
         self.temporal_aa = tier >= 4;
         self.edge_aa = matches!(tier, 2 | 4);
         self.fxaa = matches!(tier, 3 | 5);
     }
 
     fn aa_tier(self) -> Option<u8> {
+        if self.msaa4 { return None; }
         match (self.temporal_aa, self.edge_aa, self.fxaa) {
             (false, false, false) => Some(1),
             (false, true, false) => Some(2),
@@ -569,6 +583,15 @@ impl Editor {
                     if sequencer.clicked() {
                         self.toggle_sequencer();
                     }
+                    let fx = ui.button("Post Effects")
+                        .on_hover_text("See active viewport effects and edit shot post settings");
+                    record(ui, "test-toolbar-post-effects", &fx);
+                    if fx.clicked() {
+                        self.open_post_effects(ctx);
+                    }
+                    let rig = ui.button("Rig & Face").on_hover_text("Open bones, IK and facial expression controls");
+                    record(ui, "test-toolbar-rig-face", &rig);
+                    if rig.clicked() { self.open_character_rig(ctx); }
                     ui.separator();
                     let playing = self.transport.playing;
                     let play = shell_icon(ui, if playing { Icon::Pause } else { Icon::Play },
@@ -782,8 +805,11 @@ impl Editor {
             ui.menu_button("Visibility & Anti-Aliasing", |ui| {
                 ui.checkbox(&mut settings.temporal_aa, "Temporal AA (stationary)");
                 ui.weak("Accumulates four jittered samples while the view is still.");
-                spatial_aa_picker(ui, &mut settings.edge_aa, &mut settings.fxaa);
-                ui.weak("Spatial AA works while the camera moves and can be paired with stationary temporal AA.");
+                settings.draw_msaa_toggle(ui, true);
+                ui.add_enabled_ui(!settings.msaa4, |ui| {
+                    spatial_aa_picker(ui, &mut settings.edge_aa, &mut settings.fxaa);
+                });
+                ui.weak("MSAA smooths geometry edges in motion on supported GPUs. First use can take a moment.");
                 ui.add_enabled(
                     !settings.temporal_aa,
                     egui::Checkbox::new(
@@ -2452,13 +2478,13 @@ pub(super) struct ShowFlags {
 
 #[derive(Clone, Copy)]
 pub(super) struct PostShowFlags {
-    bloom: bool,
-    color_grading: bool,
+    pub(super) bloom: bool,
+    pub(super) color_grading: bool,
     pub(super) depth_of_field: bool,
     pub(super) ambient_occlusion: bool,
-    film_grain: bool,
-    tonemapper: bool,
-    vignette: bool,
+    pub(super) film_grain: bool,
+    pub(super) tonemapper: bool,
+    pub(super) vignette: bool,
 }
 
 impl Default for PostShowFlags {

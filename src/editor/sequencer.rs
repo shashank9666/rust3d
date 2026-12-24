@@ -448,7 +448,6 @@ impl Editor {
     pub(super) fn sequencer(&mut self, ctx: &egui::Context) {
         if self.animation_workspace.detached {
             self.animation_editor(ctx);
-            self.vrm_pose_panel(ctx);
             return;
         }
         egui::TopBottomPanel::bottom("sequencer")
@@ -458,7 +457,6 @@ impl Editor {
             .frame(surface(PANEL, 4))
             .show(ctx, |ui| self.sequencer_body(ui));
         self.transform_curve_window(ctx);
-        self.vrm_pose_panel(ctx);
     }
 
     fn import_mouth_cues(&mut self, actor: usize, path: &std::path::Path) -> anyhow::Result<usize> {

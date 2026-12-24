@@ -3,23 +3,95 @@ use super::{similarity_rotation, Pose, Rig};
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
-pub(crate) enum Channel { Pelvis, Head }
-
+// This list deliberately excludes eyes and jaw: those retain their dedicated
+// facial controls. Head and Pelvis preserve their existing serialized names.
+macro_rules! channels {
+    ($($variant:ident => ($role:literal, $label:literal),)*) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+        pub(crate) enum Channel { Pelvis, Head, $($variant),* }
+        impl Channel {
+            pub(crate) const ALL: [Self; 2 $(+ { let _ = stringify!($variant); 1 })*] =
+                [Self::Pelvis, Self::Head, $(Self::$variant),*];
+            pub(crate) fn label(self) -> &'static str {
+                match self { Self::Pelvis => "Pelvis Offset", Self::Head => "Head Rotation", $(Self::$variant => $label),* }
+            }
+            pub(crate) fn role(self) -> &'static str {
+                match self { Self::Pelvis => "hips", Self::Head => "head", $(Self::$variant => $role),* }
+            }
+        }
+    };
+}
+channels! {
+    HipsRotation => ("hips", "Hips Rotation"),
+    Spine => ("spine", "Spine"),
+    Chest => ("chest", "Chest"),
+    UpperChest => ("upperChest", "Upper Chest"),
+    Neck => ("neck", "Neck"),
+    LeftShoulder => ("leftShoulder", "Left Shoulder"),
+    RightShoulder => ("rightShoulder", "Right Shoulder"),
+    LeftUpperArm => ("leftUpperArm", "Left Upper Arm"),
+    RightUpperArm => ("rightUpperArm", "Right Upper Arm"),
+    LeftLowerArm => ("leftLowerArm", "Left Lower Arm"),
+    RightLowerArm => ("rightLowerArm", "Right Lower Arm"),
+    LeftHand => ("leftHand", "Left Hand"),
+    RightHand => ("rightHand", "Right Hand"),
+    LeftUpperLeg => ("leftUpperLeg", "Left Upper Leg"),
+    RightUpperLeg => ("rightUpperLeg", "Right Upper Leg"),
+    LeftLowerLeg => ("leftLowerLeg", "Left Lower Leg"),
+    RightLowerLeg => ("rightLowerLeg", "Right Lower Leg"),
+    LeftFoot => ("leftFoot", "Left Foot"),
+    RightFoot => ("rightFoot", "Right Foot"),
+    LeftToes => ("leftToes", "Left Toes"),
+    RightToes => ("rightToes", "Right Toes"),
+    LeftThumbMetacarpal => ("leftThumbMetacarpal", "Left Thumb Metacarpal"),
+    LeftThumbProximal => ("leftThumbProximal", "Left Thumb Proximal"),
+    LeftThumbDistal => ("leftThumbDistal", "Left Thumb Distal"),
+    LeftIndexProximal => ("leftIndexProximal", "Left Index Proximal"),
+    LeftIndexIntermediate => ("leftIndexIntermediate", "Left Index Intermediate"),
+    LeftIndexDistal => ("leftIndexDistal", "Left Index Distal"),
+    LeftMiddleProximal => ("leftMiddleProximal", "Left Middle Proximal"),
+    LeftMiddleIntermediate => ("leftMiddleIntermediate", "Left Middle Intermediate"),
+    LeftMiddleDistal => ("leftMiddleDistal", "Left Middle Distal"),
+    LeftRingProximal => ("leftRingProximal", "Left Ring Proximal"),
+    LeftRingIntermediate => ("leftRingIntermediate", "Left Ring Intermediate"),
+    LeftRingDistal => ("leftRingDistal", "Left Ring Distal"),
+    LeftLittleProximal => ("leftLittleProximal", "Left Little Proximal"),
+    LeftLittleIntermediate => ("leftLittleIntermediate", "Left Little Intermediate"),
+    LeftLittleDistal => ("leftLittleDistal", "Left Little Distal"),
+    RightThumbMetacarpal => ("rightThumbMetacarpal", "Right Thumb Metacarpal"),
+    RightThumbProximal => ("rightThumbProximal", "Right Thumb Proximal"),
+    RightThumbDistal => ("rightThumbDistal", "Right Thumb Distal"),
+    RightIndexProximal => ("rightIndexProximal", "Right Index Proximal"),
+    RightIndexIntermediate => ("rightIndexIntermediate", "Right Index Intermediate"),
+    RightIndexDistal => ("rightIndexDistal", "Right Index Distal"),
+    RightMiddleProximal => ("rightMiddleProximal", "Right Middle Proximal"),
+    RightMiddleIntermediate => ("rightMiddleIntermediate", "Right Middle Intermediate"),
+    RightMiddleDistal => ("rightMiddleDistal", "Right Middle Distal"),
+    RightRingProximal => ("rightRingProximal", "Right Ring Proximal"),
+    RightRingIntermediate => ("rightRingIntermediate", "Right Ring Intermediate"),
+    RightRingDistal => ("rightRingDistal", "Right Ring Distal"),
+    RightLittleProximal => ("rightLittleProximal", "Right Little Proximal"),
+    RightLittleIntermediate => ("rightLittleIntermediate", "Right Little Intermediate"),
+    RightLittleDistal => ("rightLittleDistal", "Right Little Distal"),
+}
 impl Channel {
-    pub(crate) const ALL: [Self; 2] = [Self::Pelvis, Self::Head];
-
-    pub(crate) fn label(self) -> &'static str {
-        match self { Self::Pelvis => "Pelvis Offset", Self::Head => "Head Rotation" }
+    pub(crate) fn from_role(role: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|&c| c != Self::Pelvis && c.role() == role)
     }
-
-    pub(crate) fn limit(self) -> f32 { match self { Self::Pelvis => 5., Self::Head => 180. } }
-
+    pub(crate) fn limit(self) -> f32 { if self == Self::Pelvis { 5. } else { 180. } }
     pub(crate) fn valid(self, v: Vec3) -> bool {
         v.is_finite() && v.abs().max_element() <= self.limit()
     }
 }
-
+pub(crate) const COUNT: usize = Channel::ALL.len();
+pub(crate) type Offsets = [Vec3; COUNT];
+pub(crate) fn offsets(keys: &Keys, frame: f32) -> Offsets {
+    let mut result = [Vec3::ZERO; COUNT];
+    for &channel in keys.keys() {
+        result[channel as usize] = sample(keys, channel, frame);
+    }
+    result
+}
 pub(crate) type Keys = BTreeMap<Channel, BTreeMap<u32, Vec3>>;
 
 pub(crate) fn sample(keys: &Keys, channel: Channel, frame: f32) -> Vec3 {
@@ -43,11 +115,15 @@ pub(crate) struct Joint {
     pub(crate) role: Option<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct Controls {
     pelvis: Option<(usize, Mat4)>,
-    head: Option<usize>,
+    rotations: [Option<usize>; COUNT],
     pub(crate) skeleton: Vec<Joint>,
+}
+
+impl Default for Controls {
+    fn default() -> Self { Self { pelvis: None, rotations: [None; COUNT], skeleton: Vec::new() } }
 }
 
 impl Controls {
@@ -79,26 +155,28 @@ impl Controls {
             similarity_rotation(parent)?;
             Some((node, parent.inverse()))
         });
-        Self { pelvis, head: mapped("head"), skeleton }
+        Self { pelvis, rotations: Channel::ALL.map(|c| mapped(c.role())), skeleton }
     }
 
     pub(crate) fn supports(&self, channel: Channel) -> bool {
-        match channel { Channel::Pelvis => self.pelvis.is_some(), Channel::Head => self.head.is_some() }
+        if channel == Channel::Pelvis { self.pelvis.is_some() }
+        else { self.rotations[channel as usize].is_some() }
     }
 
-    pub(super) fn apply(&self, pose: &mut [Pose], offsets: [Vec3; 2]) {
-        let [pelvis, head] = offsets;
+    pub(super) fn apply(&self, pose: &mut [Pose], offsets: &Offsets) {
+        let pelvis = offsets[Channel::Pelvis as usize];
         if pelvis != Vec3::ZERO && Channel::Pelvis.valid(pelvis) {
             if let Some((joint, model_to_bind_parent)) = self.pelvis {
                 pose[joint].location += model_to_bind_parent.transform_vector3(pelvis);
             }
         }
-        if head != Vec3::ZERO && Channel::Head.valid(head) {
-            if let Some(joint) = self.head {
-                let v = head * (std::f32::consts::PI / 180.);
-                let delta = Quat::from_euler(EulerRot::YXZ, v.y, v.x, v.z);
-                pose[joint].rotation = (pose[joint].rotation * delta).normalize();
-            }
+        for &channel in &Channel::ALL[1..] {
+            let v = offsets[channel as usize];
+            if v == Vec3::ZERO || !channel.valid(v) { continue; }
+            let Some(joint) = self.rotations[channel as usize] else { continue; };
+            let v = v * (std::f32::consts::PI / 180.);
+            let delta = Quat::from_euler(EulerRot::YXZ, v.y, v.x, v.z);
+            pose[joint].rotation = (pose[joint].rotation * delta).normalize();
         }
     }
 }

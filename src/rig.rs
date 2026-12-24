@@ -1989,7 +1989,7 @@ impl Rig {
     pub(crate) fn left_hand_position(&self, sample: Sample) -> Option<Vec3> {
         let [_, _, hand] = self.left_arm?;
         let mut local = self.blended_pose(sample);
-        self.body_pose.apply(&mut local, sample.body_offsets);
+        self.body_pose.apply(&mut local, &sample.body_offsets);
         let global = self.global_poses(&local);
         let position = global[hand].w_axis.truncate();
         crate::pose_ik::valid_target(position).then_some(position)
@@ -1998,7 +1998,7 @@ impl Rig {
     pub(crate) fn right_hand_position(&self, sample: Sample) -> Option<Vec3> {
         let [_, _, hand] = self.right_arm?;
         let mut local = self.blended_pose(sample);
-        self.body_pose.apply(&mut local, sample.body_offsets);
+        self.body_pose.apply(&mut local, &sample.body_offsets);
         let global = self.global_poses(&local);
         let position = global[hand].w_axis.truncate();
         crate::pose_ik::valid_target(position).then_some(position)
@@ -2067,7 +2067,7 @@ impl Rig {
 
     fn solved_pose(&self, sample: Sample) -> (Vec<Pose>, Vec<Mat4>) {
         let mut local = self.blended_pose(sample);
-        self.body_pose.apply(&mut local, sample.body_offsets);
+        self.body_pose.apply(&mut local, &sample.body_offsets);
         let angles = sample.eye_target.map_or(sample.face_angles, |(target, strength)| {
             self.face_bones.with_camera_gaze(sample.face_angles, &self.global_poses(&local), target, strength)
         });

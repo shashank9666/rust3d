@@ -1428,9 +1428,7 @@ impl Actor {
         for (&channel, keys) in &self.face_bone_keys {
             sample.face_angles[channel as usize] = crate::mouth::face_value(keys, frame, true);
         }
-        for channel in crate::rig::body_pose::Channel::ALL {
-            sample.body_offsets[channel as usize] = crate::rig::body_pose::sample(&self.body_pose_keys, channel, frame);
-        }
+        sample.body_offsets = crate::rig::body_pose::offsets(&self.body_pose_keys, frame);
         if self.spring_bones {
             sample.spring_history = rig.spring_history(self.playback, &self.animation_sections, &self.body_pose_keys, frame, fps);
         }

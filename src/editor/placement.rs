@@ -227,6 +227,56 @@ impl Editor {
         });
     }
 
+    fn main_post_overview(&mut self, ui: &mut egui::Ui) {
+        ui.strong("Main Viewport");
+        ui.small("Active in the last rendered frame. The camera inset and final export are separate.");
+        if let Some((grade, dof, ao, msaa, taa)) = self.gpu.post_preview_snapshot() {
+            let aa = if msaa { "4× MSAA" } else if grade.fxaa { "FXAA-style" }
+                else if grade.edge_aa { "Edge AA" } else { "Off" };
+            ui.label(format!("Anti-aliasing: {aa}{}", if taa { " + stationary temporal AA" } else { "" }));
+            let defaults = crate::viewport::DisplayGrade::default();
+            ui.label(format!("Tone mapping: {}", if grade.aces_sdr { "ACES Filmic" }
+                else if grade.filmic { "Filmic" } else { "Off" }));
+            ui.horizontal_wrapped(|ui| {
+                for (name, on) in [
+                    ("Depth of Field", dof), ("Ambient Occlusion", ao),
+                    ("Bloom", grade.bloom > 0.), ("Vignette", grade.vignette > 0.),
+                    ("Film Grain", grade.film_grain > 0.), ("Outline", grade.outline > 0.),
+                    ("Lens Dirt", grade.lens_dirt > 0. && grade.bloom > 0.),
+                    ("Chromatic Aberration", grade.chromatic_aberration > 0.),
+                    ("Pixelation", grade.pixelation > 1.), ("Sharpen", grade.sharpen > 0.),
+                    ("Lens Distortion", grade.lens_distortion.abs() > 0.001),
+                    ("Lens Flare", grade.lens_flare > 0.), ("Reflections (SSR)", grade.ssr > 0.),
+                    ("Screen-space GI", grade.gi > 0.), ("Auto Exposure", grade.auto_exposure > 0.),
+                    ("Contrast / Saturation", grade.contrast != defaults.contrast || grade.saturation != defaults.saturation),
+                ] {
+                    let color = if on { egui::Color32::from_rgb(128, 213, 166) } else { ui.visuals().weak_text_color() };
+                    ui.colored_label(color, format!("{name}: {}", if on { "On" } else { "Off" }));
+                }
+            });
+        } else {
+            ui.weak("No viewport frame yet.");
+        }
+        self.chrome.performance.draw_msaa_toggle(ui, self.gpu.hardware_msaa_supported());
+        ui.collapsing("Viewport visibility toggles", |ui| {
+            let post = &mut self.chrome.show.post;
+            for (label, flag) in [
+                ("Depth of Field", &mut post.depth_of_field),
+                ("Ambient Occlusion", &mut post.ambient_occlusion),
+                ("Bloom", &mut post.bloom),
+                ("Tone Mapper", &mut post.tonemapper),
+                ("Contrast / Saturation", &mut post.color_grading),
+                ("Film Grain", &mut post.film_grain),
+                ("Vignette", &mut post.vignette),
+            ] {
+                ui.checkbox(flag, label);
+            }
+            ui.small("These visibility switches do not change the exported shot.");
+        });
+        ui.separator();
+        ui.strong("Cine Camera Settings");
+    }
+
     pub(super) fn post_effects_window(&mut self, ctx: &egui::Context) {
         let open_id = egui::Id::new("camera-post-effects-open");
         let camera_id = egui::Id::new("camera-post-effects-camera");
@@ -242,6 +292,7 @@ impl Editor {
             .default_height(450.)
             .vscroll(true)
             .show(ctx, |ui| {
+                self.main_post_overview(ui);
                 egui::ComboBox::from_label("Cine Camera")
                     .selected_text(index.and_then(|i| self.project.actors.get(i))
                         .map_or("Select a camera", |actor| actor.name.as_str()))

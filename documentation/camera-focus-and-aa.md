@@ -18,11 +18,19 @@ Preview, movie shutter samples, and USD focus metadata use the same anchor.
 Picking a manual focus point still turns tracking off. **Window > Post Effects**
 puts the shot's DoF, aperture, blur amount and grade overrides in one window.
 The camera property panel still exposes the full tracking target and offset.
+The toolbar **Post Effects** button opens the same panel and shows the main
+viewport's active effects separately from the saved camera settings. The
+viewport visibility controls do not override the movie export.
 
-Under **Visibility & Anti-Aliasing**, pick **Off**, **Edge (fast)**, or
-**FXAA-style**. Either spatial filter can be combined with stationary temporal
-accumulation. Spatial AA works on sharp areas with DoF enabled; it skips
-neighborhoods being optically blurred. Set the default in **Project Settings >
-Rendering**. Movie Render Queue also has its own spatial supersampling and
-shutter samples. The viewport choices are not motion-vector TAA, temporal
-upscaling, hardware MSAA, or a full SMAA pass.
+Under **Visibility & Anti-Aliasing**, choose **4× MSAA (hardware)** for motion
+and geometry edges. It uses a four-sample HDR color buffer and resolves the
+nearest covered depth for post effects, including DoF. The first enable can
+take a moment while the GPU builds its pipelines. It is an opt-in viewport
+setting, not a project default or an export option. Unsupported GPU formats
+and diagnostic views use the single-sample path. MSAA does not eliminate all
+shimmer from alpha cutouts, detailed textures, or lighting.
+
+Alternatively, pick **Off**, **Edge (fast)**, or **FXAA-style**. The spatial
+filters can be combined with stationary temporal accumulation and skip optical
+blur neighborhoods. Set the legacy AA default in **Project Settings > Rendering**.
+Movie Render Queue has separate spatial supersampling and shutter samples.

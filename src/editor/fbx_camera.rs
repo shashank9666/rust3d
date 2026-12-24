@@ -8,6 +8,7 @@ use std::{fs::File, io::Read, path::Path};
 const MAX_FILE: usize = 16 * 1024 * 1024;
 const TRACK_FRAMES: usize = 1801;
 const MAX_CAMERAS: usize = 8;
+const MAX_TAKES: usize = 12;
 const MEMORY: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug)]
@@ -91,7 +92,7 @@ fn camera_frame(node: &ufbx::Node) -> Result<Frame> {
     })
 }
 
-fn read_cameras(path: &Path, fps: u32) -> Result<Vec<CameraTake>> {
+fn open_camera_fbx(path: &Path) -> Result<ufbx::SceneRoot> {
     ensure!(path.extension().and_then(|v| v.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("fbx")),
         "Choose an FBX camera file");
     let file = File::open(path).context("Open FBX camera file")?;
@@ -114,25 +115,44 @@ fn read_cameras(path: &Path, fps: u32) -> Result<Vec<CameraTake>> {
     }).map_err(|err| anyhow::anyhow!("Cannot load FBX camera: {err:?}"))?;
     ensure!(scene.nodes.len() <= 256 && scene.anim_curves.len() <= 8192 && scene.anim_layers.len() <= 16,
         "FBX exceeds the camera importer scene budget; export just the camera");
-    let cameras: Vec<_> = scene.nodes.iter().filter(|node| node.camera.is_some()).collect();
-    ensure!(!cameras.is_empty(), "FBX contains no camera nodes");
-    ensure!(cameras.len() <= MAX_CAMERAS, "Import up to {MAX_CAMERAS} FBX cameras at a time");
+    let cameras = scene.nodes.iter().filter(|node| node.camera.is_some()).count();
+    ensure!(cameras > 0, "FBX contains no camera nodes");
+    ensure!(cameras <= MAX_CAMERAS, "Import up to {MAX_CAMERAS} FBX cameras at a time");
+    ensure!(scene.anim_stacks.len() <= MAX_TAKES, "Import FBX files with up to {MAX_TAKES} takes");
+    Ok(scene)
+}
+
+fn camera_take_segments(take: &ufbx::AnimStack, fps: u32) -> Result<usize> {
+    let duration = take.time_end - take.time_begin;
+    let segments = (duration * f64::from(fps)).round();
+    ensure!(take.time_begin.is_finite() && duration >= 0. && (0. ..TRACK_FRAMES as f64).contains(&segments),
+        "FBX camera take exceeds the import frame limit");
+    Ok(segments as usize)
+}
+
+#[cfg(test)]
+fn read_cameras(path: &Path, fps: u32) -> Result<Vec<CameraTake>> {
+    let scene = open_camera_fbx(path)?;
+    ensure!(scene.anim_stacks.len() <= 1, "Select a camera take");
+    sample_cameras(&scene, (scene.anim_stacks.len() == 1).then_some(0), fps)
+}
+
+fn sample_cameras(scene: &ufbx::Scene, take_index: Option<usize>, fps: u32) -> Result<Vec<CameraTake>> {
+    let allocation = || ufbx::AllocatorOpts { memory_limit: MEMORY, ..Default::default() };
+    let cameras = scene.nodes.iter().filter(|node| node.camera.is_some()).collect::<Vec<_>>();
     let name = |camera: &ufbx::Node| {
         let name: String = camera.element.name.chars().filter(|c| !c.is_control()).take(96).collect();
         if name.trim().is_empty() { "FBX Camera".into() } else { name.trim().to_owned() }
     };
     let mut sampled: Vec<_> = cameras.iter()
         .map(|camera| (camera.element.typed_id, name(camera), Vec::new())).collect();
-    ensure!(scene.anim_stacks.len() <= 1, "Export the FBX with only one shared animation take");
-    if let Some(take) = scene.anim_stacks.get(0) {
+    if let Some(index) = take_index {
+        let take = scene.anim_stacks.get(index).context("FBX take no longer available")?;
         let duration = take.time_end - take.time_begin;
-        let segments = (duration * f64::from(fps)).round();
-        ensure!(take.time_begin.is_finite() && duration >= 0. && (0. ..TRACK_FRAMES as f64).contains(&segments),
-            "FBX camera take exceeds the import frame limit");
-        let steps = segments as usize;
+        let steps = camera_take_segments(take, fps)?;
         for i in 0..=steps {
             let time = take.time_begin + duration * i as f64 / steps.max(1) as f64;
-            let evaluated = ufbx::evaluate_scene(&scene, &take.anim, time, ufbx::EvaluateOpts {
+            let evaluated = ufbx::evaluate_scene(scene, &take.anim, time, ufbx::EvaluateOpts {
                 temp_allocator: allocation(), result_allocator: allocation(), ..Default::default()
             }).map_err(|err| anyhow::anyhow!("Cannot evaluate FBX camera: {err:?}"))?;
             for (id, name, frames) in &mut sampled {
@@ -255,11 +275,91 @@ fn apply_camera(project: &mut Project, index: usize, take: CameraTake, start: u3
     }
 }
 
+pub(super) struct PendingCameraImport {
+    scene: ufbx::SceneRoot,
+    start: u32,
+    fps: u32,
+    selected: Option<usize>,
+    error: Option<String>,
+}
+
 impl Editor {
+    pub(super) fn begin_fbx_camera_import(&mut self, path: &Path) -> Result<()> {
+        let scene = open_camera_fbx(path)?;
+        let start = self.transport.frame();
+        let fps = self.project.sequence.fps;
+        if scene.anim_stacks.len() > 1 {
+            self.transport.pause();
+            self.file_ui.fbx_camera = Some(PendingCameraImport {
+                scene, start, fps, selected: None, error: None,
+            });
+        } else {
+            let takes = sample_cameras(&scene, (scene.anim_stacks.len() == 1).then_some(0), fps)?;
+            self.install_fbx_camera_batch(takes, start)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn fbx_camera_take_window(&mut self, ctx: &egui::Context, mut pending: PendingCameraImport) {
+        let mut confirm = false;
+        let mut cancel = false;
+        let last = self.project.sequence.last_frame();
+        let modal = egui::Modal::new(egui::Id::new("fbx-camera-take-picker")).show(ctx, |ui| {
+            ui.set_min_width(350.);
+            ui.heading("Choose FBX Camera Take");
+            ui.label(format!("Import one take at frame {}. Existing camera cuts stay unchanged.", pending.start));
+            egui::ScrollArea::vertical().max_height(250.).show(ui, |ui| {
+                for (i, take) in pending.scene.anim_stacks.iter().enumerate() {
+                    let name: String = take.element.name.chars().filter(|c| !c.is_control()).take(96).collect();
+                    let frames = camera_take_segments(take, pending.fps).ok();
+                    let fits = frames.is_some_and(|n| pending.start + n as u32 <= last);
+                    let name = if name.trim().is_empty() { format!("Take {}", i+1) } else { name };
+                    let detail = frames.map_or_else(|| "Too long".into(), |n| format!("{} frames", n+1));
+                    let row = ui.add_enabled(fits, egui::SelectableLabel::new(pending.selected == Some(i),
+                        format!("{}  ·  {detail}", name.trim())));
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("test-fbx-take", i)), row.rect));
+                    if row.on_disabled_hover_text("This take does not fit the sequence at the chosen start").clicked() {
+                        pending.selected = Some(i);
+                        pending.error = None;
+                    }
+                }
+            });
+            if let Some(error) = &pending.error {
+                ui.colored_label(crate::editor::ERROR, error);
+            }
+            ui.horizontal(|ui| {
+                let import = ui.add_enabled(pending.selected.is_some(), egui::Button::new("Import Selected Take"));
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-fbx-take-confirm"), import.rect));
+                confirm = import.clicked();
+                let button = ui.button("Cancel");
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-fbx-take-cancel"), button.rect));
+                cancel = button.clicked();
+            });
+        });
+        if cancel || modal.should_close() { return; }
+        if let Some(index) = pending.selected.filter(|_| confirm) {
+            let result = sample_cameras(&pending.scene, Some(index), pending.fps)
+                .and_then(|takes| self.install_fbx_camera_batch(takes, pending.start));
+            match result {
+                Ok(_) => return,
+                Err(error) => pending.error = Some(format!("{error:#}")),
+            }
+        }
+        self.file_ui.fbx_camera = Some(pending);
+    }
+
+    #[cfg(test)]
     pub(in crate::editor) fn import_fbx_camera_file(&mut self, path: &Path) -> Result<usize> {
         let takes = read_cameras(path, self.project.sequence.fps)?;
+        self.install_fbx_camera_batch(takes, self.transport.frame())
+    }
+
+    fn install_fbx_camera_batch(&mut self, takes: Vec<CameraTake>, start: u32) -> Result<usize> {
         let before = self.history_snapshot();
-        let imported = install_cameras(&mut self.project, takes, self.transport.frame())?;
+        let imported = install_cameras(&mut self.project, takes, start)?;
         let index = imported.start;
         while self.meshes.len() < self.project.assets.len() {
             self.meshes.push(self.gpu.upload(&self.project.assets[self.meshes.len()].mesh));
@@ -417,6 +517,88 @@ mod tests {
         let Some(SceneActor::CineCamera(perspective)) = item.scene_at(14.5) else { panic!("missing camera") };
         assert!(perspective.orthographic_height_m.is_none());
         assert_eq!(item.lens_keys.ortho_height.len(), 2);
+        Ok(())
+    }
+
+    fn multi_take_fixture() -> PathBuf {
+        fixture().with_file_name("multi-take-fbx-camera.fbx")
+    }
+
+    fn named_take(scene: &ufbx::Scene, name: &str) -> usize {
+        scene.anim_stacks.iter().position(|take| take.element.name.contains(name))
+            .unwrap_or_else(|| panic!("take {name} missing"))
+    }
+
+    #[test]
+    fn fbx_camera_samples_only_the_selected_take() -> Result<()> {
+        let scene = open_camera_fbx(&multi_take_fixture())?;
+        assert_eq!(scene.anim_stacks.len(), 2);
+        let wide = named_take(&scene, "Wide Move");
+        let reverse = named_take(&scene, "Reverse Move");
+        let report = sample_cameras(&scene, Some(wide), 24)?;
+        assert_eq!(report[0].frames.len(), 25);
+        assert!(report[0].frames[12].pose.position.distance(expected(1).0) < 0.002);
+        let report = sample_cameras(&scene, Some(reverse), 24)?;
+        assert_eq!(report[0].frames.len(), 25);
+        let expected_reverse = Vec3::new(-0.46679, 2.2, 5.59767);
+        assert!(report[0].frames[12].pose.position.distance(expected_reverse) < 0.002,
+            "{:?}", report[0].frames[12].pose.position);
+        assert!(sample_cameras(&scene, Some(2), 24).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "native wgpu adapter required"]
+    fn native_fbx_camera_take_picker_cancel_then_import_second_take() -> Result<()> {
+        let gpu = crate::editor::tests::offscreen_gpu()?;
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::create(dir.path(), "Take picker")?;
+        let existing = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::ZERO)?;
+        project.sequence.set_cut(0, existing, &project.actors)?;
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        app.seek_sequence(15);
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let draw = |app: &mut Editor, events| {
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1150., 850.))),
+                events, ..Default::default()
+            }, |ctx| app.file_window(ctx));
+        };
+        let click = |app: &mut Editor, id, label| -> Result<()> {
+            let point = ctx.data(|d| d.get_temp::<Rect>(id)).context(label)?.center();
+            for pressed in [true, false] {
+                draw(app, vec![egui::Event::PointerMoved(point), egui::Event::PointerButton {
+                    pos: point, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            Ok(())
+        };
+        let path = multi_take_fixture();
+        app.begin_fbx_camera_import(&path)?;
+        assert!(app.file_ui.modal_open());
+        for _ in 0..3 { draw(&mut app, vec![]); }
+        click(&mut app, egui::Id::new("test-fbx-take-cancel"), "Cancel button")?;
+        assert!(!app.file_ui.modal_open());
+        assert_eq!(app.project.actors.len(), 1);
+        assert!(app.project.sequence.tracks.is_empty());
+
+        let scene = open_camera_fbx(&path)?;
+        let reverse = named_take(&scene, "Reverse Move");
+        app.begin_fbx_camera_import(&path)?;
+        for _ in 0..3 { draw(&mut app, vec![]); }
+        click(&mut app, egui::Id::new(("test-fbx-take", reverse)), "Reverse take row")?;
+        click(&mut app, egui::Id::new("test-fbx-take-confirm"), "Import Selected Take")?;
+        assert!(!app.file_ui.modal_open());
+        assert_eq!(app.project.actors.len(), 2);
+        assert_eq!(app.project.sequence.cut_at(27), Some(existing));
+        assert_eq!(app.project.sequence.tracks[&1].keys().next(), Some(&15));
+        app.seek_sequence(27);
+        let (view, _) = app.resolved_scene_camera_at(1).context("camera preview")?;
+        assert!(view.eye().distance(Vec3::new(-0.46679, 2.2, 5.59767)) < 0.002);
+        app.run_command(&ctx, crate::editor::commands::Action::Undo);
+        assert_eq!(app.project.actors.len(), 1);
+        assert!(app.project.sequence.tracks.is_empty());
         Ok(())
     }
 

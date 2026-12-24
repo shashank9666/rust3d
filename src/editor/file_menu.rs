@@ -17,6 +17,7 @@ pub(super) struct FileUi {
     query: String,
     value: String,
     prompt: Option<Prompt>,
+    fbx_camera: Option<fbx_camera::PendingCameraImport>,
     error: Option<String>,
     save_checked: bool,
     levels: Vec<Level>,
@@ -26,7 +27,7 @@ pub(super) struct FileUi {
 }
 
 impl FileUi {
-    pub(super) fn modal_open(&self) -> bool { self.prompt.is_some() }
+    pub(super) fn modal_open(&self) -> bool { self.prompt.is_some() || self.fbx_camera.is_some() }
 }
 
 impl Editor {
@@ -167,7 +168,7 @@ impl Editor {
                         #[cfg(not(test))]
                         let path = choose();
                         if let Some(path) = path {
-                            if let Err(err) = self.import_fbx_camera_file(&path) {
+                            if let Err(err) = self.begin_fbx_camera_import(&path) {
                                 self.status = (false, format!("FBX camera import failed: {err:#}"));
                             }
                         }
@@ -236,6 +237,10 @@ impl Editor {
     }
 
     pub(super) fn file_window(&mut self, ctx: &egui::Context) {
+        if let Some(pending) = self.file_ui.fbx_camera.take() {
+            self.fbx_camera_take_window(ctx, pending);
+            return;
+        }
         let Some(prompt) = self.file_ui.prompt.take() else { return; };
         if let Prompt::Switch(target) = &prompt {
             if !self.dirty {

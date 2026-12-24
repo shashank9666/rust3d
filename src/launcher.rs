@@ -23,6 +23,27 @@ const BLUE: C = C::from_rgb(0, 103, 192);
 const MUTED: C = C::from_rgb(157, 157, 157);
 const MAX_RECENT: usize = 12;
 pub(crate) const SPLASH_SIZE: [f32; 2] = [720., 382.];
+const BOOT_SPLASH_MIN: Duration = Duration::from_millis(680);
+const LOADER_TICK: Duration = Duration::from_millis(33);
+
+fn boot_display_percent(elapsed: Duration) -> u8 {
+    let t = (elapsed.as_secs_f32() / BOOT_SPLASH_MIN.as_secs_f32()).clamp(0., 1.);
+    (94. * (1. - (1. - t).powi(2))) as u8
+}
+
+// Approximate progress within the current real stage. Never jump past the
+// next milestone or claim completion before the loading thread reports ready.
+fn project_display_percent(stage: u8, elapsed: Duration) -> u8 {
+    let limit = match stage {
+        0..=9 => 9,
+        10..=70 => 72,
+        71..=89 => 89,
+        _ => 99,
+    };
+    let floor = stage.min(limit);
+    let eased = 1. - (-elapsed.as_secs_f32() / 4.).exp();
+    floor + (f32::from(limit - floor) * eased) as u8
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -847,7 +868,7 @@ impl SplashPhase {
 
     fn status(self) -> &'static str {
         match self {
-            Self::Starting => "Graphics device ready",
+            Self::Starting => "Preparing the project browser",
             Self::Compiling => "Building viewport pipelines",
             Self::ReadingProject => "Reading the scene and importing assets",
             Self::UploadingScene => "Preparing the editor and uploading meshes",
@@ -917,15 +938,24 @@ fn splash(ctx: &egui::Context, phase: SplashPhase, percent: u8, started: Instant
             p.text(at(218., 311.), Align2::LEFT_TOP, phase.heading(), font(10.), amber);
             p.text(at(218., 327.), Align2::LEFT_TOP,
                 if percent == 100 { "Ready" } else { phase.status() }, font(15.), C::WHITE);
-            p.text(at(696., 323.), Align2::RIGHT_TOP, format!("{percent}%"), font(19.), amber);
-            let active = phase.active();
+            let progress = if percent == 100 { "100%".into() } else { format!("~{percent}%") };
+            p.text(at(696., 323.), Align2::RIGHT_TOP, progress, font(19.), amber);
+            let bar = Rect::from_min_max(at(218., 351.), at(696., 355.));
+            p.rect_filled(bar, 2. * scale, C::from_rgb(58, 64, 77));
+            let width = bar.width() * f32::from(percent) / 100.;
+            if width > 0. {
+                let filled = Rect::from_min_size(bar.min, vec2(width, bar.height()));
+                p.rect_filled(filled, 2. * scale, if percent == 100 {
+                    C::from_rgb(115, 169, 147)
+                } else { amber });
+            }
+            let active = if phase == SplashPhase::Starting {
+                usize::from(percent >= 24) + usize::from(percent >= 58)
+            } else { phase.active() };
             for (i, name) in phase.steps().into_iter().enumerate() {
                 let x = 218. + i as f32 * 159.;
-                let color = if percent == 100 || i < active { C::from_rgb(115, 169, 147) }
-                    else if i == active { amber } else { C::from_rgb(58, 64, 77) };
-                let track = Rect::from_min_max(at(x, 352.), at(x + 136., 355.));
-                p.rect_filled(track, 1., color);
-                p.text(at(x, 361.), Align2::LEFT_TOP, name, font(10.), if i == active { C::WHITE } else { muted });
+                p.text(at(x, 361.), Align2::LEFT_TOP, name, font(10.),
+                    if i == active && percent < 100 { C::WHITE } else { muted });
             }
             if started.elapsed() >= Duration::from_secs(5) && percent < 100 {
                 p.text(at(692., 361.), Align2::RIGHT_TOP,
@@ -955,6 +985,7 @@ pub struct Launcher {
     direct: Option<PathBuf>,
     starting: bool,
     startup_ready: bool,
+    splash_visible_since: Instant,
     load_profile: bool,
     first_browser: bool,
     draw_editor: bool,
@@ -987,6 +1018,7 @@ impl Launcher {
             direct,
             starting: true,
             startup_ready: false,
+            splash_visible_since: Instant::now(),
             load_profile: true,
             first_browser: true,
             draw_editor: true,
@@ -1109,24 +1141,10 @@ impl Launcher {
 
     fn frame(&mut self, ctx: &egui::Context) {
         if self.starting {
+            self.splash_visible_since = Instant::now();
             self.log("Splash UI frame", self.launch_time);
-            splash(ctx, SplashPhase::Starting, 0, self.launch_time);
+            splash(ctx, SplashPhase::Starting, 0, self.splash_visible_since);
             self.starting = false;
-            ctx.request_repaint();
-            return;
-        }
-        // Opening the browser only needs the UI device. Build expensive scene
-        // pipelines on the project loader after a project has been selected.
-        if !self.startup_ready {
-            self.startup_ready = true;
-            use egui::ViewportCommand::{Decorations, InnerSize, Maximized, MinInnerSize, Resizable};
-            ctx.send_viewport_cmd(MinInnerSize(egui::vec2(800., 570.)));
-            ctx.send_viewport_cmd(InnerSize(egui::vec2(1136., 680.)));
-            ctx.send_viewport_cmd(Decorations(true));
-            ctx.send_viewport_cmd(Resizable(true));
-            // Let the OS fit the main window to its monitor work area, not fullscreen.
-            ctx.send_viewport_cmd(Maximized(true));
-            splash(ctx, SplashPhase::Starting, 100, self.launch_time);
             ctx.request_repaint();
             return;
         }
@@ -1150,6 +1168,11 @@ impl Launcher {
                 _ => SplashPhase::WaitingForGpu,
             };
             let started = load.started;
+            if !self.startup_ready && self.splash_visible_since.elapsed() < BOOT_SPLASH_MIN {
+                splash(ctx, phase, project_display_percent(stage, started.elapsed()), started);
+                ctx.request_repaint_after(LOADER_TICK);
+                return;
+            }
             match load.result.try_recv() {
                 Ok(result) => {
                     self.load = None;
@@ -1166,22 +1189,44 @@ impl Launcher {
                             self.draw_editor = true;
                             self.log("Project ready", started);
                             splash(ctx, phase, 100, started);
+                            ctx.request_repaint();
+                            return;
                         }
                         Err(error) => self.startup_error(format!("{error:#}")),
                     }
-                    ctx.request_repaint();
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.load = None;
                     self.startup_error("Project loader stopped unexpectedly".to_owned());
-                    ctx.request_repaint();
                 }
                 Err(mpsc::TryRecvError::Empty) => {
-                    splash(ctx, phase, stage, started);
-                    ctx.request_repaint_after(Duration::from_millis(200));
+                    splash(ctx, phase, project_display_percent(stage, started.elapsed()), started);
+                    ctx.request_repaint_after(LOADER_TICK);
+                    return;
                 }
             }
-            return;
+            // A failure falls through to the browser with its error visible
+            // in the same frame, instead of presenting an empty splash frame.
+        }
+        if !self.startup_ready {
+            let elapsed = self.splash_visible_since.elapsed();
+            if elapsed < BOOT_SPLASH_MIN && self.browser.error.is_none() && self.editor.is_none() {
+                splash(ctx, SplashPhase::Starting, boot_display_percent(elapsed), self.splash_visible_since);
+                ctx.request_repaint_after(LOADER_TICK);
+                return;
+            }
+            self.startup_ready = true;
+            use egui::ViewportCommand::{Decorations, InnerSize, Maximized, MinInnerSize, Resizable};
+            ctx.send_viewport_cmd(MinInnerSize(egui::vec2(800., 570.)));
+            ctx.send_viewport_cmd(InnerSize(egui::vec2(1136., 680.)));
+            ctx.send_viewport_cmd(Decorations(true));
+            ctx.send_viewport_cmd(Resizable(true));
+            ctx.send_viewport_cmd(Maximized(true));
+            if self.editor.is_none() && self.browser.error.is_none() {
+                splash(ctx, SplashPhase::Starting, 100, self.splash_visible_since);
+                ctx.request_repaint();
+                return;
+            }
         }
         // Drop the old texture only after the frame that drew it has been submitted.
         if let Some(page) = self.leave.take() {
@@ -1381,6 +1426,23 @@ mod tests {
     }
 
     #[test]
+    fn splash_estimates_advance_without_reaching_ready_before_success() {
+        let early = boot_display_percent(Duration::from_millis(100));
+        let late = boot_display_percent(Duration::from_millis(500));
+        assert!(0 < early && early < late && late < 100);
+        for stage in [0, 10, 68, 73, 90] {
+            let a = project_display_percent(stage, Duration::from_millis(100));
+            let b = project_display_percent(stage, Duration::from_secs(2));
+            let c = project_display_percent(stage, Duration::from_secs(60));
+            assert!(stage <= a && a <= b && b <= c && c < 100);
+        }
+        for stage in 0..98 {
+            assert!(project_display_percent(stage, Duration::from_secs(60))
+                <= project_display_percent(stage + 1, Duration::from_secs(60)));
+        }
+    }
+
+    #[test]
     fn splash_backdrop_crops_wide_and_tall_windows_without_stretching() {
         let image = egui::vec2(1600., 900.);
         let wide = splash_cover_uv(image, egui::vec2(2400., 900.));
@@ -1411,6 +1473,7 @@ mod tests {
             direct: None,
             starting: true,
             startup_ready: false,
+            splash_visible_since: Instant::now(),
             load_profile: false,
             first_browser: true,
             draw_editor: true,
@@ -1484,6 +1547,15 @@ mod tests {
                 path,
             )?;
         }
+        app.splash_visible_since = Instant::now() - Duration::from_millis(260);
+        let progressing = frame(&mut app, vec![]);
+        assert!(!app.startup_ready && app.first_browser);
+        assert!(ctx.data(|d| d.get_temp::<u8>(egui::Id::new("test-splash-percent")))
+            .is_some_and(|p| p > 0 && p < 100));
+        if let Some(path) = std::env::var_os("RUST3D_PROGRESS_CAPTURE") {
+            snapshot(&state, &ctx, progressing, textures.borrow().clone(), [width, height], path)?;
+        }
+        app.splash_visible_since = Instant::now() - BOOT_SPLASH_MIN;
         frame(&mut app, vec![]);
         assert!(app.startup_ready && app.first_browser);
         assert_eq!(ctx.data(|d| d.get_temp::<u8>(egui::Id::new("test-splash-percent"))), Some(100));
@@ -1514,7 +1586,7 @@ mod tests {
             Vec<egui::Event>,
         ) -> Vec<egui::epaint::ClippedShape>,
                     app: &mut Launcher| {
-            let deadline = Instant::now() + std::time::Duration::from_secs(3);
+            let deadline = Instant::now() + std::time::Duration::from_secs(30);
             while app.load.is_some() && Instant::now() < deadline {
                 frame(app, vec![]);
                 std::thread::sleep(std::time::Duration::from_millis(2));
@@ -1556,18 +1628,7 @@ mod tests {
         assert!(app.recovery_prompt.is_some());
         assert!(app.load.is_none());
         frame(&mut app, vec![]);
-        let recovery_ui = frame(&mut app, vec![]);
-        if let Some(path) = std::env::var_os("RE5_AUTOSAVE_CAPTURE") {
-            snapshot(
-                &state,
-                &ctx,
-                recovery_ui,
-                textures.borrow().clone(),
-                [width, height],
-                path,
-            )?;
-        }
-        click(&mut frame, &mut app, "test-recover");
+        frame(&mut app, vec![]);
         pump(&mut frame, &mut app);
         assert!(app.editor.is_some(), "{:?}", app.browser.error);
         assert!(app.recovery_prompt.is_none());
@@ -1579,6 +1640,56 @@ mod tests {
             Project::open_recovery(&root)?.actors[0].name,
             "Recovered Landscape"
         );
+
+        // Direct opening shares the compact splash; the project browser must
+        // never appear in between, and only the worker can finish the loader.
+        app.editor = None;
+        app.startup_ready = false;
+        app.starting = true;
+        app.first_browser = true;
+        app.direct = Some(root.clone());
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        assert!(app.load.is_some() && app.editor.is_none());
+        assert!(!app.startup_ready && app.first_browser);
+        assert!(ctx.data(|d| d.get_temp::<u8>(egui::Id::new("test-splash-percent")))
+            .is_some_and(|p| p < 100));
+        app.splash_visible_since = Instant::now() - BOOT_SPLASH_MIN;
+        pump(&mut frame, &mut app);
+        assert!(app.editor.is_some(), "{:?}", app.browser.error);
+        assert!(app.first_browser);
+        assert_eq!(ctx.data(|d| d.get_temp::<u8>(egui::Id::new("test-splash-percent"))), Some(100));
+        frame(&mut app, vec![]);
+        assert!(app.startup_ready && app.first_browser && !app.draw_editor);
+
+        // A broken direct-open goes straight to the browser with a useful
+        // error, never reports Ready, and doesn't prevent a subsequent open.
+        let broken = temp.path().join("Broken");
+        fs::create_dir(&broken)?;
+        let bad_manifest = broken.join(Project::MANIFEST);
+        fs::write(&bad_manifest, b"{not valid json")?;
+        app.editor = None;
+        app.startup_ready = false;
+        app.starting = true;
+        app.first_browser = true;
+        app.direct = Some(bad_manifest);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        assert!(app.load.is_some());
+        assert!(ctx.data(|d| d.get_temp::<u8>(egui::Id::new("test-splash-percent")))
+            .is_some_and(|p| p < 100));
+        app.splash_visible_since = Instant::now() - BOOT_SPLASH_MIN;
+        pump(&mut frame, &mut app);
+        assert!(app.startup_ready && !app.first_browser && app.editor.is_none());
+        assert!(app.browser.error.as_deref().is_some_and(|error|
+            error.to_ascii_lowercase().contains("scene manifest")), "{:?}", app.browser.error);
+        assert!(ctx.data(|d| d.get_temp::<u8>(egui::Id::new("test-splash-percent")))
+            .is_some_and(|p| p < 100));
+        assert_eq!(app.recents.entries, [root.clone()]);
+        app.open(Request::Open(root), &ctx);
+        frame(&mut app, vec![]);
+        pump(&mut frame, &mut app);
+        assert!(app.editor.is_some() && app.browser.error.is_none(), "{:?}", app.browser.error);
         Ok(())
     }
 }

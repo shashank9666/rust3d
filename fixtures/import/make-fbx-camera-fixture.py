@@ -36,6 +36,27 @@ for frame, location, rotation, focal in [
     camera.keyframe_insert("rotation_euler", frame=frame)
     camera.data.keyframe_insert("lens", frame=frame)
 
+multiple_takes = "--takes" in sys.argv
+if multiple_takes:
+    data = camera.animation_data
+    first = data.action
+    first.name = "Wide Move"
+    data.action = None
+    camera.data.animation_data_clear()
+    camera.data.lens = 40
+    for frame, x in [(1, -1.0), (13, -2.0), (25, -3.0)]:
+        camera.location = (x, -5.0, 1.8)
+        camera.rotation_euler = (1.3, -0.1, 0.06)
+        camera.keyframe_insert("location", frame=frame)
+        camera.keyframe_insert("rotation_euler", frame=frame)
+    second = data.action
+    second.name = "Reverse Move"
+    data.action = None
+    track = data.nla_tracks.new()
+    for name, frame, action in [("Wide Move", 1, first), ("Reverse Move", 31, second)]:
+        track.strips.new(name, frame, action).name = name
+    scene.frame_end = 55
+
 objects = [parent, camera]
 if "--multiple" in sys.argv:
     close = bpy.data.objects.new("Close Camera", camera.data.copy())
@@ -61,7 +82,7 @@ for obj in objects:
 bpy.context.view_layer.objects.active = camera
 path = Path(sys.argv[sys.argv.index("--") + 1])
 bpy.ops.export_scene.fbx(filepath=str(path), use_selection=True, object_types={'EMPTY','CAMERA'},
-                         bake_anim_use_all_actions=False, bake_anim_use_nla_strips=False,
+                         bake_anim_use_all_actions=False, bake_anim_use_nla_strips=multiple_takes,
                          bake_anim_simplify_factor=0., axis_forward="-Z", axis_up="Y")
 if "--ortho-zoom" in sys.argv:
     # Blender bakes camera focal length but not OrthoZoom in its FBX exporter.

@@ -1,5 +1,7 @@
 # Projects and files
 
+Rust3D starts with a compact splash. The moving progress bar is an estimate; a project only shows Ready after it has loaded. Opening a project directly keeps the splash visible until the editor is ready, without flashing the Project Browser. If loading fails, the Project Browser opens with the error so you can choose another project.
+
 | Project path | Purpose |
 | --- | --- |
 | `scene.re5.json` | Project entry and main level manifest |

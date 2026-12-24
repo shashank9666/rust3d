@@ -33,8 +33,27 @@ for frame, location, rotation, focal in [
     camera.keyframe_insert("rotation_euler", frame=frame)
     camera.data.keyframe_insert("lens", frame=frame)
 
+objects = [parent, camera]
+if "--multiple" in sys.argv:
+    close = bpy.data.objects.new("Close Camera", camera.data.copy())
+    scene.collection.objects.link(close)
+    close.data.animation_data_clear()
+    close.rotation_euler = (1.4, -0.25, -0.1)
+    for frame, x, focal in [(1, -3.0, 52), (13, -2.0, 70), (25, -1.0, 85)]:
+        close.location = (x, -4.0, 1.8)
+        close.data.lens = focal
+        close.keyframe_insert("location", frame=frame)
+        close.data.keyframe_insert("lens", frame=frame)
+    still = bpy.data.objects.new("Static Camera", camera.data.copy())
+    still.data.animation_data_clear()
+    still.data.lens = 28
+    still.location = (0.0, -7.0, 3.0)
+    still.rotation_euler = (1.1, 0.0, 0.0)
+    scene.collection.objects.link(still)
+    objects += [close, still]
+
 scene.frame_set(1)
-for obj in [parent, camera]:
+for obj in objects:
     obj.select_set(True)
 bpy.context.view_layer.objects.active = camera
 path = Path(sys.argv[sys.argv.index("--") + 1])

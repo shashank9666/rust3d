@@ -1,4 +1,4 @@
-//! Import a self-contained perspective FBX camera into normal scene and Sequencer tracks.
+//! Import perspective FBX cameras into normal scene and Sequencer tracks.
 use super::*;
 use crate::{project::{CineLens, SceneActor, SceneActorKind}, sequence::{Interpolation, Pose}};
 use anyhow::{ensure, Context, Result};
@@ -7,6 +7,7 @@ use std::{fs::File, io::Read, path::Path};
 
 const MAX_FILE: usize = 16 * 1024 * 1024;
 const TRACK_FRAMES: usize = 1801;
+const MAX_CAMERAS: usize = 8;
 const MEMORY: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug)]
@@ -78,7 +79,7 @@ fn camera_frame(node: &ufbx::Node) -> Result<Frame> {
     })
 }
 
-fn read_camera(path: &Path, fps: u32) -> Result<CameraTake> {
+fn read_cameras(path: &Path, fps: u32) -> Result<Vec<CameraTake>> {
     ensure!(path.extension().and_then(|v| v.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("fbx")),
         "Choose an FBX camera file");
     let file = File::open(path).context("Open FBX camera file")?;
@@ -101,41 +102,50 @@ fn read_camera(path: &Path, fps: u32) -> Result<CameraTake> {
     }).map_err(|err| anyhow::anyhow!("Cannot load FBX camera: {err:?}"))?;
     ensure!(scene.nodes.len() <= 256 && scene.anim_curves.len() <= 8192 && scene.anim_layers.len() <= 16,
         "FBX exceeds the camera importer scene budget; export just the camera");
-    let mut cameras = scene.nodes.iter().filter(|node| node.camera.is_some());
-    let camera = cameras.next().context("FBX contains no perspective camera node")?;
-    ensure!(cameras.next().is_none(), "Export one FBX camera at a time");
-    let node_id = camera.element.typed_id;
-    let name: String = camera.element.name.chars().filter(|c| !c.is_control()).take(96).collect();
-    let name = if name.trim().is_empty() { "FBX Camera".into() } else { name.trim().into() };
-
-    ensure!(scene.anim_stacks.len() <= 1, "Export the camera with only one FBX animation take");
-    let frames: Vec<Frame> = if let Some(take) = scene.anim_stacks.get(0) {
+    let cameras: Vec<_> = scene.nodes.iter().filter(|node| node.camera.is_some()).collect();
+    ensure!(!cameras.is_empty(), "FBX contains no camera nodes");
+    ensure!(cameras.len() <= MAX_CAMERAS, "Import up to {MAX_CAMERAS} FBX cameras at a time");
+    let name = |camera: &ufbx::Node| {
+        let name: String = camera.element.name.chars().filter(|c| !c.is_control()).take(96).collect();
+        if name.trim().is_empty() { "FBX Camera".into() } else { name.trim().to_owned() }
+    };
+    let mut sampled: Vec<_> = cameras.iter()
+        .map(|camera| (camera.element.typed_id, name(camera), Vec::new())).collect();
+    ensure!(scene.anim_stacks.len() <= 1, "Export the FBX with only one shared animation take");
+    if let Some(take) = scene.anim_stacks.get(0) {
         let duration = take.time_end - take.time_begin;
         let segments = (duration * f64::from(fps)).round();
         ensure!(take.time_begin.is_finite() && duration >= 0. && (0. ..TRACK_FRAMES as f64).contains(&segments),
             "FBX camera take exceeds the import frame limit");
         let steps = segments as usize;
-        let mut frames = Vec::with_capacity(steps + 1);
         for i in 0..=steps {
             let time = take.time_begin + duration * i as f64 / steps.max(1) as f64;
             let evaluated = ufbx::evaluate_scene(&scene, &take.anim, time, ufbx::EvaluateOpts {
                 temp_allocator: allocation(), result_allocator: allocation(), ..Default::default()
             }).map_err(|err| anyhow::anyhow!("Cannot evaluate FBX camera: {err:?}"))?;
-            let node = evaluated.nodes.iter().find(|node| node.element.typed_id == node_id)
-                .context("Evaluated FBX camera node is missing")?;
-            let mut frame = camera_frame(node)?;
-            if let Some(last) = frames.last().map(|prev: &Frame| prev.pose.rotation) {
-                for axis in 0..3 {
-                    frame.pose.rotation[axis] += 360. * ((last[axis] - frame.pose.rotation[axis]) / 360.).round();
+            for (id, name, frames) in &mut sampled {
+                let node = evaluated.nodes.iter().find(|node| node.element.typed_id == *id)
+                    .with_context(|| format!("Evaluated FBX camera {name} is missing"))?;
+                let mut frame = camera_frame(node).with_context(|| format!("FBX camera {name}"))?;
+                if let Some(last) = frames.last().map(|prev: &Frame| prev.pose.rotation) {
+                    for axis in 0..3 {
+                        frame.pose.rotation[axis] += 360. * ((last[axis] - frame.pose.rotation[axis]) / 360.).round();
+                    }
                 }
+                frames.push(frame);
             }
-            frames.push(frame);
         }
-        frames
     } else {
-        vec![camera_frame(camera)?]
-    };
+        for (camera, (_, name, frames)) in cameras.into_iter().zip(&mut sampled) {
+            frames.push(camera_frame(camera).with_context(|| format!("FBX camera {name}"))?);
+        }
+    }
+    sampled.into_iter().map(|(_, name, frames)| {
+        camera_take(name.clone(), frames).with_context(|| format!("FBX camera {name}"))
+    }).collect()
+}
 
+fn camera_take(name: String, mut frames: Vec<Frame>) -> Result<CameraTake> {
     let first = frames[0];
     ensure!(frames.iter().all(|frame| (frame.aspect - first.aspect).abs() < 1e-4),
         "Animated FBX film gate aspect is not supported");
@@ -154,25 +164,53 @@ fn read_camera(path: &Path, fps: u32) -> Result<CameraTake> {
     // Variable clipping is not representable as a normal Rust3D lens track.
     ensure!(frames.iter().all(|frame| (frame.near - first.near).abs() < 1e-5
         && (frame.far - first.far).abs() < 1e-3), "Animated FBX clipping planes are not supported");
-    let animated = frames.len() > 1;
+    let moved = frames.iter().any(|frame| {
+        frame.pose.position.distance(first.pose.position) > 1e-6
+            || frame.pose.rotation.distance(first.pose.rotation) > 1e-4
+    });
+    let zoom = frames.iter().any(|frame| (frame.tan_y - first.tan_y).abs() > 1e-6);
+    if !moved && !zoom {
+        frames.truncate(1);
+    }
+    let animated = moved;
     Ok(CameraTake { name, lens, frames, animated })
 }
 
-fn install_camera(project: &mut Project, take: CameraTake, start: u32) -> Result<usize> {
-    let first = take.frames[0];
-    let next = project.actors.len();
+fn install_cameras(project: &mut Project, takes: Vec<CameraTake>, start: u32) -> Result<std::ops::Range<usize>> {
+    let first_actor = project.actors.len();
+    let first_asset = project.assets.len();
+    ensure!(first_actor + takes.len() <= 1024, "The scene supports up to 1024 objects");
     let mut sequence = project.sequence.clone();
-    let end = start.checked_add(take.frames.len() as u32 - 1).context("FBX camera time overflow")?;
-    ensure!(end <= sequence.last_frame(), "Extend the sequence or choose an earlier playhead for the FBX take");
+    let result = (|| -> Result<()> {
+        for take in takes {
+            let first = take.frames[0];
+            let next = project.actors.len();
+            let end = start.checked_add(take.frames.len() as u32 - 1).context("FBX camera time overflow")?;
+            ensure!(end <= sequence.last_frame(), "Extend the sequence or choose an earlier playhead for the FBX take");
+            if take.animated {
+                for (offset, frame) in take.frames.iter().enumerate() {
+                    sequence.key(next, start + offset as u32, frame.pose)?;
+                }
+            }
+            let index = project.place_scene_actor(SceneActorKind::CineCamera, first.pose.position)?;
+            apply_camera(project, index, take, start);
+        }
+        sequence.validate(&project.actors)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        project.actors.truncate(first_actor);
+        project.assets.truncate(first_asset);
+        return Err(error);
+    }
+    project.sequence = sequence;
+    Ok(first_actor..project.actors.len())
+}
+
+fn apply_camera(project: &mut Project, index: usize, take: CameraTake, start: u32) {
+    let first = take.frames[0];
     let focal = |frame: Frame| take.lens.sensor_height_mm / (2. * frame.tan_y);
     let zoom = take.frames.iter().any(|frame| (frame.tan_y - first.tan_y).abs() > 1e-6);
-    if take.animated {
-        for (offset, frame) in take.frames.iter().enumerate() {
-            sequence.key(next, start + offset as u32, frame.pose)?;
-        }
-    }
-    let assets = project.assets.len();
-    let index = project.place_scene_actor(SceneActorKind::CineCamera, first.pose.position)?;
     let mut name = take.name.clone();
     let mut suffix = 2;
     while project.actors[..index].iter().any(|actor| actor.name == name) {
@@ -192,23 +230,16 @@ fn install_camera(project: &mut Project, take: CameraTake, start: u32) -> Result
         actor.lens_keys.focal = take.frames.iter().enumerate()
             .map(|(offset, frame)| (start + offset as u32, focal(*frame))).collect();
     }
-    if let Err(error) = sequence.validate(&project.actors) {
-        project.actors.truncate(next);
-        project.assets.truncate(assets);
-        return Err(error);
-    }
-    project.sequence = sequence;
-    Ok(index)
 }
 
 impl Editor {
     pub(in crate::editor) fn import_fbx_camera_file(&mut self, path: &Path) -> Result<usize> {
-        let take = read_camera(path, self.project.sequence.fps)?;
+        let takes = read_cameras(path, self.project.sequence.fps)?;
         let before = self.history_snapshot();
-        let index = install_camera(&mut self.project, take, self.transport.frame())?;
-        let asset = self.project.actors[index].asset;
-        if asset == self.meshes.len() {
-            self.meshes.push(self.gpu.upload(&self.project.assets[asset].mesh));
+        let imported = install_cameras(&mut self.project, takes, self.transport.frame())?;
+        let index = imported.start;
+        while self.meshes.len() < self.project.assets.len() {
+            self.meshes.push(self.gpu.upload(&self.project.assets[self.meshes.len()].mesh));
         }
         self.transport.pause();
         self.show_sequencer = true;
@@ -217,7 +248,12 @@ impl Editor {
         self.actors_search.clear();
         self.dirty = true;
         self.record_edit("Import FBX Camera", before);
-        self.status = (true, format!("Imported FBX camera {}", self.project.actors[index].name));
+        let status = if imported.len() == 1 {
+            format!("Imported FBX camera {}", self.project.actors[index].name)
+        } else {
+            format!("Imported {} FBX cameras. Existing cuts unchanged.", imported.len())
+        };
+        self.status = (true, status);
         Ok(index)
     }
 }
@@ -250,7 +286,9 @@ mod tests {
 
     #[test]
     fn native_fbx_camera_matches_blender_world_pose_and_reopens() -> Result<()> {
-        let take = read_camera(&fixture(), 24)?;
+        let takes = read_cameras(&fixture(), 24)?;
+        assert_eq!(takes.len(), 1);
+        let take = &takes[0];
         assert_eq!(take.name, "Panel Camera");
         assert_eq!(take.frames.len(), 25);
         assert!(take.animated);
@@ -260,10 +298,10 @@ mod tests {
         let previous = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::ZERO)?;
         project.sequence.set_cut(0, previous, &project.actors)?;
         let end = project.sequence.last_frame();
-        assert!(install_camera(&mut project, read_camera(&fixture(), 24)?, end).is_err());
+        assert!(install_cameras(&mut project, read_cameras(&fixture(), 24)?, end).is_err());
         assert_eq!(project.actors.len(), 1);
         assert!(project.sequence.tracks.is_empty());
-        let actor = install_camera(&mut project, take, 8)?;
+        let actor = install_cameras(&mut project, takes, 8)?.start;
         project.save()?;
         let loaded = Project::open_existing(&project.root)?;
         assert_eq!(loaded.sequence.cut_at(22), Some(previous));
@@ -290,16 +328,38 @@ mod tests {
         Ok(())
     }
 
+    fn multi_fixture() -> PathBuf {
+        fixture().with_file_name("multi-perspective-cameras.fbx")
+    }
+
+    #[test]
+    fn native_fbx_camera_batch_rolls_back_all_actors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::create(dir.path(), "Camera Batch")?;
+        let mut takes = read_cameras(&multi_fixture(), 24)?;
+        assert_eq!(takes.len(), 3);
+        assert!(takes.iter().any(|take| take.name == "Static Camera" && take.frames.len() == 1));
+        // Fail placement after the first cameras have already been appended.
+        takes.last_mut().unwrap().frames[0].pose.position.x = f32::NAN;
+        assert!(install_cameras(&mut project, takes, 8).is_err());
+        assert!(project.actors.is_empty());
+        assert!(project.assets.is_empty());
+        assert!(project.sequence.tracks.is_empty());
+        Ok(())
+    }
+
     #[test]
     #[ignore = "native wgpu adapter required"]
-    fn native_fbx_camera_file_menu_creates_one_undoable_sequencer_take() -> Result<()> {
+    fn native_fbx_camera_file_menu_imports_entire_batch_with_one_undo() -> Result<()> {
         let gpu = crate::editor::tests::offscreen_gpu()?;
         let dir = tempfile::tempdir()?;
         let mut app = Editor::from_project(Viewport::new(&gpu), Project::open(dir.path())?)?;
+        let existing = app.project.place_scene_actor(SceneActorKind::CineCamera, Vec3::ZERO)?;
+        app.project.sequence.set_cut(0, existing, &app.project.actors)?;
         app.seek_sequence(15);
         let ctx = egui::Context::default();
         theme(&ctx);
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new("test-fbx-camera-path"), fixture()));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("test-fbx-camera-path"), multi_fixture()));
         let draw = |app: &mut Editor, events| {
             let _ = ctx.run(egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200., 900.))),
@@ -317,27 +377,42 @@ mod tests {
                 pos: point, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
             }]);
         }
-        assert_eq!(app.project.actors.len(), prior + 1, "{}", app.status.1);
+        assert_eq!(app.project.actors.len(), prior + 3, "{}", app.status.1);
         assert_eq!(app.selected_actor, Some(prior));
-        assert!(app.status.1.contains("Imported FBX camera Panel Camera"));
+        assert!(app.status.1.contains("Imported 3 FBX cameras"));
+        assert_eq!(app.project.sequence.cut_at(27), Some(existing));
         assert_eq!(app.transport.frame(), 15);
         assert!(app.show_sequencer);
-        assert_eq!(app.project.sequence.tracks[&prior].keys().next(), Some(&15));
+        let find = |p: &Project, name| p.actors.iter().position(|a| a.name == name).unwrap();
+        let panel = find(&app.project, "Panel Camera");
+        let close = find(&app.project, "Close Camera");
+        let still = find(&app.project, "Static Camera");
+        assert_eq!(app.project.sequence.tracks[&panel].keys().next(), Some(&15));
+        assert_eq!(app.project.sequence.tracks[&close].keys().next(), Some(&15));
+        assert!(!app.project.sequence.tracks.contains_key(&still));
+        assert!(app.project.actors[still].lens_keys.focal.is_empty());
         app.seek_sequence(27);
-        let (view, settings) = app.resolved_scene_camera_at(prior).context("No imported camera preview")?;
-        let (p, fov) = (view.ray_for(1., glam::Vec2::ZERO, settings.view_config(Default::default())).0, settings.fov_deg);
-        let (eye, _, _) = expected(1);
-        assert!(p.distance(eye) < 0.002);
-        assert!((settings.lens.unwrap().focal_length(fov) - 45.).abs() < 0.01);
+        for (actor, eye, focal) in [
+            (panel, expected(1).0, 45.),
+            (close, Vec3::new(-2., 1.8, 4.), 70.),
+            (still, Vec3::new(0., 3., 7.), 28.),
+        ] {
+            let (view, settings) = app.resolved_scene_camera_at(actor).context("No imported camera preview")?;
+            assert!(view.eye().distance(eye) < 0.002, "{:?} != {eye:?}", view.eye());
+            assert!((settings.lens.unwrap().focal_length(settings.fov_deg) - focal).abs() < 0.01);
+        }
         app.run_command(&ctx, crate::editor::commands::Action::Undo);
         assert_eq!(app.project.actors.len(), prior);
-        assert!(!app.project.sequence.tracks.contains_key(&prior));
+        assert!(!app.project.sequence.tracks.contains_key(&panel));
+        assert!(!app.project.sequence.tracks.contains_key(&close));
+        assert_eq!(app.project.sequence.cut_at(27), Some(existing));
         app.run_command(&ctx, crate::editor::commands::Action::Redo);
-        assert_eq!(app.project.actors.len(), prior + 1);
-        assert_eq!(app.project.sequence.tracks[&prior].len(), 25);
+        assert_eq!(app.project.actors.len(), prior + 3);
         assert!(app.save());
         let reopened = Project::open_existing(&app.project.root)?;
-        assert_eq!(reopened.sequence.tracks[&prior].len(), 25);
+        assert_eq!(reopened.sequence.tracks[&panel].len(), 25);
+        assert_eq!(reopened.actors[close].lens_keys.focal.len(), 25);
+        assert_eq!(reopened.sequence.cut_at(27), Some(existing));
         Ok(())
     }
 }

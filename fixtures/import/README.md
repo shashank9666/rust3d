@@ -11,3 +11,5 @@
 - `animated-perspective-camera.fbx`: Original parented perspective camera with three authored poses, animated zoom, and known metre clipping planes. Generate with `blender --background --factory-startup --python fixtures/import/make-fbx-camera-fixture.py -- fixtures/import/animated-perspective-camera.fbx`.
 - `quad.obj`: An untextured quad with relative (negative) vertex indices.
 - `material-panels.glb`: Original two-material regression model with embedded PNG base color, metallic/roughness and normal maps. Its second UV set intentionally reverses the first.
+
+- multi-perspective-cameras.fbx: original Blender scene with two moving/zooming cameras and one still camera on a shared take; regenerate with make-fbx-camera-fixture.py and --multiple after the output path.

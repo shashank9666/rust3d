@@ -1779,15 +1779,18 @@ fn modeled_copy_preserves_source_and_simulation_reopens() -> Result<()> {
             |ctx| app.draw(ctx),
         );
     };
-    app.transport.seek(12);
-    draw(&mut app);
+    let refresh_at = |app: &mut Editor, frame| {
+        app.transport.seek(frame);
+        app.run_sequence_shortcut(commands::Action::SeqPlay);
+        app.refresh_physics();
+    };
+    refresh_at(&mut app, 12);
     let sampled = app.physics_preview.transforms[&index];
     assert!(sampled.w_axis.y < initial - 0.5);
+    draw(&mut app);
     assert!(app.gpu.active_particle_meshes() > 0);
-    app.transport.seek(24);
-    draw(&mut app);
-    app.transport.seek(12);
-    draw(&mut app);
+    refresh_at(&mut app, 24);
+    refresh_at(&mut app, 12);
     assert_eq!(app.physics_preview.transforms[&index], sampled);
     assert_eq!(app.project.actors[index].position.y, initial);
     app.project.save()?;
@@ -2844,5 +2847,63 @@ fn widget_blueprint_actor_action_changes_viewport_without_editing_scene() -> Res
     app.widget_ui.open = false;
     draw(&mut app, vec![]);
     assert!(app.widget_ui.actor_visible(sun, true));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a native adapter and R3D_PHYSICS_RECOVERY fixture directory"]
+fn vrm_playback_lands_on_recovered_landscape() -> Result<()> {
+    let root = std::env::var_os("R3D_PHYSICS_RECOVERY")
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow::anyhow!("Set R3D_PHYSICS_RECOVERY"))?;
+    let mut project = if root.join("scene.autosave.re5.json").is_file() {
+        Project::open_recovery(&root)?
+    } else {
+        Project::open_existing(&root)?
+    };
+    let actor = project.actors.iter().position(|a| a.name == "cyberpunk_girl")
+        .ok_or_else(|| anyhow::anyhow!("Fixture needs cyberpunk_girl"))?;
+    project.actors[actor].physics = Some(crate::physics::PhysicsSettings {
+        enabled: true,
+        ..Default::default()
+    });
+    let authored = project.actors[actor].position;
+    let gpu = offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;
+    let info = gpu.adapter.get_info();
+    eprintln!("{} ({:?})", info.name, info.backend);
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    let ctx = egui::Context::default();
+    app.run_sequence_shortcut(commands::Action::SeqPlay);
+    assert!(app.transport.playing);
+    let fps = app.project.sequence.fps;
+    for _ in 0..8 {
+        app.transport.tick(0.25, fps);
+    }
+    assert_eq!(app.transport.frame(), 2 * fps);
+    app.refresh_physics();
+    let item = &app.project.actors[actor];
+    let (_, map, terrain) = app.project.physics_landscape().unwrap();
+    let mesh = &app.meshes[item.asset];
+    let (min, max) = Viewport::local_bounds(mesh).unwrap();
+    let world = app.actor_visual_transform(actor, item);
+    let pivot = world.transform_point3((min + max) * 0.5);
+    let floor = map.height(terrain, pivot.x, pivot.z).unwrap();
+    let rendered = world.transform_point3(min).y;
+    eprintln!("Play frame {}: landscape Y={floor:.4}, collider bottom Y={rendered:.4}", app.transport.frame());
+    assert!(floor < -0.1, "fixture should cover landscape below Floor Y = 0");
+    assert!((rendered - floor).abs() < 0.005, "collider is not grounded on landscape");
+    assert_eq!(item.position, authored, "Play must not mutate authored placement");
+    app.run_sequence_shortcut(commands::Action::SeqPause);
+    assert_eq!(app.transport.frame(), 2 * fps);
+    assert_eq!(app.actor_visual_transform(actor, &app.project.actors[actor]).w_axis.truncate(), authored);
+    app.project.actors[actor].position.y += 2.;
+    app.refresh_physics();
+    let edited = app.project.actors[actor].position;
+    assert_eq!(app.actor_visual_transform(actor, &app.project.actors[actor]).w_axis.truncate(), edited);
+    app.run_sequence_shortcut(commands::Action::SeqPlay);
+    app.refresh_physics();
+    let display = app.actor_visual_transform(actor, &app.project.actors[actor]);
+    assert!((display.transform_point3(min).y - floor).abs() < 0.005);
+    assert_eq!(app.project.actors[actor].position, edited);
     Ok(())
 }

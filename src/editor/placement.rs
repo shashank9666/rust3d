@@ -161,7 +161,7 @@ impl Editor {
     }
 
     pub(super) fn actor_visual_transform(&self, index: usize, actor: &Actor) -> Mat4 {
-        if self.gizmo_pose(index).is_none() {
+        if self.transport.playing && self.gizmo_pose(index).is_none() {
             if let Some(matrix) = self.physics_preview.transforms.get(&index) {
                 return *matrix;
             }

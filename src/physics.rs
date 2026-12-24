@@ -23,6 +23,7 @@ pub struct PhysicsSettings {
     pub gravity_scale: f32,
     pub restitution: f32,
     pub linear_velocity: Vec3,
+    /// Fallback ground plane used only when no visible landscape covers the body.
     pub floor_height: f32,
 }
 
@@ -155,9 +156,11 @@ impl State {
         if self.inverse_mass == 0.0 {
             return;
         }
+        // The plane is a fallback, not a second surface under the whole scene.
+        // Otherwise a valley below Floor Y leaves characters resting in midair.
         let floor = ground(self.center.x, self.center.z)
             .filter(|height| height.is_finite())
-            .map_or(self.floor, |height| self.floor.max(height));
+            .unwrap_or(self.floor);
         if self.center.y - self.half.y >= floor {
             return;
         }
@@ -483,6 +486,20 @@ mod tests {
         let rewind = sample(0.5);
         assert_eq!(rewind, sample(0.5));
         Ok(())
+    }
+
+    #[test]
+    fn landscape_below_floor_takes_priority_but_holes_use_fallback() {
+        let mut grounded = body(0., 2.);
+        grounded.settings.restitution = 0.;
+        let mut over_hole = grounded;
+        over_hole.transform.w_axis.x = 3.;
+        let mut solver = Playback::new(vec![(0, grounded), (1, over_hole)]);
+        let ground = |x: f32, _| (x < 1.).then_some(-0.75);
+        assert_eq!(solver.transforms(2., ground)[&0].w_axis.y, -0.25);
+        assert_eq!(solver.transforms(2., ground)[&1].w_axis.y, 0.5);
+        assert_eq!(solver.transforms(0., ground)[&0], grounded.transform);
+        assert_eq!(solver.transforms(2., ground)[&0].w_axis.y, -0.25);
     }
 
     #[test]

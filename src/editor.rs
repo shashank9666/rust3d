@@ -1670,14 +1670,19 @@ impl Editor {
                     });
                     reset_vector_header(ui, "Initial velocity (units/sec)", &mut body.linear_velocity, defaults.linear_velocity);
                     xyz(ui, &mut body.linear_velocity, -250.0..=250., 0.1, None);
-                    ui.weak("Starts from the frame 0 transform key, or the actor pose if absent. Play or scrub forward to see simulation; later transform keys do not drive this body.");
-                    ui.weak("Contacts upright, visible Landscape above the Floor Y plane. Mesh colliders use box bounds.");
+                    ui.weak("Play previews physics from the frame 0 transform key (or actor pose). Pause or scrub to edit authored placement. Later transform keys do not drive simulation.");
+                    ui.weak("Contacts upright, visible Landscape at its actual height. Floor Y is used only where there is no Landscape surface. Mesh colliders use box bounds.");
                 }
             }
         });
     }
 
     fn refresh_physics(&mut self) {
+        // Keep solver checkpoints for replay, but never sample or display
+        // physics while authoring at a paused or scrubbed frame.
+        if !self.transport.playing {
+            return;
+        }
         let inputs = physics_inputs(&self.project, |_, a| self.meshes.get(a.asset));
         let time = self.transport.frame() as f32 / self.project.sequence.fps.max(1) as f32;
         let ground = (!inputs.is_empty()).then(|| self.project.physics_landscape()).flatten();

@@ -1172,6 +1172,75 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "native wgpu adapter required"]
+    fn physics_actor_can_be_moved_after_pause() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = offscreen_gpu()?;
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let project = Project::create(dir.path(), "Physics Edit")?;
+        let mut app = Editor::from_project(Viewport::new(&state), project)?;
+        let demo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/demo/Studio sculpture.obj");
+        assert!(app.import_file(demo, false));
+        app.place_selected();
+        app.drawer_open = false;
+        app.frame_selected();
+        app.gizmo.mode = Mode::Move;
+        app.settings.translation_step = 0.25;
+        let index = app.selected_actor.unwrap();
+        app.project.actors[index].physics = Some(crate::physics::PhysicsSettings {
+            enabled: true,
+            linear_velocity: Vec3::X * 3.,
+            ..Default::default()
+        });
+        let draw = |app: &mut Editor, events| {
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1136., 680.))),
+                events,
+                ..Default::default()
+            }, |c| app.draw(c));
+        };
+        let button = |pos, pressed| vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        }];
+        app.transport.seek(24);
+        app.run_sequence_shortcut(super::super::commands::Action::SeqPlay);
+        app.refresh_physics();
+        let authored = app.project.actors[index].position;
+        let world = |app: &Editor| app.actor_visual_transform(index, &app.project.actors[index])
+            .w_axis.truncate();
+        assert_ne!(world(&app), authored);
+        app.run_sequence_shortcut(super::super::commands::Action::SeqPause);
+        assert_eq!(app.transport.frame(), 24);
+        for _ in 0..3 {
+            draw(&mut app, vec![]);
+        }
+        assert_eq!(world(&app), authored);
+        let rect = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new("test-viewport-rect"))).unwrap();
+        let (_, _, guide) = app.gizmo_guide(rect).unwrap();
+        let handle = guide.axis(0).unwrap();
+        let direction = (handle - guide.origin).normalized();
+        let perpendicular = egui::vec2(-direction.y, direction.x);
+        let from = guide.origin + (handle - guide.origin) * 0.88 + perpendicular * 10.;
+        let to = from + direction * 45.;
+        draw(&mut app, button(from, true));
+        assert!(app.gizmo_active());
+        draw(&mut app, vec![egui::Event::PointerMoved(to)]);
+        assert!(app.gizmo_pose(index).is_some());
+        draw(&mut app, button(to, false));
+        draw(&mut app, vec![]);
+        let moved = app.project.actors[index].position;
+        assert_ne!(moved.x, authored.x);
+        assert_eq!(moved.yz(), authored.yz());
+        assert_eq!(world(&app), moved, "physics must not override the released gizmo");
+        assert_eq!(app.transport.frame(), 24);
+        assert!(app.save());
+        assert_eq!(Project::open(&app.project.root)?.actors[index].position, moved);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "native wgpu adapter required; RE5_GIZMO_CAPTURE is optional"]
     fn editor_shortcuts_pick_and_drag_actual_gizmos() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;

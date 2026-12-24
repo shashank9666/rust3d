@@ -16,6 +16,7 @@
 | [Motion and measurement](motion-and-measurement.md) | Transform retiming, onion skins, motion trails, Game View and measurement |
 | [Rendering and export](rendering-and-export.md) | Preview settings, image sequences, movies and troubleshooting |
 | [Renderer Preview](renderer-preview.md) | Custom shaders, MCP, and experimental rendering |
+| [Animation Blueprints](animation-blueprints.md) | 1D clip blending from a timeline signal |
 | [Widget Blueprint Studio](widget-blueprints.md) | Widget layout, visual scripting and interactive preview |
 | [UE5 gap checklist progress](ue5-gap-progress.md) | Original checklist, verified items, remaining work |
 | [Architecture and testing](development.md) | Source map, build checks and contributions |

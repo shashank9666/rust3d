@@ -292,6 +292,7 @@ struct RawBinding {
     mesh: usize,
     index: usize,
     name: String,
+    semantic: Option<String>,
 }
 
 #[derive(Default)]
@@ -448,13 +449,14 @@ impl Bindings {
                 if bound.contains(&(mesh, index)) {
                     continue;
                 }
-                let name = names
-                    .and_then(|names| names.get(index))
-                    .and_then(Value::as_str)
-                    .map(clean_raw_name)
+                let authored = names.and_then(|names| names.get(index)).and_then(Value::as_str);
+                let semantic = authored.filter(|name| {
+                    !name.trim().is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
+                }).map(str::to_owned);
+                let name = authored.map(clean_raw_name)
                     .filter(|name| !name.is_empty())
                     .unwrap_or_else(|| format!("Mesh {mesh} Target {index}"));
-                self.raw.push(RawBinding { mesh, index, name });
+                self.raw.push(RawBinding { mesh, index, name, semantic });
             }
         }
     }
@@ -467,6 +469,10 @@ impl Bindings {
     pub(crate) fn raw_names(&self) -> Vec<String> {
         self.raw.iter().map(|raw| raw.name.clone()).collect()
     }
+    pub(crate) fn raw_semantic_names(&self) -> Vec<Option<String>> {
+        self.raw.iter().map(|raw| raw.semantic.clone()).collect()
+    }
+
     fn read_shape(&mut self, slot: usize, v: &Value, list: &str, id: &str, divisor: f32) {
         self.binary[slot] = v["isBinary"].as_bool().unwrap_or(false);
         if let Some(binds) = v[list].as_array().filter(|v| v.len() <= 64) {
@@ -785,13 +791,11 @@ fn mouth_keys_blend_and_rest_is_silent() {
     }
 }
 
-#[test]
-fn embedded_glb_raw_morph_curves_blend_and_survive_project_reopen() -> anyhow::Result<()> {
+#[cfg(test)]
+pub(crate) fn test_named_morphs(input: &std::path::Path, names: &[&str]) -> anyhow::Result<()> {
     use serde_json::json;
-    let dir = tempfile::tempdir()?;
-    let input = dir.path().join("lift.glb");
-    test_avatar(&input)?;
-    let original = std::fs::read(&input)?;
+    test_avatar(input)?;
+    let original = std::fs::read(input)?;
     let mut glb = gltf::binary::Glb::from_slice(&original)?;
     let mut root: Value = serde_json::from_slice(&glb.json)?;
     root.as_object_mut().unwrap().remove("extensions");
@@ -799,7 +803,7 @@ fn embedded_glb_raw_morph_curves_blend_and_survive_project_reopen() -> anyhow::R
     let mesh = &mut root["meshes"][0];
     let delta = mesh["primitives"][0]["targets"][0].clone();
     mesh["primitives"][0]["targets"] = json!([delta.clone(), delta]);
-    mesh["extras"] = json!({"targetNames":["Cheek custom L", "Brow custom 02"]});
+    mesh["extras"] = json!({"targetNames":names});
     let data = glb.bin.as_mut().unwrap().to_mut();
     let mut add = |values: &[f32], timestamp| {
         let offset = data.len();
@@ -828,8 +832,15 @@ fn embedded_glb_raw_morph_curves_blend_and_survive_project_reopen() -> anyhow::R
     ]);
     root["buffers"][0]["byteLength"] = json!(data.len());
     glb.json = serde_json::to_vec(&root)?.into();
-    std::fs::write(&input, glb.to_vec()?)?;
+    std::fs::write(input, glb.to_vec()?)?;
+    Ok(())
+}
 
+#[test]
+fn embedded_glb_raw_morph_curves_blend_and_survive_project_reopen() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("lift.glb");
+    test_named_morphs(&input, &["Cheek custom L", "Brow custom 02"])?;
     let mut project = crate::project::Project::create(dir.path(), "Custom morph playback")?;
     let asset = project.import(&input)?;
     let actor = project.place(asset)?;
@@ -864,6 +875,39 @@ fn embedded_glb_raw_morph_curves_blend_and_survive_project_reopen() -> anyhow::R
     let authored = reopened.actors[actor].rig_sample(rig, 18., 24);
     assert_eq!(authored.raw[0], 0.);
     assert!((authored.raw[1] - 0.55).abs() < 1e-6);
+    Ok(())
+}
+
+#[test]
+fn named_morph_retarget_requires_explicit_unambiguous_names() -> anyhow::Result<()> {
+    use crate::{project::Project, rig::Playback};
+    let dir = tempfile::tempdir()?;
+    let mut project = Project::create(dir.path(), "Named retarget")?;
+    let mut get = |file: &str, names: &[&str]| -> anyhow::Result<usize> {
+        let path = dir.path().join(file);
+        test_named_morphs(&path, names)?;
+        project.import(&path)
+    };
+    let source = get("Source.glb", &["Cheek custom L", "Brow custom 02"])?;
+    let target = get("Target.glb", &["Brow custom 02", "Cheek custom L"])?;
+    let duplicate = get("Duplicate.glb", &["Cheek custom L", "Cheek custom L"])?;
+    let unnamed = get("Unnamed.glb", &[])?;
+    let labels = get("Labels.glb", &["Mesh 0 Target 0", "Mesh 0 Target 1"])?;
+    let case = get("DifferentCase.glb", &["cheek custom l", "brow custom 02"])?;
+    assert!(project.install_retargeted_clip(target, source, 0, false).is_err());
+    for (dst, src) in [(target, duplicate), (duplicate, source), (unnamed, labels), (labels, unnamed), (case, source)] {
+        assert!(project.install_retargeted_clip_with_named_morphs(dst, src, 0, false, true).is_err());
+    }
+    assert!(project.retargeted().is_empty());
+    let clip = project.install_retargeted_clip_with_named_morphs(target, source, 2, false, true)?;
+    assert_eq!(clip, project.install_retargeted_clip_with_named_morphs(target, source, 2, false, true)?);
+    let rig = project.assets[target].mesh.rig.as_ref().unwrap();
+    let take = Playback { repeat: false, ..Playback::new(clip) };
+    let base = rig.skin_sample(rig.sample(Some(take), &[], 0., 24)).unwrap();
+    let cubic = rig.sample(Some(take), &[], 6., 24);
+    assert_eq!(&cubic.raw[..2], &[0.0625, 0.15625]);
+    let moved = rig.skin_sample(cubic).unwrap();
+    assert!(base.iter().zip(moved).any(|(a, b)| b.position[0] - a.position[0] > 0.1));
     Ok(())
 }
 

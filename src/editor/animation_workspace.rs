@@ -234,7 +234,7 @@ impl Editor {
         let item = self.project.actors.get(actor)?;
         let rig = self.project.assets.get(item.asset)?.mesh.rig.as_ref()?;
         let world = self.widget_ui.actor_transform(actor, self.actor_visual_transform(actor, item));
-        let sample = item.evaluated_rig_sample(rig, self.transport.frame() as f32, self.project.sequence.fps, || world);
+        let sample = self.project.blueprint.pose_sample(actor, item, rig, self.transport.frame() as f32, self.project.sequence.fps, world, None);
         let target = world.transform_point3(rig.joint_position(sample, node)?);
         if !target.is_finite() { return None; }
         let mut camera = self.camera;

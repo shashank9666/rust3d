@@ -3,6 +3,8 @@ use crate::rig::{Playback, Section};
 
 #[path = "mixamo_library.rs"]
 mod mixamo_library;
+#[path = "retarget_preview.rs"]
+mod retarget_preview;
 
 fn slide_section(mut section: Section, delta: i32, last_frame: u32) -> Section {
     let len = section.end - section.start();
@@ -164,6 +166,11 @@ impl Editor {
             let rig = self.project.assets.get(target)?.mesh.rig.as_ref()?;
             rig.retarget_destination().then_some((actor, target, rig.hierarchy()))
         });
+        let morph_target = self.selected_actor.and_then(|actor| {
+            let target = self.project.actors.get(actor)?.asset;
+            let rig = self.project.assets.get(target)?.mesh.rig.as_ref()?;
+            rig.named_morph_destination().then_some((actor, target, rig.clone()))
+        });
         let mut hips = self.chrome.retarget_hip_motion;
         if let Some((_, _, hierarchy)) = &destination {
             let shared = self.project.sequence.skeletons.iter().find(|p| &p.hierarchy == hierarchy);
@@ -171,16 +178,29 @@ impl Editor {
             let response = ui.add_enabled(shared.is_none(), egui::Checkbox::new(&mut hips, "Include Hip Motion"))
                 .on_hover_text("Transfer relative hip translation. Off transfers rotations only.");
             if response.changed() { self.chrome.retarget_hip_motion = hips; }
-        } else {
-            ui.weak("Select a humanoid VRM or GLB to add a motion.");
+        } else if !in_project || morph_target.is_none() {
+            ui.weak("Select a humanoid VRM or GLB to add body motion.");
         }
 
         if in_project {
+            if let Some((_, target, _)) = &destination {
+                retarget_preview::show(ui, &self.project, *target, hips);
+            }
             if let Some(i) = pack {
                 if let Some(asset) = self.project.assets.get(i) {
                     ui.strong(&asset.name);
                     if ui.small_button("Show all project takes").clicked() { pack = None; }
                 } else { pack = None; }
+            }
+            let morph_id = ui.id().with("animation-named-morphs");
+            let mut named_morphs = morph_target.is_some()
+                && ui.ctx().data(|d| d.get_temp::<bool>(morph_id)).unwrap_or(destination.is_none());
+            if ui.add_enabled(morph_target.is_some(),
+                egui::Checkbox::new(&mut named_morphs, "Include Named Blend Shapes"))
+                .on_hover_text("Transfer animated weights with exact, unique authored names on both meshes.")
+                .changed()
+            {
+                ui.ctx().data_mut(|d| d.insert_temp(morph_id, named_morphs));
             }
             let search_id = ui.id().with("animation-motion-search");
             let mut search = ui.ctx().data(|d| d.get_temp::<String>(search_id)).unwrap_or_default();
@@ -192,27 +212,36 @@ impl Editor {
             for (source, asset) in self.project.assets.iter().enumerate() {
                 if pack.is_some_and(|i| i != source) ||
                     destination.as_ref().is_some_and(|(_, target, _)| *target == source) ||
-                    !(asset.file.ends_with(".glb") || asset.animation_only()) { continue; }
+                    morph_target.as_ref().is_some_and(|(_, target, _)| *target == source) { continue; }
                 let Some(rig) = asset.mesh.rig.as_ref() else { continue; };
-                for (clip, info) in rig.retarget_sources().iter().enumerate() {
+                let can_body = !rig.retarget_sources().is_empty() && (asset.file.ends_with(".glb") || asset.animation_only());
+                for (clip, info) in rig.embedded_clips().iter().enumerate() {
+                    let morph_actor = morph_target.as_ref().filter(|(_, _, target)| {
+                        named_morphs && target.matches_named_morphs(rig, info)
+                    }).map(|(actor, _, _)| *actor);
+                    if !can_body && morph_actor.is_none() { continue; }
+                    let body_actor = destination.as_ref().filter(|_| can_body).map(|(actor, _, _)| *actor);
+                    let actor = body_actor.or(morph_actor);
                     let title = format!("{} / {} ({:.1}s)", asset.name, info.name, info.duration);
                     let text = title.to_lowercase();
                     if !search.split_whitespace().all(|word| text.contains(word)) { continue; }
                     found = true;
-                    let row = ui.add_enabled(destination.is_some(), egui::Button::new(title).wrap())
+                    let row = ui.add_enabled(actor.is_some(), egui::Button::new(title).wrap())
                         .on_hover_text("Add this take at the playhead");
                     #[cfg(test)]
                     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("test-animation-project-take", source, clip)), row.rect));
                     if row.clicked() {
-                        selected = Some((source, clip));
+                        if let Some(actor) = actor {
+                            selected = Some((actor, source, clip, body_actor.is_some() && hips, morph_actor.is_some()));
+                        }
                     }
                 }
             }
             if !found { ui.weak("No matching takes. Browse Installed Packs or import a motion file."); }
-            if let (Some((actor, _, _)), Some((source, clip))) = (&destination, selected) {
-                let result = self.retarget_section(*actor, source, clip, hips);
+            if let Some((actor, source, clip, hips, named_morphs)) = selected {
+                let result = self.retarget_section(actor, source, clip, hips, named_morphs);
                 self.status = match result {
-                    Ok(section) if self.set_skeletal_section(*actor, None, Some(section), false) =>
+                    Ok(section) if self.set_skeletal_section(actor, None, Some(section), false) =>
                         (true, format!("Added motion at frame {}", section.start())),
                     Ok(_) => (false, "Motion loaded. Open Sequence Clips to trim or delete the conflicting strip, or choose a free frame.".into()),
                     Err(err) => (false, format!("Retargeting failed: {err:#}")),
@@ -407,9 +436,9 @@ impl Editor {
         }
     }
 
-    fn retarget_section(&mut self, actor: usize, source: usize, clip: usize, hips: bool) -> anyhow::Result<Section> {
+    fn retarget_section(&mut self, actor: usize, source: usize, clip: usize, hips: bool, named_morphs: bool) -> anyhow::Result<Section> {
         let target = self.project.actors[actor].asset;
-        let index = self.project.install_retargeted_clip(target, source, clip, hips)?;
+        let index = self.project.install_retargeted_clip_with_named_morphs(target, source, clip, hips, named_morphs)?;
         self.dirty = true;
         self.posed_meshes.retain(|i, _| self.project.actors.get(*i).is_some_and(|a| a.asset != target));
         let installed = self.project.assets[target].mesh.rig.as_ref().unwrap();
@@ -528,28 +557,32 @@ impl Editor {
                             ui.close_menu();
                         }
                     }
-                    if rig.retarget_destination() {
+                    if rig.retarget_destination() || rig.named_morph_destination() {
                         ui.separator();
-                        ui.menu_button("Local Motion Library", |ui| {
-                            let hierarchy = rig.hierarchy();
-                            let shared = self.project.sequence.skeletons.iter().find(|s| s.hierarchy == hierarchy);
-                            let mut hips = shared.map_or(self.chrome.retarget_hip_motion, |s| s.hip_motion);
-                            ui.add_enabled(shared.is_none(), egui::Checkbox::new(&mut hips, "Include Hip Motion"));
-                            if shared.is_none() { self.chrome.retarget_hip_motion = hips; }
-                            if let Some(path) = mixamo_library::menu(ui) {
-                                mixamo = Some((path, hips));
-                                ui.close_menu();
-                            }
-                        });
+                        if rig.retarget_destination() {
+                            ui.menu_button("Local Motion Library", |ui| {
+                                let hierarchy = rig.hierarchy();
+                                let shared = self.project.sequence.skeletons.iter().find(|s| s.hierarchy == hierarchy);
+                                let mut hips = shared.map_or(self.chrome.retarget_hip_motion, |s| s.hip_motion);
+                                ui.add_enabled(shared.is_none(), egui::Checkbox::new(&mut hips, "Include Hip Motion"));
+                                if shared.is_none() { self.chrome.retarget_hip_motion = hips; }
+                                if let Some(path) = mixamo_library::menu(ui) {
+                                    mixamo = Some((path, hips));
+                                    ui.close_menu();
+                                }
+                            });
+                        }
                         let submenu = ui.menu_button("Project Motion Library", |ui| {
                             let hierarchy = rig.hierarchy();
                             let shared = self.project.sequence.skeletons.iter().find(|s| s.hierarchy == hierarchy);
                             let mut include_hips = shared.map_or(self.chrome.retarget_hip_motion, |s| s.hip_motion);
-                            let hip_motion = ui.add_enabled(shared.is_none(), egui::Checkbox::new(&mut include_hips, "Include Hip Motion"))
+                            let body_destination = rig.retarget_destination();
+                            if !body_destination { include_hips = false; }
+                            let hip_motion = ui.add_enabled(body_destination && shared.is_none(), egui::Checkbox::new(&mut include_hips, "Include Hip Motion"))
                                 .on_hover_text("Also transfer mapped hips translation. Actor transforms and scale stay unchanged.");
                             if let Some(profile) = shared {
                                 ui.weak(format!("Set by {} in the Transform Curve Editor", profile.name));
-                            } else {
+                            } else if body_destination {
                                 self.chrome.retarget_hip_motion = include_hips;
                             }
                             #[cfg(test)]
@@ -557,7 +590,19 @@ impl Editor {
                                 egui::Id::new("test-retarget-hip-motion"), hip_motion.rect));
                             #[cfg(not(test))]
                             let _ = hip_motion;
-                            ui.weak("Off: rotations only (in place).");
+                            ui.weak("Hip motion off: body rotations only (in place).");
+                            let morph_id = ui.id().with("retarget-named-morphs");
+                            let mut named_morphs = rig.named_morph_destination()
+                                && ui.ctx().data(|d| d.get_temp::<bool>(morph_id)).unwrap_or(!body_destination);
+                            let morph_toggle = ui.add_enabled(rig.named_morph_destination(),
+                                egui::Checkbox::new(&mut named_morphs, "Include Named Blend Shapes"))
+                                .on_hover_text("Transfer animated weights with exact, unique authored names on both meshes.");
+                            if morph_toggle.changed() {
+                                ui.ctx().data_mut(|d| d.insert_temp(morph_id, named_morphs));
+                            }
+                            #[cfg(test)]
+                            ui.ctx().data_mut(|d| d.insert_temp(
+                                egui::Id::new("test-retarget-named-morphs"), morph_toggle.rect));
                             let search_id = ui.id().with("project-motion-search");
                             let mut search = ui.ctx().data(|d| d.get_temp::<String>(search_id)).unwrap_or_default();
                             ui.add(egui::TextEdit::singleline(&mut search).hint_text("Find motion or source").desired_width(210.));
@@ -566,11 +611,13 @@ impl Editor {
                             let mut found = false;
                             egui::ScrollArea::vertical().max_height(330.).show(ui, |ui| {
                             for (source, asset) in self.project.assets.iter().enumerate() {
-                                if source == item.asset || !(asset.file.ends_with(".glb") || asset.animation_only()) {
-                                    continue;
-                                }
+                                if source == item.asset { continue; }
                                 let Some(source_rig) = asset.mesh.rig.as_ref() else { continue; };
-                                for (clip, info) in source_rig.retarget_sources().iter().enumerate() {
+                                let can_body = body_destination && !source_rig.retarget_sources().is_empty()
+                                    && (asset.file.ends_with(".glb") || asset.animation_only());
+                                for (clip, info) in source_rig.embedded_clips().iter().enumerate() {
+                                    let can_morph = named_morphs && rig.matches_named_morphs(source_rig, info);
+                                    if !can_body && !can_morph { continue; }
                                     let title = format!("{} / {}  ({:.1}s)", asset.name, info.name, info.duration);
                                     let terms = title.to_lowercase();
                                     if !search.split_whitespace().all(|word| terms.contains(word)) { continue; }
@@ -579,7 +626,7 @@ impl Editor {
                                     #[cfg(test)]
                                     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("test-retarget-source", source, clip)), row.rect));
                                     if row.clicked() {
-                                        retarget = Some((source, clip, include_hips));
+                                        retarget = Some((source, clip, can_body && include_hips, can_morph));
                                         ui.close_menu();
                                     }
                                 }
@@ -882,8 +929,8 @@ impl Editor {
                 self.status = (false, format!("Motion library: {err:#}"));
             }
         }
-        if let Some((source, clip, hip_motion)) = retarget {
-            match self.retarget_section(actor, source, clip, hip_motion) {
+        if let Some((source, clip, hip_motion, named_morphs)) = retarget {
+            match self.retarget_section(actor, source, clip, hip_motion, named_morphs) {
                 Ok(section) => add = Some(section),
                 Err(err) => self.status = (false, format!("Retargeting failed: {err:#}")),
             }
@@ -1174,6 +1221,63 @@ fn sequencer_adds_and_drags_skeletal_sections() -> anyhow::Result<()> {
         Project::open(dir.path())?.actors[index].animation_sections,
         app.project.actors[index].animation_sections
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "native wgpu adapter required"]
+fn sequencer_retargets_named_blend_shapes_to_different_slots() -> anyhow::Result<()> {
+    let gpu = crate::editor::tests::offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let source_path = dir.path().join("speaking.glb");
+    let target_path = dir.path().join("receiver.glb");
+    crate::mouth::test_named_morphs(&source_path, &["Cheek custom L", "Brow custom 02"])?;
+    crate::mouth::test_named_morphs(&target_path, &["Brow custom 02", "Cheek custom L"])?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), Project::open(dir.path())?)?;
+    assert!(app.import_file(source_path, false));
+    assert!(app.import_file(target_path, false));
+    app.place_selected();
+    let actor = app.selected_actor.unwrap();
+    app.toggle_sequencer();
+    app.seek_sequence(14);
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1360., 850.))),
+            events, ..Default::default()
+        }, |ctx| app.draw(ctx));
+    };
+    let widget = |id| ctx.data(|d| d.get_temp::<Rect>(id)).expect("visible named morph control").center();
+    let click = |app: &mut Editor, pos| {
+        for pressed in [true, false] {
+            draw(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        draw(app, vec![]);
+    };
+    for _ in 0..3 { draw(&mut app, vec![]); }
+    click(&mut app, widget(egui::Id::new("test-clip-add")));
+    let submenu = widget(egui::Id::new("test-retarget-menu"));
+    for _ in 0..3 { draw(&mut app, vec![egui::Event::PointerMoved(submenu)]); }
+    let _toggle = widget(egui::Id::new("test-retarget-named-morphs"));
+    click(&mut app, widget(egui::Id::new(("test-retarget-source", 0_usize, 0_usize))));
+    let sections = &app.project.actors[actor].animation_sections;
+    assert_eq!(sections.len(), 1, "{}", app.status.1);
+    assert_eq!(sections[0].start(), 14);
+    let asset = app.project.actors[actor].asset;
+    let at = |project: &Project, frame: f32| {
+        let rig = project.assets[asset].mesh.rig.as_ref().unwrap();
+        project.actors[actor].rig_sample(rig, frame, project.sequence.fps)
+    };
+    let middle = 14. + app.project.sequence.fps as f32 * 0.5;
+    assert_eq!(&at(&app.project, middle).raw[..2], &[0.2, 0.5]);
+    app.project.actors[actor].raw_morph_keys.insert(1, [(middle as u32, 0.)].into());
+    assert!(app.save());
+    let reopened = Project::open(dir.path())?;
+    assert!(reopened.retargeted()[0].named_morphs);
+    assert_eq!(&at(&reopened, middle).raw[..2], &[0.2, 0.]);
     Ok(())
 }
 

@@ -1049,6 +1049,7 @@ pub struct Rig {
     pub source: Vec<Vertex>,
     pub binary_morphs: [bool; crate::mouth::MORPH_COUNT],
     pub(crate) raw_names: Vec<String>,
+    raw_semantic_names: Vec<Option<String>>,
     pub(crate) blink_rules: crate::mouth::BlinkRules,
     pub(crate) face_bones: face_bones::Controls,
     pub(crate) body_pose: body_pose::Controls,
@@ -1323,6 +1324,7 @@ impl Rig {
             source: Vec::new(),
             binary_morphs: [false; crate::mouth::MORPH_COUNT],
             raw_names: Vec::new(),
+            raw_semantic_names: Vec::new(),
             blink_rules: Default::default(),
             face_bones: Default::default(),
             body_pose: Default::default(),
@@ -1577,8 +1579,42 @@ impl Rig {
     }
 
     pub(crate) fn retarget_clip(&self, source: &Rig, index: usize, hip_motion: bool, align_facing: bool) -> Result<Clip> {
-        ensure!(self.retarget_destination(), "Choose a VRM or GLB with humanoid joint bindings");
-        let clip = source.retarget_sources().get(index).context("No compatible embedded source clip")?;
+        self.retarget_clip_with_named_morphs(source, index, hip_motion, align_facing, false)
+    }
+
+    pub(crate) fn named_morph_destination(&self) -> bool {
+        self.raw_semantic_names.iter().enumerate().any(|(slot, name)| {
+            name.is_some() && self.supports_raw_morph(slot)
+        })
+    }
+
+    fn unique_raw_morph_slot(&self, name: &str) -> Option<usize> {
+        let mut hits = self.raw_semantic_names.iter().enumerate()
+            .filter(|(_, key)| key.as_deref() == Some(name));
+        let (slot, _) = hits.next()?;
+        (hits.next().is_none() && self.supports_raw_morph(slot)).then_some(slot)
+    }
+
+    fn named_morph_target(&self, source: &Rig, channel: &Channel) -> Option<usize> {
+        let name = source.raw_semantic_names.get(channel.node)?.as_deref()?;
+        (source.unique_raw_morph_slot(name) == Some(channel.node))
+            .then(|| self.unique_raw_morph_slot(name)).flatten()
+    }
+
+    pub(crate) fn embedded_clips(&self) -> &[Clip] {
+        &self.clips[..self.embedded_count]
+    }
+
+    pub(crate) fn matches_named_morphs(&self, source: &Rig, clip: &Clip) -> bool {
+        clip.raw_morphs.iter().any(|channel| self.named_morph_target(source, channel).is_some())
+    }
+
+    pub(crate) fn retarget_clip_with_named_morphs(
+        &self, source: &Rig, index: usize, hip_motion: bool, align_facing: bool, named_morphs: bool,
+    ) -> Result<Clip> {
+        let body = self.retarget_destination() && !source.retarget_sources().is_empty();
+        ensure!(body || named_morphs && !hip_motion, "Choose humanoid bindings or matching named blend shapes");
+        let clip = source.embedded_clips().get(index).context("No compatible embedded source clip")?;
         let mut rest = self.retarget_rest_pose();
         // Convert only the source common frame. Local rotations and bind matrices
         // stay untouched, and hip vectors use this same basis exactly once.
@@ -1590,9 +1626,18 @@ impl Rig {
                 joint.common_parent_rotation = (basis * joint.common_parent_rotation).normalize();
             }
         }
-        if !source.animation_only() || source.bvh_source { self.align_arm_rest(source, clip, &mut rest, basis); }
-        let map = clip_retarget::map_joints(&source.humanoid, &self.humanoid,
-            &source_rest, &rest, None)?;
+        if body && (!source.animation_only() || source.bvh_source) {
+            self.align_arm_rest(source, clip, &mut rest, basis);
+        }
+        let map = if body {
+            match clip_retarget::map_joints(&source.humanoid, &self.humanoid, &source_rest, &rest, None) {
+                Ok(map) => map,
+                Err(_) if named_morphs && !hip_motion && self.matches_named_morphs(source, clip) => Default::default(),
+                Err(err) => return Err(err),
+            }
+        } else {
+            Default::default()
+        };
         let hip_scale = if hip_motion {
             let &s = source.humanoid.get("hips").context("The source rig has no mapped hips")?;
             let &t = self.humanoid.get("hips").context("The target rig has no mapped hips")?;
@@ -1657,12 +1702,21 @@ impl Rig {
         }
         ensure!(!hip_motion || has_hip_motion,
             "No compatible hips translation; turn off Include Hip Motion for an in-place clip");
-        ensure!(!channels.is_empty() && clip.duration.is_finite() && clip.duration > 0.,
-            "Source clip has no compatible animated humanoid channels");
-        let tag = if hip_motion { " (Hip Motion)" } else { "" };
+        let mut raw_morphs = Vec::new();
+        if named_morphs {
+            for channel in &clip.raw_morphs {
+                if let Some(slot) = self.named_morph_target(source, channel) {
+                    budget = budget.checked_sub(channel.values.len()).context("Retargeted clip has too many keys")?;
+                    raw_morphs.push(Channel { node: slot, ..channel.clone() });
+                }
+            }
+        }
+        ensure!((!channels.is_empty() || !raw_morphs.is_empty()) && clip.duration.is_finite() && clip.duration > 0.,
+            "Source clip has no compatible animated humanoid channels or named blend shapes");
+        let travel = if hip_motion { " (Hip Motion)" } else { "" };
+        let face = if raw_morphs.is_empty() { "" } else { " (Named Blend Shapes)" };
         let prefix = if source.bvh_source { "BVH" } else if source.animation_only() { "VRM Animation" } else { "Retargeted" };
-        Ok(Clip { name: format!("{prefix}: {}{tag}", clip.name), duration: clip.duration, channels,
-            raw_morphs: Vec::new() })
+        Ok(Clip { name: format!("{prefix}: {}{travel}{face}", clip.name), duration: clip.duration, channels, raw_morphs })
     }
 
     /// Minimal procedural in-place clips for unanimated VRM avatars.
@@ -1990,6 +2044,26 @@ impl Rig {
             let u = ((frame - b.start() as f32) / (a.end - b.start()) as f32).clamp(0., 1.);
             Some((next, u * u * (3. - 2. * u)))
         });
+        self.compose_clip_pose(primary, blend)
+    }
+
+    pub(crate) fn sample_clip_blend(
+        &self, clips: [usize; 2], weight: f32, frame: f32, fps: u32,
+    ) -> Option<Sample> {
+        if !weight.is_finite() { return None; }
+        let moments = clips.map(|clip| {
+            self.moment(Playback { hips_in_place: true, ..Playback::new(clip) }, frame, fps)
+        });
+        let primary = moments[0]?;
+        let incoming = moments[1]?;
+        Some(match weight {
+            amount if amount <= 0. => self.compose_clip_pose(Some(primary), None),
+            amount if amount >= 1. => self.compose_clip_pose(Some(incoming), None),
+            amount => self.compose_clip_pose(Some(primary), Some((incoming, amount))),
+        })
+    }
+
+    fn compose_clip_pose(&self, primary: Option<Moment>, blend: Option<(Moment, f32)>) -> Sample {
         let mut raw = self.embedded_raw_sample(primary);
         if let Some((next, amount)) = blend {
             let incoming = self.embedded_raw_sample(Some(next));
@@ -2016,27 +2090,48 @@ impl Rig {
         let mut local = self.local.clone();
         if let Some(Moment { clip, time, walk, hips_in_place }) = moment {
             let in_place = hips_in_place.then(|| self.humanoid.get("hips")).flatten().copied();
-            for c in &self.clips[clip].channels {
-                if c.kind == Property::Translation && Some(c.node) == in_place { continue; }
-                let value = c.sample(time);
-                let node = &mut local[c.node];
-                match c.kind {
-                    Property::Translation if value.is_finite() => node.location = value.truncate(),
-                    Property::Scale if value.is_finite() => node.scale = value.truncate(),
-                    Property::Rotation => {
-                        let q = Quat::from_array(value.to_array());
-                        if q.is_finite() && q.length_squared() > 1e-10 {
-                            node.rotation = q.normalize();
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            Self::apply_clip_channels(&self.clips[clip], time, in_place, &mut local);
             if let Some(fit) = walk {
                 self.apply_walk_fit(&mut local, fit);
             }
         }
         local
+    }
+
+    fn apply_clip_channels(clip: &Clip, time: f32, in_place: Option<usize>, local: &mut [Pose]) {
+        for c in &clip.channels {
+            if c.kind == Property::Translation && Some(c.node) == in_place { continue; }
+            let value = c.sample(time);
+            let node = &mut local[c.node];
+            match c.kind {
+                Property::Translation if value.is_finite() => node.location = value.truncate(),
+                Property::Scale if value.is_finite() => node.scale = value.truncate(),
+                Property::Rotation => {
+                    let q = Quat::from_array(value.to_array());
+                    if q.is_finite() && q.length_squared() > 1e-10 {
+                        node.rotation = q.normalize();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Sample an embedded or scratch-retargeted skeletal clip without installing it.
+    pub(crate) fn retarget_preview_pose(&self, clip: &Clip, seconds: f32) -> Vec<Mat4> {
+        let mut local = self.local.clone();
+        Self::apply_clip_channels(clip, seconds.clamp(0., clip.duration), None, &mut local);
+        self.global_poses(&local)
+    }
+
+    pub(crate) fn animated_humanoid_bindings(&self, clip: &Clip) -> Vec<&'static str> {
+        let keyed: std::collections::HashSet<_> = clip.channels.iter()
+            .filter(|channel| channel.kind == Property::Rotation || channel.kind == Property::Translation)
+            .map(|channel| channel.node).collect();
+        let mut names: Vec<_> = self.humanoid.iter().filter_map(|(&name, id)|
+            keyed.contains(id).then_some(name)).collect();
+        names.sort_unstable();
+        names
     }
 
     pub fn supports_mouth(&self, shape: crate::mouth::Shape) -> bool {
@@ -2063,7 +2158,8 @@ impl Rig {
                 .any(|s| s.morphs.get(crate::mouth::MORPH_COUNT + slot).is_some_and(|d| !d.is_empty()))
     }
 
-    pub(crate) fn set_raw_names(&mut self, names: Vec<String>) {
+    pub(crate) fn set_raw_names(&mut self, names: Vec<String>, semantic: Vec<Option<String>>) {
+        self.raw_semantic_names = semantic;
         self.raw_names = names
             .into_iter()
             .take(crate::mouth::RAW_MORPH_LIMIT)

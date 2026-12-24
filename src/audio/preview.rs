@@ -8,18 +8,18 @@ pub(crate) struct Preview {
     pub scrub: bool,
     pub error: Option<String>,
     key: Option<Key>,
-    wave: Option<Vec<u8>>,
+    cache: AudioCache,
     last_frame: Option<f64>,
     was_playing: bool,
     started: Option<(f64, Instant)>,
     output: Option<Output>,
 }
-struct Key { root: std::path::PathBuf, fps: u32, last: u32, clip: Dialogue,
+struct Key { root: std::path::PathBuf, fps: u32, last: u32, clips: Vec<Dialogue>,
     shots: Option<Vec<crate::sequence::Shot>> }
 impl Default for Preview {
     fn default() -> Self {
         Self { enabled: cfg!(target_os = "windows"), scrub: true, error: None,
-            key: None, wave: None, last_frame: None, was_playing: false, started: None, output: None }
+            key: None, cache: AudioCache::new(), last_frame: None, was_playing: false, started: None, output: None }
     }
 }
 impl Preview {
@@ -35,14 +35,21 @@ impl Preview {
         if !active || !self.enabled || !frame.is_finite() {
             self.stop(); return;
         }
-        let Some(clip) = sequence.dialogue.as_ref() else { self.stop(); return; };
+        let active = sequence.audio_sections().map(|(_, clip)| clip).filter(|clip| clip.enabled());
+        let Some(first_start) = active.clone().map(|clip| clip.start).min() else {
+            self.stop(); self.error = None; return;
+        };
         let changed = self.key.as_ref().is_none_or(|key| key.root != root || key.fps != sequence.fps
-            || key.last != sequence.last_frame() || &key.clip != clip || key.shots.as_deref() != assembled);
+            || key.last != sequence.last_frame() || !key.clips.iter().eq(active.clone())
+            || key.shots.as_deref() != assembled);
         if changed {
             self.stop(); self.error = None;
+            if self.key.as_ref().is_some_and(|key| key.root != root) {
+                self.cache.clear();
+            }
+            self.cache.retain(|id, _| sequence.audio_sections().any(|(_, clip)| &clip.id == id));
             self.key = Some(Key { root: root.to_owned(), fps: sequence.fps, last: sequence.last_frame(),
-                clip: clip.clone(), shots: assembled.map(<[_]>::to_vec) });
-            self.wave = None;
+                clips: active.cloned().collect(), shots: assembled.map(<[_]>::to_vec) });
         }
         let seek = self.last_frame.is_some_and(|f| (frame - f).abs() > 0.001);
         let drift = self.started.is_some_and(|(origin, at)|
@@ -56,18 +63,13 @@ impl Preview {
         if !start { return; }
         self.output = None;
         self.started = None;
-        if assembled.is_none() && playing && frame < clip.start as f64 {
+        if assembled.is_none() && playing && frame < first_start as f64 {
             // Do not allocate a potentially long silent preroll. Arm at the audio section.
             self.was_playing = false;
             return;
         }
-        let result = (|| {
-            if self.wave.is_none() {
-                self.wave = Some(read_bounded(&root.join("Content").join("Audio").join(format!("{}.wav", clip.id)))?);
-            }
-            packet(root, sequence, assembled, frame, !playing, self.wave.as_deref())?
-                .map(Output::open).transpose()
-        })();
+        let result = packet(root, sequence, assembled, frame, !playing, &mut self.cache)
+            .and_then(|pcm| pcm.map(Output::open).transpose());
         match result {
             Ok(output) => { self.output = output; self.error = None;
                 if playing && self.output.is_some() { self.started = Some((frame, now)); }
@@ -81,9 +83,8 @@ impl Preview {
 
 struct Pcm { rate: u32, channels: u16, bytes: Vec<u8> }
 fn packet(root: &Path, sequence: &crate::sequence::Sequence, assembled: Option<&[crate::sequence::Shot]>,
-    frame: f64, grain: bool, loaded: Option<&[u8]>) -> Result<Option<Pcm>> {
-    let Some(clip) = &sequence.dialogue else { return Ok(None); };
-    clip.validate()?;
+    frame: f64, grain: bool, cache: &mut AudioCache) -> Result<Option<Pcm>> {
+    if !sequence.audio_sections().any(|(_, clip)| clip.enabled()) { return Ok(None); }
     ensure!(RATES.contains(&sequence.fps), "Invalid audio preview frame rate");
     let mut local;
     let sequence = if let Some(shots) = assembled {
@@ -94,16 +95,13 @@ fn packet(root: &Path, sequence: &crate::sequence::Sequence, assembled: Option<&
     let fps = sequence.fps;
     let first = frame.floor().max(0.) as u32;
     let end = if assembled.is_some() { sequence.shot_edit_end().unwrap_or(0) }
-        else { sequence.last_frame().min(clip.end_frame(fps).saturating_sub(1)) };
+        else { sequence.last_frame().min(sequence.audio_sections().filter(|(_, clip)| clip.enabled())
+            .map(|(_, clip)| clip.end_frame(fps).saturating_sub(1)).max().unwrap_or(0)) };
     if first > end { return Ok(None); }
     let last = if grain { (first + (fps as f64 * 0.08).ceil() as u32).min(end) } else { end };
-    let wave = match (assembled.is_some(), loaded) {
-        (true, Some(bytes)) => clip.render_shot_edit_data(bytes, sequence, first, last)?,
-        (false, Some(bytes)) => clip.render_range_data(bytes, fps, first, last)?,
-        (true, None) => clip.render_shot_edit(root, sequence, first, last)?,
-        (false, None) => clip.render_range(root, fps, first, last)?,
+    let Some(bytes) = render_mix_cached(root, sequence, assembled.is_some(), first, last, cache)? else {
+        return Ok(None);
     };
-    let Some(bytes) = wave else { return Ok(None); };
     let wave = Wave::parse(&bytes)?;
     let align = wave.channels as usize * 2;
     let skip = ((frame.fract().max(0.) * wave.rate as f64 / fps as f64).floor() as usize * align).min(wave.pcm.len());
@@ -208,19 +206,43 @@ mod tests {
         let mut seq = crate::sequence::Sequence::default();
         seq.dialogue = Some(Dialogue::import(dir.path(), &wav, 3)?);
         let clip = seq.dialogue.as_ref().unwrap().clone();
-        let pcm = packet(dir.path(), &seq, None, 4., false, None)?.unwrap();
+        let pcm = packet(dir.path(), &seq, None, 4., false, &mut AudioCache::new())?.unwrap();
         let export = clip.render_range(dir.path(), seq.fps, 4, clip.end_frame(seq.fps)-1)?.unwrap();
         assert_eq!(pcm.bytes, Wave::parse(&export)?.pcm);
-        let grain = packet(dir.path(), &seq, None, 4., true, None)?.unwrap();
+        let grain = packet(dir.path(), &seq, None, 4., true, &mut AudioCache::new())?.unwrap();
         assert_eq!(grain.bytes.len(), (grain.rate as usize * 8 / 100) * grain.channels as usize * 2);
         assert_eq!(&grain.bytes[..2], &[0,0]);
         assert_eq!(&grain.bytes[grain.bytes.len()-2..], &[0,0]);
         seq.set_shots(vec![crate::sequence::Shot::source("clip", 3, 14)])?;
-        let assembled = packet(dir.path(), &seq, Some(seq.shots()), 0., false, None)?.unwrap();
+        let assembled = packet(dir.path(), &seq, Some(seq.shots()), 0., false, &mut AudioCache::new())?.unwrap();
         let export = clip.clone().render_shot_edit(dir.path(), &seq, 0, seq.shot_edit_end().unwrap())?.unwrap();
         assert_eq!(assembled.bytes, Wave::parse(&export)?.pcm);
         Ok(())
     }
+    #[test]
+    fn layered_preview_reads_the_same_mix_as_movie_export() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let wav = dir.path().join("existing-test.wav");
+        let source = super::super::fixture_wave();
+        std::fs::write(&wav, &source)?;
+        let mut seq = crate::sequence::Sequence::default();
+        let dialogue = Dialogue::import(dir.path(), &wav, 1)?;
+        let mut extra = Dialogue::import(dir.path(), &wav, 2)?;
+        extra.gain = 50;
+        seq.dialogue = Some(dialogue);
+        seq.audio_layers.push(extra);
+        let mut cache = AudioCache::new();
+        let first = packet(dir.path(), &seq, None, 2., false, &mut cache)?.unwrap();
+        let export = render_mix(dir.path(), &seq, false, 2, 4)?.unwrap();
+        assert_eq!(first.bytes, Wave::parse(&export)?.pcm);
+        assert_eq!(cache.len(), 2);
+        seq.set_shots(vec![crate::sequence::Shot::source("Voice", 1, 4)])?;
+        let assembled = packet(dir.path(), &seq, Some(seq.shots()), 0., false, &mut cache)?.unwrap();
+        let export = render_mix(dir.path(), &seq, true, 0, 3)?.unwrap();
+        assert_eq!(assembled.bytes, Wave::parse(&export)?.pcm);
+        Ok(())
+    }
+
     #[test]
     fn cached_preview_keeps_stereo_channels_and_fractional_seek_alignment() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -235,10 +257,11 @@ mod tests {
         seq.dialogue = Some(Dialogue::import(dir.path(), &path, 0)?);
         let clip = seq.dialogue.as_ref().unwrap();
         std::fs::remove_file(dir.path().join("Content").join("Audio").join(format!("{}.wav", clip.id)))?;
-        let actual = packet(dir.path(), &seq, None, 1.5, false, Some(&wave))?.unwrap();
+        let mut cache = AudioCache::from([(clip.id.clone(), wave)]);
+        let actual = packet(dir.path(), &seq, None, 1.5, false, &mut cache)?.unwrap();
         assert_eq!(actual.channels, 2);
         assert_eq!(actual.bytes, pcm[3000 * 4..]);
-        assert!(packet(dir.path(), &seq, None, 25., true, Some(&wave))?.is_none());
+        assert!(packet(dir.path(), &seq, None, 25., true, &mut cache)?.is_none());
         Ok(())
     }
     #[cfg(target_os = "windows")]

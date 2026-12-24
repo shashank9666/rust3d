@@ -1298,6 +1298,7 @@ impl Editor {
         let mut hold = None;
         let overlap_end = Self::foot_transition_end(&actor.animation_sections, frame);
         let mut missing_surface = false;
+        let mut missing_toe = false;
         for foot in Foot::ALL.into_iter().filter(|&f| rig.supports_foot(f) && only.is_none_or(|wanted| f == wanted)) {
             ui.push_id(foot.slot(), |ui| {
                 ui.strong(foot.label());
@@ -1346,6 +1347,53 @@ impl Editor {
                     }
                 });
                 ui.ctx().data_mut(|d| d.insert_temp(draft_id, (frame, current_key, frames)));
+                let prior_plant = track
+                    .and_then(|keys| keys.range(..frame).next_back())
+                    .map(|(_, key)| *key)
+                    .filter(|key| matches!(key, FootKey::Grounded { .. }));
+                let roll_settings = match current_key {
+                    None => Some((30., 4)),
+                    Some(FootKey::ToeRoll { degrees, frames, .. }) => Some((degrees, frames)),
+                    _ => None,
+                };
+                let can_hold_roll = actor.foot_target_keys.get(&foot).is_none_or(|keys| keys.is_empty())
+                    && actor.foot_ik_blend.get(&foot).is_none_or(|keys| keys.is_empty())
+                    && !actor.physics.is_some_and(|physics| physics.enabled);
+                if let (Some(plant), Some(defaults)) = (prior_plant, roll_settings) {
+                    let roll_id = ui.id().with(("toe-roll", index));
+                    let (mut degrees, mut duration) = ui.ctx().data(|d| {
+                        d.get_temp::<(u32, Option<FootKey>, f32, u32)>(roll_id)
+                    }).and_then(|(at, key, deg, dur)| {
+                        (at == frame && key == current_key).then_some((deg, dur))
+                    }).unwrap_or(defaults);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(egui::DragValue::new(&mut degrees).range(1. ..=FootKey::MAX_TOE_ROLL_DEGREES)
+                            .suffix(" deg")).on_hover_text("Heel lift angle about the mapped toe joint.");
+                        ui.add(egui::DragValue::new(&mut duration).range(1..=FootKey::MAX_TOE_ROLL_FRAMES)
+                            .suffix(" frames")).on_hover_text("Ease the ankle up while holding the toe. Release separately.");
+                        let next = track.and_then(|keys| keys.range((std::ops::Bound::Excluded(frame), std::ops::Bound::Unbounded)).next())
+                            .map_or(self.project.sequence.last_frame(), |(&at, _)| at);
+                        let enabled = can_hold_roll && frame.saturating_add(duration) <= next;
+                        let label = if current_key.is_some() { "Update Toe Roll" } else { "Key Toe Roll" };
+                        let button = ui.add_enabled(enabled, egui::Button::new(label)).on_hover_text(
+                            "Toe-off from the previous grounded plant. Leave room before the next contact key and disable manual foot IK or simulation.",
+                        );
+                        #[cfg(test)]
+                        ui.data_mut(|data| data.insert_temp(egui::Id::new(("test-key-toe-roll", foot.slot())), button.rect));
+                        if button.clicked() {
+                            let sample = actor.rig_sample(rig, frame as f32, self.project.sequence.fps);
+                            let key = rig.foot_transform(sample, foot).and_then(|pose| {
+                                rig.toe_roll_plant(foot, plant, world * pose, degrees, duration)
+                            });
+                            if let Some(key) = key {
+                                edit = Some((foot, Some(key)));
+                            } else {
+                                missing_toe = true;
+                            }
+                        }
+                    });
+                    ui.ctx().data_mut(|d| d.insert_temp(roll_id, (frame, current_key, degrees, duration)));
+                }
                 if let Some(end) = overlap_end {
                     let button = ui.button("Hold Through Clip Blend")
                         .on_hover_text(format!("Plant this support foot here; begin a four-frame release at frame {end}. Existing keys are kept."));
@@ -1381,63 +1429,22 @@ impl Editor {
         if missing_surface {
             self.status = (false, "Need a visible Landscape within reach and a rig with a mapped ankle and toe.".into());
         }
+        if missing_toe {
+            self.status = (false, "Toe Roll needs a mapped toe and an ankle with positive uniform scale.".into());
+        }
     }
 
     fn dialogue_menu(&mut self, ui: &mut egui::Ui, frame: u32) {
-        let last_frame = self.project.sequence.last_frame();
-        ui.strong("Dialogue Audio");
-        #[cfg(target_os = "windows")]
-        if ui.button("Add or replace WAVâ€¦").clicked() {
-            self.transport.pause();
-            self.dialogue_preview.stop();
-            if let Some(path) = rfd::FileDialog::new()
-                .set_title("Choose dialogue WAV")
-                .add_filter("16-bit PCM WAV", &["wav"])
-                .pick_file()
-            {
-                self.import_dialogue(&path, frame);
-                ui.close_menu();
-            }
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let id = ui.id().with("dialogue-path");
-            let mut path = ui
-                .ctx()
-                .data(|d| d.get_temp::<String>(id))
-                .unwrap_or_default();
-            ui.add(egui::TextEdit::singleline(&mut path).hint_text("Local WAV path"));
-            ui.ctx().data_mut(|d| d.insert_temp(id, path.clone()));
-            if ui
-                .add_enabled(
-                    !path.trim().is_empty(),
-                    egui::Button::new("Add or replace WAV"),
-                )
-                .clicked()
-            {
-                self.import_dialogue(std::path::Path::new(path.trim()), frame);
-                ui.close_menu();
-            }
-        }
-        if let Some(clip) = &mut self.project.sequence.dialogue {
-            let changed = ui
-                .add(
-                    egui::DragValue::new(&mut clip.start)
-                        .range(0..=last_frame)
-                        .prefix("Start frame "),
-                )
-                .changed();
-            self.dirty |= changed;
-            if ui.button("Move to playhead").clicked() {
-                self.dirty |= clip.start != frame;
-                clip.start = frame;
-                ui.close_menu();
-            }
-            if ui.button("Remove dialogue").clicked() {
-                self.project.sequence.dialogue = None;
-                self.dirty = true;
-                ui.close_menu();
-            }
+        ui.strong("Sequence Audio");
+        self.audio_import_control(ui, frame, false);
+        self.audio_import_control(ui, frame, true);
+        let lanes: Vec<_> = self.project.sequence.audio_sections().map(|(lane, clip)| {
+            (lane, format!("{}: {}", if lane == 0 { "Dialogue".into() } else { format!("Audio {lane}") }, clip.label))
+        }).collect();
+        for (lane, name) in lanes {
+            ui.push_id(lane, |ui| {
+                ui.collapsing(name, |ui| self.audio_clip_controls(ui, frame, lane));
+            });
         }
         ui.separator();
         let audible = ui.checkbox(&mut self.dialogue_preview.enabled, "Preview Dialogue Audio");
@@ -1450,19 +1457,105 @@ impl Editor {
         #[cfg(not(test))]
         let _ = (audible, scrub);
         ui.weak("Windows: normal-speed playback and 80 ms seek previews. Shuttle is silent.");
-        ui.weak("Preview switches do not change the audio included in MP4 exports.");
+        ui.weak("Preview switches do not change export. Lane mute and gain apply to both.");
         if let Some(error) = &self.dialogue_preview.error { ui.colored_label(ERROR, error); }
-
     }
 
+    fn audio_import_control(&mut self, ui: &mut egui::Ui, frame: u32, extra: bool) {
+        let label = if extra { "Add audio layer" } else { "Add or replace WAV" };
+        let available = !extra || self.project.sequence.audio_layers.len() < crate::audio::MAX_AUDIO_LAYERS;
+        #[cfg(target_os = "windows")]
+        if ui.add_enabled(available, egui::Button::new(format!("{label}..."))).clicked() {
+            self.transport.pause();
+            self.dialogue_preview.stop();
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("Choose a PCM WAV")
+                .add_filter("16-bit PCM WAV", &["wav"])
+                .pick_file()
+            {
+                self.import_audio_lane(&path, frame, extra);
+                ui.close_menu();
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let id = ui.id().with(("audio-path", extra));
+            let mut path = ui.ctx().data(|d| d.get_temp::<String>(id)).unwrap_or_default();
+            ui.add(egui::TextEdit::singleline(&mut path).hint_text("Local WAV path"));
+            ui.ctx().data_mut(|d| d.insert_temp(id, path.clone()));
+            if ui.add_enabled(available && !path.trim().is_empty(), egui::Button::new(label)).clicked() {
+                self.import_audio_lane(std::path::Path::new(path.trim()), frame, extra);
+                ui.close_menu();
+            }
+        }
+    }
+
+    fn audio_clip_controls(&mut self, ui: &mut egui::Ui, frame: u32, lane: usize) {
+        use crate::audio::Dialogue;
+        let Some(current) = self.project.sequence.audio_sections().find_map(|(index, clip)| {
+            (index == lane).then(|| clip.clone())
+        }) else { return; };
+        let draft_id = ui.id().with(("audio-draft", lane));
+        let mut draft = ui.ctx().data(|d| d.get_temp::<(Dialogue, Dialogue)>(draft_id))
+            .filter(|(baseline, _)| *baseline == current)
+            .map_or_else(|| current.clone(), |(_, draft)| draft);
+        ui.strong(&current.label);
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(&mut draft.start)
+                .range(0..=self.project.sequence.last_frame()).prefix("Start frame "));
+            if ui.button("Use playhead").clicked() { draft.start = frame; }
+        });
+        ui.add(egui::Slider::new(&mut draft.gain, 0..=200).text("Gain").suffix("%"));
+        let mute = ui.checkbox(&mut draft.muted, "Mute in preview and export");
+        let apply = ui.add_enabled(draft != current, egui::Button::new("Apply audio settings"));
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(egui::Id::new(("test-audio-mute", lane)), mute.rect);
+            d.insert_temp(egui::Id::new(("test-audio-apply", lane)), apply.rect);
+        });
+        #[cfg(not(test))]
+        let _ = mute;
+        if apply.clicked() {
+            let before = self.history_snapshot();
+            *self.project.sequence.audio_section_mut(lane).expect("audio lane still exists") = draft;
+            self.dirty = true;
+            self.record_edit("Edit audio lane", before);
+            ui.ctx().data_mut(|d| d.remove::<(Dialogue, Dialogue)>(draft_id));
+        } else {
+            ui.ctx().data_mut(|d| d.insert_temp(draft_id, (current, draft)));
+        }
+        if ui.button("Remove audio lane").clicked() {
+            let before = self.history_snapshot();
+            if lane == 0 { self.project.sequence.dialogue = None; }
+            else { self.project.sequence.audio_layers.remove(lane - 1); }
+            self.dirty = true;
+            self.record_edit("Remove audio lane", before);
+            ui.ctx().data_mut(|d| d.remove::<(Dialogue, Dialogue)>(draft_id));
+            ui.close_menu();
+        }
+    }
+
+    #[cfg(test)]
     fn import_dialogue(&mut self, path: &std::path::Path, frame: u32) {
+        self.import_audio_lane(path, frame, false);
+    }
+
+    fn import_audio_lane(&mut self, path: &std::path::Path, frame: u32, extra: bool) {
+        if frame > self.project.sequence.last_frame()
+            || (extra && self.project.sequence.audio_layers.len() >= crate::audio::MAX_AUDIO_LAYERS) {
+            self.status = (false, "Audio lane limit reached or playhead outside the sequence".into());
+            return;
+        }
         match crate::audio::Dialogue::import(&self.project.root, path, frame) {
             Ok(clip) => {
-                self.status = (true, format!("Added dialogue at frame {frame:04}"));
-                self.project.sequence.dialogue = Some(clip);
+                let before = self.history_snapshot();
+                self.status = (true, format!("Added audio at frame {frame:04}"));
+                if extra { self.project.sequence.audio_layers.push(clip); }
+                else { self.project.sequence.dialogue = Some(clip); }
                 self.dirty = true;
+                self.record_edit("Add audio lane", before);
             }
-            Err(error) => self.status = (false, format!("Could not add dialogue: {error:#}")),
+            Err(error) => self.status = (false, format!("Could not add audio: {error:#}")),
         }
     }
 
@@ -1510,7 +1603,7 @@ impl Editor {
                         check(section.end.min(last_frame));
                     }
                 }
-                if let Some(audio) = &self.project.sequence.dialogue {
+                for (_, audio) in self.project.sequence.audio_sections() {
                     check(audio.start);
                     check(audio.end_frame(self.project.sequence.fps).min(last_frame));
                 }
@@ -1996,9 +2089,11 @@ impl Editor {
                 self.timeline_extra_lanes(ui, time, &x, playhead, color, &mut scrub);
                 shown |= !self.project.sequence.time_dilation.is_empty()
                     || !self.project.sequence.events.is_empty();
-                if let Some(clip) = self.project.sequence.dialogue.as_ref()
-                    .filter(|clip| track_matches(&search, &["Dialogue Audio", &clip.label]))
-                {
+                let audio_lanes: Vec<_> = self.project.sequence.audio_sections()
+                    .map(|(lane, clip)| (lane, clip.clone())).collect();
+                for (lane, clip) in audio_lanes {
+                    let name = if lane == 0 { "Dialogue Audio".into() } else { format!("Audio {lane}") };
+                    if !track_matches(&search, &[&name, &clip.label]) { continue; }
                     shown = true;
                     let (row, _) = ui
                         .allocate_exact_size(egui::vec2(ui.available_width(), 22.), Sense::hover());
@@ -2006,7 +2101,7 @@ impl Editor {
                     ui.painter().text(
                         row.left_center() + egui::vec2(6., 0.),
                         egui::Align2::LEFT_CENTER,
-                        "Dialogue Audio",
+                        &name,
                         egui::FontId::proportional(12.),
                         TEXT,
                     );
@@ -2019,7 +2114,7 @@ impl Editor {
                         ),
                     ).intersect(strip);
                     ui.painter()
-                        .rect_filled(section, 2., C::from_rgb(46, 103, 84));
+                        .rect_filled(section, 2., if clip.enabled() { C::from_rgb(46, 103, 84) } else { DIM });
                     ui.painter()
                         .with_clip_rect(section.intersect(ui.clip_rect()))
                         .text(
@@ -2030,7 +2125,7 @@ impl Editor {
                             TEXT,
                         );
                     let hit = ui
-                        .interact(section, ui.id().with("dialogue-section"), Sense::click())
+                        .interact(section, ui.id().with(("audio-section", lane)), Sense::click())
                         .on_hover_text(format!(
                             "{} Â· starts at frame {:04}",
                             clip.label, clip.start
@@ -2043,7 +2138,7 @@ impl Editor {
                         [Pos2::new(p, row.top()), Pos2::new(p, row.bottom())],
                         Stroke::new(1_f32, color),
                     );
-                    hit.context_menu(|ui| self.dialogue_menu(ui, frame));
+                    hit.context_menu(|ui| self.audio_clip_controls(ui, frame, lane));
                 }
                 for (actor, item) in self.project.actors.iter().enumerate() {
                     if (selected == Some(actor) || !item.mouth_keys.is_empty())
@@ -3037,6 +3132,51 @@ impl Editor {
     }
 }
 
+#[test]
+#[ignore = "requires native wgpu for the audio lane editor"]
+fn audio_lane_editor_mute_undo_and_save_reopen() -> anyhow::Result<()> {
+    let gpu = super::tests::offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let wav = dir.path().join("layer.wav");
+    std::fs::write(&wav, crate::audio::fixture_wave())?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), crate::project::Project::open(dir.path())?)?;
+    app.import_audio_lane(&wav, 3, true);
+    assert!(app.project.sequence.dialogue.is_none());
+    assert_eq!(app.project.sequence.audio_layers[0].start, 3);
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.))),
+            events, ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.audio_clip_controls(ui, 7, 1));
+        });
+    };
+    let click = |app: &mut Editor, target: &str| {
+        for _ in 0..2 { draw(app, vec![]); }
+        let pos = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new((target, 1usize)))).unwrap().center();
+        for pressed in [true, false] {
+            draw(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+    };
+    click(&mut app, "test-audio-mute");
+    assert!(!app.project.sequence.audio_layers[0].muted, "edits stay in the draft until Apply");
+    click(&mut app, "test-audio-apply");
+    assert!(app.project.sequence.audio_layers[0].muted);
+    app.run_command(&ctx, super::commands::Action::Undo);
+    assert!(!app.project.sequence.audio_layers[0].muted);
+    app.run_command(&ctx, super::commands::Action::Redo);
+    assert!(app.save());
+    let reopened = crate::project::Project::open_existing(&app.project.root)?;
+    assert_eq!(reopened.sequence.audio_layers, app.project.sequence.audio_layers);
+    assert!(reopened.sequence.audio_layers[0].muted);
+    assert!(crate::audio::render_mix(&reopened.root, &reopened.sequence, false, 0, 5)?.is_none());
+    Ok(())
+}
+
 #[cfg(all(test, target_os = "windows"))]
 #[test]
 #[ignore = "requires native wgpu and opens the default Windows audio device"]
@@ -3084,5 +3224,52 @@ fn dialogue_audio_ui_play_pause_seek_hide_and_switch() -> anyhow::Result<()> {
     assert!(app.dialogue_preview.output_is_open());
     app.finish_project_switch();
     assert!(!app.dialogue_preview.output_is_open());
+    Ok(())
+}
+
+#[test]
+#[ignore = "native graphics adapter for the foot plant menu"]
+fn toe_roll_authored_from_the_foot_plant_menu_and_undone() -> anyhow::Result<()> {
+    use crate::{pose_ik::{Foot, FootKey}, rig::Rig};
+    use glam::Quat;
+    let state = super::tests::offscreen_gpu()?;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("foot.vrm");
+    Rig::test_toed_avatar(&path)?;
+    let mut project = Project::create(dir.path(), "Toe roll menu")?;
+    let asset = project.import(&path)?;
+    let id = project.place(asset)?;
+    let foot = Foot::Left;
+    let mut app = Editor::from_project(Viewport::new(&state), project)?;
+    app.show_sequencer = true;
+    app.seek_sequence(6);
+    let plant = FootKey::Grounded {
+        position: Vec3::new(0.24, 1.18, 0.15), rotation: Quat::IDENTITY, toe_local: Quat::IDENTITY,
+    };
+    assert!(app.edit_foot_plant(id, foot, 0, Some(plant)));
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 600.))),
+            events, ..Default::default()
+        }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| {
+            app.foot_plants_menu(ui, id, 6, Some(foot));
+        }); });
+    };
+    for _ in 0..2 { draw(&mut app, vec![]); }
+    let control = egui::Id::new(("test-key-toe-roll", foot.slot()));
+    let pos = ctx.data(|d| d.get_temp::<Rect>(control)).unwrap().center();
+    for pressed in [true, false] {
+        draw(&mut app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        }]);
+    }
+    let keys = &app.project.actors[id].foot_keys[&foot];
+    assert_eq!(keys[&0], plant);
+    assert!(matches!(keys[&6], FootKey::ToeRoll { degrees, frames: 4, .. } if degrees == 30.));
+    app.run_command(&ctx, super::commands::Action::Undo);
+    assert_eq!(app.project.actors[id].foot_keys[&foot].len(), 1);
+    assert_eq!(app.project.actors[id].foot_keys[&foot][&0], plant);
     Ok(())
 }

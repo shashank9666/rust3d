@@ -22,6 +22,15 @@ pub(crate) enum FootKey {
     Plant(Vec3),
     Oriented { position: Vec3, rotation: Quat },
     Grounded { position: Vec3, rotation: Quat, toe_local: Quat },
+    ToeRoll {
+        position: Vec3,
+        rotation: Quat,
+        toe_local: Quat,
+        pivot_offset: Vec3,
+        axis: Vec3,
+        degrees: f32,
+        frames: u32,
+    },
     Release,
     BlendOut,
     TimedBlendOut { frames: u32 },
@@ -30,6 +39,8 @@ pub(crate) enum FootKey {
 impl FootKey {
     pub(crate) const DEFAULT_BLEND_FRAMES: u32 = 4;
     pub(crate) const MAX_BLEND_FRAMES: u32 = 120;
+    pub(crate) const MAX_TOE_ROLL_FRAMES: u32 = 30;
+    pub(crate) const MAX_TOE_ROLL_DEGREES: f32 = 60.;
 
     pub(crate) fn blended_release(frames: u32) -> Self {
         if frames == Self::DEFAULT_BLEND_FRAMES { Self::BlendOut } else { Self::TimedBlendOut { frames } }
@@ -49,22 +60,39 @@ impl FootKey {
             Self::Oriented { position, rotation } => valid_target(position) && rotation.is_normalized(),
             Self::Grounded { position, rotation, toe_local } => valid_target(position)
                 && rotation.is_normalized() && toe_local.is_normalized(),
+            Self::ToeRoll { position, rotation, toe_local, pivot_offset, axis, degrees, frames } => {
+                valid_target(position) && rotation.is_normalized() && toe_local.is_normalized()
+                    && pivot_offset.is_finite() && (1e-5..=10.).contains(&pivot_offset.length())
+                    && axis.is_normalized() && (1. ..=Self::MAX_TOE_ROLL_DEGREES).contains(&degrees)
+                    && (1..=Self::MAX_TOE_ROLL_FRAMES).contains(&frames)
+                    && valid_target(position + rotation * (pivot_offset - Quat::from_axis_angle(axis, degrees.to_radians()) * pivot_offset))
+            }
             Self::Release | Self::BlendOut => true,
             Self::TimedBlendOut { .. } => self.blend_frames().is_some(),
         }
     }
 
     pub(crate) fn is_plant(self) -> bool {
-        matches!(self, Self::Plant(_) | Self::Oriented { .. } | Self::Grounded { .. })
+        matches!(self, Self::Plant(_) | Self::Oriented { .. } | Self::Grounded { .. } | Self::ToeRoll { .. })
     }
 
-    fn contact(self) -> Option<FootContact> {
+    fn contact(self, elapsed: f32) -> Option<FootContact> {
         match self {
             Self::Plant(position) => Some(FootContact { position, rotation: None, toe_local: None, weight: 1. }),
             Self::Oriented { position, rotation } => Some(FootContact { position, rotation: Some(rotation), toe_local: None, weight: 1. }),
             Self::Grounded { position, rotation, toe_local } => Some(FootContact {
                 position, rotation: Some(rotation), toe_local: Some(toe_local), weight: 1.,
             }),
+            Self::ToeRoll { position, rotation, toe_local, pivot_offset, axis, degrees, frames } => {
+                let progress = 1. - smooth_fade(elapsed / frames as f32);
+                let delta = Quat::from_axis_angle(axis, progress * degrees.to_radians());
+                Some(FootContact {
+                    position: position + rotation * (pivot_offset - delta * pivot_offset),
+                    rotation: Some((rotation * delta).normalize()),
+                    toe_local: Some((delta.conjugate() * toe_local).normalize()),
+                    weight: 1.,
+                })
+            }
             Self::Release | Self::BlendOut | Self::TimedBlendOut { .. } => None,
         }
     }
@@ -89,11 +117,13 @@ pub(crate) fn foot_contact(keys: &FootKeys, foot: Foot, frame: f32) -> Option<Fo
     if let Some(duration) = key.blend_frames() {
         // Timeline frames, sampled continuously at movie shutter subframes.
         let weight = smooth_fade((frame - at as f32) / duration as f32);
-        let mut contact = prior.next()?.1.contact()?;
+        // Freeze a moving toe roll at toe-off, then fade that pose into the clip.
+        let (&start, &source) = prior.next()?;
+        let mut contact = source.contact((at - start) as f32)?;
         contact.weight = weight;
         (weight > 0.).then_some(contact)
     } else {
-        key.contact()
+        key.contact(frame - at as f32)
     }
 }
 

@@ -1,4 +1,4 @@
-//! A bounded, portable PCM dialogue section.
+//! Bounded, portable PCM dialogue and layered audio sections.
 pub(crate) mod preview;
 use crate::sequence::{MAX_LAST_FRAME, RATES};
 use anyhow::{bail, ensure, Context, Result};
@@ -10,6 +10,13 @@ use std::{
 };
 
 const MAX_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_AUDIO_LAYERS: usize = 7;
+const MIX_RATE: u32 = 48_000;
+const MAX_MIX_BYTES: usize = 128 * 1024 * 1024;
+
+fn unity_gain() -> u16 { 100 }
+fn is_unity(value: &u16) -> bool { *value == unity_gain() }
+fn is_unmuted(value: &bool) -> bool { !*value }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,12 +26,17 @@ pub struct Dialogue {
     pub start: u32,
     pub(crate) samples: u32,
     pub(crate) rate: u32,
+    #[serde(default = "unity_gain", skip_serializing_if = "is_unity")]
+    pub(crate) gain: u16,
+    #[serde(default, skip_serializing_if = "is_unmuted")]
+    pub(crate) muted: bool,
 }
 
 impl Dialogue {
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.start <= MAX_LAST_FRAME
+                && self.gain <= 200
                 && (8000..=96000).contains(&self.rate)
                 && self.samples > 0
                 && self.samples <= (MAX_BYTES / 2) as u32
@@ -75,12 +87,20 @@ impl Dialogue {
             start,
             samples: audio.sample_count(),
             rate: audio.rate,
+            gain: unity_gain(),
+            muted: false,
         };
         clip.validate()?;
         file.write_all(&bytes)?;
         file.as_file().sync_all()?;
         file.keep()?;
         Ok(clip)
+    }
+
+    pub(crate) fn enabled(&self) -> bool { !self.muted && self.gain > 0 }
+
+    pub(crate) fn media_path(&self, root: &Path) -> std::path::PathBuf {
+        root.join("Content").join("Audio").join(format!("{}.wav", self.id))
     }
 
     pub fn end_frame(&self, fps: u32) -> u32 {
@@ -227,6 +247,130 @@ impl Dialogue {
     }
 }
 
+/// Media bytes shared by preview resends after scrubbing. A cache belongs to one
+/// project root and only holds WAVs currently used by the caller.
+pub(super) type AudioCache = std::collections::HashMap<String, Vec<u8>>;
+
+fn cache_section(root: &Path, clip: &Dialogue, cache: &mut AudioCache) -> Result<()> {
+    if !cache.contains_key(&clip.id) {
+        let bytes = read_bounded(&clip.media_path(root))
+            .with_context(|| format!("Audio WAV '{}' is missing or cannot be opened", clip.label))?;
+        cache.insert(clip.id.clone(), bytes);
+    }
+    Ok(())
+}
+
+pub(crate) fn render_mix(root: &Path, sequence: &crate::sequence::Sequence,
+    assembled: bool, first: u32, last: u32) -> Result<Option<Vec<u8>>> {
+    if let Some(clip) = sequence.dialogue.as_ref().filter(|clip| {
+        sequence.audio_layers.is_empty() && clip.enabled() && is_unity(&clip.gain)
+    }) {
+        // Exact backward-compatible PCM and channel layout for legacy scenes.
+        return if assembled { clip.render_shot_edit(root, sequence, first, last) }
+            else { clip.render_range(root, sequence.fps, first, last) };
+    }
+    render_mix_cached(root, sequence, assembled, first, last, &mut AudioCache::new())
+}
+
+fn render_mix_cached(root: &Path, sequence: &crate::sequence::Sequence, assembled: bool,
+    first: u32, last: u32, cache: &mut AudioCache) -> Result<Option<Vec<u8>>> {
+    let fps = sequence.fps;
+    ensure!(RATES.contains(&fps) && first <= last && if assembled {
+        sequence.shot_edit_end().is_some_and(|end| last <= end)
+    } else { last <= MAX_LAST_FRAME }, "Invalid audio mix range");
+    ensure!(sequence.audio_layers.len() <= MAX_AUDIO_LAYERS, "Too many audio layers");
+
+    if let Some(clip) = sequence.dialogue.as_ref().filter(|clip| {
+        sequence.audio_layers.is_empty() && clip.enabled() && is_unity(&clip.gain)
+    }) {
+        clip.validate()?;
+        if !assembled && (last < clip.start || first >= clip.end_frame(fps)) {
+            return Ok(None);
+        }
+        cache_section(root, clip, cache)?;
+        let bytes = &cache[&clip.id];
+        return if assembled { clip.render_shot_edit_data(bytes, sequence, first, last) }
+            else { clip.render_range_data(bytes, fps, first, last) };
+    }
+
+    // (destination start, destination end, source at start, playback speed).
+    // Use the existing shot map, including fractional/nested takes.
+    let spans: Vec<_> = if assembled {
+        sequence.shot_edit_map().spans().iter().filter(|s| s.speed > 0.)
+            .map(|s| (s.start, s.end, s.source_at(s.start), s.speed)).collect()
+    } else {
+        vec![(f64::from(first), f64::from(last + 1), f64::from(first), 1.)]
+    };
+    let start_time = f64::from(first);
+    let end_time = f64::from(last + 1);
+    let sections: Vec<_> = sequence.audio_sections().map(|(_, clip)| clip)
+        .filter(|clip| clip.enabled()).collect();
+    for clip in &sections { clip.validate()?; }
+    let sections: Vec<_> = sections.into_iter().filter(|clip| {
+        let clip_in = f64::from(clip.start);
+        let clip_out = clip_in + f64::from(clip.samples) * f64::from(fps) / f64::from(clip.rate);
+        spans.iter().any(|&(begin, end, source, speed)| {
+            let lo = begin.max(start_time);
+            let hi = end.min(end_time);
+            lo < hi && source + (lo - begin) * speed < clip_out && source + (hi - begin) * speed > clip_in
+        })
+    }).collect();
+    if sections.is_empty() { return Ok(None); }
+
+    let samples_per_frame = f64::from(MIX_RATE) / f64::from(fps);
+    let sample_at = |time: f64| (time * samples_per_frame - 1e-7).ceil() as usize;
+    let begin = sample_at(start_time);
+    let end = sample_at(end_time);
+    let output_len = (end - begin) * 4;
+    ensure!(output_len <= MAX_MIX_BYTES, "Audio mix exceeds 128 MiB; export a shorter range");
+    for clip in &sections { cache_section(root, clip, cache)?; }
+    let mut inputs = Vec::with_capacity(sections.len());
+    for clip in sections {
+        let wave = Wave::parse(&cache[&clip.id])?;
+        ensure!(wave.sample_count() == clip.samples && wave.rate == clip.rate,
+            "Audio WAV '{}' changed since import; add it again", clip.label);
+        inputs.push((clip, wave));
+    }
+
+    let mut pcm = vec![0; output_len];
+    for (span_in, span_out, source, speed) in spans {
+        let destination_in = sample_at(span_in).max(begin);
+        let destination_out = sample_at(span_out).min(end);
+        if destination_in >= destination_out { continue; }
+        let source_out = source + (span_out - span_in) * speed;
+        let lanes: Vec<_> = inputs.iter().filter_map(|(clip, wave)| {
+            let units = f64::from(wave.rate) / f64::from(fps);
+            let start = f64::from(clip.start);
+            let lo = ((source - start) * units - 1e-7).ceil().max(0.) as usize;
+            let hi = (((source_out - start) * units - 1e-7).ceil() as usize).min(clip.samples as usize);
+            (lo < hi).then_some((wave, units, start, lo, hi, f64::from(clip.gain) / 100.))
+        }).collect();
+        if lanes.is_empty() { continue; }
+
+        for dst in destination_in..destination_out {
+            let source_frame = source + (dst as f64 / samples_per_frame - span_in) * speed;
+            let mut sum = [0.; 2];
+            for &(wave, units, start, lo, hi, gain) in &lanes {
+                let position = (source_frame - start) * units;
+                if position < -1e-7 || position >= f64::from(wave.sample_count()) { continue; }
+                let a = (position as usize).clamp(lo, hi - 1);
+                let b = (a + 1).min(hi - 1);
+                let t = (position - a as f64).clamp(0., 1.);
+                for (channel, value) in sum.iter_mut().enumerate() {
+                    let channel = channel.min(usize::from(wave.channels) - 1);
+                    *value += (wave.sample(a, channel) * (1. - t) + wave.sample(b, channel) * t) * gain;
+                }
+            }
+            for (channel, sample) in sum.into_iter().enumerate() {
+                let sample = sample.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+                let offset = (dst - begin) * 4 + channel * 2;
+                pcm[offset..offset + 2].copy_from_slice(&sample.to_le_bytes());
+            }
+        }
+    }
+    Ok(Some(encode(MIX_RATE, 2, &pcm)))
+}
+
 fn read_bounded(path: &Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let file = File::open(path)?;
@@ -310,6 +454,11 @@ impl<'a> Wave<'a> {
         })
     }
 
+    fn sample(&self, frame: usize, channel: usize) -> f64 {
+        let i = (frame * usize::from(self.channels) + channel) * 2;
+        f64::from(i16::from_le_bytes([self.pcm[i], self.pcm[i + 1]]))
+    }
+
     fn sample_count(&self) -> u32 {
         (self.pcm.len() / (usize::from(self.channels) * 2)) as u32
     }
@@ -347,6 +496,58 @@ pub(crate) fn fixture_wave() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_layers_overlap_with_independent_gain_mute_and_reordered_shots() -> Result<()> {
+        use crate::sequence::{Sequence, Shot, ShotTake};
+        let dir = tempfile::tempdir()?;
+        let mono = dir.path().join("dialogue.wav");
+        let stereo = dir.path().join("secondary.wav");
+        let mono_data: Vec<_> = (0..6000).flat_map(|_| 10_000i16.to_le_bytes()).collect();
+        let stereo_data: Vec<_> = (0..11025)
+            .flat_map(|_| [20_000i16, -10_000].into_iter().flat_map(i16::to_le_bytes)).collect();
+        std::fs::write(&mono, encode(24_000, 1, &mono_data))?;
+        std::fs::write(&stereo, encode(44_100, 2, &stereo_data))?;
+        let mut seq = Sequence::default();
+        seq.dialogue = Some(Dialogue::import(dir.path(), &mono, 3)?);
+        let layer = Dialogue::import(dir.path(), &stereo, 5)?;
+        seq.audio_layers.push(Dialogue { gain: 50, ..layer });
+        let bytes = render_mix(dir.path(), &seq, false, 2, 11)?.unwrap();
+        let wave = Wave::parse(&bytes)?;
+        assert_eq!((wave.rate, wave.channels, wave.sample_count()), (48_000, 2, 20_000));
+        let pair = |wave: &Wave<'_>, n| [wave.sample(n, 0) as i16, wave.sample(n, 1) as i16];
+        assert_eq!(pair(&wave, 1999), [0, 0]);
+        assert_eq!(pair(&wave, 2000), [10_000, 10_000]);
+        assert_eq!(pair(&wave, 6000), [20_000, 5_000]);
+        assert_eq!(pair(&wave, 14000), [10_000, -5_000]);
+        assert_eq!(pair(&wave, 18000), [0, 0]);
+
+        let mut take = Shot::source("Overlap", 0, 1);
+        take.speed = 50;
+        take.takes.push(ShotTake { name: "Actual take".into(), offset: 5, camera: None });
+        take.active_take = 1;
+        seq.set_shots(vec![Shot::source("Tail", 10, 11), Shot::group("Edit", vec![take])?])?;
+        let bytes = render_mix(dir.path(), &seq, true, 0, 5)?.unwrap();
+        let assembled = Wave::parse(&bytes)?;
+        assert_eq!(pair(&assembled, 0), [10_000, -5_000]);
+        assert_eq!(pair(&assembled, 2000), [0, 0]);
+        assert_eq!(pair(&assembled, 4000), [20_000, 5_000]);
+        let isolated = render_mix(dir.path(), &seq, true, 2, 5)?.unwrap();
+        assert_eq!(Wave::parse(&isolated)?.pcm, &assembled.pcm[4000 * 4..]);
+
+        seq.audio_layers[0].gain = 200;
+        let bytes = render_mix(dir.path(), &seq, false, 5, 5)?.unwrap();
+        assert_eq!(pair(&Wave::parse(&bytes)?, 0), [i16::MAX, -10_000]);
+        seq.audio_layers[0].muted = true;
+        std::fs::remove_file(seq.audio_layers[0].media_path(dir.path()))?;
+        let bytes = render_mix(dir.path(), &seq, false, 5, 5)?.unwrap();
+        assert_eq!(pair(&Wave::parse(&bytes)?, 0), [10_000, 10_000]);
+        seq.dialogue.as_mut().unwrap().muted = true;
+        assert!(render_mix(dir.path(), &seq, false, 0, 5)?.is_none());
+        seq.audio_layers[0].gain = 201;
+        assert!(seq.validate(&[]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn nested_retimed_dialogue_is_sample_aligned_with_its_take() -> Result<()> {

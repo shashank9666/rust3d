@@ -12,11 +12,25 @@ struct Draft {
     replace: bool,
     hand: bool,
     search: String,
+    inspect_joint: Option<usize>,
+    joint_alias: String,
     hips: bool,
 }
 
 impl Editor {
     pub(super) fn paint_socket(&self, ui: &egui::Ui, rect: Rect) {
+        let bone_marker = egui::Id::new("skeleton-joint-preview");
+        if let Some((owner, p)) = ui.data_mut(|data| data.remove_temp::<(usize, Vec3)>(bone_marker)) {
+            if self.selected_actor == Some(owner) && self.show_sequencer {
+                let (camera, config) = self.displayed_view();
+                let matrix = camera.matrix_for(rect.aspect_ratio(), config);
+                if let Some((point, _)) = super::gizmo::project(matrix, rect, p) {
+                    ui.painter().with_clip_rect(rect).circle_stroke(
+                        point, 8., egui::Stroke::new(2_f32, C::YELLOW),
+                    );
+                }
+            }
+        }
         let marker = egui::Id::new("socket-world-preview");
         let Some((owner, world)) =
             ui.data_mut(|data| data.remove_temp::<(usize, glam::Mat4)>(marker))
@@ -95,7 +109,12 @@ impl Editor {
                 end: self.transport.frame(),
                 ..Default::default()
             });
-        ui.collapsing("Skeleton tree", |ui| {
+        let joint_label = |node: usize, source: &str| {
+            existing.and_then(|profile| profile.joint_aliases.get(&node))
+                .map_or_else(|| source.to_owned(), |alias| format!("{alias}  [{node}]"))
+        };
+        let mut alias_edit = None;
+        let tree = ui.collapsing("Skeleton tree", |ui| {
             ui.add(egui::TextEdit::singleline(&mut d.search).hint_text("Find bone"));
             let query = d.search.trim().to_lowercase();
             let mut children = vec![Vec::new(); h.parents.len() + 1];
@@ -111,14 +130,19 @@ impl Editor {
                     while let Some((node, depth)) = stack.pop() {
                         let mut next = depth;
                         if let Some(name) = names.get(&node) {
-                            if name.to_lowercase().contains(&query) {
+                            let label = joint_label(node, name);
+                            if name.to_lowercase().contains(&query) || label.to_lowercase().contains(&query) {
                                 ui.horizontal(|ui| {
                                     ui.add_space((depth.min(12) * 9) as f32);
-                                    if ui.selectable_label(d.socket.joint == node, name).clicked() {
-                                        d.socket.joint = node;
-                                        if d.socket.aim == Some(node) {
-                                            d.socket.aim = None;
-                                        }
+                                    let response = ui.selectable_label(d.inspect_joint == Some(node), label)
+                                        .on_hover_text(name);
+                                    #[cfg(test)]
+                                    if node == first {
+                                        ui.data_mut(|d| d.insert_temp(egui::Id::new("first-skeleton-joint"), response.rect));
+                                    }
+                                    if response.clicked() {
+                                        d.inspect_joint = Some(node);
+                                        d.joint_alias = existing.and_then(|profile| profile.joint_aliases.get(&node)).cloned().unwrap_or_default();
                                     }
                                 });
                             }
@@ -127,7 +151,70 @@ impl Editor {
                         stack.extend(children[node].iter().rev().map(|&n| (n, next)));
                     }
                 });
+            if let Some(node) = d.inspect_joint {
+                ui.label(format!("Source: {}  |  node {node}", names[&node]));
+                let parent = h.parents[node].map_or_else(|| "root".to_owned(), |p| {
+                    names.get(&p).map_or_else(|| format!("helper node {p}"), |name| joint_label(p, name))
+                });
+                ui.label(format!("Parent: {parent}"));
+                let local = h.rest[node];
+                ui.monospace(format!("Rest local    {:.3}    {:.3}    {:.3}", local[12], local[13], local[14]));
+                let actor = &self.project.actors[owner];
+                let world = self.widget_ui.actor_transform(owner, self.actor_visual_transform(owner, actor));
+                let (camera, config) = self.displayed_view();
+                let eye = camera.ray_for(1., glam::Vec2::ZERO, config).0;
+                let frame = self.transport.frame();
+                let mut sample = self.project.blueprint.pose_sample(owner, actor, rig, frame as f32, seq.fps, world, Some(eye));
+                self.apply_ik_draft(owner, frame, world, &mut sample);
+                if let Some((channel, value)) = self.fk_draft(owner, frame) {
+                    sample.body_offsets[channel as usize] = value;
+                }
+                if let Some(point) = rig.joint_position(sample, node).map(|p| world.transform_point3(p))
+                    .filter(|p| p.is_finite())
+                {
+                    ui.monospace(format!("Posed world   {:.3}    {:.3}    {:.3}", point.x, point.y, point.z));
+                    if self.widget_ui.actor_visible(owner, actor.visible) {
+                        ui.data_mut(|data| data.insert_temp(egui::Id::new("skeleton-joint-preview"), (owner, point)));
+                    }
+                }
+                if let Some(profile) = existing {
+                    ui.horizontal_wrapped(|ui| {
+                        let input = ui.add(egui::TextEdit::singleline(&mut d.joint_alias)
+                            .hint_text("Authoring-only joint alias").char_limit(96));
+                        let prior = profile.joint_aliases.get(&node).map(String::as_str);
+                        let label = d.joint_alias.trim();
+                        let set = ui.add_enabled(
+                            !label.is_empty() && prior != Some(label),
+                            egui::Button::new("Save alias"),
+                        );
+                        let clear = ui.add_enabled(prior.is_some(), egui::Button::new("Clear alias"));
+                        #[cfg(test)]
+                        ui.data_mut(|d| {
+                            d.insert_temp(egui::Id::new("joint-alias-input"), input.rect);
+                            d.insert_temp(egui::Id::new("joint-alias-save"), set.rect);
+                        });
+                        let _ = input;
+                        if set.clicked() {
+                            alias_edit = Some((node, Some(d.joint_alias.trim().to_owned())));
+                        } else if clear.clicked() {
+                            d.joint_alias.clear();
+                            alias_edit = Some((node, None));
+                        }
+                    });
+                    if ui.button("Use as socket parent").clicked() {
+                        d.socket.joint = node;
+                        if d.socket.aim == Some(node) {
+                            d.socket.aim = None;
+                        }
+                    }
+                } else {
+                    ui.weak("Create a shared skeleton profile to add an alias.");
+                }
+            }
         });
+        #[cfg(test)]
+        ui.data_mut(|d| d.insert_temp(egui::Id::new("skeleton-tree"), tree.header_response.rect));
+        let _ = tree;
         let mut save = false;
         let mut remove = false;
         let mut bake = false;
@@ -200,7 +287,7 @@ impl Editor {
                 joints
                     .iter()
                     .find(|(i, _)| *i == n)
-                    .map(|(_, s)| s.clone())
+                    .map(|(joint, s)| joint_label(*joint, s))
                     .unwrap_or_else(|| format!("Joint {n}"))
             };
             ui.horizontal_wrapped(|ui| {
@@ -214,7 +301,7 @@ impl Editor {
                     .selected_text(label(d.socket.joint))
                     .show_ui(ui, |ui| {
                         for (n, name) in &joints {
-                            ui.selectable_value(&mut d.socket.joint, *n, name);
+                            ui.selectable_value(&mut d.socket.joint, *n, joint_label(*n, name));
                         }
                     });
                 egui::ComboBox::from_label("Virtual bone target")
@@ -223,7 +310,7 @@ impl Editor {
                         ui.selectable_value(&mut d.socket.aim, None, "Use joint axes");
                         for (n, name) in &joints {
                             if *n != d.socket.joint {
-                                ui.selectable_value(&mut d.socket.aim, Some(*n), name);
+                                ui.selectable_value(&mut d.socket.aim, Some(*n), joint_label(*n, name));
                             }
                         }
                     });
@@ -326,7 +413,7 @@ impl Editor {
                 ui.weak("Bake attachment writes one key per frame for a chosen range.");
             }
         }
-        if save || remove || update || bake || attach || detach || imported.is_some() {
+        if save || remove || update || bake || attach || detach || imported.is_some() || alias_edit.is_some() {
             let before = self.history_snapshot();
             let apply = || -> anyhow::Result<()> {
                 if attach {
@@ -357,10 +444,18 @@ impl Editor {
                         hierarchy: h,
                         hip_motion: false,
                         sockets: Vec::new(),
+                        joint_aliases: Default::default(),
                     });
                 if update {
                     profile.name = d.name.trim().to_string();
                     profile.hip_motion = d.hips;
+                }
+                if let Some((joint, alias)) = alias_edit {
+                    if let Some(alias) = alias {
+                        profile.joint_aliases.insert(joint, alias);
+                    } else {
+                        profile.joint_aliases.remove(&joint);
+                    }
                 }
                 if remove || save {
                     if let Some(n) = d.selected {
@@ -441,6 +536,7 @@ fn socket_editor_roundtrip() -> anyhow::Result<()> {
     let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
     let ctx = egui::Context::default();
     theme(&ctx);
+    ctx.style_mut(|style| style.animation_time = 0.);
     let draw = |app: &mut Editor, events| {
         let _ = ctx.run(
             egui::RawInput {
@@ -493,5 +589,24 @@ fn socket_editor_roundtrip() -> anyhow::Result<()> {
             .name,
         "Handle"
     );
+    click(&mut app, "skeleton-tree");
+    click(&mut app, "first-skeleton-joint");
+    draw(&mut app, vec![]);
+    let marked = ctx.data(|data| data.get_temp::<(usize, Vec3)>(egui::Id::new("skeleton-joint-preview")));
+    assert!(marked.is_some_and(|(actor, point)| actor == owner && point.is_finite()));
+    click(&mut app, "joint-alias-input");
+    draw(&mut app, vec![egui::Event::Text("Grip locator".into())]);
+    click(&mut app, "joint-alias-save");
+    let h = rig.hierarchy();
+    let joint = h.joints[0];
+    assert_eq!(app.project.sequence.skeletons[0].joint_aliases[&joint], "Grip locator");
+    assert_eq!(app.project.sequence.skeletons[0].hierarchy, h);
+    assert_eq!(app.project.sequence.skeletons[0].sockets[0].name, "Handle");
+    app.run_command(&ctx, super::commands::Action::Undo);
+    assert!(app.project.sequence.skeletons[0].joint_aliases.is_empty());
+    app.run_command(&ctx, super::commands::Action::Redo);
+    app.project.save()?;
+    let reopened = Project::open_existing(&app.project.root)?;
+    assert_eq!(reopened.sequence.skeletons[0].joint_aliases[&joint], "Grip locator");
     Ok(())
 }

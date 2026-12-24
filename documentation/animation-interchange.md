@@ -11,13 +11,19 @@
 
 Select the original imported skinned actor and play its embedded clip using **Skeletal Animation**, or put that embedded clip on its Sequencer row. Custom blend shapes keep their imported names; morph curves blend with clip transitions and survive project reopen. LINEAR, STEP and CUBICSPLINE weight samplers are supported, including morph-only clips. Author a **Blend Shapes** track on that actor to override that entire raw channel, including an explicit zero.
 
-This path supports unambiguous raw blend shapes on skinned glTF meshes that have a single node instance, using Rust3D's 0–1 weight range. It does not transfer embedded weights across rigs, animate canonical VRM expression bindings from those mesh weights, apply mesh default weights, or import native FBX animation. Unsupported or malformed morph weight channels leave skeletal animation available; see import warnings. [Epic Morph Target Pipeline reference](https://dev.epicgames.com/documentation/unreal-engine/fbx-morph-target-pipeline-in-unreal-engine).
+This path supports unambiguous raw blend shapes on skinned glTF meshes that have a single node instance, using Rust3D's 0–1 weight range. It does not animate canonical VRM expression bindings from those mesh weights, apply mesh default weights, or import native FBX animation. Unsupported or malformed morph weight channels leave skeletal animation available; see import warnings. [Epic Morph Target Pipeline reference](https://dev.epicgames.com/documentation/unreal-engine/fbx-morph-target-pipeline-in-unreal-engine).
+
+## Reuse named blend-shape curves on another skinned mesh
+
+Select the destination actor and open **Sequencer → +** on its skeletal animation row. In **Project Motion Library**, enable **Include Named Blend Shapes** and choose the imported take. The same option is available in **Animation → Motion Library → Project Takes**. A skinned mesh with matching names can accept a morph-only take even without a humanoid skeleton. A compatible humanoid take can bring body and facial motion together. This transfers weights, not vertex positions: the destination uses its own shape deltas. The control is opt-in for humanoids; older retarget recipes keep their original result.
+
+Cross-rig transfer requires exact, case-sensitive, explicitly authored names unique among supported raw targets on both rigs. Generated labels, duplicate names and canonical VRM expressions do not map. No names or deltas are written to either imported asset. Use the destination actor's **Blend Shapes** keys to override a transferred channel.
 
 ## Apply imported motion to a character
 
 1. Import and place a compatible humanoid VRM or glTF/GLB. A GLB target needs a complete, recognized humanoid map.
 2. Use **Import** to add the motion file. A VRMA tile in Content is an animation source, not a placeable model.
-3. Select the character. Open **Sequencer** and choose **+** on the character's skeletal animation row, then **Imported glTF / GLB / VRMA**.
+3. Select the character. Open **Sequencer** and choose **+** on the character's skeletal animation row, then **Project Motion Library**.
 4. Select the source clip. Leave **Include Hip Motion** off for in-place body performance; turn it on if the source includes hips translation and you want to carry over travel. VRMA hip travel scales to the target's rest hip height. If you bake that travel to Transform keys, do not also apply it as an independent movement path.
 5. Trim or move the resulting animation section like another clip. Save the project to retain the generated clip, its source, and the retarget recipe.
 

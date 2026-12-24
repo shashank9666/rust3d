@@ -62,10 +62,12 @@ const ERROR: C = C::from_rgb(240, 122, 122);
 struct MeshDrag(usize);
 
 fn animated_rig<'a>(
-    project: &'a Project,
+    project: &'a Project, index: usize,
     actor: &crate::project::Actor,
 ) -> Option<&'a std::sync::Arc<crate::rig::Rig>> {
-    if !actor.visible || actor.scene.is_some() || !actor.has_skeletal_animation() {
+    if !actor.visible || actor.scene.is_some()
+        || !(actor.has_skeletal_animation() || project.blueprint.poses_actor(index))
+    {
         return None;
     }
     project.assets.get(actor.asset)?.mesh.rig.as_ref()
@@ -1376,7 +1378,7 @@ impl Editor {
             .chain((0..self.project.actors.len()).filter(|&i| Some(i) != priority))
             .filter_map(|i| {
                 let actor = self.project.actors.get(i)?;
-                let rig = animated_rig(&self.project, actor).or_else(|| {
+                let rig = animated_rig(&self.project, i, actor).or_else(|| {
                     if self.fk_draft(i, frame).is_none() && !self.has_ik_draft(i, frame) { return None; }
                     self.project.assets.get(actor.asset)?.mesh.rig.as_ref()
                 })?;
@@ -1395,7 +1397,7 @@ impl Editor {
             }
             let actor = &self.project.actors[i];
             let world = self.widget_ui.actor_transform(i, self.actor_visual_transform(i, actor));
-            let mut sample = actor.evaluated_rig_sample_for_eye(rig, frame as f32, fps, || world, camera_eye);
+            let mut sample = self.project.blueprint.pose_sample(i, actor, rig, frame as f32, fps, world, Some(camera_eye));
             if let Some((owner, weight)) = self.paused_blink_sample.filter(|(owner, _)| *owner == i) {
                 debug_assert_eq!(i, owner);
                 actor.apply_face_animation(&mut sample, rig, frame as f32, fps, Some(weight));

@@ -833,6 +833,9 @@ pub struct Sequence {
     camera_cuts: BTreeMap<u32, usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dialogue: Option<crate::audio::Dialogue>,
+    /// Additional independent audio lanes; the primary dialogue remains the mouth-cue anchor.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) audio_layers: Vec<crate::audio::Dialogue>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     shots: Vec<Shot>,
     #[serde(default, skip_serializing_if = "crate::weather::Settings::is_default")]
@@ -864,6 +867,7 @@ impl Default for Sequence {
             rail_tracks: BTreeMap::new(),
             camera_cuts: BTreeMap::new(),
             dialogue: None,
+            audio_layers: Vec::new(),
             shots: Vec::new(),
             weather: Default::default(),
             season: Default::default(),
@@ -878,6 +882,17 @@ impl Default for Sequence {
 }
 
 impl Sequence {
+    /// Index 0 is reserved for the cue-anchored dialogue, even when absent.
+    pub(crate) fn audio_sections(&self) -> impl Iterator<Item = (usize, &crate::audio::Dialogue)> + Clone {
+        self.dialogue.iter().map(|clip| (0, clip)).chain(
+            self.audio_layers.iter().enumerate().map(|(i, clip)| (i + 1, clip)),
+        )
+    }
+
+    pub(crate) fn audio_section_mut(&mut self, lane: usize) -> Option<&mut crate::audio::Dialogue> {
+        if lane == 0 { self.dialogue.as_mut() } else { self.audio_layers.get_mut(lane - 1) }
+    }
+
     pub(crate) fn shots(&self) -> &[Shot] {
         &self.shots
     }
@@ -925,7 +940,7 @@ impl Sequence {
             self.camera_cuts.last_key_value().is_none_or(|(&f, _)| f <= last)
                 && self.tracks.values().all(|keys| keys.last_key_value().is_none_or(|(&f, _)| f <= last))
                 && self.rail_tracks.values().all(|keys| keys.last_key_value().is_none_or(|(&f, _)| f <= last))
-                && self.dialogue.as_ref().is_none_or(|d| d.start <= last)
+                && self.audio_sections().all(|(_, clip)| clip.start <= last)
                 && actors.iter().all(|a| {
                     a.playback.is_none_or(|p| p.start_frame <= last)
                         && a.animation_sections.iter().all(|s| s.end <= self.duration_frames)
@@ -951,8 +966,10 @@ impl Sequence {
         anyhow::ensure!(self.weather.valid(), "Invalid weather settings");
         Shot::validate_tree(&self.shots, self.last_frame())?;
         anyhow::ensure!(Shot::valid_cameras(&self.shots, actors), "A take refers to a missing camera");
-        if let Some(dialogue) = &self.dialogue {
-            dialogue.validate()?;
+        anyhow::ensure!(self.audio_layers.len() <= crate::audio::MAX_AUDIO_LAYERS,
+            "Too many audio layers (maximum {})", crate::audio::MAX_AUDIO_LAYERS);
+        for (_, clip) in self.audio_sections() {
+            clip.validate()?;
         }
         if !RATES.contains(&self.fps)
             || !self.timecode.valid()

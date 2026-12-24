@@ -1017,7 +1017,7 @@ impl Editor {
         let camera = self.camera;
         let config = self.free_view_config();
         let eye = camera.ray_for(rect.aspect_ratio(), glam::Vec2::ZERO, config).0;
-        let mut sample = item.evaluated_rig_sample_for_eye(rig, frame as f32, self.project.sequence.fps, || world, eye);
+        let mut sample = self.project.blueprint.pose_sample(actor, item, rig, frame as f32, self.project.sequence.fps, world, Some(eye));
         if let Some((joint, value)) = self.fk_draft(actor, frame) {
             sample.body_offsets[joint as usize] = value;
         }
@@ -1269,7 +1269,7 @@ impl Editor {
         let Some(rig) = self.project.assets.get(actor.asset).and_then(|asset| asset.mesh.rig.as_ref()) else { return Vec::new(); };
         let world = self.widget_ui.actor_transform(i, self.actor_visual_transform(i, actor));
         let frame = self.transport.frame();
-        let mut sample = actor.evaluated_rig_sample(rig, frame as f32, self.project.sequence.fps, || world);
+        let mut sample = self.project.blueprint.pose_sample(i, actor, rig, frame as f32, self.project.sequence.fps, world, None);
         self.apply_ik_draft(i, frame, world, &mut sample);
         if let Some((channel, value)) = self.fk_draft(i, frame) {
             sample.body_offsets[channel as usize] = value;

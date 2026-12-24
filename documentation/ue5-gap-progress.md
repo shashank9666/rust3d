@@ -11,9 +11,14 @@ The [original 124-item checklist](ue5_gap_analysis_checklist.md) is preserved as
 | ID | Status | Scope |
 | --- | --- | --- |
 | 1 | Partial | Compatible meshes share a named profile with hierarchy, rest matrices, humanoid bindings, sockets and hip transfer preference. Standalone JSON import and export allow reuse across projects. Mesh skin data is still held by each rig. |
-| 2 | Partial | Named joint sockets and two-joint virtual bones support translation and rotation offsets. Bake to actor transform keys or another rig's left hand. Attachments need rebaking when the source changes. |
+| 2 | Partial | Named sockets and virtual bones support editable offsets. Supported prop attachments follow live in the viewport and movie, or can be baked to transforms or a rig hand. |
+| 7–8 | Partial | Embedded GLB/glTF morph curves and opt-in exact-name transfer on compatible rigs. Ambiguous channels are skipped; native FBX skeletal, morph and camera import remains open. |
+| 9, 12 | Partial | A graph node blends two installed clips from one scalar in viewport and movie. No full Event/Anim Graph pair, multidimensional Blend Space assets, or state machines. |
 | 27 | Partial | Body pose capture, recall and favorites are saved in-project. Recapture updates the same preset. [VRM Posing Desktop benchmarks](vrm-posing-desktop-reference.md) cover the remaining transition, mirroring and contact checks. |
-| 61 | Partial | The searchable skeleton tree shows imported skin joints and selects a socket parent. Editing the underlying joint hierarchy remains open. |
+| 31 | Partial | Inspect the source and solved target skeletons before installing the retargeted clip. Skin rendering, editable chain maps, bind-pose alignment and contact adaptation remain open. |
+| 38 | Partial | Grounded plants support authored toe pivot and gradual heel lift with editable release. No automatic terrain probing, heel strike, or pelvis compensation. |
+| 41 | Partial | Overlapping WAV lanes support placement, per-clip gain and mute in a shared preview and export mix. Automation, submix DSP and automatic lip sync remain open. |
+| 61 | Partial | Inspect and highlight skin joints and edit shared display aliases without changing hierarchy, skin weights, or attachments. Destructive hierarchy editing remains open. |
 
 See [Shared skeletons and sockets](skeletons-and-sockets.md) for compatibility rules, examples and checks.
 
@@ -27,12 +32,12 @@ See [Motion and measurement tools](motion-and-measurement.md) for commands, limi
 | 46 | Partial | Scale, offset, snap and bake transform keys on one or all actors. Time dilation and non-transform tracks remain open. |
 | 47 | Partial | Camera spline rails support constant-speed travel and distance retiming. Cameras also support an optional crane rig with mast, boom length/yaw/pitch and head pan/tilt; Cine Cameras can key all six crane channels in Sequencer. A normalized 0–1 rail progress track now keys distance along any actor's Transform track (Track menu), replacing time-based placement. A full IK crane rig remains open. |
 | 48 | Partial | Cameras support deterministic procedural shake (amplitude, rotation, frequency, seed), per-camera contrast, saturation, vignette, grain, bloom, lens-flare, film toe/shoulder/black-white clip and shadows/midtones/highlights gain overrides, and frame-keyed shake/post tracks sampled in preview and export. Post-process volumes are authored in Details with unbound/priority/blend and the same override list, and share one blend routine with export. |
-| 56 | Partial | Earlier and later projected triangle previews for selected meshes, including rig sampling. Large meshes and near-plane clipping have limits. |
-| 57 | Partial | Actor knots support screen-plane edits. Joint paths are read-only. |
+| 56 | Partial | Independent frame offsets for previous/next skeleton-deformed mesh previews, following retimed actor travel. Still a screen overlay with mesh and near-plane limits. |
+| 57 | Partial | Alt-drag actor transform knots and authored hand/foot IK target keys in the viewport. Arbitrary solved joints are still read-only. |
 | 66 | Complete | G toggles Game View. F11 toggles immersive view. The native shortcut regression checks both toggles, grid suppression and retention of the saved grid preference. |
 | 70 | Complete | Middle-click mesh surfaces for world bounds, distances and angle. The native regression clicks an imported OBJ in Perspective and Top, then clears the measurement. The geometry test covers right angles and coincident points. Measurement uses the picking mesh. |
 
-The transform regression suite covers all-track collisions, scaling, snapping, invalid destinations, Euler unwrapping, integer-frame baking and project reopening. The native motion overlay test checks two ghost meshes, drag projection and Undo using a rigid OBJ. Rigged ghost previews and joint trails still need visual validation with a character. No full-list parity claim is made.
+The transform regression suite covers all-track collisions, scaling, snapping, invalid destinations, Euler unwrapping, integer-frame baking and project reopening. The native motion tests compare VRM ghost vertices with the sampled pose, check hand/foot trail-key dragging, Undo and reopen, and retain the rigid OBJ regression. No full-list parity claim is made.
 
 ### Physics and particles
 

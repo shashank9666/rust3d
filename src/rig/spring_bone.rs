@@ -1,6 +1,6 @@
 //! VRM 1.0 spring-bone posing. Bounded replay makes any timeline sample independent of seek order.
 //! First pass: model/center-space spring chains, without collider volumes.
-use super::{body_pose, similarity_rotation, Moment, Playback, Pose, Rig, Sample, Section};
+use super::{body_pose, similarity_rotation, Moment, Pose, Rig, Sample};
 use glam::{Mat4, Quat, Vec3};
 use serde::Deserialize;
 
@@ -189,8 +189,7 @@ impl Rig {
     pub(crate) fn spring_link_count(&self) -> usize { self.springs.len() }
 
     pub(crate) fn spring_history(
-        &self, playback: Option<Playback>, sections: &[Section], keys: &body_pose::Keys,
-        frame: f32, fps: u32,
+        &self, keys: &body_pose::Keys, frame: f32, fps: u32, pose_at: impl Fn(f32) -> Sample,
     ) -> Option<History> {
         if self.spring_link_count() == 0 || !frame.is_finite() || frame <= 0. { return None; }
         let fps = fps.max(1) as f32;
@@ -198,7 +197,7 @@ impl Rig {
         let past = std::array::from_fn(|i| {
             let time = (now - STEP * (STEPS - i) as f32).max(0.);
             let frame = time * fps;
-            let sample = self.sample(playback, sections, frame, fps as u32);
+            let sample = pose_at(frame);
             Driver {
                 primary: sample.primary,
                 blend: sample.blend,

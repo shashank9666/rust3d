@@ -183,7 +183,7 @@ impl Editor {
                     let owner_world = self.actor_unattached_transform(link.owner, owner);
                     let frame = self.transport.frame() as f32;
                     if let Some(attached) =
-                        crate::skeleton::live_transform(seq, link, owner, rig, owner_world, world, frame)
+                        crate::skeleton::live_transform(seq, &self.project.blueprint, link, owner, rig, owner_world, world, frame)
                     {
                         return attached;
                     }
@@ -264,9 +264,9 @@ impl Editor {
         let actor = self.project.actors.get(index)?;
         let world = self.actor_visual_transform(index, actor);
         if !face || !actor.visible { return Some(world); }
-        Some(actor.portrait_focus_transform(
-            self.project.assets.get(actor.asset)?.mesh.rig.as_deref(), self.transport.frame as f32,
-            self.project.sequence.fps, world,
+        Some(self.project.blueprint.portrait_focus_transform(
+            index, actor, self.project.assets.get(actor.asset)?.mesh.rig.as_deref(),
+            self.transport.frame() as f32, self.project.sequence.fps, world,
         ))
     }
 
@@ -592,11 +592,11 @@ impl Editor {
             let posed = mesh
                 .rig
                 .as_ref()
-                .filter(|_| actor.has_skeletal_animation())
+                .filter(|_| actor.has_skeletal_animation() || self.project.blueprint.poses_actor(i))
                 .and_then(|rig| {
                     let frame = self.transport.frame() as f32;
-                    let sample = actor.evaluated_rig_sample_for_eye(
-                        rig, frame, self.project.sequence.fps, || world, eye,
+                    let sample = self.project.blueprint.pose_sample(
+                        i, actor, rig, frame, self.project.sequence.fps, world, Some(eye),
                     );
                     rig.skin_sample(sample)
                 });

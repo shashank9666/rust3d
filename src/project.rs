@@ -1467,7 +1467,16 @@ impl Actor {
         frame: f32,
         fps: u32,
     ) -> crate::rig::Sample {
-        let mut sample = rig.sample(self.playback, &self.animation_sections, frame, fps);
+        self.rig_sample_from(rig, frame, fps, |at| {
+            rig.sample(self.playback, &self.animation_sections, at, fps)
+        })
+    }
+
+    pub(crate) fn rig_sample_from(
+        &self, rig: &crate::rig::Rig, frame: f32, fps: u32,
+        base_at: impl Fn(f32) -> crate::rig::Sample,
+    ) -> crate::rig::Sample {
+        let mut sample = base_at(frame);
         sample.mouth = crate::mouth::sample(&self.mouth_keys, frame);
         self.apply_face_animation(&mut sample, rig, frame, fps, None);
         for (&slot, keys) in &self.raw_morph_keys {
@@ -1480,7 +1489,7 @@ impl Actor {
         }
         sample.body_offsets = crate::rig::body_pose::offsets(&self.body_pose_keys, frame);
         if self.spring_bones {
-            sample.spring_history = rig.spring_history(self.playback, &self.animation_sections, &self.body_pose_keys, frame, fps);
+            sample.spring_history = rig.spring_history(&self.body_pose_keys, frame, fps, &base_at);
         }
         sample.left_hand = crate::pose_ik::sample_hand(&self.left_hand_keys, frame);
         sample.left_hand_pole = crate::pose_ik::sample_hand(&self.left_hand_pole_keys, frame);
@@ -1569,16 +1578,22 @@ impl Actor {
         &self, rig: &crate::rig::Rig, frame: f32, fps: u32,
         world: impl FnOnce() -> Mat4, eye: Vec3,
     ) -> crate::rig::Sample {
-        let Some(motion) = self.eye_motion.filter(|motion| motion.camera && motion.strength > 0.)
-            .filter(|_| rig.face_bones.supports_camera_gaze())
-        else { return self.evaluated_rig_sample(rig, frame, fps, world); };
         let world = world();
         let mut sample = self.evaluated_rig_sample(rig, frame, fps, || world);
+        self.apply_camera_gaze(rig, &mut sample, world, eye);
+        sample
+    }
+
+    pub(crate) fn apply_camera_gaze(
+        &self, rig: &crate::rig::Rig, sample: &mut crate::rig::Sample, world: Mat4, eye: Vec3,
+    ) {
+        let Some(motion) = self.eye_motion.filter(|motion| motion.camera && motion.strength > 0.)
+            .filter(|_| rig.face_bones.supports_camera_gaze())
+        else { return; };
         let target = world.inverse().transform_point3(eye);
         if target.is_finite() {
             sample.eye_target = Some((target, motion.strength));
         }
-        sample
     }
 
     pub(crate) fn authored_transform(
@@ -1829,6 +1844,9 @@ pub(crate) struct RetargetRecipe {
     /// Missing on older projects: preserve their original retarget result.
     #[serde(default, skip_serializing_if = "is_false")]
     pub align_facing: bool,
+    /// Only transfer raw curves the editor explicitly opted into.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub named_morphs: bool,
 }
 
 pub struct Project {
@@ -2453,11 +2471,17 @@ impl Project {
     pub(crate) fn install_retargeted_clip(
         &mut self, target: usize, source: usize, clip: usize, hip_motion: bool,
     ) -> Result<usize> {
-        self.install_retarget_recipe(RetargetRecipe { target, source, clip, hip_motion, align_facing: true })
+        self.install_retargeted_clip_with_named_morphs(target, source, clip, hip_motion, false)
+    }
+
+    pub(crate) fn install_retargeted_clip_with_named_morphs(
+        &mut self, target: usize, source: usize, clip: usize, hip_motion: bool, named_morphs: bool,
+    ) -> Result<usize> {
+        self.install_retarget_recipe(RetargetRecipe { target, source, clip, hip_motion, align_facing: true, named_morphs })
     }
 
     fn install_retarget_recipe(&mut self, recipe: RetargetRecipe) -> Result<usize> {
-        let RetargetRecipe { target, source, clip, hip_motion, align_facing } = recipe;
+        let RetargetRecipe { target, source, clip, hip_motion, align_facing, named_morphs } = recipe;
         ensure!(target != source, "Choose a different source asset");
         let get_rig = |index: usize| {
             self.assets.get(index).and_then(|asset| asset.mesh.rig.as_ref())
@@ -2470,7 +2494,11 @@ impl Project {
             return Ok(dst.clips.len() - count + pos);
         }
         ensure!(self.retargeted.len() < 16, "This project already has 16 retargeted clips");
-        let mut converted = dst.retarget_clip(get_rig(source)?, clip, hip_motion, align_facing)?;
+        let mut converted = if named_morphs {
+            dst.retarget_clip_with_named_morphs(get_rig(source)?, clip, hip_motion, align_facing, true)?
+        } else {
+            dst.retarget_clip(get_rig(source)?, clip, hip_motion, align_facing)?
+        };
         // Most individual Mixamo FBXs call the take "mixamo.com". Use
         // the portable source filename to distinguish them on the timeline.
         if converted.name.contains("mixamo.com") {

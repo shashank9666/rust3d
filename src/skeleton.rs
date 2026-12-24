@@ -33,6 +33,9 @@ pub(crate) struct Skeleton {
     pub hierarchy: Hierarchy,
     pub hip_motion: bool,
     pub sockets: Vec<Socket>,
+    /// Optional authoring names. Source nodes, bind pose and humanoid IDs remain unchanged.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub joint_aliases: BTreeMap<usize, String>,
 }
 
 /// A persistent prop link. Targets are terminal nodes, not rig sources.
@@ -82,6 +85,7 @@ pub(crate) fn attach_live(project: &mut Project, target: usize, owner: usize, pr
 
 pub(crate) fn live_transform(
     seq: &crate::sequence::Sequence,
+    blueprint: &crate::blueprint::Blueprint,
     link: &LiveSocket,
     owner: &crate::project::Actor,
     rig: &crate::rig::Rig,
@@ -90,7 +94,7 @@ pub(crate) fn live_transform(
     frame: f32,
 ) -> Option<Mat4> {
     let socket = seq.skeletons.get(link.profile)?.sockets.iter().find(|s| s.name == link.socket)?;
-    let sample = owner.evaluated_rig_sample(rig, frame, seq.fps, || owner_world);
+    let sample = blueprint.pose_sample(link.owner, owner, rig, frame, seq.fps, owner_world, None);
     let socket = joint_matrix(rig, sample, socket, owner_world)?;
     let x = socket.x_axis.truncate().try_normalize()?;
     let z = x.cross(socket.y_axis.truncate()).try_normalize()?;
@@ -183,6 +187,13 @@ pub(crate) fn validate(profiles: &[Skeleton]) -> Result<()> {
                 node = h.parents[n];
             }
         }
+        ensure!(
+            s.joint_aliases.len() <= h.joints.len()
+                && s.joint_aliases.iter().all(|(joint, name)| {
+                    h.joints.binary_search(joint).is_ok() && name_valid(name)
+                }),
+            "Joint aliases require a skin joint and a name between 1 and 96 bytes"
+        );
         ensure!(s.sockets.len() <= 256, "Too many sockets");
         for (j, a) in s.sockets.iter().enumerate() {
             ensure!(
@@ -227,7 +238,7 @@ pub(crate) fn socket_world(
         seq.sample(owner, frame),
         project.blueprint.adjustment(owner, frame, seq.fps).as_ref(),
     );
-    let sample = a.evaluated_rig_sample(rig, frame as f32, seq.fps, || world);
+    let sample = project.blueprint.pose_sample(owner, a, rig, frame as f32, seq.fps, world, None);
     joint_matrix(rig, sample, socket, world)
         .context("Missing joint or invalid socket transform")
 }
@@ -373,7 +384,20 @@ mod tests {
             hierarchy: h.clone(),
             hip_motion: true,
             sockets: vec![socket.clone()],
+            joint_aliases: [(joint, "Prop grip joint".to_owned())].into(),
         };
+        // Projects and external profiles written before aliases omitted the field.
+        let mut legacy = serde_json::to_value(&profile)?;
+        legacy.as_object_mut().unwrap().remove("joint_aliases");
+        let legacy: Skeleton = serde_json::from_value(legacy)?;
+        assert!(legacy.joint_aliases.is_empty());
+        validate(&[legacy])?;
+        let mut invalid = profile.clone();
+        invalid.joint_aliases.insert(h.parents.len(), "Unknown".into());
+        assert!(validate(&[invalid]).is_err());
+        let mut invalid = profile.clone();
+        invalid.joint_aliases.insert(joint, "  ".into());
+        assert!(validate(&[invalid]).is_err());
         let path = dir.path().join("character.skeleton.json");
         profile.export(&path)?;
         assert!(profile.export(&path).is_err());
@@ -404,6 +428,7 @@ mod tests {
                 .find(|s| s.hierarchy == match_h)
                 .context("No shared skeleton")?;
             assert_eq!(found.sockets[0], socket);
+            assert_eq!(found.joint_aliases[&joint], "Prop grip joint");
             assert!(found.hip_motion);
         }
         let mut invalid = profile.clone();
@@ -461,7 +486,7 @@ mod tests {
         let h = rig.hierarchy();
         let socket = Socket { name: "Grip".into(), joint: *h.joints.last().unwrap(), offset: Vec3::X * 0.24, ..Default::default() };
         project.sequence.skeletons.push(Skeleton {
-            name: "Character".into(), hierarchy: h, hip_motion: false, sockets: vec![socket.clone()],
+            name: "Character".into(), hierarchy: h, hip_motion: false, sockets: vec![socket.clone()], joint_aliases: Default::default(),
         });
         project.actors[owner].playback = Some(crate::rig::Playback::new(0));
         project.actors[prop].scale = 2.;
@@ -475,7 +500,7 @@ mod tests {
             let seq = &p.sequence;
             let actor = &p.actors[owner];
             let owner_world = actor.authored_transform(seq.sample_subframe(owner, frame), None);
-            live_transform(seq, &seq.socket_attachments[&prop], actor, &rig,
+            live_transform(seq, &p.blueprint, &seq.socket_attachments[&prop], actor, &rig,
                 owner_world, p.actors[prop].transform(), frame).unwrap()
         };
         let origin = resolve(&project, 0.);

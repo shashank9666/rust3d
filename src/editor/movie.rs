@@ -734,7 +734,7 @@ impl Options {
             },
             frames: self.total(),
             duration_s: f64::from(self.total()) / f64::from(sequence.fps.max(1)),
-            omits_dialogue: self.format != ExportFormat::Mp4 && sequence.dialogue.is_some(),
+            omits_dialogue: self.format != ExportFormat::Mp4 && sequence.audio_sections().any(|(_, clip)| clip.enabled()),
         })
     }
 }
@@ -755,7 +755,7 @@ fn movie_rigs(project: &crate::project::Project) -> Vec<Option<Arc<crate::rig::R
         focus.target
     }).collect();
     project.actors.iter().enumerate().map(|(index, actor)| {
-        crate::editor::animated_rig(project, actor).cloned().or_else(|| {
+        crate::editor::animated_rig(project, index, actor).cloned().or_else(|| {
             let socket_driver = project.sequence.socket_attachments.values().any(|link| link.owner == index);
             if actor.scene.is_some() || !(socket_driver || (actor.visible && focus_subjects.contains(&index))) {
                 return None;
@@ -812,7 +812,7 @@ impl MovieScene {
             self.sequence.cut_at(subframe.max(0.) as u32), subframe, &transforms,
         );
         let eye = camera.ray_for(1., glam::Vec2::ZERO, config).0;
-        self.actors[index].evaluated_rig_sample_for_eye(rig, subframe, self.sequence.fps, || world, eye)
+        self.blueprint.pose_sample(index, &self.actors[index], rig, subframe, self.sequence.fps, world, Some(eye))
     }
 
     #[cfg(test)]
@@ -891,7 +891,7 @@ impl MovieScene {
             if self.actors.get(target).is_none_or(|actor| actor.physics.is_some()) { continue; }
             let Some(rig) = self.rigs.get(link.owner).and_then(Option::as_ref) else { continue; };
             if let Some(matrix) = crate::skeleton::live_transform(
-                &self.sequence, link, &self.actors[link.owner], rig,
+                &self.sequence, &self.blueprint, link, &self.actors[link.owner], rig,
                 transforms[link.owner], transforms[target], subframe,
             ) {
                 transforms[target] = matrix;
@@ -962,8 +962,9 @@ impl MovieScene {
             settings.with_tracking_focus(i, camera, |target| {
                 let world = *transforms.get(target)?;
                 if !settings.focus_on_face { return Some(world); }
-                Some(self.actors.get(target)?.portrait_focus_transform(
-                    self.rigs.get(target).and_then(Option::as_deref), subframe, self.sequence.fps, world,
+                Some(self.blueprint.portrait_focus_transform(
+                    target, self.actors.get(target)?, self.rigs.get(target).and_then(Option::as_deref),
+                    subframe, self.sequence.fps, world,
                 ))
             }).focus_blur()
         });
@@ -987,8 +988,8 @@ impl MovieScene {
             let mesh = self.meshes[i].as_ref().with_context(|| {
                 format!("Missing render mesh for {} at frame {frame}", self.actors[i].name)
             })?;
-            let sample = self.actors[i].evaluated_rig_sample_for_eye(
-                rig, subframe, self.sequence.fps, || transforms[i], camera_eye,
+            let sample = self.blueprint.pose_sample(
+                i, &self.actors[i], rig, subframe, self.sequence.fps, transforms[i], Some(camera_eye),
             );
             let data = rig.skin_sample(sample).with_context(|| {
                 format!("Cannot pose {} at frame {frame} ({subframe})", self.actors[i].name)
@@ -1554,17 +1555,11 @@ impl Editor {
         let physics_ground = (!physics.is_empty()).then(|| self.project.physics_landscape()).flatten()
             .map(|(_, map, terrain)| (map, terrain.clone()));
         let rigs = movie_rigs(&self.project);
-        let dialogue = self.project.sequence.dialogue.as_ref()
-            .filter(|_| opts.format == ExportFormat::Mp4)
-            .map(|clip| {
-                if opts.shot_edit {
-                    clip.render_shot_edit(&self.project.root, &self.project.sequence, opts.first, opts.last)
-                } else {
-                    clip.render_range(&self.project.root, self.project.sequence.fps, opts.first, opts.last)
-                }
-            })
-            .transpose()?
-            .flatten();
+        let dialogue = if opts.format == ExportFormat::Mp4 {
+            crate::audio::render_mix(&self.project.root, &self.project.sequence, opts.shot_edit, opts.first, opts.last)?
+        } else {
+            None
+        };
         Ok(MovieScene {
             actors: self.project.actors.clone(),
             rigs,
@@ -2392,7 +2387,7 @@ mod tests {
             ..Default::default()
         };
         project.sequence.skeletons.push(crate::skeleton::Skeleton {
-            name: "Character".into(), hierarchy, hip_motion: false, sockets: vec![socket],
+            name: "Character".into(), hierarchy, hip_motion: false, sockets: vec![socket], joint_aliases: Default::default(),
         });
         project.actors[owner].playback = Some(crate::rig::Playback::new(0));
         crate::skeleton::attach_live(&mut project, prop, owner, 0, "Grip")?;
@@ -2414,6 +2409,101 @@ mod tests {
         let b = scene.transforms_at(8.5)[prop];
         assert!(a.w_axis.truncate().distance(b.w_axis.truncate()) > 0.01);
         assert!(!app.project.sequence.tracks.contains_key(&prop));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "native GPU for Blueprint skeletal viewport and movie pose"]
+    fn blueprint_clip_blend_matches_viewport_and_movie_after_reopen() -> Result<()> {
+        use crate::{blueprint::{NodeKind, Wire}, rig::{Playback, Section}};
+        let gpu = offscreen_gpu()?;
+        let folder = tempfile::tempdir()?;
+        let source = folder.path().join("two-clips.glb");
+        let mut glb = gltf::binary::Glb::from_slice(include_bytes!(
+            "../../fixtures/import/two-joint-arm.glb"
+        ))?;
+        let mut json: serde_json::Value = serde_json::from_slice(&glb.json)?;
+        let mut second = json["animations"][0].clone();
+        second["name"] = "Rest clip".into();
+        second["samplers"][0]["output"] = 8.into();
+        json["animations"].as_array_mut().unwrap().push(second);
+        json["bufferViews"].as_array_mut().unwrap().push(serde_json::json!({
+            "buffer": 0, "byteOffset": 500, "byteLength": 48
+        }));
+        json["accessors"].as_array_mut().unwrap().push(serde_json::json!({
+            "bufferView": 8, "componentType": 5126, "count": 3, "type": "VEC4"
+        }));
+        json["buffers"][0]["byteLength"] = 548.into();
+        let bytes = glb.bin.as_mut().unwrap().to_mut();
+        bytes.truncate(500);
+        for _ in 0..3 {
+            for component in [0_f32, 0., 0., 1.] {
+                bytes.extend(component.to_le_bytes());
+            }
+        }
+        glb.json = serde_json::to_vec(&json)?.into();
+        std::fs::write(&source, glb.to_vec()?)?;
+        let mut project = Project::create(folder.path(), "Blueprint clip test")?;
+        let asset = project.import(&source)?;
+        let actor = project.place(asset)?;
+        assert!(!project.actors[actor].has_skeletal_animation());
+        let graph = &mut project.blueprint;
+        let weight = graph.add(NodeKind::Number { value: 0.5 }, [15., 50.])?;
+        let sink = graph.add(NodeKind::ClipBlend { actor: None, clips: [0, 1] }, [250., 50.])?;
+        graph.set_clip_blend(sink, Some(actor), [0, 1], project.actors.len())?;
+        let wire = Wire { source: weight, target: sink, input: 0 };
+        graph.connect(wire)?;
+        project.save()?;
+        let project = Project::open_existing(&project.root)?;
+        assert_eq!(project.blueprint.preview(sink, 24, 24), Some(0.5));
+
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        app.show_sequencer = true;
+        app.select_actor(actor);
+        app.frame_selected();
+        let rig = app.project.assets[asset].mesh.rig.as_ref().unwrap().clone();
+        let fps = app.project.sequence.fps;
+        let frame = fps;
+        let size = [320, 180];
+        let opts = Options::for_format(folder.path(), "clip-blend", size, frame, frame, ExportFormat::PngSequence)?;
+        let mut capture = Viewport::new_capture(&gpu);
+        let mut pixels = Vec::new();
+        let mut vertices = Vec::new();
+        for value in [-1., 0.5, 2.] {
+            app.project.blueprint.nodes.get_mut(&weight).unwrap().kind = NodeKind::Number { value };
+            app.transport.seek(frame);
+            app.refresh_rig_poses(Some(actor));
+            let preview = app.posed_meshes[&actor].sample;
+            let sampled = rig.skin_sample(preview).unwrap();
+            vertices.push(sampled.iter().map(|vertex| vertex.position).collect::<Vec<_>>());
+            let movie = app.movie_snapshot(&opts)?;
+            assert!(movie.rigs[actor].is_some());
+            let world = movie.transforms_at(frame as f32)[actor];
+            assert_eq!(preview, movie.rig_pose_at(actor, &rig, frame as f32, world));
+            movie.render(&mut capture, size, frame, frame as f32, None)?;
+            let mut rgba = Vec::new();
+            capture.read_rgba(size, &mut None, &mut rgba)?;
+            pixels.push(rgba);
+        }
+        assert_ne!(vertices[0], vertices[1]);
+        assert_ne!(vertices[1], vertices[2]);
+        assert_ne!(pixels[0], pixels[2], "actual movie output should show two different poses");
+        assert!(!app.project.sequence.tracks.contains_key(&actor));
+        assert!(app.project.actors[actor].animation_sections.is_empty());
+
+        app.project.actors[actor].animation_sections.push(Section {
+            playback: Playback::new(0),
+            end: frame + 2,
+        });
+        app.refresh_rig_poses(Some(actor));
+        let item = &app.project.actors[actor];
+        let world = app.actor_visual_transform(actor, item);
+        assert_eq!(app.posed_meshes[&actor].sample, item.evaluated_rig_sample(&rig, frame as f32, fps, || world));
+        app.project.actors[actor].animation_sections.clear();
+        assert!(app.project.blueprint.disconnect(sink, 0));
+        app.refresh_rig_poses(Some(actor));
+        assert!(!app.posed_meshes.contains_key(&actor), "an unwired blend is inactive");
+        app.project.blueprint.connect(wire)?;
         Ok(())
     }
 

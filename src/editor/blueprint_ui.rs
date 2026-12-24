@@ -74,7 +74,7 @@ impl Editor {
                         self.dirty |= add_node(graph, state, kind, pos);
                     }
                 });
-                palette.response.on_hover_text("Create a scalar animation node");
+                palette.response.on_hover_text("Create a signal, transform, or clip blend node");
                 let wave = ui
                     .add_enabled(
                         graph.is_empty() && actor.is_some(),
@@ -132,7 +132,7 @@ impl Editor {
                 ui.vertical(|ui| {
                     ui.set_width(177.);
                     ui.set_min_height(255.);
-                    self.dirty |= inspector(ui, graph, state, actors, frame, fps);
+                    self.dirty |= inspector(ui, graph, state, actors, &self.project.assets, frame, fps);
                 });
                 ui.separator();
                 ui.vertical(|ui| {
@@ -172,6 +172,7 @@ fn node_palette(ui: &mut egui::Ui, query: &mut String, focus: bool) -> Option<No
         NodeKind::LoopPhase { period: 2. },
         NodeKind::ActionProgress { start: 1., duration: 2. },
         NodeKind::Output { actor: None, channel: Channel::MoveY },
+        NodeKind::ClipBlend { actor: None, clips: [0, 1] },
     ] {
         if kind.name().to_ascii_lowercase().contains(&query) {
             found = true;
@@ -225,6 +226,7 @@ fn inspector(
     graph: &mut Blueprint,
     state: &mut BlueprintUi,
     actors: &[crate::project::Actor],
+    assets: &[crate::project::Asset],
     frame: u32,
     fps: u32,
 ) -> bool {
@@ -291,6 +293,53 @@ fn inspector(
             if !graph.wires.iter().any(|wire| wire.target == id) {
                 ui.weak("No value connected.");
             }
+        }
+        NodeKind::ClipBlend { mut actor, mut clips } => {
+            let clips_for = |index: usize| {
+                let item = actors.get(index).filter(|item| item.scene.is_none())?;
+                let rig = assets.get(item.asset)?.mesh.rig.as_ref()?;
+                (rig.clips.len() >= 2).then_some(rig.clips.as_slice())
+            };
+            ui.label("Rig actor");
+            let original_actor = actor;
+            egui::ComboBox::from_id_salt(("clip-blend-actor", id)).width(156.)
+                .selected_text(actor_name(actors, actor))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut actor, None, "Unbound");
+                    for (index, item) in actors.iter().enumerate() {
+                        if clips_for(index).is_some() {
+                            ui.selectable_value(&mut actor, Some(index), &item.name);
+                        }
+                    }
+                });
+            if actor != original_actor { clips = [0, 1]; }
+            if let Some(list) = actor.and_then(clips_for) {
+                for (slot, label) in [(0, "Clip at 0"), (1, "Clip at 1")] {
+                    ui.label(label);
+                    egui::ComboBox::from_id_salt(("clip-blend-end", id, slot)).width(156.)
+                        .selected_text(list.get(clips[slot]).map_or("Missing clip", |clip| &clip.name))
+                        .show_ui(ui, |ui| {
+                            for (i, clip) in list.iter().enumerate() {
+                                ui.selectable_value(&mut clips[slot], i, format!("{}: {}", i + 1, clip.name));
+                            }
+                        });
+                }
+            } else {
+                ui.weak("Choose a rig actor with at least two clips.");
+            }
+            if node.kind != (NodeKind::ClipBlend { actor, clips }) {
+                match graph.set_clip_blend(id, actor, clips, actors.len()) {
+                    Ok(()) => { changed = true; state.message = None; }
+                    Err(err) => state.message = Some(err.to_string()),
+                }
+            }
+            if actor.and_then(|i| actors.get(i)).is_some_and(|a| !a.animation_sections.is_empty()) {
+                ui.weak("Inactive: this actor has Sequencer clip sections.");
+            }
+            if !graph.wires.iter().any(|wire| wire.target == id) {
+                ui.weak("Connect a 0–1 signal to Weight.");
+            }
+            ui.weak("Loops both in-place clips on the sequence clock.");
         }
         NodeKind::LoopPhase { mut period } => {
             ui.weak("Repeats a 0-to-1 cycle using Sequencer time.");
@@ -533,7 +582,7 @@ fn board(
                     4.,
                     match node.kind {
                         NodeKind::Time | NodeKind::Number { .. } => NAVY,
-                        NodeKind::Output { .. } => Color::from_rgb(81, 61, 108),
+                        NodeKind::Output { .. } | NodeKind::ClipBlend { .. } => Color::from_rgb(81, 61, 108),
                         _ => Color::from_rgb(48, 87, 71),
                     },
                 );
@@ -644,7 +693,7 @@ fn board(
                 }
                 let footer = match node.kind {
                     NodeKind::Number { value } => Some(format!("{value:.3}")),
-                    NodeKind::Output { actor, .. } => Some(actor_name(actors, actor).to_owned()),
+                    NodeKind::Output { actor, .. } | NodeKind::ClipBlend { actor, .. } => Some(actor_name(actors, actor).to_owned()),
                     _ => None,
                 };
                 if let Some(footer) = footer {

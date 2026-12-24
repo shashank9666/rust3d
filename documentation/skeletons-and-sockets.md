@@ -5,7 +5,7 @@
 1. Import a skinned GLB or VRM and place the character and prop in the level. Add an animation clip to the character.
 2. Select the character and open **Sequencer → Transform Curve Editor → Skeleton, sockets and virtual bones**. The skeleton controls also work before the first actor transform key.
 3. Name the skeleton and click **Create shared skeleton**. The hip motion setting controls future clip retargeting on compatible meshes. Existing clips retain their original settings.
-4. Choose **New socket**. Type a name such as **Grip** and select the hand from **Skeleton tree** or **Parent joint**. A blank search shows all skin joints. The tree skips non-skin helper nodes.
+4. Choose **New socket**. Type a name such as **Grip** and choose the hand under **Parent joint** or inspect it in **Skeleton tree** and click **Use as socket parent**. A blank search shows all skin joints. The tree skips non-skin helper nodes.
 5. Adjust local offset and rotation in degrees. The viewport shows the socket origin and three axes. The world position readout follows the playhead. Click **Save socket**.
 6. Under **Attach to socket**, choose the prop. Set an inclusive In and Out range or select **Full range**. A single frame places one key. **Bake attachment** samples the solved character at each integer frame and writes ordinary linear transform keys. Save the project to keep the edits.
 
@@ -24,6 +24,12 @@ Live links are one-way from a rig to a prop. Nested links, simulated props, live
 Choose a second joint under **Virtual bone target**. The new frame starts at the parent and points positive X toward the second joint. Apply socket rotation after this alignment. The virtual frame has no independent twist control. Avoid coincident endpoints and an abrupt reversal through negative X.
 
 For a handoff, choose a second character as the target and check **Target left hand IK**. The editor converts the socket's world position into that character's local coordinates. The existing two-bone solver handles reach. This writes left-hand positions only. Keep the two characters separate.
+
+## Inspect and label joints
+
+Expand **Skeleton tree**, search source names or saved aliases, and select a skin joint. The inspector reports its source node number, parent, local rest position, and evaluated world position at the current frame. A yellow ring marks the joint in the regular viewport.
+
+With a shared profile, enter a short name and click **Save alias**. **Clear alias** restores the source label. Aliases are undoable, search-friendly, and shared across compatible meshes in the level. They survive project save/reopen and profile JSON export/import. They change only authoring labels, never hierarchy parents, skin weights, retargeting, animation, or saved socket joint IDs. Joint reparenting and bone LOD authoring are not supplied by this inspector.
 
 ## Share a profile
 

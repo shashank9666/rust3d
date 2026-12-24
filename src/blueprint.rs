@@ -1,4 +1,4 @@
-//! A bounded, deterministic scalar graph for authoring animation, not gameplay scripts.
+//! A bounded, deterministic graph for authoring animation, not gameplay scripts.
 use crate::project::Actor;
 use anyhow::{ensure, Context, Result};
 use glam::Vec3;
@@ -44,6 +44,10 @@ pub enum NodeKind {
         actor: Option<usize>,
         channel: Channel,
     },
+    ClipBlend {
+        actor: Option<usize>,
+        clips: [usize; 2],
+    },
 }
 
 impl NodeKind {
@@ -57,6 +61,7 @@ impl NodeKind {
             Self::LoopPhase { .. } => "Loop Phase",
             Self::ActionProgress { .. } => "Action Progress",
             Self::Output { .. } => "Actor Output",
+            Self::ClipBlend { .. } => "1D Clip Blend",
         }
     }
 
@@ -69,13 +74,14 @@ impl NodeKind {
             Self::Add | Self::Multiply => &["A", "B"],
             Self::Sine => &["Cycles"],
             Self::Output { .. } => &["Value"],
+            Self::ClipBlend { .. } => &["Weight"],
         }
     }
 
     pub fn output(self) -> Option<&'static str> {
         match self {
             Self::Time => Some("Seconds"),
-            Self::Output { .. } => None,
+            Self::Output { .. } | Self::ClipBlend { .. } => None,
             _ => Some("Value"),
         }
     }
@@ -260,6 +266,19 @@ impl Blueprint {
         Ok(())
     }
 
+    pub fn set_clip_blend(
+        &mut self, id: NodeId, actor: Option<usize>, clips: [usize; 2], actor_count: usize,
+    ) -> Result<()> {
+        ensure!(actor.is_none_or(|index| index < actor_count), "Choose a valid rig actor");
+        ensure!(actor.is_none() || !self.nodes.iter().any(|(&other, node)| {
+            other != id && matches!(node.kind, NodeKind::ClipBlend { actor: target, .. } if target == actor)
+        }), "This actor already has a 1D Clip Blend");
+        let node = self.nodes.get_mut(&id).context("Missing blend node")?;
+        ensure!(matches!(node.kind, NodeKind::ClipBlend { .. }), "Choose a 1D Clip Blend node");
+        node.kind = NodeKind::ClipBlend { actor, clips };
+        Ok(())
+    }
+
     pub fn actor_removed(&mut self, index: usize) {
         for node in self.nodes.values_mut() {
             if let NodeKind::Output {
@@ -274,6 +293,10 @@ impl Blueprint {
                 };
                 node.kind = NodeKind::Output { actor, channel };
             }
+            if let NodeKind::ClipBlend { actor: Some(target), clips } = node.kind {
+                let actor = (target != index).then(|| target - usize::from(target > index));
+                node.kind = NodeKind::ClipBlend { actor, clips };
+            }
         }
     }
 
@@ -283,6 +306,7 @@ impl Blueprint {
             "Blueprint is too large"
         );
         let mut sinks = HashSet::new();
+        let mut clip_sinks = HashSet::new();
         for (&id, node) in &self.nodes {
             ensure!(
                 (1..=MAX_NODES as NodeId).contains(&id),
@@ -320,6 +344,10 @@ impl Blueprint {
                         "Duplicate blueprint output for actor property"
                     );
                 }
+                NodeKind::ClipBlend { actor: Some(actor), .. } => {
+                    ensure!(actor < actors, "Clip blend references a missing actor");
+                    ensure!(clip_sinks.insert(actor), "Duplicate clip blend for this actor");
+                }
                 _ => (),
             }
         }
@@ -353,18 +381,66 @@ impl Blueprint {
             .iter()
             .map(|wire| ((wire.target, wire.input), wire.source))
             .collect();
-        let id = if matches!(node.kind, NodeKind::Output { .. }) {
+        let source = if node.kind.output().is_none() {
             *inputs.get(&(id, 0))?
         } else {
             id
         };
-        Some(self.signal(
-            id,
+        let value = self.signal(
+            source,
             &inputs,
             &mut BTreeMap::new(),
             frame as f32 / fps.max(1) as f32,
             0,
-        ))
+        );
+        Some(if matches!(node.kind, NodeKind::ClipBlend { .. }) { value.clamp(0., 1.) } else { value })
+    }
+
+    fn clip_blend_input(&self, index: usize) -> Option<(NodeId, [usize; 2])> {
+        let (&id, node) = self.nodes.iter().find(|(_, node)| {
+            matches!(node.kind, NodeKind::ClipBlend { actor: Some(target), .. } if target == index)
+        })?;
+        let NodeKind::ClipBlend { clips, .. } = node.kind else { unreachable!() };
+        let wire = self.wires.iter().find(|wire| wire.target == id && wire.input == 0)?;
+        Some((wire.source, clips))
+    }
+
+    pub(crate) fn poses_actor(&self, index: usize) -> bool {
+        self.clip_blend_input(index).is_some()
+    }
+
+    /// Sample the pose graph first, then apply normal authored face/body/IK layers.
+    /// No seek or run history is required, so viewport and shutter samples can share this.
+    pub(crate) fn pose_sample(
+        &self, index: usize, actor: &Actor, rig: &crate::rig::Rig, frame: f32, fps: u32,
+        world: glam::Mat4, eye: Option<Vec3>,
+    ) -> crate::rig::Sample {
+        let blend = actor.animation_sections.is_empty().then(|| self.clip_blend_input(index))
+            .flatten().filter(|(_, clips)| clips.iter().all(|&clip| clip < rig.clips.len()));
+        let mut sample = if let Some((source, clips)) = blend {
+            let inputs = self.wires.iter().map(|wire| ((wire.target, wire.input), wire.source)).collect();
+            actor.rig_sample_from(rig, frame, fps, |at| {
+                let weight = self.signal(source, &inputs, &mut BTreeMap::new(), at / fps.max(1) as f32, 0);
+                rig.sample_clip_blend(clips, weight, at, fps)
+                    .unwrap_or_else(|| rig.sample(actor.playback, &[], at, fps))
+            })
+        } else {
+            actor.rig_sample(rig, frame, fps)
+        };
+        actor.apply_foot_plants(&mut sample, frame, || world);
+        if let Some(eye) = eye { actor.apply_camera_gaze(rig, &mut sample, world, eye); }
+        sample
+    }
+
+    pub(crate) fn portrait_focus_transform(
+        &self, index: usize, actor: &Actor, rig: Option<&crate::rig::Rig>,
+        frame: f32, fps: u32, world: glam::Mat4,
+    ) -> glam::Mat4 {
+        let Some(rig) = rig.filter(|rig| actor.visible && rig.has_portrait_anchor()) else { return world };
+        let sample = self.pose_sample(index, actor, rig, frame, fps, world, None);
+        let Some(point) = rig.portrait_anchor(sample).map(|p| world.transform_point3(p))
+            .filter(|p| p.is_finite()) else { return world };
+        glam::Mat4 { w_axis: point.extend(1.), ..world }
     }
 
     fn evaluate_with(
@@ -455,7 +531,7 @@ impl Blueprint {
                 let t = ((seconds - start) / duration).clamp(0., 1.);
                 t * t * (3. - 2. * t)
             }
-            NodeKind::Output { .. } => 0.,
+            NodeKind::Output { .. } | NodeKind::ClipBlend { .. } => 0.,
         }
         .clamp(-100_000., 100_000.);
         cache.insert(id, value);
@@ -610,6 +686,30 @@ mod tests {
             }
         );
         assert!(project.blueprint.evaluate(6, 24).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn clip_blend_requires_one_wired_sink_and_remaps_on_actor_removal() -> Result<()> {
+        let mut graph = Blueprint::default();
+        let start = graph.add(NodeKind::Number { value: 2. }, [0., 0.])?;
+        let blend = graph.add(NodeKind::ClipBlend { actor: None, clips: [0, 1] }, [180., 0.])?;
+        let other = graph.add(NodeKind::ClipBlend { actor: None, clips: [0, 1] }, [180., 120.])?;
+        graph.set_clip_blend(blend, Some(2), [0, 1], 3)?;
+        assert!(graph.set_clip_blend(other, Some(2), [0, 1], 3).is_err());
+        assert!(graph.set_clip_blend(other, Some(3), [0, 1], 3).is_err());
+        assert!(!graph.poses_actor(2));
+        graph.connect(Wire { source: start, target: blend, input: 0 })?;
+        assert!(graph.poses_actor(2));
+        assert_eq!(graph.preview(blend, 5, 24), Some(1.));
+        assert!(graph.evaluate(5, 24).is_empty(), "pose blend is not a transform edit");
+        graph.actor_removed(0);
+        assert!(graph.poses_actor(1));
+        assert!(!graph.poses_actor(2));
+        graph.actor_removed(1);
+        assert!(!graph.poses_actor(1));
+        assert_eq!(graph.nodes[&blend].kind, NodeKind::ClipBlend { actor: None, clips: [0, 1] });
+        graph.validate(1)?;
         Ok(())
     }
 

@@ -2647,7 +2647,7 @@ fn profile_vrm_smooth_demo_frame_cost() -> Result<()> {
             break;
         }
         let actor = &app.project.actors[i];
-        let Some(rig) = animated_rig(&app.project, actor) else { continue };
+        let Some(rig) = animated_rig(&app.project, i, actor) else { continue };
         let t = Instant::now();
         let sample = actor.evaluated_rig_sample(rig, frame as f32, fps, || glam::Mat4::IDENTITY);
         evaluated += t.elapsed();

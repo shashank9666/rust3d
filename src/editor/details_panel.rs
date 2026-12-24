@@ -565,7 +565,7 @@ impl Editor {
                 .desired_width(f32::INFINITY),
         );
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(5., 5.);
+            ui.spacing_mut().item_spacing = egui::vec2(4., 4.);
             for (page, label) in DetailPage::TABS {
                 let response = ui.add(egui::Button::new(label).fill(if state.page == page {
                     BLUE

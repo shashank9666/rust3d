@@ -320,9 +320,9 @@ pub(crate) fn theme(ctx: &egui::Context) {
     visual.widgets.open.corner_radius = egui::CornerRadius::same(4);
     ctx.set_visuals(visual);
     ctx.style_mut(|style| {
-        style.spacing.button_padding = egui::vec2(10., 5.);
-        style.spacing.item_spacing = egui::vec2(8., 7.);
-        style.spacing.interact_size = egui::vec2(40., 24.);
+        style.spacing.button_padding = egui::vec2(8., 4.);
+        style.spacing.item_spacing = egui::vec2(7., 5.);
+        style.spacing.interact_size = egui::vec2(36., 22.);
         style.spacing.icon_width = 16.;
         style.spacing.icon_width_inner = 9.;
         style.spacing.icon_spacing = 8.;
@@ -1469,14 +1469,17 @@ impl Editor {
     }
 
     fn actor_details(&mut self, ui: &mut egui::Ui) {
-        if self.hlod_details(ui) {
-            return;
+        let pinned = self.details_locked_actor();
+        if pinned.is_none() {
+            if self.hlod_details(ui) {
+                return;
+            }
+            if let Some((actor, cell)) = self.selected_landscape_proxy() {
+                self.landscape_proxy_details(ui, actor, cell);
+                return;
+            }
         }
-        if let Some((actor, cell)) = self.selected_landscape_proxy() {
-            self.landscape_proxy_details(ui, actor, cell);
-            return;
-        }
-        let Some(index) = self.selected_actor else {
+        let Some(index) = pinned.or(self.selected_actor) else {
             ui.add_space(26.);
             ui.vertical_centered(|ui| {
                 ui.label(
@@ -1491,6 +1494,8 @@ impl Editor {
         #[cfg(test)]
         ui.ctx()
             .data_mut(|d| d.insert_temp(egui::Id::new("test-details-actor"), index));
+        let is_selected = self.selected_actor == Some(index)
+            && self.selected_landscape_proxy().is_none();
         let mut actor = self.project.actors[index].clone();
         let animated = self.animated_pose(index);
         if let Some(pose) = self.gizmo_pose(index).or(animated) {
@@ -1503,6 +1508,8 @@ impl Editor {
         let mut scene_changed = false;
         let mut portrait_focus = false;
         let mut toggle_pilot = false;
+        let mut reset_pivot = false;
+        let mut bake_pivot = false;
         egui::ScrollArea::vertical()
             .id_salt("object_details")
             .show(ui, |ui| {
@@ -1532,32 +1539,44 @@ impl Editor {
                         let _ = movable;
                     });
                 }
-                if !matches!(
+                let is_camera = matches!(
                     actor.scene,
                     Some(crate::project::SceneActor::Camera(_) | crate::project::SceneActor::CineCamera(_))
-                ) {
-                    let active = self.pilot_camera == Some(index);
+                );
+                let active_pilot = self.pilot_camera == Some(index);
+                if actor.scene.is_none() {
+                    ui.add(egui::Label::new(&self.project.assets[actor.asset].name).truncate());
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(
+                                self.project.assets[actor.asset].builtin.is_none(),
+                                egui::Button::new("Open Static Mesh Editor…"),
+                            )
+                            .clicked()
+                        {
+                            self.open_mesh_editor(actor.asset);
+                        }
+                        if ui
+                            .add_enabled(
+                                actor.visible || active_pilot,
+                                egui::Button::new(if active_pilot { "Stop Piloting" } else { "Pilot Actor" }),
+                            )
+                            .on_hover_text("Look through this actor and steer it with RMB + WASD.")
+                            .clicked()
+                        {
+                            toggle_pilot = true;
+                        }
+                    });
+                } else if !is_camera {
                     if ui
                         .add_enabled(
-                            actor.visible || active,
-                            egui::Button::new(if active { "Stop Piloting" } else { "Pilot Actor" }),
+                            actor.visible || active_pilot,
+                            egui::Button::new(if active_pilot { "Stop Piloting" } else { "Pilot Actor" }),
                         )
                         .on_hover_text("Look through this actor and steer it with RMB + WASD.")
                         .clicked()
                     {
                         toggle_pilot = true;
-                    }
-                }
-                if actor.scene.is_none() {
-                    ui.add(egui::Label::new(&self.project.assets[actor.asset].name).truncate());
-                    if ui
-                        .add_enabled(
-                            self.project.assets[actor.asset].builtin.is_none(),
-                            egui::Button::new("Open Static Mesh Editor…"),
-                        )
-                        .clicked()
-                    {
-                        self.open_mesh_editor(actor.asset);
                     }
                 }
                 ui.separator();
@@ -1635,6 +1654,26 @@ impl Editor {
                     }
                     changed |= placement::reset_value(ui, "Uniform multiplier", &mut actor.scale, 1.);
                 });
+                ui.add_enabled_ui(is_selected, |ui| ui.horizontal_wrapped(|ui| {
+                    ui.small("Pivot");
+                    let edit = ui
+                        .selectable_label(self.gizmo.edit_pivot, "Edit Pivot")
+                        .on_hover_text("Move the gizmo pivot without moving the actor, or Alt+Middle-Click a mesh surface.");
+                    if edit.clicked() {
+                        self.gizmo.edit_pivot = !self.gizmo.edit_pivot;
+                    }
+                    let has_temp = self.gizmo.temp_pivot.is_some_and(|(owner, off)| owner == index && off.length_squared() > 1e-8);
+                    if ui.add_enabled(has_temp, egui::Button::new("Reset Pivot")).clicked() {
+                        reset_pivot = true;
+                    }
+                    if ui
+                        .add_enabled(self.can_bake_temp_pivot(index), egui::Button::new("Bake Pivot"))
+                        .on_hover_text("Bake the temporary pivot into a new static mesh copy.")
+                        .clicked()
+                    {
+                        bake_pivot = true;
+                    }
+                }));
                 if detail_page != DetailPage::All && actor.scene.is_none() && self.project.assets[actor.asset].builtin.is_none() {
                     self.physics_controls(ui, &mut actor);
                 }
@@ -1684,7 +1723,10 @@ impl Editor {
                     scene_changed = self.scene_actor_properties(ui, index, scene);
                 }
                 ui.separator();
-                delete = ui.button("Remove from Scene").clicked();
+                delete = ui
+                    .add_enabled(is_selected, egui::Button::new("Remove from Scene"))
+                    .on_disabled_hover_text("Select this actor in the scene before removing it.")
+                    .clicked();
                 if detail_page == DetailPage::All {
                     self.show_detail_category(ui,&mut actor,detail_page,&detail_filter);
                 }
@@ -1758,6 +1800,12 @@ impl Editor {
             } else {
                 Some(index)
             };
+        }
+        if reset_pivot {
+            self.reset_temp_pivot();
+        }
+        if bake_pivot {
+            self.bake_temp_pivot(index);
         }
     }
 
@@ -1935,6 +1983,7 @@ impl Editor {
         self.chrome.clear_group_selection();
         if let Some(i) = self.selected_actor.take() {
             let removed = self.project.actors.remove(i);
+            self.remap_details_lock_after_removal(i);
             self.focus_pick_camera = None;
             self.pilot_camera = self.pilot_camera.and_then(|p| {
                 if p == i {
@@ -3035,7 +3084,11 @@ impl Editor {
                     self.update_gizmo(ui, rect, &res, drawer_rect);
                     if !modal_blocks_view && !drop_highlight && res.clicked_by(egui::PointerButton::Middle) {
                         if let Some(point) = res.interact_pointer_pos().filter(|p| !drawer_rect.is_some_and(|r|r.contains(*p))) {
-                            self.measure_at(rect, point, ctx.input(|i|i.modifiers.shift));
+                            if ctx.input(|i| i.modifiers.alt) {
+                                self.set_temp_pivot_at(rect, point);
+                            } else {
+                                self.measure_at(rect, point, ctx.input(|i|i.modifiers.shift));
+                            }
                         }
                     }
                 }
@@ -3709,7 +3762,9 @@ impl Editor {
         if self.pending_details_key && !ctx.input(|i| i.pointer.primary_down()) {
             self.pending_details_key = false;
             if let Some((actor, frame, pose)) = self.pose_draft {
-                if self.auto_key_active() && self.selected_actor == Some(actor)
+                if self.auto_key_active()
+                    && (self.selected_actor == Some(actor)
+                        || self.details_locked_actor() == Some(actor))
                     && self.transport.frame() == frame
                 {
                     self.write_transform_key(actor, pose);

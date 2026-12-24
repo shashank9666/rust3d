@@ -545,7 +545,12 @@ impl Editor {
             self.transport.playing = false;
         }
         if restore_scene {
+            // Scene history can replace/reorder actors; a slot is not a stable identity.
+            let previous_actor_count = self.project.actors.len();
             self.project.actors = actors;
+            if self.project.actors.len() != previous_actor_count {
+                self.clear_details_lock();
+            }
             let previous_end = self.project.sequence.last_frame();
             self.project.sequence = sequence;
             self.sync_sequence_end(previous_end);

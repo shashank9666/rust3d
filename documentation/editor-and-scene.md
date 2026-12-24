@@ -45,3 +45,13 @@ edit discards later states. Landscape sculpts still have separate Undo/Redo.
 - Drag the **Sequencer** title out or double-click it to open the floating, resizable **Animation Editor**. Choose **Dock Timeline** to return.
 - The **Character Rig & Face** window moves by its title bar and resizes from its edges or corners.
 - Active and named workspace layouts remember panel sizes. **Window → Load Layout → Default Editor Layout** clears the custom sizes.
+
+### Locking Details
+
+Select an actor and click **Lock** in the Details header. Selecting a different
+actor changes the viewport and Outliner selection without changing the actor
+shown in Details. Click **Unlock** to follow selection again. The lock is a
+temporary editor state, not saved to the project. Scene removal and pivot
+operations require the inspected actor to be selected.
+
+See the [Unreal Editor interface parity map](unreal-editor-interface-parity.md).

@@ -288,6 +288,7 @@ pub(super) struct Workspace {
     log_floating: bool,
     outliner_floating: bool,
     details_floating: bool,
+    details_lock: Option<usize>,
     last: Option<(bool, String)>,
     pub(super) log: std::collections::VecDeque<(bool, String)>,
 }
@@ -1789,6 +1790,24 @@ impl Editor {
         });
     }
 
+    pub(super) fn details_locked_actor(&self) -> Option<usize> {
+        self.chrome.details_lock.filter(|&i| i < self.project.actors.len())
+    }
+
+    pub(super) fn clear_details_lock(&mut self) {
+        self.chrome.details_lock = None;
+    }
+
+    pub(super) fn remap_details_lock_after_removal(&mut self, index: usize) {
+        self.chrome.details_lock = self.chrome.details_lock.and_then(|pinned| {
+            if pinned == index {
+                None
+            } else {
+                Some(pinned - usize::from(pinned > index))
+            }
+        });
+    }
+
     fn details_body(&mut self, ui: &mut egui::Ui) {
                 strip(ui, STRIP, 25., |ui| {
                     if tab(ui, "Details", !self.chrome.world).clicked() {
@@ -1804,10 +1823,25 @@ impl Editor {
                         if ui.small_button(label).clicked() {
                             self.chrome.details_floating = !self.chrome.details_floating;
                         }
+                        if !self.chrome.world {
+                            let current = self.details_locked_actor();
+                            let selectable = self.selected_actor.filter(|_| {
+                                self.selected_landscape_proxy().is_none()
+                            });
+                            let button = ui.add_enabled(
+                                current.is_some() || selectable.is_some(),
+                                egui::Button::new(if current.is_some() { "Unlock" } else { "Lock" })
+                                    .selected(current.is_some()),
+                            ).on_hover_text("Keep inspecting this actor while selecting others.");
+                            record(ui, "test-details-lock", &button);
+                            if button.clicked() {
+                                self.chrome.details_lock = if current.is_some() { None } else { selectable };
+                            }
+                        }
                     });
                 });
-                egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(7., 6.);
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6., 5.);
                     if self.chrome.world {
                         self.world_settings_details(ui);
                     } else {
@@ -3766,11 +3800,17 @@ impl Editor {
     fn snapping_tools_menu(&mut self, ui: &mut egui::Ui) {
         pict_menu(ui, Icon::Snap, "", TEXT, |ui| {
             ui.weak("SNAPPING");
-            ui.add_enabled(false, egui::Checkbox::new(&mut false, "Surface"));
+            ui.checkbox(&mut self.gizmo.surface_snap, "Surface")
+                .on_hover_text("Snap dragged actors onto mesh surfaces (or press End to drop onto the surface below).");
+            ui.add_enabled_ui(self.gizmo.surface_snap, |ui| {
+                ui.checkbox(&mut self.gizmo.surface_align_normal, "Align to Surface Normal");
+            });
             ui.checkbox(&mut self.settings.translation_snap, "Location");
             ui.checkbox(&mut self.settings.rotation_snap, "Rotation");
             ui.checkbox(&mut self.settings.scale_snap, "Scale");
-            for label in ["Actor", "Socket", "Vertex", "Planar"] {
+            ui.checkbox(&mut self.gizmo.vertex_snap, "Vertex")
+                .on_hover_text("Snap to nearby vertices while moving (or hold V while dragging).");
+            for label in ["Actor", "Socket", "Planar"] {
                 ui.add_enabled(false, egui::Checkbox::new(&mut false, label));
             }
         })
@@ -4020,5 +4060,58 @@ fn shell_toolbar_buttons_and_split_snap_controls_work() -> anyhow::Result<()> {
         let shapes = draw(&mut app, vec![Event::PointerGone]);
         super::tests::snapshot(&gpu, &ctx, shapes, textures.into_inner(), size, path)?;
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "native wgpu adapter required"]
+fn details_lock_follows_the_pinned_actor_not_the_outliner_selection() -> anyhow::Result<()> {
+    let gpu = super::tests::offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let mut project = Project::create(dir.path(), "Details Lock")?;
+    use crate::project::SceneActorKind;
+    let a = project.place_scene_actor(SceneActorKind::Empty, Vec3::ZERO)?;
+    let b = project.place_scene_actor(SceneActorKind::Empty, Vec3::X)?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    app.select_actor(b);
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400., 900.))),
+            events,
+            ..Default::default()
+        }, |ctx| app.draw(ctx));
+    };
+    let click = |app: &mut Editor, id| {
+        let pos = ctx.data(|d| d.get_temp::<Rect>(id)).unwrap().center();
+        for pressed in [true, false] {
+            draw(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        draw(app, vec![]);
+    };
+    let inspected = || ctx.data(|d| d.get_temp::<usize>(egui::Id::new("test-details-actor")));
+    let lock = egui::Id::new("test-details-lock");
+    for _ in 0..3 { draw(&mut app, vec![]); }
+    click(&mut app, lock);
+    assert_eq!(app.details_locked_actor(), Some(b));
+    click(&mut app, egui::Id::new(("test-outliner-actor", a)));
+    assert_eq!(app.selected_actor, Some(a));
+    assert_eq!(inspected(), Some(b));
+    click(&mut app, lock);
+    assert_eq!(inspected(), Some(a));
+    app.select_actor(b);
+    draw(&mut app, vec![]);
+    click(&mut app, lock);
+    app.select_actor(a);
+    app.remove_selected();
+    draw(&mut app, vec![]);
+    assert_eq!(app.details_locked_actor(), Some(0));
+    assert_eq!(inspected(), Some(0));
+    app.select_actor(0);
+    app.remove_selected();
+    assert_eq!(app.details_locked_actor(), None);
     Ok(())
 }

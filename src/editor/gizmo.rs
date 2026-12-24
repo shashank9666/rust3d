@@ -1,7 +1,7 @@
 //! Screen-space rendering and hit testing for world-space transform handles.
 use super::*;
 use crate::project::Actor;
-use glam::{EulerRot, Mat4, Quat};
+use glam::{EulerRot, Mat3, Mat4, Quat};
 use std::f32::consts::TAU;
 
 const COLORS: [C; 3] = [
@@ -42,6 +42,12 @@ impl Mode {
 #[derive(Default)]
 pub(super) struct Gizmo {
     pub(super) mode: Mode,
+    pub(super) vertex_snap: bool,
+    pub(super) surface_snap: bool,
+    pub(super) surface_align_normal: bool,
+    pub(super) edit_pivot: bool,
+    pub(super) temp_pivot: Option<(usize, Vec3)>,
+    snap_indicator: Option<(Pos2, &'static str)>,
     drag: Option<Drag>,
     hovered: Option<usize>,
     /// True for the whole handle gesture, including the release frame.
@@ -390,6 +396,8 @@ struct Drag {
     hit: Hit,
     pointer: Pos2,
     move_start: Option<f32>,
+    world_pivot: Vec3,
+    moving_pivot: bool,
     guide: Guide,
     camera: OrbitCamera,
     view: ViewConfig,
@@ -400,53 +408,59 @@ struct Drag {
 }
 
 impl Drag {
+    fn move_world_delta(&self, pointer: Pos2, settings: &EditorSettings) -> Option<Vec3> {
+        let delta = pointer - self.pointer;
+        if delta.length_sq() <= 1. {
+            return Some(Vec3::ZERO);
+        }
+        let snap = settings.translation_snap.then_some(settings.translation_step);
+        match self.hit {
+            Hit::Move(i) => {
+                let p = Editor::screen_ray(self.camera, self.view, self.guide.rect, pointer);
+                let end = self.guide.axis(i)?;
+                let projected = end - self.guide.origin;
+                let fallback = delta.dot(projected.normalized()) * self.guide.radius
+                    / projected.length().max(32.);
+                let amount = self
+                    .move_start
+                    .and_then(|start| closest_axis(self.guide.world, AXES[i], p).map(|u| u - start))
+                    .filter(|u| u.signum() == fallback.signum() && u.abs() <= fallback.abs() * 3.0)
+                    .unwrap_or(fallback);
+                if amount.abs() < 0.0001 {
+                    return Some(Vec3::ZERO);
+                }
+                let mut out = Vec3::ZERO;
+                let base = if self.moving_pivot { self.world_pivot[i] } else { self.initial.position[i] };
+                out[i] = snapped(base + amount, snap, -100_000. ..=100_000.) - base;
+                Some(out)
+            }
+            Hit::MovePlane => {
+                let right = self.guide.matrix.row(0).truncate().normalize_or_zero();
+                let up = self.guide.matrix.row(1).truncate().normalize_or_zero();
+                let displacement = (right * delta.x - up * delta.y) * (self.guide.radius / HANDLE);
+                let mut out = Vec3::ZERO;
+                for i in 0..3 {
+                    if displacement[i].abs() > 0.0001 {
+                        let base = if self.moving_pivot { self.world_pivot[i] } else { self.initial.position[i] };
+                        out[i] = snapped(base + displacement[i], snap, -100_000. ..=100_000.) - base;
+                    }
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
     fn calculate(&self, pointer: Pos2, settings: &EditorSettings) -> Option<Pose> {
         let delta = pointer - self.pointer;
         let mut a = self.initial.clone();
         // No motion means no change, including when the pose starts off grid.
         if delta.length_sq() > 1. {
             match self.hit {
-                Hit::Move(i) => {
-                    let p = Editor::screen_ray(self.camera, self.view, self.guide.rect, pointer);
-                    let end = self.guide.axis(i)?;
-                    let projected = end - self.guide.origin;
-                    let fallback = delta.dot(projected.normalized()) * self.guide.radius
-                        / projected.length().max(32.);
-                    let amount = self
-                        .move_start
-                        .and_then(|start| {
-                            closest_axis(self.guide.world, AXES[i], p).map(|u| u - start)
-                        })
-                        .filter(|u| {
-                            u.signum() == fallback.signum() && u.abs() <= fallback.abs() * 3.0
-                        })
-                        .unwrap_or(fallback);
-                    if amount.abs() < 0.0001 {
-                        return Some(Pose::capture(&a));
-                    }
-                    a.position[i] = snapped(
-                        a.position[i] + amount,
-                        settings
-                            .translation_snap
-                            .then_some(settings.translation_step),
-                        -100_000. ..=100_000.,
-                    );
-                }
-                Hit::MovePlane => {
-                    let right = self.guide.matrix.row(0).truncate().normalize_or_zero();
-                    let up = self.guide.matrix.row(1).truncate().normalize_or_zero();
-                    let displacement =
-                        (right * delta.x - up * delta.y) * (self.guide.radius / HANDLE);
+                Hit::Move(_) | Hit::MovePlane => {
+                    let move_delta = self.move_world_delta(pointer, settings)?;
                     for i in 0..3 {
-                        if displacement[i].abs() > 0.0001 {
-                            a.position[i] = snapped(
-                                a.position[i] + displacement[i],
-                                settings
-                                    .translation_snap
-                                    .then_some(settings.translation_step),
-                                -100_000. ..=100_000.,
-                            );
-                        }
+                        a.position[i] = (a.position[i] + move_delta[i]).clamp(-100_000., 100_000.);
                     }
                 }
                 Hit::Rotate(i, tangent) => {
@@ -458,7 +472,8 @@ impl Drag {
                     if angle != 0. {
                         let e = a.rotation.to_array().map(f32::to_radians);
                         let before = Quat::from_euler(EulerRot::XYZ, e[0], e[1], e[2]);
-                        let q = Quat::from_axis_angle(AXES[i], angle.to_radians()) * before;
+                        let delta_q = Quat::from_axis_angle(AXES[i], angle.to_radians());
+                        let q = delta_q * before;
                         let (x, y, z) = q.to_euler(EulerRot::XYZ);
                         // Keep Euler angle representations nearest the starting pose.
                         let r = Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees());
@@ -466,11 +481,16 @@ impl Drag {
                             (r[j] + ((a.rotation[j] - r[j]) / 360.).round() * 360.)
                                 .clamp(-360_000., 360_000.)
                         }));
+                        a.position = (self.world_pivot + delta_q * (self.initial.position - self.world_pivot))
+                            .clamp(Vec3::splat(-100_000.), Vec3::splat(100_000.));
                     }
                 }
                 Hit::Scale => {
                     let factor = ((delta.x - delta.y) / HANDLE).clamp(-16., 16.).exp();
                     a.scale = snapped(a.scale * factor, settings.scale_snap.then_some(settings.scale_step), 0.001..=1000.);
+                    let ratio = a.scale / self.initial.scale.max(0.0001);
+                    a.position = (self.world_pivot + (self.initial.position - self.world_pivot) * ratio)
+                        .clamp(Vec3::splat(-100_000.), Vec3::splat(100_000.));
                 }
                 Hit::ScaleGrip(axis, direction) => {
                     let travel = delta.dot(direction);
@@ -500,37 +520,205 @@ fn closest_axis(pivot: Vec3, axis: Vec3, (eye, ray): (Vec3, Vec3)) -> Option<f32
 }
 
 impl Editor {
+    fn surface_hit_excluding(&self, (eye, ray): (Vec3, Vec3), exclude: Option<usize>) -> Option<(usize, Vec3, Vec3)> {
+        let mut best: Option<(usize, f32, Vec3)> = None;
+        for (i, a) in self.project.actors.iter().enumerate() {
+            if !a.visible || exclude == Some(i) {
+                continue;
+            }
+            let world = self.actor_visual_transform(i, a);
+            let inv = world.inverse();
+            let origin = inv.transform_point3(eye);
+            let direction = inv.transform_vector3(ray);
+            let normal_mat = inv.transpose();
+            for t in self.project.assets[a.asset].mesh.vertices.chunks_exact(3) {
+                let p = [t[0], t[1], t[2]].map(|v| Vec3::from_array(v.position));
+                let Some(dist) = triangle_hit(origin, direction, p) else { continue; };
+                if best.is_some_and(|(_, d, _)| dist >= d) {
+                    continue;
+                }
+                let local_n = (p[1] - p[0]).cross(p[2] - p[0]);
+                let mut world_n = normal_mat.transform_vector3(local_n).normalize_or_zero();
+                if world_n.dot(ray) > 0. {
+                    world_n = -world_n;
+                }
+                if world_n.length_squared() < 0.001 {
+                    world_n = Vec3::Y;
+                }
+                best = Some((i, dist, world_n));
+            }
+        }
+        best.map(|(i, dist, n)| (i, eye + ray * dist, n))
+    }
+
     pub(super) fn mesh_hit(&self, rect: Rect, point: Pos2) -> Option<(usize,Vec3)> {
         let (camera, config) = self.displayed_view();
         let matrix = camera.matrix_for(rect.aspect_ratio(), config);
         let (eye, ray) = Self::screen_ray(camera, config, rect, point);
-        let nearest = self
-            .project
-            .actors
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.visible)
-            .filter_map(|(i, a)| {
-                let transform = self.actor_visual_transform(i, a).inverse();
-                let origin = transform.transform_point3(eye);
-                let direction = transform.transform_vector3(ray);
-                self.project.assets[a.asset]
-                    .mesh
-                    .vertices
-                    .chunks_exact(3)
-                    .filter_map(|t| {
-                        triangle_hit(
-                            origin,
-                            direction,
-                            [t[0], t[1], t[2]].map(|v| Vec3::from_array(v.position)),
-                        )
-                        .filter(|distance| project(matrix, rect, eye + ray * *distance).is_some())
-                    })
-                    .min_by(f32::total_cmp)
-                    .map(|distance| (i, distance))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1));
-        nearest.map(|(i, distance)| (i, eye + ray * distance))
+        let (i, pos, _) = self.surface_hit_excluding((eye, ray), None)?;
+        project(matrix, rect, pos)?;
+        Some((i, pos))
+    }
+
+    fn nearest_vertex_snap(&self, rect: Rect, pointer: Pos2, exclude: Option<usize>) -> Option<(Vec3, Pos2)> {
+        let (camera, config) = self.displayed_view();
+        let matrix = camera.matrix_for(rect.aspect_ratio(), config);
+        let mut best: Option<(f32, f32, Vec3, Pos2)> = None;
+        for (i, a) in self.project.actors.iter().enumerate() {
+            if !a.visible || exclude == Some(i) {
+                continue;
+            }
+            let verts = &self.project.assets[a.asset].mesh.vertices;
+            if verts.is_empty() {
+                continue;
+            }
+            let tf = self.actor_visual_transform(i, a);
+            let stride = (verts.len() / 24_000).max(1);
+            for v in verts.iter().step_by(stride) {
+                let world = tf.transform_point3(Vec3::from_array(v.position));
+                let Some((screen, depth)) = project(matrix, rect, world) else { continue; };
+                let dist = screen.distance(pointer);
+                if dist > 36. {
+                    continue;
+                }
+                if best.is_none_or(|(bd, bdepth, _, _)| dist < bd - 0.5 || ((dist - bd).abs() <= 0.5 && depth < bdepth)) {
+                    best = Some((dist, depth, world, screen));
+                }
+            }
+        }
+        best.map(|(_, _, world, screen)| (world, screen))
+    }
+
+    fn rotation_aligned_to_normal(normal: Vec3, current_rotation_deg: Vec3) -> Vec3 {
+        let n = normal.normalize_or_zero();
+        if n.length_squared() < 0.001 {
+            return current_rotation_deg;
+        }
+        let r = current_rotation_deg.to_array().map(f32::to_radians);
+        let cur = Quat::from_euler(EulerRot::XYZ, r[0], r[1], r[2]);
+        let fwd = cur * -Vec3::Z;
+        let fwd_tangent = (fwd - n * fwd.dot(n)).try_normalize()
+            .or_else(|| (Vec3::X - n * n.x).try_normalize())
+            .unwrap_or(Vec3::Z);
+        let right = fwd_tangent.cross(n).normalize_or_zero();
+        let aligned_fwd = n.cross(right).normalize_or_zero();
+        let q = Quat::from_mat3(&Mat3::from_cols(right, n, -aligned_fwd));
+        let (x, y, z) = q.to_euler(EulerRot::XYZ);
+        Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees())
+    }
+
+    fn actor_world_min_y(&self, index: usize) -> f32 {
+        let actor = &self.project.actors[index];
+        let tf = self.actor_visual_transform(index, actor);
+        let verts = &self.project.assets[actor.asset].mesh.vertices;
+        if actor.scene.is_some() || verts.is_empty() {
+            return actor.position.y;
+        }
+        let stride = (verts.len() / 8_000).max(1);
+        verts.iter().step_by(stride)
+            .map(|v| tf.transform_point3(Vec3::from_array(v.position)).y)
+            .min_by(f32::total_cmp)
+            .unwrap_or(actor.position.y)
+    }
+
+    pub(super) fn snap_selected_to_surface(&mut self) {
+        let Some(index) = self.selected_actor else { return; };
+        let Some(actor) = self.project.actors.get(index) else { return; };
+        let start = self.actor_world_min_y(index);
+        let origin = Vec3::new(actor.position.x, actor.position.y.max(start) + 0.05, actor.position.z);
+        let Some((_, hit_pos, hit_normal)) = self.surface_hit_excluding((origin, -Vec3::Y), Some(index)) else {
+            self.status = (false, "No surface below the selected actor".into());
+            return;
+        };
+        let delta_y = hit_pos.y - start;
+        let before = self.history_snapshot();
+        let a = &mut self.project.actors[index];
+        a.position.y = (a.position.y + delta_y).clamp(-100_000., 100_000.);
+        if self.gizmo.surface_align_normal {
+            a.rotation = Self::rotation_aligned_to_normal(hit_normal, a.rotation);
+        }
+        self.transport.playing = false;
+        self.dirty = true;
+        self.record_edit("Snap to Surface", before);
+        self.status = (true, format!("Snapped {} to surface", self.project.actors[index].name));
+    }
+
+    pub(super) fn set_temp_pivot_at(&mut self, rect: Rect, point: Pos2) {
+        let Some(index) = self.selected_actor else { return; };
+        let Some((_, hit_world)) = self.mesh_hit(rect, point) else { return; };
+        let inv = self.actor_visual_transform(index, &self.project.actors[index]).inverse();
+        let local = inv.transform_point3(hit_world);
+        if local.is_finite() {
+            self.gizmo.temp_pivot = Some((index, local));
+            self.status = (true, "Set temporary actor pivot (Reset or Bake in Details)".into());
+        }
+    }
+
+    pub(super) fn reset_temp_pivot(&mut self) {
+        self.gizmo.temp_pivot = None;
+        self.gizmo.edit_pivot = false;
+    }
+
+    pub(super) fn can_bake_temp_pivot(&self, index: usize) -> bool {
+        let Some((owner, local)) = self.gizmo.temp_pivot else { return false; };
+        if owner != index || local.length_squared() < 1e-8 {
+            return false;
+        }
+        let Some(actor) = self.project.actors.get(index) else { return false; };
+        let Some(asset) = self.project.assets.get(actor.asset) else { return false; };
+        actor.scene.is_none()
+            && asset.builtin.is_none()
+            && asset.mesh.rig.is_none()
+            && !self.project.sequence.tracks.contains_key(&index)
+            && !self.project.blueprint.affects_actor(index)
+    }
+
+    pub(super) fn bake_temp_pivot(&mut self, index: usize) {
+        if !self.can_bake_temp_pivot(index) {
+            return;
+        }
+        let Some((_, local)) = self.gizmo.temp_pivot else { return; };
+        let before = self.history_snapshot();
+        let result = (|| -> anyhow::Result<()> {
+            use anyhow::Context;
+            let actor = &self.project.actors[index];
+            let world_pivot = actor.transform().transform_point3(local);
+            anyhow::ensure!(world_pivot.is_finite() && world_pivot.abs().max_element() <= 100_000., "Baked pivot is out of bounds");
+            let asset = &self.project.assets[actor.asset];
+            let mut mesh = asset.mesh.clone();
+            for v in &mut mesh.vertices {
+                v.position = (Vec3::from_array(v.position) - local).to_array();
+            }
+            let dir = tempfile::tempdir()?;
+            let stem = std::path::Path::new(&asset.name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Mesh");
+            let safe_stem: String = stem
+                .chars()
+                .take(64)
+                .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                .collect();
+            let path = dir.path().join(format!("{safe_stem}_pivot.glb"));
+            crate::model_export::write(&path, &mesh)?;
+            if !self.import_file(path, false) {
+                anyhow::bail!("{}", self.status.1);
+            }
+            let new_asset = self.selected_asset.context("Derived mesh was not selected")?;
+            let a = &mut self.project.actors[index];
+            a.asset = new_asset;
+            a.position = world_pivot;
+            self.selected_actor = Some(index);
+            self.gizmo.temp_pivot = None;
+            self.gizmo.edit_pivot = false;
+            self.dirty = true;
+            self.record_edit("Bake Pivot", before);
+            Ok(())
+        })();
+        self.status = match result {
+            Ok(()) => (true, "Baked pivot into a new mesh copy".into()),
+            Err(e) => (false, format!("Could not bake pivot: {e:#}")),
+        };
     }
 
     pub(super) fn pick_actor(&mut self, rect: Rect, point: Pos2) {
@@ -549,6 +737,9 @@ impl Editor {
                 // Retain pointer capture until release; Escape must not pivot the camera.
             }
             return;
+        }
+        if !ctx.wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::End)) {
+            self.snap_selected_to_surface();
         }
         for (mode, _, _, key) in Mode::TOOLS {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)) {
@@ -582,17 +773,21 @@ impl Editor {
         {
             adjustment.apply(&mut displayed);
         }
+        let base_world = if self.gizmo.drag.is_some() {
+            displayed.transform()
+        } else {
+            self.actor_visual_transform(i, &self.project.actors[i])
+        };
+        let world_pivot = self
+            .gizmo
+            .temp_pivot
+            .filter(|(owner, _)| *owner == i)
+            .map_or(base_world.w_axis.truncate(), |(_, local)| base_world.transform_point3(local));
         let mut guide = Guide::new(
             self.camera,
             self.free_view_config(),
             rect,
-            if self.gizmo.drag.is_some() {
-                displayed.position
-            } else {
-                self.actor_visual_transform(i, &self.project.actors[i])
-                    .w_axis
-                    .truncate()
-            },
+            world_pivot,
         )?;
         guide.radius *= self.chrome.gizmo_scale.unwrap_or(1.);
         let [rx, ry, rz] = displayed.rotation.to_array().map(f32::to_radians);
@@ -633,29 +828,111 @@ impl Editor {
             self.gizmo.consumed_primary = false;
         }
         self.gizmo.hovered = None;
-        if let Some(drag) = &mut self.gizmo.drag {
+        self.gizmo.snap_indicator = None;
+        if let Some(mut drag) = self.gizmo.drag.take() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             if self.selected_actor != Some(drag.index)
                 || self.project.actors.get(drag.index).is_none()
                 || (drag.is_preview
                     && (!self.show_sequencer || self.transport.frame() != drag.frame))
             {
-                self.gizmo.drag = None;
                 return;
             }
-            if let Some(pose) = pointer.and_then(|p| drag.calculate(p, &self.settings)) {
-                drag.preview = pose;
-                if drag.is_preview {
-                    self.pose_draft = if pose == Pose::capture(&drag.initial) {
-                        drag.previous_draft
-                    } else {
-                        Some((drag.index, drag.frame, pose))
-                    };
+            if let Some(p) = pointer {
+                let want_vertex = self.gizmo.vertex_snap || ui.input(|i| i.key_down(egui::Key::V));
+                let mut handled_snap = false;
+                if drag.moving_pivot {
+                    if want_vertex {
+                        if let Some((target, screen_pos)) = self.nearest_vertex_snap(rect, p, None) {
+                            let new_world = match drag.hit {
+                                Hit::Move(axis) => {
+                                    let mut w = drag.world_pivot;
+                                    w[axis] = target[axis];
+                                    w
+                                }
+                                Hit::MovePlane => target,
+                                _ => drag.world_pivot,
+                            };
+                            let local = drag.initial.transform().inverse().transform_point3(new_world);
+                            if local.is_finite() {
+                                self.gizmo.temp_pivot = Some((drag.index, local));
+                                self.gizmo.snap_indicator = Some((screen_pos, "Vertex"));
+                            }
+                            handled_snap = true;
+                        }
+                    } else if matches!(drag.hit, Hit::MovePlane) && self.gizmo.surface_snap {
+                        let ray = self.world_ray(rect, p);
+                        if let Some((_, target, _)) = self.surface_hit_excluding(ray, None) {
+                            let (camera, config) = self.displayed_view();
+                            if let Some((screen_pos, _)) = project(camera.matrix_for(rect.aspect_ratio(), config), rect, target) {
+                                self.gizmo.snap_indicator = Some((screen_pos, "Surface"));
+                            }
+                            let local = drag.initial.transform().inverse().transform_point3(target);
+                            if local.is_finite() {
+                                self.gizmo.temp_pivot = Some((drag.index, local));
+                            }
+                            handled_snap = true;
+                        }
+                    }
+                    if !handled_snap {
+                        if let Some(delta) = drag.move_world_delta(p, &self.settings) {
+                            let local = drag.initial.transform().inverse().transform_point3(drag.world_pivot + delta);
+                            if local.is_finite() {
+                                self.gizmo.temp_pivot = Some((drag.index, local));
+                            }
+                        }
+                    }
+                } else {
+                    if want_vertex && matches!(drag.hit, Hit::Move(_) | Hit::MovePlane) {
+                        if let Some((target, screen_pos)) = self.nearest_vertex_snap(rect, p, Some(drag.index)) {
+                            let mut pose = Pose::capture(&drag.initial);
+                            match drag.hit {
+                                Hit::Move(axis) => {
+                                    pose.position[axis] += target[axis] - drag.world_pivot[axis];
+                                }
+                                Hit::MovePlane => {
+                                    pose.position += target - drag.world_pivot;
+                                }
+                                _ => {}
+                            }
+                            pose.position = pose.position.clamp(Vec3::splat(-100_000.), Vec3::splat(100_000.));
+                            drag.preview = pose;
+                            self.gizmo.snap_indicator = Some((screen_pos, "Vertex"));
+                            handled_snap = true;
+                        }
+                    } else if matches!(drag.hit, Hit::MovePlane) && self.gizmo.surface_snap {
+                        let ray = self.world_ray(rect, p);
+                        if let Some((_, target, normal)) = self.surface_hit_excluding(ray, Some(drag.index)) {
+                            let mut pose = Pose::capture(&drag.initial);
+                            pose.position = (pose.position + (target - drag.world_pivot))
+                                .clamp(Vec3::splat(-100_000.), Vec3::splat(100_000.));
+                            if self.gizmo.surface_align_normal {
+                                pose.rotation = Self::rotation_aligned_to_normal(normal, drag.initial.rotation);
+                            }
+                            drag.preview = pose;
+                            let (camera, config) = self.displayed_view();
+                            if let Some((screen_pos, _)) = project(camera.matrix_for(rect.aspect_ratio(), config), rect, target) {
+                                self.gizmo.snap_indicator = Some((screen_pos, "Surface"));
+                            }
+                            handled_snap = true;
+                        }
+                    }
+                    if !handled_snap {
+                        if let Some(pose) = drag.calculate(p, &self.settings) {
+                            drag.preview = pose;
+                        }
+                    }
+                    if drag.is_preview {
+                        self.pose_draft = if drag.preview == Pose::capture(&drag.initial) {
+                            drag.previous_draft
+                        } else {
+                            Some((drag.index, drag.frame, drag.preview))
+                        };
+                    }
                 }
             }
             if !down {
-                let drag = self.gizmo.drag.take().unwrap();
-                if drag.preview != Pose::capture(&drag.initial) {
+                if !drag.moving_pivot && drag.preview != Pose::capture(&drag.initial) {
                     if drag.is_preview && self.auto_key_active() {
                         self.write_transform_key(drag.index, drag.preview);
                     } else if !drag.is_preview {
@@ -665,6 +942,8 @@ impl Editor {
                         self.dirty = true;
                     }
                 }
+            } else {
+                self.gizmo.drag = Some(drag);
             }
             return;
         }
@@ -702,6 +981,7 @@ impl Editor {
                 Hit::Move(i) => closest_axis(guide.world, AXES[i], self.world_ray(rect, pointer)),
                 _ => None,
             };
+            let moving_pivot = self.gizmo.edit_pivot && matches!(hit, Hit::Move(_) | Hit::MovePlane);
             self.gizmo.consumed_primary = true;
             self.transport.playing = false;
             self.gizmo.drag = Some(Drag {
@@ -711,11 +991,13 @@ impl Editor {
                 hit,
                 pointer,
                 move_start,
+                world_pivot: guide.world,
+                moving_pivot,
                 guide,
                 camera: self.camera,
                 view: self.free_view_config(),
                 frame: self.transport.frame(),
-                is_preview: self.animated_pose(index).is_some() || self.auto_key_active(),
+                is_preview: !moving_pivot && (self.animated_pose(index).is_some() || self.auto_key_active()),
                 previous_draft: self.pose_draft,
             });
         }
@@ -1189,7 +1471,7 @@ impl Editor {
     pub(super) fn paint_gizmo(&self, ui: &egui::Ui, rect: Rect) {
         if self.gizmo.fk_enabled && self.selected_actor.and_then(|i| self.project.actors.get(i))
             .and_then(|a| self.project.assets.get(a.asset)).is_some_and(|a| a.mesh.rig.is_some()) { return; }
-        let Some((_, _, g)) = self.gizmo_guide(rect) else {
+        let Some((index, _, g)) = self.gizmo_guide(rect) else {
             return;
         };
         let painter = ui.painter().with_clip_rect(rect);
@@ -1281,6 +1563,40 @@ impl Editor {
                     );
                 }
             }
+        }
+        let custom_pivot = self.gizmo.edit_pivot
+            || self.gizmo.temp_pivot.is_some_and(|(owner, off)| owner == index && off.length_squared() > 1e-8);
+        if custom_pivot && self.gizmo.mode != Mode::Select {
+            let p = g.origin;
+            let pivot_color = C::from_rgb(255, 190, 64);
+            let diamond = vec![
+                p + egui::vec2(0., -8.),
+                p + egui::vec2(8., 0.),
+                p + egui::vec2(0., 8.),
+                p + egui::vec2(-8., 0.),
+            ];
+            painter.add(egui::Shape::convex_polygon(diamond, pivot_color, Stroke::new(1.5_f32, C::BLACK)));
+            painter.text(
+                p + egui::vec2(12., -12.),
+                egui::Align2::LEFT_BOTTOM,
+                if self.gizmo.edit_pivot { "Edit Pivot" } else { "Pivot" },
+                egui::FontId::proportional(11.),
+                pivot_color,
+            );
+        }
+        if let Some((pos, label)) = self.gizmo.snap_indicator {
+            let snap_color = C::from_rgb(38, 175, 233);
+            painter.circle_stroke(pos, 8., Stroke::new(2.5_f32, C::BLACK));
+            painter.circle_stroke(pos, 8., Stroke::new(1.5_f32, snap_color));
+            painter.line_segment([pos - egui::vec2(11., 0.), pos + egui::vec2(11., 0.)], Stroke::new(1.2_f32, snap_color));
+            painter.line_segment([pos - egui::vec2(0., 11.), pos + egui::vec2(0., 11.)], Stroke::new(1.2_f32, snap_color));
+            painter.text(
+                pos + egui::vec2(12., 10.),
+                egui::Align2::LEFT_TOP,
+                label,
+                egui::FontId::proportional(11.),
+                snap_color,
+            );
         }
     }
 }
@@ -2001,5 +2317,75 @@ mod tests {
         assert_eq!(reopened.sequence.sample(index, 12), Some(moved_key));
         assert_eq!(reopened.sequence.sample(index, 23).unwrap().position, Vec3::ZERO);
         Ok(())
+    }
+
+    #[test]
+    fn rotation_aligns_to_surface_normal_and_orbits_custom_pivot() {
+        let normal = Vec3::new(0., 1., 1.).normalize();
+        let rot = Editor::rotation_aligned_to_normal(normal, Vec3::ZERO);
+        let r = rot.to_array().map(f32::to_radians);
+        let q = Quat::from_euler(EulerRot::XYZ, r[0], r[1], r[2]);
+        assert!((q * Vec3::Y - normal).length() < 1e-4);
+
+        let mut actor = Actor {
+            name: "Box".into(),
+            asset: 0,
+            position: Vec3::new(2., 0., 0.),
+            rotation: Vec3::ZERO,
+            scale: 1.,
+            scale_axes: Vec3::ONE,
+            visible: true,
+            mobility: crate::project::Mobility::Movable,
+            physics: None,
+            playback: None,
+            animation_sections: vec![],
+            mouth_keys: Default::default(),
+            face_keys: Default::default(),
+            raw_morph_keys: Default::default(),
+            face_bone_keys: Default::default(),
+            eye_motion: None,
+            body_pose_keys: Default::default(),
+            smooth_face: false,
+            spring_bones: false,
+            left_hand_keys: Default::default(),
+            left_hand_pole_keys: Default::default(),
+            left_hand_ik_blend: Default::default(),
+            right_hand_keys: Default::default(),
+            right_hand_pole_keys: Default::default(),
+            right_hand_ik_blend: Default::default(),
+            foot_keys: Default::default(),
+            foot_target_keys: Default::default(),
+            foot_pole_keys: Default::default(),
+            foot_ik_blend: Default::default(),
+            lens_keys: Default::default(),
+            scene: None,
+            outliner_folder: None,
+            outliner_order: None,
+            material_tint: None,
+        };
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let cam = OrbitCamera::default();
+        let view = ViewConfig::default();
+        let guide = Guide::new(cam, view, rect, Vec3::ZERO).unwrap();
+        let drag = Drag {
+            index: 0,
+            initial: actor.clone(),
+            hit: Hit::Rotate(1, Vec2::X),
+            pointer: Pos2::new(400., 300.),
+            move_start: None,
+            world_pivot: Vec3::ZERO,
+            moving_pivot: false,
+            guide,
+            camera: cam,
+            view,
+            frame: 0,
+            is_preview: false,
+            previous_draft: None,
+            preview: Pose::capture(&actor),
+        };
+        let settings = EditorSettings { rotation_snap: false, ..Default::default() };
+        let pose = drag.calculate(Pos2::new(400. + HANDLE * std::f32::consts::FRAC_PI_2, 300.), &settings).unwrap();
+        pose.apply(&mut actor);
+        assert!(actor.position.x.abs() < 0.05 && actor.position.z.abs() > 1.9, "rotated around world pivot: {:?}", actor.position);
     }
 }

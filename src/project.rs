@@ -1259,6 +1259,8 @@ pub struct Actor {
     pub mouth_keys: crate::mouth::Keys,
     #[serde(default, skip_serializing_if = "crate::mouth::FaceKeys::is_empty")]
     pub(crate) face_keys: crate::mouth::FaceKeys,
+    #[serde(default, skip_serializing_if = "crate::mouth::RawMorphKeys::is_empty")]
+    pub(crate) raw_morph_keys: crate::mouth::RawMorphKeys,
     #[serde(default, skip_serializing_if = "crate::rig::face_bones::Keys::is_empty")]
     pub(crate) face_bone_keys: crate::rig::face_bones::Keys,
     #[serde(default, skip_serializing_if = "crate::rig::body_pose::Keys::is_empty")]
@@ -1353,6 +1355,11 @@ impl Actor {
         sample.mouth = crate::mouth::sample(&self.mouth_keys, frame);
         for (&face, keys) in &self.face_keys {
             sample.face[face.slot()] = crate::mouth::face_value(keys, frame, self.smooth_face);
+        }
+        for (&slot, keys) in &self.raw_morph_keys {
+            if slot < sample.raw.len() {
+                sample.raw[slot] = crate::mouth::sample_raw(keys, frame);
+            }
         }
         if self.smooth_face {
             rig.blink_rules.apply(&mut sample.face, &rig.binary_morphs);
@@ -1480,6 +1487,7 @@ impl Actor {
             || !self.animation_sections.is_empty()
             || !self.mouth_keys.is_empty()
             || !self.face_keys.is_empty()
+            || !self.raw_morph_keys.is_empty()
             || !self.face_bone_keys.is_empty()
             || !self.body_pose_keys.is_empty()
             || !self.left_hand_keys.is_empty()
@@ -1587,6 +1595,8 @@ struct Manifest {
     widget_blueprint: crate::widget_blueprint::WidgetBlueprint,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     viewport_bookmarks: std::collections::BTreeMap<u8, crate::viewport::ViewportBookmark>,
+    #[serde(default, skip_serializing_if = "crate::pose_library::PoseLibrary::is_empty")]
+    pose_library: crate::pose_library::PoseLibrary,
     #[serde(default, skip_serializing_if = "is_false")]
     outdoor: bool,
     #[serde(
@@ -1652,6 +1662,7 @@ pub struct Project {
     pub blueprint: Blueprint,
     pub(crate) widget_blueprint: crate::widget_blueprint::WidgetBlueprint,
     pub(crate) viewport_bookmarks: std::collections::BTreeMap<u8, crate::viewport::ViewportBookmark>,
+    pub pose_library: crate::pose_library::PoseLibrary,
     pub outdoor: bool,
     terrain: Option<landscape::Terrain>,
 }
@@ -1890,6 +1901,7 @@ impl Project {
             blueprint: Blueprint::default(),
             widget_blueprint: Default::default(),
             viewport_bookmarks: Default::default(),
+            pose_library: Default::default(),
             outdoor: false,
             terrain: None,
         };
@@ -2026,6 +2038,7 @@ impl Project {
         project.viewport_bookmarks = manifest.viewport_bookmarks;
         project.blueprint = manifest.blueprint;
         project.actors = manifest.actors;
+        project.pose_library = manifest.pose_library;
         Ok(project)
     }
 
@@ -2276,6 +2289,13 @@ impl Project {
                         && asset.mesh.rig.as_ref().is_some_and(|r| r.supports_face(face))
                         && keys.iter().all(|(&f, &v)| f <= crate::sequence::MAX_LAST_FRAME && (0.0..=1.0).contains(&v))
                 })
+                && actor.raw_morph_keys.iter().all(|(&slot, keys)| {
+                    !keys.is_empty()
+                        && asset.mesh.rig.as_ref().is_some_and(|r| r.supports_raw_morph(slot))
+                        && keys.iter().all(|(&f, &v)| {
+                            f <= crate::sequence::MAX_LAST_FRAME && v.is_finite() && (0.0..=1.0).contains(&v)
+                        })
+                })
                 && actor.mouth_keys.iter().all(|(&frame, &shape)| {
                     frame <= crate::sequence::MAX_LAST_FRAME
                         && asset
@@ -2385,6 +2405,7 @@ impl Project {
             animation_sections: Vec::new(),
             mouth_keys: Default::default(),
             face_keys: Default::default(),
+            raw_morph_keys: Default::default(),
             face_bone_keys: Default::default(),
             body_pose_keys: Default::default(),
             smooth_face: false,
@@ -2694,6 +2715,7 @@ impl Project {
             blueprint: self.blueprint.clone(),
             widget_blueprint: self.widget_blueprint.clone(),
             viewport_bookmarks: self.viewport_bookmarks.clone(),
+            pose_library: self.pose_library.clone(),
             outdoor: self.outdoor,
             terrain: self.terrain_edits().unwrap_or_default(),
         };

@@ -407,9 +407,9 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
                     positions.len(),
                 )
             } else {
-                Default::default()
+                Vec::new()
             };
-            let mut expanded: [Vec<[Vec3; 2]>; crate::mouth::MORPH_COUNT] = Default::default();
+            let mut expanded: Vec<Vec<[Vec3; 2]>> = vec![Vec::new(); crate::mouth::TOTAL_MORPHS];
             let mut influences = Vec::new();
             let first = out.vertices.len();
             let mut triangle = |mut ids: [u32; 3]| -> Result<()> {
@@ -519,6 +519,7 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
     if let Some(mut rig) = rig.filter(|value| !value.spans.is_empty()) {
         rig.binary_morphs = mouth.binary;
         rig.blink_rules = mouth.blink_rules;
+        rig.set_raw_names(mouth.raw_names());
         rig.read_humanoid(&asset, &container.json);
         if asset
             .extensions_used()

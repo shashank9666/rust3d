@@ -17,7 +17,7 @@ struct Joint {
 @group(0) @binding(1) var<storage, read> influences: array<Influence>;
 @group(0) @binding(2) var<storage, read> palette: array<Joint>;
 @group(0) @binding(3) var<storage, read_write> posed: array<f32>;
-@group(0) @binding(4) var<uniform> morph_weights: array<vec4<f32>, 4>;
+@group(0) @binding(4) var<uniform> morph_weights: array<vec4<f32>, 36>;
 @group(0) @binding(5) var<storage, read> morph_ranges: array<vec2<u32>>;
 @group(0) @binding(6) var<storage, read> morph_entries: array<vec2<u32>>;
 @group(0) @binding(7) var<storage, read> morph_deltas: array<f32>;

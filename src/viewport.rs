@@ -2481,7 +2481,7 @@ impl SkinProgram {
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
                 has_dynamic_offset: false,
-                min_binding_size: wgpu::BufferSize::new(64),
+                min_binding_size: wgpu::BufferSize::new(crate::mouth::MORPH_UNIFORM_BYTES as u64),
             },
             count: None,
         };
@@ -3535,7 +3535,7 @@ impl Viewport {
         });
         let weights = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("skin morph weights"),
-            size: 64,
+            size: crate::mouth::MORPH_UNIFORM_BYTES as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -3580,7 +3580,7 @@ impl Viewport {
         &mut self,
         variant: &mut GpuMesh,
         palette: &[crate::rig::GpuJoint],
-        weights: &[f32; crate::mouth::MORPH_COUNT],
+        weights: &[f32; crate::mouth::TOTAL_MORPHS],
     ) -> bool {
         let Some(skin) = variant.skin.as_ref() else {
             return false;
@@ -3591,7 +3591,7 @@ impl Viewport {
         let (group, palette_buffer, weights_buffer) =
             (skin.group.clone(), skin.palette.clone(), skin.weights.clone());
         let pipeline = self.skin_program().pipeline.clone();
-        let mut padded = [0.0f32; 16];
+        let mut padded = [0.0f32; crate::mouth::MORPH_PADDED];
         padded[..weights.len()].copy_from_slice(weights);
         self.state.queue.write_buffer(&palette_buffer, 0, bytemuck::cast_slice(palette));
         self.state.queue.write_buffer(&weights_buffer, 0, bytemuck::cast_slice(&padded));

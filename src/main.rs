@@ -23,6 +23,7 @@ mod mouth;
 mod particles;
 mod physics;
 mod pose_ik;
+mod pose_library;
 mod project;
 mod rig;
 mod room_light;

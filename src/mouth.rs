@@ -145,7 +145,21 @@ impl Face {
 }
 
 pub const MORPH_COUNT: usize = 5 + Face::ALL.len();
+/// Extra morph targets imported as raw blend shapes beyond the canonical VRM set.
+pub const RAW_MORPH_LIMIT: usize = 128;
+pub const TOTAL_MORPHS: usize = MORPH_COUNT + RAW_MORPH_LIMIT;
+/// GPU morph weights are uploaded as packed `vec4<f32>` values.
+pub const MORPH_VECTORS: usize = TOTAL_MORPHS.div_ceil(4);
+pub const MORPH_PADDED: usize = MORPH_VECTORS * 4;
+pub const MORPH_UNIFORM_BYTES: usize = MORPH_PADDED * 4;
 pub type FaceKeys = BTreeMap<Face, BTreeMap<u32, f32>>;
+/// Per-raw-slot scalar tracks, indexed by the slot in `Rig::raw_names`.
+pub type RawMorphKeys = BTreeMap<usize, BTreeMap<u32, f32>>;
+
+/// Raw blend shapes are linear 0..1 weights. Zero and negative values rest.
+pub(crate) fn sample_raw(keys: &BTreeMap<u32, f32>, frame: f32) -> f32 {
+    face_value(keys, frame, false).clamp(0., 1.)
+}
 
 /// Copy semantic channels to the target rig without changing existing
 /// interpolation. Even disjoint keys can change a curve, so skip it whole.
@@ -273,12 +287,20 @@ struct Binding {
     weight: f32,
 }
 
+#[derive(Clone, Debug)]
+struct RawBinding {
+    mesh: usize,
+    index: usize,
+    name: String,
+}
+
 #[derive(Default)]
 pub struct Bindings {
     by_shape: [Vec<Binding>; MORPH_COUNT],
     pub binary: [bool; MORPH_COUNT],
     pub(crate) blink_rules: BlinkRules,
     by_node: bool,
+    raw: Vec<RawBinding>,
 }
 
 fn named_slot(name: &str) -> Option<usize> {
@@ -375,7 +397,70 @@ impl Bindings {
                 }
             }
         }
+        out.read_raw(root);
         out
+    }
+
+    /// Every morph target not already driving a canonical VRM expression,
+    /// in mesh/target order. Names use `extras.targetNames` when available.
+    fn read_raw(&mut self, root: &Value) {
+        let node_mesh: Vec<Option<usize>> = root["nodes"]
+            .as_array()
+            .map(|nodes| {
+                nodes
+                    .iter()
+                    .map(|node| {
+                        node["mesh"]
+                            .as_u64()
+                            .and_then(|mesh| usize::try_from(mesh).ok())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut bound = std::collections::BTreeSet::new();
+        for bindings in &self.by_shape {
+            for binding in bindings {
+                let mesh = if self.by_node {
+                    node_mesh.get(binding.target).copied().flatten()
+                } else {
+                    Some(binding.target)
+                };
+                if let Some(mesh) = mesh {
+                    bound.insert((mesh, binding.index));
+                }
+            }
+        }
+        let Some(meshes) = root["meshes"].as_array() else { return; };
+        for (mesh, value) in meshes.iter().enumerate() {
+            let names = value["extras"]["targetNames"].as_array();
+            let target_count = value["primitives"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|primitive| primitive["targets"].as_array().map(Vec::len))
+                .max()
+                .unwrap_or(0)
+                .max(names.map_or(0, Vec::len));
+            for index in 0..target_count {
+                if self.raw.len() >= RAW_MORPH_LIMIT {
+                    return;
+                }
+                if bound.contains(&(mesh, index)) {
+                    continue;
+                }
+                let name = names
+                    .and_then(|names| names.get(index))
+                    .and_then(Value::as_str)
+                    .map(clean_raw_name)
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| format!("Mesh {mesh} Target {index}"));
+                self.raw.push(RawBinding { mesh, index, name });
+            }
+        }
+    }
+
+    pub(crate) fn raw_names(&self) -> Vec<String> {
+        self.raw.iter().map(|raw| raw.name.clone()).collect()
     }
     fn read_shape(&mut self, slot: usize, v: &Value, list: &str, id: &str, divisor: f32) {
         self.binary[slot] = v["isBinary"].as_bool().unwrap_or(false);
@@ -397,6 +482,7 @@ impl Bindings {
         }
     }
 
+    /// Deltas for every canonical slot followed by every raw blend shape.
     pub fn primitive(
         &self,
         node: usize,
@@ -404,14 +490,14 @@ impl Bindings {
         prim: gltf::Primitive<'_>,
         bytes: &[u8],
         count: usize,
-    ) -> [Vec<[Vec3; 2]>; MORPH_COUNT] {
+    ) -> Vec<Vec<[Vec3; 2]>> {
         let target = if self.by_node { node } else { mesh };
         let reader = prim.reader(|_| Some(bytes));
-        std::array::from_fn(|slot| {
+        let extract = |targets: Vec<(usize, f32)>| -> Vec<[Vec3; 2]> {
             let mut delta: Vec<[Vec3; 2]> = Vec::new();
-            for binding in self.by_shape[slot].iter().filter(|b| b.target == target) {
+            for (index, weight) in targets {
                 let Some((Some(positions), normals, _)) =
-                    reader.read_morph_targets().nth(binding.index)
+                    reader.read_morph_targets().nth(index)
                 else {
                     continue;
                 };
@@ -426,16 +512,91 @@ impl Bindings {
                     let n = normals.next().map(Vec3::from_array).unwrap_or(Vec3::ZERO);
                     let p = Vec3::from_array(p);
                     if p.is_finite() && p.abs().max_element() <= 1e6 {
-                        dst[0] += p * binding.weight;
+                        dst[0] += p * weight;
                     }
                     if n.is_finite() && n.abs().max_element() <= 1e6 {
-                        dst[1] += n * binding.weight;
+                        dst[1] += n * weight;
                     }
                 }
             }
             delta
-        })
+        };
+        let mut out = Vec::with_capacity(TOTAL_MORPHS);
+        for slot in 0..MORPH_COUNT {
+            let targets = self.by_shape[slot]
+                .iter()
+                .filter(|binding| binding.target == target)
+                .map(|binding| (binding.index, binding.weight))
+                .collect();
+            out.push(extract(targets));
+        }
+        for raw in &self.raw {
+            let targets = if raw.mesh == mesh {
+                vec![(raw.index, 1.0)]
+            } else {
+                Vec::new()
+            };
+            out.push(extract(targets));
+        }
+        out
     }
+}
+
+/// Keep imported JSON names printable and bounded for menus and saved keys.
+fn clean_raw_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(64)
+        .collect()
+}
+
+#[test]
+fn raw_morph_names_skip_canonical_bindings_and_are_bounded() {
+    let doc = serde_json::json!({
+        "nodes":[{"mesh":0}],
+        "meshes":[{
+            "primitives":[{"targets":[{},{},{},{}]}],
+            "extras":{"targetNames":["Happy","Blink","Tail Tip",""]}
+        }],
+        "extensions":{"VRMC_vrm":{"expressions":{"preset":{
+            "happy":{"morphTargetBinds":[{"node":0,"index":0,"weight":1}]},
+            "blink":{"morphTargetBinds":[{"node":0,"index":1,"weight":1}]}
+        }}}}
+    });
+    let bindings = Bindings::read(&doc);
+    assert_eq!(bindings.raw_names(), ["Tail Tip", "Mesh 0 Target 3"]);
+
+    let fallback = serde_json::json!({"meshes":[{
+        "primitives":[{"targets":[{}]}],
+        "extras":{"targetNames":["Smile","Spare"]}
+    }]});
+    let bindings = Bindings::read(&fallback);
+    assert_eq!(bindings.raw_names(), ["Spare"]);
+
+    let targets = vec![serde_json::json!({}); 200];
+    let large = serde_json::json!({"meshes":[{"primitives":[{"targets": targets}]}]});
+    let names = Bindings::read(&large).raw_names();
+    assert_eq!(names.len(), RAW_MORPH_LIMIT);
+    assert_eq!(names[0], "Mesh 0 Target 0");
+    assert_eq!(names[RAW_MORPH_LIMIT - 1], format!("Mesh 0 Target {}", RAW_MORPH_LIMIT - 1));
+}
+
+#[test]
+fn raw_morph_pipeline_fits_the_gpu_weight_uniform() {
+    assert_eq!(TOTAL_MORPHS, MORPH_COUNT + RAW_MORPH_LIMIT);
+    assert_eq!(MORPH_PADDED, MORPH_VECTORS * 4);
+    assert!(TOTAL_MORPHS <= MORPH_PADDED);
+    assert_eq!(MORPH_UNIFORM_BYTES, MORPH_VECTORS * 16);
+    let shader = include_str!("shaders/skin.wgsl");
+    let expected = format!("array<vec4<f32>, {MORPH_VECTORS}>");
+    assert!(shader.contains(&expected), "skin.wgsl must declare {expected}");
 }
 
 #[cfg(test)]

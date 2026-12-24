@@ -77,7 +77,15 @@ Select a rigged VRM with expression presets or a rigged GLB with recognized name
 - **Smooth expressions** is saved per actor. It eases in and out and preserves the range between each pair of keys, including between frames during movie export. It also respects the [VRM 1.0 blink override](https://github.com/vrm-c/vrm-specification/blob/master/specification/VRMC_vrm-1.0/expressions.md#procedural-override) on supported emotion presets. For example, a 60% smile with a blend override leaves 40% of the keyed blink. Face displays the authored weight, not the reduced result. Leave this option off for the original linear, independent channels.
 - **Insert Blink** adds three editable keys to a supported Blink channel, closing faster than it opens. At 24 fps a blink inserted at frame 12 peaks at 14 and finishes at 18. It needs an open, unkeyed interval on all eyelid channels and room before the end of the sequence. One Undo removes all three keys.
 
-These controls do not change the Mouth track or imported clip curves. Facial capture, arbitrary glTF morph names, material-only presets and automatic VRM gaze or mouth overrides are not supported here.
+These controls do not change the Mouth track or imported clip curves. Facial capture, material-only presets and automatic VRM gaze or mouth overrides are not supported here.
+
+## Raw blend shapes
+
+Select a rigged actor and open **Sequencer > Blend Shapes**. Rust3D lists morph targets imported from the model that are not already used by the canonical VRM/Mouth/Face channels (up to 128). Drag a value (0..1) to set a key at the playhead, then scrub to see the pose. **Reset at playhead** removes mouth, expression, raw blend-shape and face-bone keys at the current frame.
+
+## Pose library
+
+Open **Sequencer > Pose Library** on a selected rigged actor. **Capture Pose** saves the current body layers at the playhead (pelvis/head body pose, hand IK targets/poles/blends, foot contacts/poles/blends) as a named preset in the project. **Apply** keys that preset into the actor at the playhead. Use the star to mark favorites and **Delete** to remove a preset. The library is saved with the project and included in undo/redo.
 
 ## Eye aim and jaw keys
 

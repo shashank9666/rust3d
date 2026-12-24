@@ -1676,6 +1676,20 @@ impl Editor {
                     ui.weak("Select a VRM actor");
                 }
             });
+            ui.menu_button("Blend Shapes", |ui| {
+                if let Some(actor) = selected {
+                    self.blend_shapes_menu(ui, actor, frame);
+                } else {
+                    ui.weak("Select an actor.");
+                }
+            });
+            ui.menu_button("Pose Library", |ui| {
+                if let Some(actor) = selected {
+                    self.pose_library_menu(ui, actor);
+                } else {
+                    ui.weak("Select an actor.");
+                }
+            });
             let curves = ui.selectable_label(self.show_transform_curves, "Curves");
             #[cfg(test)]
             ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-animation-curves"), curves.rect));
@@ -2633,6 +2647,224 @@ impl Editor {
             frame, playing, active, std::time::Instant::now());
         if self.dialogue_preview.error != previous {
             if let Some(error) = &self.dialogue_preview.error { self.status = (false, error.clone()); }
+        }
+    }
+}
+
+impl Editor {
+    /// Capture the selected actor's body pose layers at the playhead frame.
+    pub(super) fn capture_pose_library(&mut self, actor: usize) -> bool {
+        let frame = self.transport.frame();
+        let fps = self.project.sequence.fps;
+        let Some(item) = self.project.actors.get(actor) else { return false };
+        let Some(rig) = self.project.assets[item.asset].mesh.rig.as_ref() else { return false };
+        let world = self.widget_ui.actor_transform(actor, self.actor_visual_transform(actor, item));
+        let sample = item.evaluated_rig_sample(rig, frame as f32, fps, || world);
+        let mut preset = crate::pose_library::PosePreset::capture(rig, &sample);
+        preset.name = format!("Pose {actor} @{frame:04}");
+        if !preset.valid() || self.project.pose_library.poses.len() >= crate::pose_library::MAX_POSES {
+            return false;
+        }
+        let before = self.history_snapshot();
+        let library = &mut self.project.pose_library;
+        library.push(preset);
+        self.transport.playing = false;
+        self.dirty = true;
+        self.record_edit("Add Pose", before);
+        self.status = (true, format!("Captured pose at frame {frame:04}"));
+        true
+    }
+
+    /// Apply a pose preset to the actor at the playhead frame.
+    pub(super) fn apply_pose_library(&mut self, index: usize, preset: &crate::pose_library::PosePreset) -> bool {
+        let frame = self.transport.frame();
+        let Some(item) = self.project.actors.get(index) else { return false };
+        let Some(rig) = self.project.assets[item.asset].mesh.rig.as_ref() else { return false };
+        let world = self.widget_ui.actor_transform(index, self.actor_visual_transform(index, item));
+        let before = self.history_snapshot();
+        let ok = crate::pose_library::apply(
+            &mut self.project.actors[index],
+            rig,
+            frame,
+            world,
+            preset,
+        );
+        if !ok {
+            return false;
+        }
+        self.transport.playing = false;
+        self.dirty = true;
+        self.record_edit("Apply Pose", before);
+        true
+    }
+
+    /// Delete a pose preset.
+    pub(super) fn delete_pose_library(&mut self, index: usize) -> bool {
+        let before = self.history_snapshot();
+        if index >= self.project.pose_library.poses.len() {
+            return false;
+        }
+        self.project.pose_library.remove(index);
+        self.transport.playing = false;
+        self.dirty = true;
+        self.record_edit("Delete Pose", before);
+        true
+    }
+
+    /// Toggle the favorite star of a pose preset.
+    pub(super) fn toggle_pose_favorite(&mut self, index: usize) {
+        let before = self.history_snapshot();
+        let library = &mut self.project.pose_library;
+        library.toggle_favorite(index);
+        self.transport.playing = false;
+        self.dirty = true;
+        self.record_edit("Toggle Favorite", before);
+    }
+
+    /// Set or clear a raw blend shape key for one slot at `frame`.
+    pub(super) fn edit_raw_morph_key(&mut self, actor: usize, slot: usize, frame: u32, value: Option<f32>) -> bool {
+        if frame > self.project.sequence.last_frame()
+            || value.is_some_and(|v| !(0.0..=1.0).contains(&v))
+            || !self.project.actors.get(actor).and_then(|a| self.project.assets.get(a.asset))
+                .and_then(|a| a.mesh.rig.as_ref()).is_some_and(|r| r.supports_raw_morph(slot))
+        {
+            return false;
+        }
+        let before = self.history_snapshot();
+        let keys = &mut self.project.actors[actor].raw_morph_keys;
+        let changed = if let Some(v) = value {
+            let track = keys.entry(slot).or_default();
+            track.insert(frame, v) != Some(v)
+        } else if let Some(track) = keys.get_mut(&slot) {
+            let removed = track.remove(&frame).is_some();
+            if track.is_empty() { keys.remove(&slot); }
+            removed
+        } else { false };
+        if changed {
+            self.transport.pause();
+            self.dirty = true;
+            self.record_edit("Edit Raw Blend Shape", before);
+        }
+        changed
+    }
+
+    /// Remove every expression, mouth and raw blend shape key at `frame`.
+    pub(super) fn reset_expression_keys(&mut self, actor: usize, frame: u32) -> bool {
+        if frame > self.project.sequence.last_frame() {
+            return false;
+        }
+        let before = self.history_snapshot();
+        let item = &mut self.project.actors[actor];
+        let mut changed = false;
+        if item.mouth_keys.remove(&frame).is_some() { changed = true; }
+        let faces: Vec<_> = item.face_keys.keys().copied().collect();
+        for face in faces {
+            if let Some(keys) = item.face_keys.get_mut(&face) {
+                if keys.remove(&frame).is_some() {
+                    changed = true;
+                    if keys.is_empty() { item.face_keys.remove(&face); }
+                }
+            }
+        }
+        let slots: Vec<usize> = item.raw_morph_keys.keys().copied().collect();
+        for slot in slots {
+            if let Some(keys) = item.raw_morph_keys.get_mut(&slot) {
+                if keys.remove(&frame).is_some() {
+                    changed = true;
+                    if keys.is_empty() { item.raw_morph_keys.remove(&slot); }
+                }
+            }
+        }
+        let channels: Vec<_> = item.face_bone_keys.keys().copied().collect();
+        for channel in channels {
+            if let Some(keys) = item.face_bone_keys.get_mut(&channel) {
+                if keys.remove(&frame).is_some() {
+                    changed = true;
+                    if keys.is_empty() { item.face_bone_keys.remove(&channel); }
+                }
+            }
+        }
+        if changed {
+            self.transport.pause();
+            self.dirty = true;
+            self.record_edit("Reset Expression at Playhead", before);
+        }
+        changed
+    }
+
+    /// Pose library menu: capture the selected actor, then list saved poses
+    /// with apply / favorite / delete.
+    pub(super) fn pose_library_menu(&mut self, ui: &mut egui::Ui, actor: usize) {
+        if ui.button("Capture Pose").on_hover_text("Snapshot the selected actor's body pose layers at the playhead.").clicked() {
+            if self.capture_pose_library(actor) {
+                ui.close_menu();
+                return;
+            }
+        }
+        ui.separator();
+        let presets = self.project.pose_library.poses.clone();
+        if presets.is_empty() {
+            ui.weak("No poses yet.");
+            return;
+        }
+        for (index, preset) in presets.iter().enumerate() {
+            ui.push_id(("pose-library", index), |ui| {
+                ui.horizontal(|ui| {
+                    let star = if preset.favorite { "★" } else { "☆" };
+                    if ui.button(star).on_hover_text("Toggle favorite").clicked() {
+                        self.toggle_pose_favorite(index);
+                    }
+                    ui.label(&preset.name);
+                    if ui.button("Apply").clicked() {
+                        self.apply_pose_library(actor, preset);
+                    }
+                    if ui.button("Delete").clicked() {
+                        self.delete_pose_library(index);
+                    }
+                });
+            });
+        }
+    }
+
+    /// Raw blend shape list with drag values plus a playhead reset.
+    pub(super) fn blend_shapes_menu(&mut self, ui: &mut egui::Ui, actor: usize, frame: u32) {
+        let Some(rig) = self.project.actors.get(actor)
+            .and_then(|a| self.project.assets.get(a.asset))
+            .and_then(|a| a.mesh.rig.as_ref()) else {
+            ui.weak("Select a rigged actor.");
+            return;
+        };
+        let names = rig.raw_names.clone();
+        if names.is_empty() {
+            ui.weak("No raw blend shapes imported.");
+            return;
+        }
+        let values: Vec<f32> = (0..names.len())
+            .map(|slot| match self.project.actors[actor].raw_morph_keys.get(&slot) {
+                Some(keys) => crate::mouth::sample_raw(keys, frame as f32),
+                None => 0.,
+            })
+            .collect();
+        for (slot, name) in names.into_iter().enumerate() {
+            let value = values[slot];
+            ui.push_id(("raw-blendshape", slot), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(name);
+                    let mut value = value;
+                    let input = ui.add(
+                        egui::DragValue::new(&mut value)
+                            .range(0.0..=1.0)
+                            .speed(0.02)
+                            .max_decimals(3),
+                    );
+                    if input.changed() {
+                        let _ = self.edit_raw_morph_key(actor, slot, frame, Some(value));
+                    }
+                });
+            });
+        }
+        if ui.button("Reset at playhead").on_hover_text("Clear mouth, expression and raw blend shape keys at this frame.").clicked() {
+            self.reset_expression_keys(actor, frame);
         }
     }
 }

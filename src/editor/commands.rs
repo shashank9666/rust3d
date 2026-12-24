@@ -389,6 +389,7 @@ impl Editor {
             graph,
             &self.project.outliner_folders,
             widgets,
+            &self.project.pose_library,
         ))
         .ok()?;
         (data.len() <= MAX_SNAPSHOT).then_some(Snapshot {
@@ -512,7 +513,8 @@ impl Editor {
             }
         }
         let goal = cursor.expect("nonempty transaction path");
-        let Ok((actors, sequence, blueprint, folders, widgets)) = serde_json::from_slice(&goal.data) else {
+        let Ok((actors, sequence, blueprint, folders, widgets, pose_library)) =
+            serde_json::from_slice(&goal.data) else {
             self.status = (false, "Could not restore that history state.".into());
             return;
         };
@@ -524,6 +526,7 @@ impl Editor {
         self.project.blueprint = blueprint;
         if self.project.widget_blueprint != widgets { self.widget_ui.reset_after_history(); }
         self.project.widget_blueprint = widgets;
+        self.project.pose_library = pose_library;
         self.posed_meshes.clear();
         self.physics_preview = Default::default();
         if restore_animation {

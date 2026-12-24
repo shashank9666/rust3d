@@ -242,6 +242,7 @@ mod tests {
             spans: vec![],
             source: vec![],
             binary_morphs: [false; crate::mouth::MORPH_COUNT],
+            raw_names: Vec::new(),
             blink_rules: Default::default(),
             face_bones: Default::default(),
             body_pose: Default::default(),

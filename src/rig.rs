@@ -848,6 +848,7 @@ pub(crate) struct Sample {
     blend: Option<(Moment, f32)>,
     pub(crate) mouth: [f32; 5],
     pub(crate) face: [f32; crate::mouth::Face::ALL.len()],
+    pub(crate) raw: [f32; crate::mouth::RAW_MORPH_LIMIT],
     pub(crate) face_angles: [f32; face_bones::Channel::ALL.len()],
     pub(crate) body_offsets: [Vec3; body_pose::Channel::ALL.len()],
     pub(crate) left_hand: Option<Vec3>,
@@ -868,6 +869,7 @@ impl Default for Sample {
             blend: None,
             mouth: [0.; 5],
             face: [0.; crate::mouth::Face::ALL.len()],
+            raw: [0.; crate::mouth::RAW_MORPH_LIMIT],
             face_angles: [0.; face_bones::Channel::ALL.len()],
             body_offsets: [Vec3::ZERO; body_pose::Channel::ALL.len()],
             left_hand: None,
@@ -961,7 +963,7 @@ pub struct Span {
     pub first: usize,
     pub skin: usize,
     pub vertices: Vec<Influence>,
-    pub morphs: [Vec<[Vec3; 2]>; crate::mouth::MORPH_COUNT],
+    pub morphs: Vec<Vec<[Vec3; 2]>>,
 }
 
 /// Per-vertex influence in flat GPU palette space: joint indices already
@@ -1028,6 +1030,7 @@ pub struct Rig {
     pub spans: Vec<Span>,
     pub source: Vec<Vertex>,
     pub binary_morphs: [bool; crate::mouth::MORPH_COUNT],
+    pub(crate) raw_names: Vec<String>,
     pub(crate) blink_rules: crate::mouth::BlinkRules,
     pub(crate) face_bones: face_bones::Controls,
     pub(crate) body_pose: body_pose::Controls,
@@ -1297,6 +1300,7 @@ impl Rig {
             spans: Vec::new(),
             source: Vec::new(),
             binary_morphs: [false; crate::mouth::MORPH_COUNT],
+            raw_names: Vec::new(),
             blink_rules: Default::default(),
             face_bones: Default::default(),
             body_pose: Default::default(),
@@ -1896,16 +1900,33 @@ impl Rig {
 
     pub fn supports_mouth(&self, shape: crate::mouth::Shape) -> bool {
         match shape.slot() {
-            Some(slot) => self.spans.iter().any(|s| !s.morphs[slot].is_empty()),
+            Some(slot) => self.spans.iter().any(|s| s.morphs.get(slot).is_some_and(|d| !d.is_empty())),
             None => self
                 .spans
                 .iter()
-                .any(|s| s.morphs[..5].iter().any(|d| !d.is_empty())),
+                .any(|s| s.morphs.iter().take(5).any(|d| !d.is_empty())),
         }
     }
 
     pub(crate) fn supports_face(&self, face: crate::mouth::Face) -> bool {
-        self.spans.iter().any(|s| !s.morphs[5 + face.slot()].is_empty())
+        self.spans
+            .iter()
+            .any(|s| s.morphs.get(5 + face.slot()).is_some_and(|d| !d.is_empty()))
+    }
+
+    pub(crate) fn supports_raw_morph(&self, slot: usize) -> bool {
+        slot < self.raw_names.len()
+            && self
+                .spans
+                .iter()
+                .any(|s| s.morphs.get(crate::mouth::MORPH_COUNT + slot).is_some_and(|d| !d.is_empty()))
+    }
+
+    pub(crate) fn set_raw_names(&mut self, names: Vec<String>) {
+        self.raw_names = names
+            .into_iter()
+            .take(crate::mouth::RAW_MORPH_LIMIT)
+            .collect();
     }
 
     fn blended_pose(&self, sample: Sample) -> Vec<Pose> {
@@ -2180,10 +2201,20 @@ impl Rig {
         Some(out)
     }
 
-    pub(crate) fn morph_weights(&self, sample: Sample) -> [f32; crate::mouth::MORPH_COUNT] {
+    pub(crate) fn morph_weights(&self, sample: Sample) -> [f32; crate::mouth::TOTAL_MORPHS] {
         std::array::from_fn(|i| {
-            let w = if i < 5 { sample.mouth[i] } else { sample.face[i - 5] };
-            if self.binary_morphs[i] { if w >= 0.5 { 1. } else { 0. } } else { w }
+            let w = if i < 5 {
+                sample.mouth[i]
+            } else if i < crate::mouth::MORPH_COUNT {
+                sample.face[i - 5]
+            } else {
+                sample.raw[i - crate::mouth::MORPH_COUNT].clamp(0., 1.)
+            };
+            if i < crate::mouth::MORPH_COUNT && self.binary_morphs[i] {
+                if w >= 0.5 { 1. } else { 0. }
+            } else {
+                w
+            }
         })
     }
 

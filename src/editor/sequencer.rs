@@ -1339,6 +1339,7 @@ impl Editor {
         let overlap_end = Self::foot_transition_end(&actor.animation_sections, frame);
         let mut missing_surface = false;
         let mut missing_toe = false;
+        let mut missing_heel = false;
         for foot in Foot::ALL.into_iter().filter(|&f| rig.supports_foot(f) && only.is_none_or(|wanted| f == wanted)) {
             ui.push_id(foot.slot(), |ui| {
                 ui.strong(foot.label());
@@ -1389,8 +1390,7 @@ impl Editor {
                 ui.ctx().data_mut(|d| d.insert_temp(draft_id, (frame, current_key, frames)));
                 let prior_plant = track
                     .and_then(|keys| keys.range(..frame).next_back())
-                    .map(|(_, key)| *key)
-                    .filter(|key| matches!(key, FootKey::Grounded { .. }));
+                    .and_then(|(&at, key)| key.settled_ground(frame - at));
                 let roll_settings = match current_key {
                     None => Some((30., 4)),
                     Some(FootKey::ToeRoll { degrees, frames, .. }) => Some((degrees, frames)),
@@ -1399,6 +1399,59 @@ impl Editor {
                 let can_hold_roll = actor.foot_target_keys.get(&foot).is_none_or(|keys| keys.is_empty())
                     && actor.foot_ik_blend.get(&foot).is_none_or(|keys| keys.is_empty())
                     && !actor.physics.is_some_and(|physics| physics.enabled);
+                let landscape_plant = || {
+                    let sample = self.project.character_pose_sample(index, actor, rig, frame as f32, self.project.sequence.fps, world, None);
+                    let pose = world * rig.foot_transform(sample, foot)?;
+                    let scale = world.y_axis.truncate().length();
+                    let (point, normal) = self.project.landscape_foot_patch(pose.w_axis.truncate(), scale)?;
+                    rig.surface_foot_plant(foot, pose, scale, point, normal)
+                };
+                let next = track.and_then(|keys| keys.range((std::ops::Bound::Excluded(frame), std::ops::Bound::Unbounded)).next())
+                    .map_or(self.project.sequence.last_frame(), |(&at, _)| at);
+                let heel_defaults = match current_key {
+                    None | Some(FootKey::Grounded { .. }) if rig.supports_heel_strike(foot) => Some((18., 4)),
+                    Some(FootKey::HeelStrike { degrees, frames, .. }) => Some((degrees, frames)),
+                    _ => None,
+                };
+                if let Some(defaults) = heel_defaults {
+                    let id = ui.id().with(("heel-strike", index));
+                    let (mut degrees, mut duration) = ui.ctx().data(|d| {
+                        d.get_temp::<(u32, Option<FootKey>, f32, u32)>(id)
+                    }).and_then(|(at, key, deg, dur)| {
+                        (at == frame && key == current_key).then_some((deg, dur))
+                    }).unwrap_or(defaults);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(egui::DragValue::new(&mut degrees).range(1. ..=FootKey::MAX_HEEL_STRIKE_DEGREES)
+                            .prefix("Heel ").suffix(" deg")).on_hover_text("Lift the forefoot about the back of the sole at touchdown.");
+                        ui.add(egui::DragValue::new(&mut duration).range(1..=FootKey::MAX_HEEL_STRIKE_FRAMES)
+                            .suffix(" frames")).on_hover_text("Ease the toes down to a flat stance over these timeline frames.");
+                        let enabled = can_hold_roll && frame.saturating_add(duration) <= next
+                            && (current_key.is_some() || self.project.terrain_actor().is_some());
+                        let label = if matches!(current_key, Some(FootKey::HeelStrike { .. })) {
+                            "Update Heel Strike"
+                        } else { "Key Heel Strike" };
+                        let button = ui.add_enabled(enabled, egui::Button::new(label)).on_hover_text(
+                            "Pin the heel and lower the forefoot. Needs a grounded plant here or a nearby Landscape; turn off manual foot IK and simulation.",
+                        );
+                        #[cfg(test)]
+                        ui.data_mut(|data| data.insert_temp(egui::Id::new(("test-key-heel-strike", foot.slot())), button.rect));
+                        if button.clicked() {
+                            let key = match current_key {
+                                Some(FootKey::HeelStrike { position, rotation, toe_local, pivot_offset, axis, .. }) =>
+                                    Some(FootKey::HeelStrike { position, rotation, toe_local, pivot_offset, axis, degrees, frames: duration }),
+                                _ => current_key.or_else(landscape_plant).and_then(|plant| {
+                                    rig.heel_strike_plant(foot, plant, world, degrees, duration)
+                                }),
+                            };
+                            if let Some(key) = key.filter(|key| key.valid()) {
+                                edit = Some((foot, Some(key)));
+                            } else {
+                                missing_heel = true;
+                            }
+                        }
+                    });
+                    ui.ctx().data_mut(|d| d.insert_temp(id, (frame, current_key, degrees, duration)));
+                }
                 if let (Some(plant), Some(defaults)) = (prior_plant, roll_settings) {
                     let roll_id = ui.id().with(("toe-roll", index));
                     let (mut degrees, mut duration) = ui.ctx().data(|d| {
@@ -1411,8 +1464,6 @@ impl Editor {
                             .suffix(" deg")).on_hover_text("Heel lift angle about the mapped toe joint.");
                         ui.add(egui::DragValue::new(&mut duration).range(1..=FootKey::MAX_TOE_ROLL_FRAMES)
                             .suffix(" frames")).on_hover_text("Ease the ankle up while holding the toe. Release separately.");
-                        let next = track.and_then(|keys| keys.range((std::ops::Bound::Excluded(frame), std::ops::Bound::Unbounded)).next())
-                            .map_or(self.project.sequence.last_frame(), |(&at, _)| at);
                         let enabled = can_hold_roll && frame.saturating_add(duration) <= next;
                         let label = if current_key.is_some() { "Update Toe Roll" } else { "Key Toe Roll" };
                         let button = ui.add_enabled(enabled, egui::Button::new(label)).on_hover_text(
@@ -1444,14 +1495,7 @@ impl Editor {
                 if ui.add_enabled(self.project.terrain_actor().is_some(), egui::Button::new("Plant on Landscape"))
                     .on_hover_text("Align the sole to a nearby floor or slope. Needs mapped ankle and toe bones.").clicked()
                 {
-                    let sample = self.project.character_pose_sample(index, actor, rig, frame as f32, self.project.sequence.fps, world, None);
-                    let key = rig.foot_transform(sample, foot).and_then(|pose| {
-                        let pose = world * pose;
-                        let scale = world.y_axis.truncate().length();
-                        let (point, normal) = self.project.landscape_foot_patch(pose.w_axis.truncate(), scale)?;
-                        rig.surface_foot_plant(foot, pose, scale, point, normal)
-                    });
-                    if let Some(key) = key {
+                    if let Some(key) = landscape_plant() {
                         edit = Some((foot, Some(key)));
                     } else {
                         missing_surface = true;
@@ -1468,6 +1512,9 @@ impl Editor {
         }
         if missing_surface {
             self.status = (false, "Need a visible Landscape within reach and a rig with a mapped ankle and toe.".into());
+        }
+        if missing_heel {
+            self.status = (false, "Heel Strike needs a nearby grounded contact, a calibrated heel, and positive uniform actor scale.".into());
         }
         if missing_toe {
             self.status = (false, "Toe Roll needs a mapped toe and an ankle with positive uniform scale.".into());
@@ -3210,6 +3257,51 @@ impl Editor {
             self.reset_expression_keys(actor, frame);
         }
     }
+}
+
+#[test]
+#[ignore = "native graphics adapter for the foot plant menu"]
+fn heel_strike_authored_from_landscape_then_undone_and_reopened() -> anyhow::Result<()> {
+    use crate::{pose_ik::{Foot, FootKey}, rig::Rig};
+    let gpu = super::tests::offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("shoe.vrm");
+    Rig::test_groundable_avatar(&path)?;
+    let mut project = Project::create(dir.path(), "Heel strike menu")?;
+    let asset = project.import(&path)?;
+    let id = project.place(asset)?;
+    project.actors[id].position.y = -1.365;
+    project.create_terrain_with_record(Some(crate::landscape::TerrainRecord::flat()))?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let foot = Foot::Left;
+    app.seek_sequence(6);
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 600.))),
+            events, ..Default::default()
+        }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| {
+            app.foot_plants_menu(ui, id, 6, Some(foot));
+        }); });
+    };
+    for _ in 0..2 { draw(&mut app, vec![]); }
+    let control = egui::Id::new(("test-key-heel-strike", foot.slot()));
+    let pos = ctx.data(|d| d.get_temp::<Rect>(control)).unwrap().center();
+    for pressed in [true, false] {
+        draw(&mut app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        }]);
+    }
+    let key = app.project.actors[id].foot_keys.get(&foot).and_then(|keys| keys.get(&6)).copied();
+    assert!(matches!(key, Some(FootKey::HeelStrike { degrees, frames: 4, .. }) if degrees == 18.), "{:?}", app.status);
+    app.run_command(&ctx, super::commands::Action::Undo);
+    assert!(app.project.actors[id].foot_keys.is_empty());
+    app.run_command(&ctx, super::commands::Action::Redo);
+    app.project.save()?;
+    let reopened = Project::open_existing(&app.project.root)?;
+    assert_eq!(Some(reopened.actors[id].foot_keys[&foot][&6]), key);
+    Ok(())
 }
 
 #[test]

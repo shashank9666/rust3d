@@ -3,6 +3,14 @@
 Behavior and visual reference: [Unreal Editor Interface (UE 5.9)](https://dev.epicgames.com/documentation/unreal-engine/unreal-editor-interface).
 This covers the Level Editor described there, not all Unreal subsystems. Use Rust3D's own icons, branding and renderer. Keep Sequencer and VRM authoring first-class. A label or disabled control is not parity.
 
+## Local Windows UI reference: deepseek_unreal
+
+Use the separate local prototype for visual comparison. The debug directory contains the Project Browser executable; the useful reference material is in sibling directories:
+
+- `screenshots/first.png` and `screenshots/second.png`: compare the three-column Project Browser (categories, templates, preview and defaults) and the fixed bottom row for location, name and Create/Cancel.
+- `src/app.rs`: inspect the Project Browser surfaces and layout. `src/editor.rs`: inspect the editor palette, top menus, action groups and dock layout. Palette samples from the editor: background `#141414`, panel `#1E1E1E`, header `#282828`, active accent `#0070E0`; compare text contrast separately.
+- Prefer the prototype's spacing and hierarchy as visual references, not proof of working commands. Several top menus contain only placeholder labels. Keep Rust3D's live actions, shortcuts, original branding and artwork; do not import the prototype's binaries, branded art, assets, or placeholder implementations.
+
 ## Six embedded demos reviewed
 
 | Demo | Behavior to preserve when comparing the native editor |

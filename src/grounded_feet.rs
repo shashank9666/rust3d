@@ -11,6 +11,7 @@ pub(super) struct Sole {
     yaw: Quat,
     clearance: f32,
     toe_local: Quat,
+    heel_offset: Option<Vec3>,
 }
 
 type Ground<'a> = (GroundTransform, &'a Terrain);
@@ -27,11 +28,10 @@ impl Rig {
 
     /// A neutral sole offset from the loaded skin, in mesh units. A dominant
     /// foot/toe weight excludes skirt/leg mesh. Computed once when importing.
-    fn sole_clearance(&self, ankle: usize, toe: usize, ankle_height: f32) -> Option<f32> {
-        let mut bottom = f32::INFINITY;
-        for span in &self.spans {
+    fn sole_points(&self, ankle: usize, toe: usize) -> impl Iterator<Item = Vec3> + '_ {
+        self.spans.iter().flat_map(move |span| {
             let skin = &self.skins[span.skin];
-            for (i, v) in span.vertices.iter().enumerate() {
+            span.vertices.iter().enumerate().filter_map(move |(i, v)| {
                 let weight: f32 = v
                     .joints
                     .iter()
@@ -43,13 +43,11 @@ impl Rig {
                             .map(|_| w)
                     })
                     .sum();
-                if weight > 0.5 {
-                    bottom = bottom.min(self.source.get(span.first + i)?.position[1]);
-                }
-            }
-        }
-        let gap = ankle_height - bottom;
-        (gap.is_finite() && (0.0..=0.4).contains(&gap)).then_some(gap)
+                if weight <= 0.5 { return None; }
+                let point = Vec3::from_array(self.source.get(span.first + i)?.position);
+                point.is_finite().then_some(point)
+            })
+        })
     }
 
     pub(crate) fn surface_foot_plant(
@@ -83,12 +81,25 @@ impl Rig {
             let toe = self.toe_joint(foot)?;
             let point = rest[ankle].w_axis.truncate();
             let neutral = similarity_rotation(rest[ankle])?;
-            let axis = (rest[toe].w_axis.truncate() - point).with_y(0.).try_normalize()?;
+            let toe_direction = (rest[toe].w_axis.truncate() - point).with_y(0.);
+            let axis = toe_direction.try_normalize()?;
+            let bottom = self.sole_points(ankle, toe).map(|p| p.y).fold(f32::INFINITY, f32::min);
+            let clearance = point.y - bottom;
+            if !(0.0..=0.4).contains(&clearance) { return None; }
+            // Estimate the heel from the back of the weighted sole, not a guessed
+            // bone length. Ignore shoe uppers and center the pivot across the foot.
+            let band = (toe_direction.length() * 0.12).clamp(0.002, 0.03);
+            let rear = self.sole_points(ankle, toe).filter(|p| p.y <= bottom + band)
+                .map(|p| (p - point).dot(axis)).fold(f32::INFINITY, f32::min);
+            let heel_offset = (rear <= -0.002).then(|| {
+                neutral.conjugate() * (axis * rear - Vec3::Y * clearance)
+            });
             Some(Sole {
                 neutral,
                 axis,
                 yaw: Quat::from_rotation_y(axis.x.atan2(axis.z)),
-                clearance: self.sole_clearance(ankle, toe, point.y)?,
+                clearance,
+                heel_offset,
                 toe_local: self.local[toe].rotation.normalize(),
             })
         });
@@ -200,6 +211,25 @@ impl Rig {
         let axis = neutral_up.cross(toe_offset).try_normalize()?;
         let key = FootKey::ToeRoll {
             position, rotation, toe_local, pivot_offset: toe_offset * scale, axis, degrees, frames,
+        };
+        key.valid().then_some(key)
+    }
+
+    pub(crate) fn supports_heel_strike(&self, foot: Foot) -> bool {
+        self.grounded_soles[foot.slot()].is_some_and(|sole| sole.heel_offset.is_some())
+    }
+
+    pub(crate) fn heel_strike_plant(
+        &self, foot: Foot, plant: FootKey, world: Mat4, degrees: f32, frames: u32,
+    ) -> Option<FootKey> {
+        let sole = self.grounded_soles[foot.slot()]?;
+        let heel = sole.heel_offset?;
+        let FootKey::Grounded { position, rotation, toe_local } = plant else { return None; };
+        similarity_rotation(world)?;
+        let scale = world.x_axis.truncate().length();
+        let axis = sole.neutral.conjugate() * Vec3::Y.cross(sole.axis).normalize();
+        let key = FootKey::HeelStrike {
+            position, rotation, toe_local, pivot_offset: heel * scale, axis, degrees, frames,
         };
         key.valid().then_some(key)
     }
@@ -335,6 +365,7 @@ impl Rig {
             // rigidly to the ankle at rest mesh height 1.50 m.
             let y = vertex * 12 + 4;
             data[y..y + 4].copy_from_slice(&1.40_f32.to_le_bytes());
+            data[y + 4..y + 8].copy_from_slice(&(-0.07_f32).to_le_bytes());
             let joints = 144 + vertex * 8;
             data[joints..joints + 8].copy_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0]);
             let weights = 192 + vertex * 16;
@@ -342,6 +373,7 @@ impl Rig {
             data[weights..weights + 4].copy_from_slice(&1_f32.to_le_bytes());
         }
         value["accessors"][0]["max"] = json!([0.3, 1.4, 0.]);
+        value["accessors"][0]["min"][2] = json!(-0.07);
         glb.json = serde_json::to_vec(&value)?.into();
         std::fs::write(path, glb.to_vec()?)?;
         Ok(())
@@ -428,6 +460,60 @@ fn toe_off_holds_world_pivot_on_a_slope_and_reopens() -> Result<()> {
     let faded = foot_contact(&shortened, foot, 10.).unwrap();
     assert_eq!(faded.position, sample(9.).position);
     assert_eq!(faded.rotation, sample(9.).rotation);
+    Ok(())
+}
+
+#[test]
+fn heel_strike_holds_calibrated_world_pivot_then_settles_and_reopens() -> Result<()> {
+    use crate::{pose_ik::foot_contact, project::Project};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("heel.vrm");
+    Rig::test_groundable_avatar(&path)?;
+    let mut scene = Project::create(dir.path(), "Heel strike")?;
+    let asset = scene.import(&path)?;
+    let id = scene.place(asset)?;
+    let rig = scene.assets[asset].mesh.rig.clone().unwrap();
+    let foot = Foot::Left;
+    let toe = rig.toe_joint(foot).unwrap();
+    let [_, _, ankle] = rig.legs[foot.slot()].unwrap();
+    let normal = Vec3::new(0.1, 1., -0.2).normalize();
+    let surface = Vec3::new(0.24, 1.08, 0.15);
+    let plant = rig.surface_foot_plant(foot, Mat4::IDENTITY, 1., surface, normal).unwrap();
+    let strike = rig.heel_strike_plant(foot, plant, Mat4::IDENTITY, 22., 6).unwrap();
+    let FootKey::HeelStrike { position, rotation, pivot_offset, .. } = strike else { unreachable!() };
+    assert!(rig.heel_strike_plant(foot, plant, Mat4::from_scale(Vec3::new(2., 1., 1.)), 22., 6).is_none());
+    assert!(rig.heel_strike_plant(foot, plant, Mat4::IDENTITY, 0., 6).is_none());
+    assert!(rig.heel_strike_plant(foot, plant, Mat4::IDENTITY, 22., 0).is_none());
+    assert_eq!(strike.settled_ground(5), None);
+    assert_eq!(strike.settled_ground(6), Some(plant));
+    let toe_roll = rig.toe_roll_plant(foot, strike.settled_ground(6).unwrap(), Mat4::IDENTITY, 30., 4).unwrap();
+    scene.actors[id].foot_keys.insert(foot, [(2, strike), (11, toe_roll), (16, FootKey::BlendOut)].into());
+    scene.save()?;
+    let scene = Project::open_existing(&scene.root)?;
+    let actor = &scene.actors[id];
+    assert_eq!(actor.foot_keys[&foot][&2], strike);
+    let expected_pivot = position + rotation * pivot_offset;
+    assert!((expected_pivot - surface).dot(normal).abs() < 1e-5);
+    let expected_toe = position + rotation * rig.local[toe].location;
+    let sample = |frame| foot_contact(&actor.foot_keys, foot, frame);
+    assert!(sample(1.99).is_none());
+    for frame in [7.75, 2., 8., 4.5, 5., 10.99, 11.] {
+        let world = Mat4::from_rotation_translation(Quat::from_rotation_y(frame * 0.009), Vec3::X * frame * 0.001);
+        let pose = scene.character_pose_sample(id, actor, &rig, frame, 24, world, None);
+        let (_, solved) = rig.solved_pose(pose);
+        let ankle_pose = world * solved[ankle];
+        assert!(ankle_pose.transform_point3(pivot_offset).distance(expected_pivot) < 1e-4, "heel drifts at {frame}");
+        let toe_height = ((world * solved[toe]).w_axis.truncate() - expected_toe).dot(normal);
+        if frame == 2. { assert!(toe_height > 0.06, "forefoot should be raised: {toe_height}"); }
+        if frame >= 8. { assert!(toe_height.abs() < 1e-4, "forefoot should settle: {toe_height}"); }
+    }
+    assert_eq!(sample(8.), sample(10.99));
+    let mut early = actor.foot_keys.clone();
+    early.get_mut(&foot).unwrap().insert(4, FootKey::BlendOut);
+    let faded = foot_contact(&early, foot, 5.).unwrap();
+    assert_eq!(Some(faded.position), sample(4.).map(|c| c.position));
+    assert_eq!(Some(faded.rotation), sample(4.).map(|c| c.rotation));
+    assert!(faded.weight < 1.);
     Ok(())
 }
 

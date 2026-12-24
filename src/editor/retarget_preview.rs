@@ -56,7 +56,7 @@ pub(super) fn show(ui: &mut egui::Ui, project: &Project, target_id: usize, hips:
     };
     let header = ui.collapsing("Compare retargeted pose", |ui| {
         let candidates = project.assets.iter().enumerate().filter_map(|(id, asset)| {
-            if id == target_id || !(asset.file.ends_with(".glb") || asset.animation_only()) {
+            if id == target_id || !(asset.file.ends_with(".glb") || asset.file.ends_with(".fbx") || asset.animation_only()) {
                 return None;
             }
             let rig = asset.mesh.rig.as_ref()?;

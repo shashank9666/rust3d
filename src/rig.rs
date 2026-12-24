@@ -755,6 +755,9 @@ pub struct Playback {
     /// Its translation moved to the actor Transform track via Bake Hip Motion.
     #[serde(default, skip_serializing_if = "bool_is_false")]
     pub(crate) hips_in_place: bool,
+    /// Source time to which a baked hip location and planar yaw are locked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) root_yaw_reference: Option<f32>,
     pub start_frame: u32,
     pub speed: f32,
     pub repeat: bool,
@@ -783,6 +786,7 @@ impl Playback {
             clip,
             walk: None,
             hips_in_place: false,
+            root_yaw_reference: None,
             start_frame: 0,
             speed: 1.,
             repeat: true,
@@ -807,7 +811,12 @@ impl Playback {
     }
 
     pub fn valid(self, rig: &Rig) -> bool {
-        rig.clips.get(self.clip).is_some_and(|clip| self.source_range(clip.duration).is_some())
+        rig.clips.get(self.clip).is_some_and(|clip| {
+            self.source_range(clip.duration).is_some()
+                && self.root_yaw_reference.is_none_or(|t| {
+                    (0. ..=clip.duration).contains(&t) && !self.hips_in_place && self.walk.is_none()
+                })
+        })
             && self.start_frame <= crate::sequence::MAX_LAST_FRAME
             && (0.05..=4.).contains(&self.speed)
             && self.walk.is_none_or(|fit| fit.valid())
@@ -843,6 +852,7 @@ impl Section {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Moment {
     hips_in_place: bool,
+    root_yaw_reference: Option<f32>,
     walk: Option<walk_fit::WalkFit>,
     clip: usize,
     time: f32,
@@ -868,6 +878,7 @@ pub(crate) struct Sample {
     pub(crate) foot_poles: [Option<Vec3>; 2],
     pub(crate) foot_ik_blend: [f32; 2],
     pub(crate) spring_history: Option<spring_bone::History>,
+    pub(crate) bone_lod: [Option<usize>; crate::skeleton::MAX_LOD_JOINTS],
 }
 
 impl Default for Sample {
@@ -891,6 +902,7 @@ impl Default for Sample {
             foot_poles: [None; 2],
             foot_ik_blend: [1.0; 2],
             spring_history: None,
+            bone_lod: [None; crate::skeleton::MAX_LOD_JOINTS],
         }
     }
 }
@@ -1016,6 +1028,7 @@ pub(crate) mod body_pose;
 
 #[path = "walk_fit.rs"]
 mod walk_fit;
+mod root_yaw;
 
 #[cfg(test)]
 #[path = "clip_continuity.rs"]
@@ -1034,6 +1047,8 @@ pub(crate) mod spring_bone;
 mod retarget_facing;
 #[path = "rig/bvh.rs"]
 pub(crate) mod bvh;
+#[path = "rig/fbx.rs"]
+mod fbx;
 
 #[derive(Clone, Debug)]
 pub struct Rig {
@@ -1056,6 +1071,7 @@ pub struct Rig {
     left_arm: Option<[usize; 3]>,
     right_arm: Option<[usize; 3]>,
     legs: [Option<[usize; 3]>; 2],
+    grounded_soles: [Option<grounded_feet::Sole>; 2],
     humanoid: Bindings,
     vrm_humanoid: bool,
     bvh_source: bool,
@@ -1331,6 +1347,7 @@ impl Rig {
             left_arm: None,
             right_arm: None,
             legs: [None; 2],
+            grounded_soles: [None; 2],
         }))
     }
 
@@ -1959,6 +1976,7 @@ impl Rig {
         };
         Some(Moment {
             hips_in_place: play.hips_in_place,
+            root_yaw_reference: play.root_yaw_reference,
             walk: play.walk,
             clip: play.clip,
             time: source_in + time,
@@ -1970,10 +1988,16 @@ impl Rig {
             clip.channels.iter().any(|c| c.node == hip && c.kind == Property::Translation)))
     }
 
+    pub(crate) fn has_hip_yaw(&self, clip: usize) -> bool {
+        self.humanoid.get("hips").is_some_and(|&hip| self.clips.get(clip).is_some_and(|clip|
+            clip.channels.iter().any(|c| c.node == hip && c.kind == Property::Rotation)))
+    }
+
     /// Translate the mapped hip channel into mesh axes using its fixed parent basis.
     /// This is the same sampled translation stripped from the skin once baked.
     pub(crate) fn hip_motion_track(&self, play: Playback, last: u32, fps: u32) -> Result<Vec<Vec3>> {
-        ensure!(play.valid(self) && !play.hips_in_place && play.walk.is_none()
+        ensure!(play.valid(self) && !play.hips_in_place && play.root_yaw_reference.is_none()
+            && play.walk.is_none()
             && play.start_frame < last && last <= crate::sequence::MAX_LAST_FRAME,
             "Select a hip-motion clip of at least two frames");
         let hip = *self.humanoid.get("hips").context("This rig has no mapped hips")?;
@@ -2063,6 +2087,22 @@ impl Rig {
         })
     }
 
+    pub(crate) fn sample_timed_state(
+        &self, current: (usize, bool, f32), from: Option<((usize, bool, f32), f32)>,
+    ) -> Option<Sample> {
+        let moment = |(clip, repeat, seconds)| {
+            self.moment(Playback { repeat, hips_in_place: true, ..Playback::new(clip) }, seconds, 1)
+        };
+        let current = moment(current)?;
+        let Some((previous, weight)) = from else { return Some(self.compose_clip_pose(Some(current), None)); };
+        let previous = moment(previous)?;
+        Some(if weight <= 0. {
+            self.compose_clip_pose(Some(previous), None)
+        } else {
+            self.compose_clip_pose(Some(previous), Some((current, weight)))
+        })
+    }
+
     fn compose_clip_pose(&self, primary: Option<Moment>, blend: Option<(Moment, f32)>) -> Sample {
         let mut raw = self.embedded_raw_sample(primary);
         if let Some((next, amount)) = blend {
@@ -2088,9 +2128,12 @@ impl Rig {
 
     fn sample_local(&self, moment: Option<Moment>) -> Vec<Pose> {
         let mut local = self.local.clone();
-        if let Some(Moment { clip, time, walk, hips_in_place }) = moment {
+        if let Some(Moment { clip, time, walk, hips_in_place, root_yaw_reference }) = moment {
             let in_place = hips_in_place.then(|| self.humanoid.get("hips")).flatten().copied();
             Self::apply_clip_channels(&self.clips[clip], time, in_place, &mut local);
+            if let Some(reference) = root_yaw_reference {
+                self.lock_hip_yaw(clip, reference, &mut local);
+            }
             if let Some(fit) = walk {
                 self.apply_walk_fit(&mut local, fit);
             }
@@ -2392,11 +2435,35 @@ impl Rig {
         (local, global)
     }
 
+    /// Freeze selected branches to their rest-local transforms relative to a
+    /// retained skin ancestor. Keep the original inverse binds and weights:
+    /// this is equivalent to following the ancestor's deformation from rest
+    /// even on skins with bind corrections or helper nodes between joints.
+    fn skin_world_matrices(&self, sample: Sample) -> Vec<Mat4> {
+        let (_, mut global) = self.solved_pose(sample);
+        for joint in sample.bone_lod.iter().flatten().copied() {
+            let Some(local) = self.local.get(joint) else { continue; };
+            let mut rest = local.matrix();
+            let mut parent = self.parents[joint];
+            while let Some(node) = parent {
+                if !sample.bone_lod.contains(&Some(node))
+                    && self.skins.iter().any(|skin| skin.joints.contains(&node))
+                {
+                    global[joint] = global[node] * rest;
+                    break;
+                }
+                rest = self.local[node].matrix() * rest;
+                parent = self.parents[node];
+            }
+        }
+        global
+    }
+
     pub(crate) fn skin_sample(&self, sample: Sample) -> Option<Vec<Vertex>> {
         if self.source.is_empty() {
             return None;
         }
-        let (_, global) = self.solved_pose(sample);
+        let global = self.skin_world_matrices(sample);
         let palettes: Vec<Vec<_>> = self
             .skins
             .iter()
@@ -2551,7 +2618,7 @@ impl Rig {
     /// Per-joint palette for a sample, in the flat order
     /// [`Self::gpu_skin_data`] resolves indices against.
     pub(crate) fn gpu_skin_palette(&self, sample: Sample) -> Option<Vec<GpuJoint>> {
-        let (_, global) = self.solved_pose(sample);
+        let global = self.skin_world_matrices(sample);
         let mut palette = Vec::with_capacity(self.skins.iter().map(|skin| skin.joints.len()).sum());
         for skin in &self.skins {
             for (&joint, &bind) in skin.joints.iter().zip(&skin.inverse_bind) {

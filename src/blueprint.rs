@@ -5,6 +5,9 @@ use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
+pub(crate) mod state_machine;
+use state_machine::StateMachine;
+
 pub type NodeId = u32;
 pub const MAX_NODES: usize = 96;
 pub const PLACE_LIMIT: [f32; 2] = [1136., 674.];
@@ -14,6 +17,8 @@ pub const PLACE_LIMIT: [f32; 2] = [1136., 674.];
 pub struct Blueprint {
     pub nodes: BTreeMap<NodeId, Node>,
     pub wires: Vec<Wire>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) state_machines: BTreeMap<NodeId, StateMachine>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq)]
@@ -48,6 +53,7 @@ pub enum NodeKind {
         actor: Option<usize>,
         clips: [usize; 2],
     },
+    StateMachine { actor: Option<usize> },
 }
 
 impl NodeKind {
@@ -62,6 +68,7 @@ impl NodeKind {
             Self::ActionProgress { .. } => "Action Progress",
             Self::Output { .. } => "Actor Output",
             Self::ClipBlend { .. } => "1D Clip Blend",
+            Self::StateMachine { .. } => "Animation State Machine",
         }
     }
 
@@ -70,7 +77,8 @@ impl NodeKind {
             Self::Time
             | Self::Number { .. }
             | Self::LoopPhase { .. }
-            | Self::ActionProgress { .. } => &[],
+            | Self::ActionProgress { .. }
+            | Self::StateMachine { .. } => &[],
             Self::Add | Self::Multiply => &["A", "B"],
             Self::Sine => &["Cycles"],
             Self::Output { .. } => &["Value"],
@@ -81,7 +89,7 @@ impl NodeKind {
     pub fn output(self) -> Option<&'static str> {
         match self {
             Self::Time => Some("Seconds"),
-            Self::Output { .. } | Self::ClipBlend { .. } => None,
+            Self::Output { .. } | Self::ClipBlend { .. } | Self::StateMachine { .. } => None,
             _ => Some("Value"),
         }
     }
@@ -182,11 +190,15 @@ impl Blueprint {
             .find(|id| !self.nodes.contains_key(id))
             .context("No free node ID")?;
         self.nodes.insert(id, Node { position, kind });
+        if matches!(kind, NodeKind::StateMachine { .. }) {
+            self.state_machines.insert(id, StateMachine::default());
+        }
         Ok(id)
     }
 
     pub fn delete(&mut self, id: NodeId) {
         self.nodes.remove(&id);
+        self.state_machines.remove(&id);
         self.wires
             .retain(|wire| wire.source != id && wire.target != id);
     }
@@ -269,13 +281,32 @@ impl Blueprint {
     pub fn set_clip_blend(
         &mut self, id: NodeId, actor: Option<usize>, clips: [usize; 2], actor_count: usize,
     ) -> Result<()> {
-        ensure!(actor.is_none_or(|index| index < actor_count), "Choose a valid rig actor");
-        ensure!(actor.is_none() || !self.nodes.iter().any(|(&other, node)| {
-            other != id && matches!(node.kind, NodeKind::ClipBlend { actor: target, .. } if target == actor)
-        }), "This actor already has a 1D Clip Blend");
+        self.check_pose_target(id, actor, actor_count)?;
         let node = self.nodes.get_mut(&id).context("Missing blend node")?;
         ensure!(matches!(node.kind, NodeKind::ClipBlend { .. }), "Choose a 1D Clip Blend node");
         node.kind = NodeKind::ClipBlend { actor, clips };
+        Ok(())
+    }
+
+    fn check_pose_target(&self, id: NodeId, actor: Option<usize>, actors: usize) -> Result<()> {
+        ensure!(actor.is_none_or(|i| i < actors), "Choose a valid rig actor");
+        ensure!(actor.is_none() || !self.nodes.iter().any(|(&other, node)| {
+            other != id && matches!(node.kind,
+                NodeKind::ClipBlend { actor: target, .. } | NodeKind::StateMachine { actor: target }
+                if target == actor)
+        }), "This actor already has a pose output");
+        Ok(())
+    }
+
+    pub(crate) fn set_state_machine(
+        &mut self, id: NodeId, actor: Option<usize>, machine: StateMachine, actors: usize,
+    ) -> Result<()> {
+        self.check_pose_target(id, actor, actors)?;
+        machine.validate()?;
+        let node = self.nodes.get_mut(&id).context("Missing state machine node")?;
+        ensure!(matches!(node.kind, NodeKind::StateMachine { .. }), "Choose a state machine node");
+        node.kind = NodeKind::StateMachine { actor };
+        self.state_machines.insert(id, machine);
         Ok(())
     }
 
@@ -297,12 +328,17 @@ impl Blueprint {
                 let actor = (target != index).then(|| target - usize::from(target > index));
                 node.kind = NodeKind::ClipBlend { actor, clips };
             }
+            if let NodeKind::StateMachine { actor: Some(target) } = node.kind {
+                let actor = (target != index).then(|| target - usize::from(target > index));
+                node.kind = NodeKind::StateMachine { actor };
+            }
         }
     }
 
     pub fn validate(&self, actors: usize) -> Result<()> {
         ensure!(
-            self.nodes.len() <= MAX_NODES && self.wires.len() <= MAX_NODES * 2,
+            self.nodes.len() <= MAX_NODES && self.wires.len() <= MAX_NODES * 2
+                && self.state_machines.len() <= MAX_NODES,
             "Blueprint is too large"
         );
         let mut sinks = HashSet::new();
@@ -346,11 +382,21 @@ impl Blueprint {
                 }
                 NodeKind::ClipBlend { actor: Some(actor), .. } => {
                     ensure!(actor < actors, "Clip blend references a missing actor");
-                    ensure!(clip_sinks.insert(actor), "Duplicate clip blend for this actor");
+                    ensure!(clip_sinks.insert(actor), "Duplicate pose output for this actor");
+                }
+                NodeKind::StateMachine { actor } => {
+                    if let Some(actor) = actor {
+                        ensure!(actor < actors, "State machine references a missing actor");
+                        ensure!(clip_sinks.insert(actor), "Duplicate pose output for this actor");
+                    }
+                    self.state_machines.get(&id).context("Missing state machine settings")?.validate()?;
                 }
                 _ => (),
             }
         }
+        ensure!(self.state_machines.keys().all(|id| self.nodes.get(id).is_some_and(|n| {
+            matches!(n.kind, NodeKind::StateMachine { .. })
+        })), "State machine settings reference a missing node");
         let mut slots = HashSet::new();
         for wire in &self.wires {
             self.check_wire(*wire)?;
@@ -405,8 +451,15 @@ impl Blueprint {
         Some((wire.source, clips))
     }
 
+    fn machine_for(&self, index: usize) -> Option<&StateMachine> {
+        let (&id, _) = self.nodes.iter().find(|(_, node)| {
+            matches!(node.kind, NodeKind::StateMachine { actor: Some(actor) } if actor == index)
+        })?;
+        self.state_machines.get(&id).filter(|m| !m.states.is_empty())
+    }
+
     pub(crate) fn poses_actor(&self, index: usize) -> bool {
-        self.clip_blend_input(index).is_some()
+        self.clip_blend_input(index).is_some() || self.machine_for(index).is_some()
     }
 
     /// Sample the pose graph first, then apply normal authored face/body/IK layers.
@@ -417,7 +470,21 @@ impl Blueprint {
     ) -> crate::rig::Sample {
         let blend = actor.animation_sections.is_empty().then(|| self.clip_blend_input(index))
             .flatten().filter(|(_, clips)| clips.iter().all(|&clip| clip < rig.clips.len()));
-        let mut sample = if let Some((source, clips)) = blend {
+        let machine = actor.animation_sections.is_empty().then(|| self.machine_for(index))
+            .flatten().filter(|machine| machine.states.iter().all(|s| s.clip < rig.clips.len()));
+        let mut sample = if let Some(machine) = machine {
+            actor.rig_sample_from(rig, frame, fps, |at| {
+                machine.at(f64::from(at) / f64::from(fps.max(1))).and_then(|pose| {
+                    let playback = |sample: state_machine::StateTime| {
+                        let state = machine.states.get(sample.index)?;
+                        Some((state.clip, state.repeat, sample.seconds))
+                    };
+                    let current = playback(pose.current)?;
+                    let from = pose.blend_from.and_then(|(time, weight)| Some((playback(time)?, weight)));
+                    rig.sample_timed_state(current, from)
+                }).unwrap_or_else(|| rig.sample(actor.playback, &[], at, fps))
+            })
+        } else if let Some((source, clips)) = blend {
             let inputs = self.wires.iter().map(|wire| ((wire.target, wire.input), wire.source)).collect();
             actor.rig_sample_from(rig, frame, fps, |at| {
                 let weight = self.signal(source, &inputs, &mut BTreeMap::new(), at / fps.max(1) as f32, 0);
@@ -531,7 +598,7 @@ impl Blueprint {
                 let t = ((seconds - start) / duration).clamp(0., 1.);
                 t * t * (3. - 2. * t)
             }
-            NodeKind::Output { .. } | NodeKind::ClipBlend { .. } => 0.,
+            NodeKind::Output { .. } | NodeKind::ClipBlend { .. } | NodeKind::StateMachine { .. } => 0.,
         }
         .clamp(-100_000., 100_000.);
         cache.insert(id, value);

@@ -1,5 +1,6 @@
 //! Portable VRM mouth keys and preset morph bindings.
 use crate::sequence::MAX_LAST_FRAME;
+pub(crate) mod rhubarb;
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

@@ -36,6 +36,87 @@ pub(crate) struct Skeleton {
     /// Optional authoring names. Source nodes, bind pose and humanoid IDs remain unchanged.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub joint_aliases: BTreeMap<usize, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bone_lod: Option<BoneLod>,
+}
+
+pub(crate) const MAX_LOD_JOINTS: usize = 32;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BoneLod {
+    pub distance: f32,
+    pub joints: Vec<usize>,
+}
+
+impl Default for BoneLod {
+    fn default() -> Self {
+        Self { distance: 20., joints: Vec::new() }
+    }
+}
+
+impl Hierarchy {
+    /// Source hierarchy nodes include non-skin helpers; traverse them to find
+    /// skin joints in the branch rather than assuming contiguous node IDs.
+    pub(crate) fn skin_branch(&self, root: usize) -> Vec<usize> {
+        self.joints.iter().copied().filter(|&joint| {
+            let mut cursor = Some(joint);
+            while let Some(node) = cursor {
+                if node == root { return true; }
+                cursor = self.parents[node];
+            }
+            false
+        }).collect()
+    }
+}
+
+impl BoneLod {
+    fn validate(&self, hierarchy: &Hierarchy) -> Result<()> {
+        ensure!((1. ..=10000.).contains(&self.distance), "Bone LOD distance must be 1–10,000 m");
+        ensure!(!self.joints.is_empty() && self.joints.len() <= MAX_LOD_JOINTS,
+            "Choose between 1 and {MAX_LOD_JOINTS} joints for Bone LOD");
+        ensure!(self.joints.windows(2).all(|pair| pair[0] < pair[1])
+            && self.joints.iter().all(|node| hierarchy.joints.binary_search(node).is_ok()),
+            "Bone LOD must contain unique, sorted skin joint IDs");
+        for &joint in &self.joints {
+            ensure!(hierarchy.skin_branch(joint).iter().all(|node| self.joints.binary_search(node).is_ok()),
+                "Collapse whole skin branches so retained joints still have their original parent motion");
+            let mut cursor = hierarchy.parents[joint];
+            let mut found_parent = false;
+            while let Some(node) = cursor {
+                if hierarchy.joints.binary_search(&node).is_ok() && self.joints.binary_search(&node).is_err() {
+                    found_parent = true;
+                    break;
+                }
+                cursor = hierarchy.parents[node];
+            }
+            ensure!(found_parent, "Bone LOD cannot collapse root joints or branches without a retained skin ancestor");
+        }
+        Ok(())
+    }
+}
+
+/// The far tier changes only deformation: rig state, sockets and edits remain full detail.
+pub(crate) fn apply_bone_lod(
+    profiles: &[Skeleton], rig: &crate::rig::Rig, eye: Vec3, world: Mat4, sample: &mut crate::rig::Sample,
+) {
+    sample.bone_lod.fill(None);
+    let distance = eye.distance(world.w_axis.truncate());
+    if !distance.is_finite() || !profiles.iter().any(|p| p.bone_lod.as_ref().is_some_and(|lod| distance >= lod.distance)) {
+        return;
+    }
+    let hierarchy = rig.hierarchy();
+    if let Some(lod) = profiles.iter()
+        .find(|p| p.hierarchy == hierarchy)
+        .and_then(|p| p.bone_lod.as_ref())
+        .filter(|lod| distance >= lod.distance)
+    {
+        // Profiles pass validation on editing/loading. An over-limit list can
+        // only come from a transient caller, and should never affect skinning.
+        if let Some(out) = sample.bone_lod.get_mut(..lod.joints.len()) {
+            out.iter_mut().zip(&lod.joints).for_each(|(out, &joint)| *out = Some(joint));
+        }
+    }
 }
 
 /// A persistent prop link. Targets are terminal nodes, not rig sources.
@@ -194,6 +275,13 @@ pub(crate) fn validate(profiles: &[Skeleton]) -> Result<()> {
                 }),
             "Joint aliases require a skin joint and a name between 1 and 96 bytes"
         );
+        if let Some(lod) = &s.bone_lod {
+            lod.validate(h)?;
+            ensure!(s.sockets.iter().all(|socket| {
+                lod.joints.binary_search(&socket.joint).is_err()
+                    && socket.aim.is_none_or(|aim| lod.joints.binary_search(&aim).is_err())
+            }), "Bone LOD must preserve every socket parent and virtual bone target");
+        }
         ensure!(s.sockets.len() <= 256, "Too many sockets");
         for (j, a) in s.sockets.iter().enumerate() {
             ensure!(
@@ -385,6 +473,7 @@ mod tests {
             hip_motion: true,
             sockets: vec![socket.clone()],
             joint_aliases: [(joint, "Prop grip joint".to_owned())].into(),
+            bone_lod: None,
         };
         // Projects and external profiles written before aliases omitted the field.
         let mut legacy = serde_json::to_value(&profile)?;
@@ -473,6 +562,62 @@ mod tests {
         )
     }
     #[test]
+    fn distance_bone_lod_freezes_leaf_deformation_without_changing_bind_or_pose() -> Result<()> {
+        use crate::rig::{Playback, Sample};
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::create(dir.path(), "Far bone LOD")?;
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/two-joint-arm.glb");
+        let asset = project.import(&path)?;
+        let rig = project.assets[asset].mesh.rig.as_ref().unwrap();
+        let h = rig.hierarchy();
+        let leaf = *h.joints.last().unwrap();
+        let lod = BoneLod { distance: 20., joints: vec![leaf] };
+        let profile = Skeleton {
+            name: "Arm".into(), hierarchy: h.clone(), hip_motion: false, sockets: Vec::new(),
+            joint_aliases: Default::default(), bone_lod: Some(lod.clone()),
+        };
+        validate(std::slice::from_ref(&profile))?;
+        let mut invalid = profile.clone();
+        invalid.bone_lod.as_mut().unwrap().joints = h.joints.clone();
+        assert!(validate(&[invalid]).is_err());
+        let mut invalid = profile.clone();
+        invalid.sockets.push(Socket { name: "must retain".into(), joint: leaf, ..Socket::default() });
+        assert!(validate(&[invalid]).is_err());
+        let profile_path = dir.path().join("arm.skeleton.json");
+        profile.export(&profile_path)?;
+        assert_eq!(Skeleton::import(&profile_path, &h)?.bone_lod, Some(lod));
+
+        let profiles = [profile];
+        let world = Mat4::from_translation(Vec3::Z * 10.);
+        let poses = |sample| rig.skin_sample(sample).unwrap().into_iter()
+            .map(|vertex| Vec3::from_array(vertex.position)).collect::<Vec<_>>();
+        let reduce = |sample: Sample, eye: Vec3| {
+            let mut reduced = sample;
+            apply_bone_lod(&profiles, rig, eye, world, &mut reduced);
+            reduced
+        };
+        let rest = Sample::default();
+        let rest_far = reduce(rest, Vec3::Z * 30.);
+        assert_eq!(rest_far.bone_lod[0], Some(leaf));
+        assert!(poses(rest).iter().zip(poses(rest_far)).all(|(a, b)| a.distance(b) < 1e-5));
+        let sample = rig.sample(Some(Playback::new(0)), &[], 18., 24);
+        assert_eq!(reduce(sample, Vec3::Z * 29.), sample, "near must remain full detail");
+        let far = reduce(sample, Vec3::Z * 30.);
+        let far_again_near = reduce(far, Vec3::Z * 29.);
+        assert_eq!(far_again_near, sample);
+        assert_ne!(sample, far);
+        let least = poses(sample).iter().zip(poses(far)).map(|(a, b)| a.distance(b)).fold(0.0_f32, f32::max);
+        assert!(least > 0.1, "fixture did not exercise independently animated leaf deformation: {least}");
+        assert_eq!(rig.posed_joint_matrices(sample), rig.posed_joint_matrices(far));
+        let full_palette = rig.gpu_skin_palette(sample).unwrap();
+        let far_palette = rig.gpu_skin_palette(far).unwrap();
+        assert_eq!(full_palette.len(), far_palette.len());
+        assert_eq!(full_palette[0].point, far_palette[0].point);
+        assert_ne!(full_palette[1].point, far_palette[1].point);
+        Ok(())
+    }
+
+    #[test]
     fn live_prop_follows_socket_at_subframes_and_preserves_target_keys() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut project = Project::create(dir.path(), "Live socket")?;
@@ -486,7 +631,7 @@ mod tests {
         let h = rig.hierarchy();
         let socket = Socket { name: "Grip".into(), joint: *h.joints.last().unwrap(), offset: Vec3::X * 0.24, ..Default::default() };
         project.sequence.skeletons.push(Skeleton {
-            name: "Character".into(), hierarchy: h, hip_motion: false, sockets: vec![socket.clone()], joint_aliases: Default::default(),
+            name: "Character".into(), hierarchy: h, hip_motion: false, sockets: vec![socket.clone()], joint_aliases: Default::default(), bone_lod: None,
         });
         project.actors[owner].playback = Some(crate::rig::Playback::new(0));
         project.actors[prop].scale = 2.;

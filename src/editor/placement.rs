@@ -595,7 +595,7 @@ impl Editor {
                 .filter(|_| actor.has_skeletal_animation() || self.project.blueprint.poses_actor(i))
                 .and_then(|rig| {
                     let frame = self.transport.frame() as f32;
-                    let sample = self.project.blueprint.pose_sample(
+                    let sample = self.project.character_pose_sample(
                         i, actor, rig, frame, self.project.sequence.fps, world, Some(eye),
                     );
                     rig.skin_sample(sample)

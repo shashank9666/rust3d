@@ -298,6 +298,7 @@ pub struct Editor {
     paused_blink_sample: Option<(usize, f32)>,
     transport: Transport,
     dialogue_preview: crate::audio::preview::Preview,
+    lip_sync: sequencer::lip_sync::LipSync,
     track_search: String,
     focus_track_search: bool,
     pose_draft: Option<(usize, u32, Pose)>,
@@ -944,6 +945,7 @@ impl Editor {
             paused_blink_sample: None,
             transport: Transport::with_last_frame(last_frame),
             dialogue_preview: Default::default(),
+            lip_sync: Default::default(),
             track_search: String::new(),
             focus_track_search: false,
             pose_draft: None,
@@ -1363,10 +1365,10 @@ impl Editor {
 
     fn refresh_rig_poses(&mut self, selected: Option<usize>) -> usize {
         let (camera, config) = self.displayed_view();
-        self.refresh_rig_poses_at_eye(selected, camera.ray_for(1., glam::Vec2::ZERO, config).0)
+        self.refresh_rig_poses_at_eye(selected, camera.ray_for(1., glam::Vec2::ZERO, config).0, !config.projection.is_orthographic())
     }
 
-    fn refresh_rig_poses_at_eye(&mut self, selected: Option<usize>, camera_eye: Vec3) -> usize {
+    fn refresh_rig_poses_at_eye(&mut self, selected: Option<usize>, camera_eye: Vec3, allow_skeletal_lod: bool) -> usize {
         let frame = self.transport.frame();
         let fps = self.project.sequence.fps;
         let mut active = [usize::MAX; crate::rig::ACTIVE_RIGS];
@@ -1397,7 +1399,7 @@ impl Editor {
             }
             let actor = &self.project.actors[i];
             let world = self.widget_ui.actor_transform(i, self.actor_visual_transform(i, actor));
-            let mut sample = self.project.blueprint.pose_sample(i, actor, rig, frame as f32, fps, world, Some(camera_eye));
+            let mut sample = self.project.character_pose_sample(i, actor, rig, frame as f32, fps, world, Some(camera_eye));
             if let Some((owner, weight)) = self.paused_blink_sample.filter(|(owner, _)| *owner == i) {
                 debug_assert_eq!(i, owner);
                 actor.apply_face_animation(&mut sample, rig, frame as f32, fps, Some(weight));
@@ -1405,6 +1407,9 @@ impl Editor {
             self.apply_ik_draft(i, frame, world, &mut sample);
             if let Some((channel, value)) = self.fk_draft(i, frame) {
                 sample.body_offsets[channel as usize] = value;
+            }
+            if allow_skeletal_lod {
+                crate::skeleton::apply_bone_lod(&self.project.sequence.skeletons, rig, camera_eye, world, &mut sample);
             }
             active[slot] = i;
             let key = self.gpu.rig_mesh_key(base);
@@ -3900,6 +3905,7 @@ impl Editor {
         }
         self.tick_paused_blink(ctx);
         self.sync_dialogue_preview();
+        self.poll_lip_sync(ctx);
         self.refresh_physics();
         self.viewport(
             ctx,

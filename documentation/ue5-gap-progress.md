@@ -12,12 +12,16 @@ The [original 124-item checklist](ue5_gap_analysis_checklist.md) is preserved as
 | --- | --- | --- |
 | 1 | Partial | Compatible meshes share a named profile with hierarchy, rest matrices, humanoid bindings, sockets and hip transfer preference. Standalone JSON import and export allow reuse across projects. Mesh skin data is still held by each rig. |
 | 2 | Partial | Named sockets and virtual bones support editable offsets. Supported prop attachments follow live in the viewport and movie, or can be baked to transforms or a rig hand. |
-| 7–8 | Partial | Embedded GLB/glTF morph curves and opt-in exact-name transfer on compatible rigs. Ambiguous channels are skipped; native FBX skeletal, morph and camera import remains open. |
-| 9, 12 | Partial | A graph node blends two installed clips from one scalar in viewport and movie. No full Event/Anim Graph pair, multidimensional Blend Space assets, or state machines. |
+| 5 | Partial | Bake mapped hip translation and planar yaw into actor keys, locking to the first sampled hip pose. Single non-looping take only; no general root-bone or gameplay extractor. |
+| 7–8 | Partial | Native linear-skinned FBX and skeletal takes, and named humanoid motion-only FBX. Embedded GLB/glTF morph curves support exact-name transfer. Native FBX morph and camera tracks remain open. |
+| 9–12 | Partial | Timed named clip states, loop or hold, smooth crossfades, and a two-clip scalar blend in viewport and movie. No full Event/Anim Graph pair, condition-driven branching, inertialization or multidimensional Blend Spaces. |
 | 27 | Partial | Body pose capture, recall and favorites are saved in-project. Recapture updates the same preset. [VRM Posing Desktop benchmarks](vrm-posing-desktop-reference.md) cover the remaining transition, mirroring and contact checks. |
+| 3 | Partial | Configurable far-distance bone LOD freezes selected complete branches relative to their retained ancestor in the skin palette. Does not compact mesh or palette buffers. |
+| 26 | Partial | Bake editable world-consistent hand IK targets against a moving prop over a chosen range. No runtime switching among arbitrary control spaces or orientation constraint. |
 | 31 | Partial | Inspect the source and solved target skeletons before installing the retargeted clip. Skin rendering, editable chain maps, bind-pose alignment and contact adaptation remain open. |
-| 38 | Partial | Grounded plants support authored toe pivot and gradual heel lift with editable release. No automatic terrain probing, heel strike, or pelvis compensation. |
-| 41 | Partial | Overlapping WAV lanes support placement, per-clip gain and mute in a shared preview and export mix. Automation, submix DSP and automatic lip sync remain open. |
+| 38 | Partial | Grounded plants support authored toe pivot and gradual heel lift. Opt-in runtime grounding samples the upright Landscape near mapped soles and honors authored foot controls. No general mesh probing, heel strike, or pelvis compensation. |
+| 40 | Partial | Optional local Rhubarb recognition of existing speech WAVs adds editable mouth cues; existing keys are protected. Does not synthesize speech or stream facial capture. |
+| 41 | Partial | Overlapping WAV lanes support placement, per-clip gain and mute in a shared preview and export mix. Automation and submix DSP remain open. |
 | 61 | Partial | Inspect and highlight skin joints and edit shared display aliases without changing hierarchy, skin weights, or attachments. Destructive hierarchy editing remains open. |
 
 See [Shared skeletons and sockets](skeletons-and-sockets.md) for compatibility rules, examples and checks.

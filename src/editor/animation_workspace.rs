@@ -234,7 +234,7 @@ impl Editor {
         let item = self.project.actors.get(actor)?;
         let rig = self.project.assets.get(item.asset)?.mesh.rig.as_ref()?;
         let world = self.widget_ui.actor_transform(actor, self.actor_visual_transform(actor, item));
-        let sample = self.project.blueprint.pose_sample(actor, item, rig, self.transport.frame() as f32, self.project.sequence.fps, world, None);
+        let sample = self.project.character_pose_sample(actor, item, rig, self.transport.frame() as f32, self.project.sequence.fps, world, None);
         let target = world.transform_point3(rig.joint_position(sample, node)?);
         if !target.is_finite() { return None; }
         let mut camera = self.camera;
@@ -291,7 +291,7 @@ impl Editor {
             .enumerate()
             .map(|(i, actor)| self.actor_visual_transform(i, actor))
             .collect();
-        self.refresh_rig_poses_at_eye(None, camera.ray_for(1., glam::Vec2::ZERO, config).0);
+        self.refresh_rig_poses_at_eye(None, camera.ray_for(1., glam::Vec2::ZERO, config).0, false);
         let cine_settings = shot
             .filter(|&i| matches!(self.project.actors[i].scene, Some(crate::project::SceneActor::CineCamera(_))))
             .and(camera_settings);

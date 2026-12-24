@@ -1,5 +1,5 @@
 use super::*;
-use crate::skeleton::{self, Skeleton, Socket};
+use crate::skeleton::{self, BoneLod, Skeleton, Socket};
 
 #[derive(Clone, Default)]
 struct Draft {
@@ -14,6 +14,7 @@ struct Draft {
     search: String,
     inspect_joint: Option<usize>,
     joint_alias: String,
+    bone_lod: BoneLod,
     hips: bool,
 }
 
@@ -101,6 +102,7 @@ impl Editor {
                     |s| s.name.clone(),
                 ),
                 hips: existing.is_some_and(|s| s.hip_motion),
+                bone_lod: existing.and_then(|s| s.bone_lod.clone()).unwrap_or_default(),
                 socket: Socket {
                     joint: first,
                     ..Default::default()
@@ -137,8 +139,9 @@ impl Editor {
                                     let response = ui.selectable_label(d.inspect_joint == Some(node), label)
                                         .on_hover_text(name);
                                     #[cfg(test)]
-                                    if node == first {
-                                        ui.data_mut(|d| d.insert_temp(egui::Id::new("first-skeleton-joint"), response.rect));
+                                    if node == first || Some(&node) == h.joints.last() {
+                                        let name = if node == first { "first-skeleton-joint" } else { "last-skeleton-joint" };
+                                        ui.data_mut(|d| d.insert_temp(egui::Id::new(name), response.rect));
                                     }
                                     if response.clicked() {
                                         d.inspect_joint = Some(node);
@@ -164,7 +167,7 @@ impl Editor {
                 let (camera, config) = self.displayed_view();
                 let eye = camera.ray_for(1., glam::Vec2::ZERO, config).0;
                 let frame = self.transport.frame();
-                let mut sample = self.project.blueprint.pose_sample(owner, actor, rig, frame as f32, seq.fps, world, Some(eye));
+                let mut sample = self.project.character_pose_sample(owner, actor, rig, frame as f32, seq.fps, world, Some(eye));
                 self.apply_ik_draft(owner, frame, world, &mut sample);
                 if let Some((channel, value)) = self.fk_draft(owner, frame) {
                     sample.body_offsets[channel as usize] = value;
@@ -201,6 +204,18 @@ impl Editor {
                             alias_edit = Some((node, None));
                         }
                     });
+                    let marked = d.bone_lod.joints.contains(&node);
+                    let button = ui.add_enabled(!marked, egui::Button::new("Mark branch for far LOD"));
+                    #[cfg(test)]
+                    ui.data_mut(|d| d.insert_temp(egui::Id::new("mark-lod-branch"), button.rect));
+                    if button.clicked() {
+                        d.bone_lod.joints.extend(h.skin_branch(node));
+                        d.bone_lod.joints.sort_unstable();
+                        d.bone_lod.joints.dedup();
+                    }
+                    if marked {
+                        ui.weak("Marked for far LOD. Clear the draft to select different branches.");
+                    }
                     if ui.button("Use as socket parent").clicked() {
                         d.socket.joint = node;
                         if d.socket.aim == Some(node) {
@@ -222,6 +237,7 @@ impl Editor {
         let mut detach = false;
         let mut update = false;
         let mut imported = None;
+        let mut save_lod = false;
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("{} skin joints", joints.len()));
             ui.text_edit_singleline(&mut d.name);
@@ -260,6 +276,28 @@ impl Editor {
             }
         });
         if let Some(profile) = existing {
+            ui.push_id("bone-lod", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Far deformation LOD");
+                    ui.add(egui::DragValue::new(&mut d.bone_lod.distance).range(1. ..=10000.).suffix(" m"));
+                    ui.label(format!("{} of {} joints marked", d.bone_lod.joints.len(), skeleton::MAX_LOD_JOINTS));
+                    if ui.button("Clear marked joints").clicked() {
+                        d.bone_lod.joints.clear();
+                    }
+                    let restore = ui.button("Restore saved LOD");
+                    #[cfg(test)]
+                    ui.data_mut(|d| d.insert_temp(egui::Id::new("far-lod-restore"), restore.rect));
+                    if restore.clicked() {
+                        d.bone_lod = profile.bone_lod.clone().unwrap_or_default();
+                    }
+                    let changed = profile.bone_lod.as_ref() != (!d.bone_lod.joints.is_empty()).then_some(&d.bone_lod);
+                    let save = ui.add_enabled(changed, egui::Button::new("Save far LOD"));
+                    #[cfg(test)]
+                    ui.data_mut(|d| d.insert_temp(egui::Id::new("save-bone-lod"), save.rect));
+                    save_lod = save.clicked();
+                });
+                ui.weak("Mark secondary branches in the Skeleton tree. Near the camera uses the full deformation.");
+            });
             ui.weak("Shared by level meshes with the same joint indices, parents, rest pose and humanoid mapping.");
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -413,7 +451,7 @@ impl Editor {
                 ui.weak("Bake attachment writes one key per frame for a chosen range.");
             }
         }
-        if save || remove || update || bake || attach || detach || imported.is_some() || alias_edit.is_some() {
+        if save || remove || update || bake || attach || detach || imported.is_some() || alias_edit.is_some() || save_lod {
             let before = self.history_snapshot();
             let apply = || -> anyhow::Result<()> {
                 if attach {
@@ -445,10 +483,14 @@ impl Editor {
                         hip_motion: false,
                         sockets: Vec::new(),
                         joint_aliases: Default::default(),
+                        bone_lod: None,
                     });
                 if update {
                     profile.name = d.name.trim().to_string();
                     profile.hip_motion = d.hips;
+                }
+                if save_lod {
+                    profile.bone_lod = (!d.bone_lod.joints.is_empty()).then(|| d.bone_lod.clone());
                 }
                 if let Some((joint, alias)) = alias_edit {
                     if let Some(alias) = alias {
@@ -507,6 +549,8 @@ impl Editor {
                         "Detach live socket"
                     } else if bake {
                         "Bake socket attachment"
+                    } else if save_lod {
+                        "Edit far bone LOD"
                     } else {
                         "Edit skeleton profile"
                     };
@@ -532,6 +576,7 @@ fn socket_editor_roundtrip() -> anyhow::Result<()> {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/two-joint-arm.glb");
     let asset = project.import(&file)?;
     let owner = project.place(asset)?;
+    project.actors[owner].playback = Some(crate::rig::Playback::new(0));
     let rig = project.assets[asset].mesh.rig.clone().unwrap();
     let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
     let ctx = egui::Context::default();
@@ -608,5 +653,36 @@ fn socket_editor_roundtrip() -> anyhow::Result<()> {
     app.project.save()?;
     let reopened = Project::open_existing(&app.project.root)?;
     assert_eq!(reopened.sequence.skeletons[0].joint_aliases[&joint], "Grip locator");
+
+    // The root cannot be collapsed. A failed save leaves the profile intact.
+    click(&mut app, "mark-lod-branch");
+    click(&mut app, "save-bone-lod");
+    assert!(!app.status.0);
+    assert!(app.project.sequence.skeletons[0].bone_lod.is_none());
+    // Reset the draft, then author and apply a leaf-only far tier.
+    let tree_id = egui::Id::new("far-lod-restore");
+    let reset = ctx.data(|data| data.get_temp::<Rect>(tree_id)).unwrap().center();
+    for pressed in [true, false] {
+        draw(&mut app, vec![egui::Event::PointerMoved(reset), egui::Event::PointerButton {
+            pos: reset, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        }]);
+    }
+    click(&mut app, "last-skeleton-joint");
+    click(&mut app, "mark-lod-branch");
+    click(&mut app, "save-bone-lod");
+    let last = *h.joints.last().unwrap();
+    assert_eq!(app.project.sequence.skeletons[0].bone_lod.as_ref().unwrap().joints, [last]);
+    app.refresh_rig_poses_at_eye(None, Vec3::Z * 8., true);
+    assert!(app.posed_meshes[&owner].sample.bone_lod[0].is_none());
+    app.refresh_rig_poses_at_eye(None, Vec3::Z * 25., true);
+    assert_eq!(app.posed_meshes[&owner].sample.bone_lod[0], Some(last));
+    app.refresh_rig_poses_at_eye(None, Vec3::Z * 180., false);
+    assert!(app.posed_meshes[&owner].sample.bone_lod[0].is_none());
+    app.run_command(&ctx, super::commands::Action::Undo);
+    assert!(app.project.sequence.skeletons[0].bone_lod.is_none());
+    app.run_command(&ctx, super::commands::Action::Redo);
+    app.project.save()?;
+    let reopened = Project::open_existing(&app.project.root)?;
+    assert_eq!(reopened.sequence.skeletons[0].bone_lod.as_ref().unwrap().joints, [last]);
     Ok(())
 }

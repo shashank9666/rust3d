@@ -1,6 +1,7 @@
 //! Native Blueprint graph window. Wiring and evaluation live in the Blueprint model.
 use super::{Editor, BG, BLUE, DIM, ERROR, LINE, PANEL, TEXT, TOOL};
 use crate::blueprint::{Blueprint, Channel, Node, NodeId, NodeKind, Wire, PLACE_LIMIT};
+use crate::blueprint::state_machine::{MAX_FADE, MAX_STATES, MAX_TIME, MIN_TIME, Transition};
 use eframe::egui::{
     self, epaint::CubicBezierShape, Align2, Color32 as Color, FontId, Pos2, Rect, Sense, Stroke,
     StrokeKind, Vec2,
@@ -24,6 +25,7 @@ pub(super) struct BlueprintUi {
     context_query: String,
     context_spawn: [f32; 2],
     focus_context_search: bool,
+    machine_state: Option<(NodeId, usize)>,
 }
 
 impl BlueprintUi {
@@ -36,6 +38,7 @@ impl BlueprintUi {
         self.wire_from = None;
         self.drag_source = None;
         self.message = None;
+        self.machine_state = None;
         self.merge_pointer_edit = false;
     }
 }
@@ -74,7 +77,7 @@ impl Editor {
                         self.dirty |= add_node(graph, state, kind, pos);
                     }
                 });
-                palette.response.on_hover_text("Create a signal, transform, or clip blend node");
+                palette.response.on_hover_text("Create a signal, transform, or pose node");
                 let wave = ui
                     .add_enabled(
                         graph.is_empty() && actor.is_some(),
@@ -132,7 +135,11 @@ impl Editor {
                 ui.vertical(|ui| {
                     ui.set_width(177.);
                     ui.set_min_height(255.);
-                    self.dirty |= inspector(ui, graph, state, actors, &self.project.assets, frame, fps);
+                    egui::ScrollArea::vertical().id_salt("blueprint-node-inspector")
+                        .max_height(ui.available_height().max(255.))
+                        .show(ui, |ui| {
+                            self.dirty |= inspector(ui, graph, state, actors, &self.project.assets, frame, fps);
+                        });
                 });
                 ui.separator();
                 ui.vertical(|ui| {
@@ -173,6 +180,7 @@ fn node_palette(ui: &mut egui::Ui, query: &mut String, focus: bool) -> Option<No
         NodeKind::ActionProgress { start: 1., duration: 2. },
         NodeKind::Output { actor: None, channel: Channel::MoveY },
         NodeKind::ClipBlend { actor: None, clips: [0, 1] },
+        NodeKind::StateMachine { actor: None },
     ] {
         if kind.name().to_ascii_lowercase().contains(&query) {
             found = true;
@@ -341,6 +349,9 @@ fn inspector(
             }
             ui.weak("Loops both in-place clips on the sequence clock.");
         }
+        NodeKind::StateMachine { actor } => {
+            changed |= machine_inspector(ui, graph, state, actors, assets, id, actor, frame, fps);
+        }
         NodeKind::LoopPhase { mut period } => {
             ui.weak("Repeats a 0-to-1 cycle using Sequencer time.");
             if ui
@@ -414,6 +425,130 @@ fn inspector(
         changed = true;
     }
     changed
+}
+
+fn machine_inspector(
+    ui: &mut egui::Ui, graph: &mut Blueprint, edit: &mut BlueprintUi,
+    actors: &[crate::project::Actor], assets: &[crate::project::Asset],
+    id: NodeId, binding: Option<usize>, frame: u32, fps: u32,
+) -> bool {
+    let Some(original) = graph.state_machines.get(&id).cloned() else { return false };
+    let mut machine = original.clone();
+    let mut actor = binding;
+    let clips_for = |i: usize| {
+        let actor = actors.get(i).filter(|a| a.scene.is_none())?;
+        let rig = assets.get(actor.asset)?.mesh.rig.as_ref()?;
+        (!rig.clips.is_empty()).then_some(rig.clips.as_slice())
+    };
+    ui.label("Rig actor");
+    egui::ComboBox::from_id_salt(("machine-actor", id)).width(156.)
+        .selected_text(actor_name(actors, actor)).show_ui(ui, |ui| {
+            ui.selectable_value(&mut actor, None, "Unbound");
+            for (index, a) in actors.iter().enumerate() {
+                if clips_for(index).is_some() { ui.selectable_value(&mut actor, Some(index), &a.name); }
+            }
+        });
+    let clips = actor.and_then(clips_for);
+    if actor != binding && actor.is_some() && machine.states.is_empty() {
+        machine.push_state(0);
+    }
+    if actor.and_then(|i| actors.get(i)).is_some_and(|a| !a.animation_sections.is_empty()) {
+        ui.weak("Inactive while this actor has Sequencer clip sections.");
+    }
+    if clips.is_some_and(|list| machine.states.iter().any(|s| s.clip >= list.len())) {
+        ui.weak("Inactive: choose valid clips for every state.");
+    }
+    if let Some(pose) = machine.at(f64::from(frame) / f64::from(fps.max(1))) {
+        let active = &machine.states[pose.current.index].name;
+        let timing = match pose.blend_from {
+            Some((source, weight)) => format!("{} → {active} ({:.0}%)", machine.states[source.index].name, 100. * weight),
+            None => format!("Active: {active}"),
+        };
+        ui.label(timing);
+    }
+    if !machine.states.is_empty() {
+        let labels = machine.states.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+        ui.label("Entry state");
+        choose_machine_state(ui, (id, "entry"), &labels, &mut machine.entry);
+        let mut slot = edit.machine_state.filter(|&(node, slot)| node == id && slot < labels.len())
+            .map_or(machine.entry, |(_, slot)| slot);
+        ui.label("Edit state");
+        choose_machine_state(ui, (id, "selected"), &labels, &mut slot);
+        edit.machine_state = Some((id, slot));
+        let state = &mut machine.states[slot];
+        let name_id = egui::Id::new(("machine-state-name", id, slot));
+        let mut input = ui.memory(|m| m.has_focus(name_id))
+            .then(|| ui.ctx().data(|d| d.get_temp::<String>(name_id))).flatten()
+            .unwrap_or_else(|| state.name.clone());
+        let name = ui.add(egui::TextEdit::singleline(&mut input).id(name_id)
+            .hint_text("State name").desired_width(156.).char_limit(48));
+        if name.changed() {
+            let trimmed = input.trim();
+            if !trimmed.is_empty() && !labels.iter().enumerate().any(|(i, label)| i != slot && label.to_lowercase() == trimmed.to_lowercase()) {
+                state.name = trimmed.to_owned();
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(name_id, input));
+        }
+        ui.label("Animation clip");
+        if let Some(clips) = clips {
+            egui::ComboBox::from_id_salt(("machine-clip", id)).width(156.)
+                .selected_text(clips.get(state.clip).map_or("Missing clip", |clip| &clip.name))
+                .show_ui(ui, |ui| {
+                    for (i, clip) in clips.iter().enumerate() {
+                        ui.selectable_value(&mut state.clip, i, format!("{}: {}", i + 1, clip.name));
+                    }
+                });
+        } else {
+            ui.weak("Bind a clip-ready actor.");
+        }
+        ui.checkbox(&mut state.repeat, "Repeat clip");
+        ui.label("Transition after");
+        let mut destination = state.transition.map(|edge| edge.to);
+        egui::ComboBox::from_id_salt(("machine-next", id)).width(156.)
+            .selected_text(destination.map_or("Stay in this state", |i| labels[i].as_str()))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut destination, None, "Stay in this state");
+                for (i, label) in labels.iter().enumerate().filter(|(i, _)| *i != slot) {
+                    ui.selectable_value(&mut destination, Some(i), label);
+                }
+            });
+        state.transition = destination.map(|to| Transition {
+            to, ..state.transition.unwrap_or(Transition { to, after: 1., fade: 0.2 })
+        });
+        if let Some(edge) = state.transition.as_mut() {
+            ui.add(egui::DragValue::new(&mut edge.after).range(MIN_TIME..=MAX_TIME).speed(0.04)
+                .prefix("After ").suffix(" s"));
+            ui.add(egui::DragValue::new(&mut edge.fade).range(0. ..=MAX_FADE).speed(0.03)
+                .prefix("Fade ").suffix(" s"));
+        }
+        if ui.small_button("Remove state").clicked() {
+            machine.remove_state(slot);
+            edit.machine_state = None;
+        }
+    }
+    let add = ui.add_enabled(clips.is_some() && machine.states.len() < MAX_STATES, egui::Button::new("Add state"));
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-blueprint-add-state"), add.rect));
+    if add.clicked() {
+        if let Some(list) = clips {
+            let clip = (0..list.len()).find(|&i| !machine.states.iter().any(|s| s.clip == i)).unwrap_or(0);
+            edit.machine_state = machine.push_state(clip).map(|slot| (id, slot));
+        }
+    }
+    if binding == actor && machine == original { return false; }
+    match graph.set_state_machine(id, actor, machine, actors.len()) {
+        Ok(()) => { edit.message = None; true }
+        Err(error) => { edit.message = Some(error.to_string()); false }
+    }
+}
+
+fn choose_machine_state(ui: &mut egui::Ui, id: impl std::hash::Hash, labels: &[String], selected: &mut usize) {
+    egui::ComboBox::from_id_salt(id).width(156.)
+        .selected_text(labels[*selected].as_str()).show_ui(ui, |ui| {
+            for (i, name) in labels.iter().enumerate() {
+                ui.selectable_value(selected, i, name);
+            }
+        });
 }
 
 fn actor_name(actors: &[crate::project::Actor], index: Option<usize>) -> &str {
@@ -582,7 +717,8 @@ fn board(
                     4.,
                     match node.kind {
                         NodeKind::Time | NodeKind::Number { .. } => NAVY,
-                        NodeKind::Output { .. } | NodeKind::ClipBlend { .. } => Color::from_rgb(81, 61, 108),
+                        NodeKind::Output { .. } | NodeKind::ClipBlend { .. }
+                        | NodeKind::StateMachine { .. } => Color::from_rgb(81, 61, 108),
                         _ => Color::from_rgb(48, 87, 71),
                     },
                 );
@@ -693,7 +829,8 @@ fn board(
                 }
                 let footer = match node.kind {
                     NodeKind::Number { value } => Some(format!("{value:.3}")),
-                    NodeKind::Output { actor, .. } | NodeKind::ClipBlend { actor, .. } => Some(actor_name(actors, actor).to_owned()),
+                    NodeKind::Output { actor, .. } | NodeKind::ClipBlend { actor, .. }
+                    | NodeKind::StateMachine { actor } => Some(actor_name(actors, actor).to_owned()),
                     _ => None,
                 };
                 if let Some(footer) = footer {

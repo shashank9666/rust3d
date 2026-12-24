@@ -52,21 +52,28 @@ Checked child items are native Rust3D milestones, not UE feature parity. A paren
 - [ ] **Skeleton & Sockets completion** (`#1–3, #61`) — shared mesh skin data, auto socket updates, bone reduction/LODs, and editable skeleton joint hierarchy.
   - [x] Live prop-to-socket links update in viewport and movie playback without baking or overwriting Transform keys. Profile-wide mesh skin sharing, bone LOD and hierarchy editing remain open.
   - [x] Inspect source ID, parent, rest and posed transforms in the Skeleton Tree; edit reusable joint display aliases without changing skin or socket bindings.
+  - [x] Author a far-distance bone LOD for complete branches, preserving bind offsets and full-detail socket/IK evaluation. Physical palette compaction, mesh LOD generation, and editing source parent topology remain open.
 - [ ] **FBX & Blendshape parity** (`#5, #7–8`) — full yaw/root-lock extraction, arbitrary glTF/FBX morph names, and native FBX skeletal/morph/camera import without Blender bridge.
-  - [x] Embedded glTF raw morph-weight curves play on the original skinned actor, including named custom shapes, timeline blends, and editable overrides. Native FBX and full root-lock/yaw extraction remain open.
+  - [x] Embedded glTF raw morph-weight curves play on the original skinned actor, including named custom shapes, timeline blends, and editable overrides. Native morph and camera interchange and generalized root-lock extraction remain open.
   - [x] Opt-in transfer of GLB/glTF morph curves by explicit, unambiguous names, including reordered slots and editable destination overrides.
+  - [x] Native FBX linear skin and skeletal takes plus named humanoid motion-only FBX. Morph and camera takes are unimplemented.
+  - [x] Bake mapped hip travel and planar heading to editable actor keys, with first-sampled-frame lock and no double travel. Single non-looping section only.
 - [ ] **Control Rig & IK Retargeting** (`#22–26, #30–33, #62`) — node-based Control Rig graph, Full-Body IK, space switching, visual IK Rig & side-by-side Retargeter with contact preservation, and general viewport constraints.
   - [x] Hold a chosen support foot through an overlapping clip blend with one editable plant/release pair. No automatic stance detection or full-body IK claim.
   - [x] Side-by-side source and solved target skeleton previews with a time scrubber and mapping diagnostics, before installing a retargeted clip.
+  - [x] Bake an explicitly bounded hand-to-prop follow with editable IK keys and release, without snapping at the start. Runtime switching between arbitrary spaces remains open.
 - [ ] **Motion Trails & Onion Skinning polish** (`#56–57`) — editable joint motion paths and rigged character ghosting validation.
   - [x] Independent past/future ghost offsets with a native VRM overlay check against viewport pose and retimed travel. Solved joints are read-only.
   - [x] Hand and foot IK target paths support viewport key dragging, Undo, and save/reopen; arbitrary solved joint paths remain read-only.
 - [ ] **Animation Blueprint (AnimBP) Runtime** (`#9–21, #60`) — Event/Anim graphs, State Machines, inertialization, 1D/2D Blend Spaces, Aim Offsets, Layered Blend Per Bone, Montages, Notifies, Sync Groups, and Motion Matching.
-  - [x] An Animation Blueprint 1D Clip Blend node drives two skeletal takes with a scalar input; Sequencer clips retain priority. Full Blend Space assets and state machines remain open.
+  - [x] An Animation Blueprint 1D Clip Blend node drives two skeletal takes with a scalar input; Sequencer clips retain priority. Full Blend Space assets remain open.
+  - [x] Named timed clip states with an entry, per-state loop or hold, and directed crossfades in preview and movie samples. Conditional branching, inertialization and motion matching remain open.
 - [ ] **Character Physics & Deformers** (`#34–38, #51–53`) — PhAT ragdoll editor, Physical Animation, Chaos Cloth, strand Groom, auto terrain foot placement with heel/toe roll, ML Deformer, Deformer Graph, and Alembic caches.
-  - [x] Authored toe-off after a grounded plant ramps heel lift around the mapped toe and freezes the roll during the release fade. Automatic probing, heel strike and hip compensation remain open.
+  - [x] Authored toe-off after a grounded plant ramps heel lift around the mapped toe and freezes the roll during the release fade. Heel strike and hip compensation remain open.
+  - [x] Opt-in runtime terrain placement on the visible upright Landscape using mapped sole offsets, without overwriting contacts or authored keys. No arbitrary mesh probing or planted-foot dynamics.
 - [ ] **Audio & Lip Sync** (`#39–42, #119`) — auto audio-to-lip-sync, Live Link capture, multi-track mixer, MetaSounds, and macOS/Linux audio playback.
-  - [x] Layer WAV clips in Sequencer with gain, mute and placement, sharing the mix between Windows preview and export. Automation, DSP and phoneme extraction remain open.
+  - [x] Layer WAV clips in Sequencer with gain, mute and placement, sharing the mix between Windows preview and export. Automation and DSP remain open.
+  - [x] Optional offline Rhubarb recognition analyzes an existing WAV lane and applies editable mouth cues without overwriting existing keys. Requires a separately installed executable; Live Link and synthetic voice are not part of it.
 
 ---
 

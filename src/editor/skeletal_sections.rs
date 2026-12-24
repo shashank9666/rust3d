@@ -214,7 +214,8 @@ impl Editor {
                     destination.as_ref().is_some_and(|(_, target, _)| *target == source) ||
                     morph_target.as_ref().is_some_and(|(_, target, _)| *target == source) { continue; }
                 let Some(rig) = asset.mesh.rig.as_ref() else { continue; };
-                let can_body = !rig.retarget_sources().is_empty() && (asset.file.ends_with(".glb") || asset.animation_only());
+                let can_body = !rig.retarget_sources().is_empty()
+                    && (asset.file.ends_with(".glb") || asset.file.ends_with(".fbx") || asset.animation_only());
                 for (clip, info) in rig.embedded_clips().iter().enumerate() {
                     let morph_actor = morph_target.as_ref().filter(|(_, _, target)| {
                         named_morphs && target.matches_named_morphs(rig, info)
@@ -315,6 +316,35 @@ impl Editor {
         if sections.is_empty() {
             ui.weak("No body clips on this actor yet.");
             return;
+        }
+        if let [only] = sections.as_slice() {
+            if only.playback.root_yaw_reference.is_some() {
+                ui.weak("Root travel and heading are baked. Retime the Transform keys and clip together.");
+            } else if !only.playback.repeat && !only.playback.hips_in_place
+                && rig.has_hip_yaw(only.playback.clip)
+            {
+                let button = ui.button("Bake Root Travel and Heading").on_hover_text(
+                    "Move mapped hip position and yaw to editable Transform keys, without applying them in the skin twice. Requires an empty Transform track.",
+                );
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| d.insert_temp(
+                    egui::Id::new("test-bake-root-heading"), button.rect,
+                ));
+                if button.clicked() {
+                    let before = self.history_snapshot();
+                    match self.project.bake_root_heading(actor) {
+                        Ok((section, turn)) => {
+                            self.selected_animation_section = Some((actor, section));
+                            self.transport.pause();
+                            self.dirty = true;
+                            self.record_edit("Bake Root Travel and Heading", before);
+                            self.status = (true, format!("Baked travel and {turn:.1}° net heading change"));
+                        }
+                        Err(err) => self.status = (false, err.to_string()),
+                    }
+                    return;
+                }
+            }
         }
         if ui.button("Recover Source Travel")
             .on_hover_text("Use the original horizontal travel from already-added library clips, including moving loops. Adds editable keys without replacing an existing Transform track.").clicked()
@@ -614,7 +644,7 @@ impl Editor {
                                 if source == item.asset { continue; }
                                 let Some(source_rig) = asset.mesh.rig.as_ref() else { continue; };
                                 let can_body = body_destination && !source_rig.retarget_sources().is_empty()
-                                    && (asset.file.ends_with(".glb") || asset.animation_only());
+                                    && (asset.file.ends_with(".glb") || asset.file.ends_with(".fbx") || asset.animation_only());
                                 for (clip, info) in source_rig.embedded_clips().iter().enumerate() {
                                     let can_morph = named_morphs && rig.matches_named_morphs(source_rig, info);
                                     if !can_body && !can_morph { continue; }
@@ -787,8 +817,8 @@ impl Editor {
                         }
                     }
                 }
-                if section.playback.hips_in_place {
-                    ui.weak("Hip motion is on the Transform track. Retime both tracks together.");
+                if section.playback.root_yaw_reference.is_some() || section.playback.hips_in_place {
+                    ui.weak("Root motion is on the Transform track. Retime both tracks together.");
                 } else if rig.has_hip_translation(section.playback.clip)
                     && ui.button("Bake Hip Motion to Transform").on_hover_text(
                         "Convert a single non-looping section to an in-place pose plus editable actor travel. Requires an empty Transform track.",
@@ -1226,6 +1256,52 @@ fn sequencer_adds_and_drags_skeletal_sections() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "native wgpu adapter required"]
+fn native_fbx_take_drives_the_sequencer_viewport_pose() -> anyhow::Result<()> {
+    let gpu = crate::editor::tests::offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/skinned-animated-panel.fbx");
+    let mut app = Editor::from_project(Viewport::new(&gpu), Project::open(dir.path())?)?;
+    assert!(app.import_file(path, false));
+    app.place_selected();
+    let actor = app.selected_actor.unwrap();
+    app.toggle_sequencer();
+    app.seek_sequence(14);
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1360., 850.))),
+            events, ..Default::default()
+        }, |ctx| app.draw(ctx));
+    };
+    let widget = |id| ctx.data(|d| d.get_temp::<Rect>(id)).expect("visible native FBX clip control").center();
+    let click = |app: &mut Editor, pos| {
+        for pressed in [true, false] {
+            draw(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        draw(app, vec![]);
+    };
+    for _ in 0..3 { draw(&mut app, vec![]); }
+    click(&mut app, widget(egui::Id::new("test-clip-add")));
+    click(&mut app, widget(egui::Id::new(("test-clip-picker", 0_usize))));
+    assert_eq!(app.project.actors[actor].animation_sections[0].start(), 14);
+    app.seek_sequence(14);
+    draw(&mut app, vec![]);
+    let first = app.posed_meshes[&actor].sample;
+    app.seek_sequence(26);
+    draw(&mut app, vec![]);
+    let later = app.posed_meshes[&actor].sample;
+    let rig = app.project.assets[app.project.actors[actor].asset].mesh.rig.as_ref().unwrap();
+    let a = rig.skin_sample(first).unwrap();
+    let b = rig.skin_sample(later).unwrap();
+    assert!(a.iter().zip(b).any(|(a, b)| Vec3::from(a.position).distance(Vec3::from(b.position)) > 0.2));
+    Ok(())
+}
+
+#[test]
+#[ignore = "native wgpu adapter required"]
 fn sequencer_retargets_named_blend_shapes_to_different_slots() -> anyhow::Result<()> {
     let gpu = crate::editor::tests::offscreen_gpu()?;
     let dir = tempfile::tempdir()?;
@@ -1382,5 +1458,112 @@ fn motion_library_imports_bvh_and_reuses_it_after_shelf_removal() -> anyhow::Res
     let changed = (1..=6).map(|i| at(last * i as f32 / 6.)).any(|pose|
         first.iter().zip(pose).filter(|(a,b)| glam::Vec3::from(a.position).distance(glam::Vec3::from(b.position)) > 0.001).count() > 20);
     assert!(changed, "Retargeted motion should visibly deform the VRM");
+    Ok(())
+}
+
+
+#[test]
+#[ignore = "native adapter for the Animation clip panel"]
+fn bake_root_heading_from_clips_preserves_the_sampled_world_pose() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use crate::project::Project;
+    use glam::{Quat, Vec3};
+    use serde_json::json;
+    let gpu = crate::editor::tests::offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let (source, _) = crate::rig::test_retarget_pair_with_motion(dir.path())?;
+    let bytes = std::fs::read(&source)?;
+    let mut glb = gltf::binary::Glb::from_slice(&bytes)?;
+    let mut meta: serde_json::Value = serde_json::from_slice(&glb.json)?;
+    let data = glb.bin.as_mut().unwrap().to_mut();
+    let offset = data.len();
+    for degrees in [10_f32, 150., 290.] {
+        for n in Quat::from_rotation_y(degrees.to_radians()).to_array() {
+            data.extend(n.to_le_bytes());
+        }
+    }
+    meta["buffers"][0]["byteLength"] = json!(data.len());
+    let views = meta["bufferViews"].as_array_mut().unwrap();
+    let view = views.len();
+    views.push(json!({"buffer":0,"byteOffset":offset,"byteLength":48}));
+    let accessors = meta["accessors"].as_array_mut().unwrap();
+    let accessor = accessors.len();
+    accessors.push(json!({"bufferView":view,"componentType":5126,"count":3,"type":"VEC4"}));
+    let take = &mut meta["animations"][0];
+    let samplers = take["samplers"].as_array_mut().unwrap();
+    let sampler = samplers.len();
+    samplers.push(json!({"input":6,"output":accessor,"interpolation":"LINEAR"}));
+    take["channels"].as_array_mut().unwrap().push(
+        json!({"sampler":sampler,"target":{"node":1,"path":"rotation"}}));
+    glb.json = serde_json::to_vec(&meta)?.into();
+    std::fs::write(&source, glb.to_vec()?)?;
+
+    let mut project = Project::create(dir.path(), "Root yaw round trip")?;
+    let asset = project.import(&source)?;
+    let actor = project.place(asset)?;
+    let original = Section { playback: Playback {
+        start_frame: 4, source_in: 0.12, source_out: Some(1.9), phase_frames: 1, speed: 1.9,
+        repeat: false, ..Playback::new(0)
+    }, end: 29 };
+    project.actors[actor].animation_sections.push(original);
+    project.actors[actor].rotation.y = 170.;
+    project.actors[actor].position = Vec3::new(1., 0.2, -0.6);
+    project.actors[actor].scale = 1.25;
+    let samples = |project: &Project, frame: f32| -> Vec<Vec3> {
+        let item = &project.actors[actor];
+        let rig = project.assets[asset].mesh.rig.as_ref().unwrap();
+        let world = item.authored_transform(project.sequence.sample_subframe(actor, frame), None);
+        let sample = item.evaluated_rig_sample(rig, frame, project.sequence.fps, || world);
+        rig.skin_sample(sample).unwrap().iter().map(|v| {
+            world.transform_point3(Vec3::from_array(v.position))
+        }).collect()
+    };
+    let frames = [4., 5., 8., 12., 16., 20., 24., 28.];
+    let expected = frames.map(|frame| samples(&project, frame));
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    app.selected_actor = Some(actor);
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(950., 650.))),
+            events, ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.animation_sequence_clips(ui));
+        });
+    };
+    draw(&mut app, vec![]);
+    draw(&mut app, vec![]);
+    let pos = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new("test-bake-root-heading")))
+        .context("missing Bake Root Travel and Heading in Animation Clips")?.center();
+    for pressed in [true, false] {
+        draw(&mut app, vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+    }
+    assert!(app.status.0, "{}", app.status.1);
+    let verify = |project: &Project| {
+        let baked = project.actors[actor].animation_sections[0].playback;
+        assert!(baked.root_yaw_reference.is_some());
+        assert!(project.sequence.tracks[&actor][&28].rotation.y > 370., "expected a turn through the yaw wrap; final rotation {:?}", project.sequence.tracks[&actor][&28].rotation);
+        for (frame, expected) in frames.into_iter().zip(&expected) {
+            let got = samples(project, frame);
+            assert_eq!(got.len(), expected.len());
+            let error = got.iter().zip(expected).map(|(g, e)| g.distance(*e))
+                .fold(0_f32, f32::max);
+            assert!(error < 0.001, "world skin drift at frame {frame}: {error}");
+        }
+    };
+    verify(&app.project);
+    assert!(app.project.bake_root_heading(actor).is_err(), "do not overwrite the Transform track");
+    app.run_command(&ctx, crate::editor::commands::Action::Undo);
+    assert_eq!(app.project.actors[actor].animation_sections, [original]);
+    assert!(app.project.sequence.tracks.get(&actor).is_none_or(|keys| keys.is_empty()));
+    app.run_command(&ctx, crate::editor::commands::Action::Redo);
+    assert!(app.save());
+    verify(&Project::open_existing(&app.project.root)?);
     Ok(())
 }

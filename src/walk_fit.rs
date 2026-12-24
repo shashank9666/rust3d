@@ -82,10 +82,10 @@ impl Rig {
             .context("The rig needs mapped hips")?;
         let clip = &self.clips[play.clip];
         ensure!(
-            play.hips_in_place || !clip
+            play.root_yaw_reference.is_none() && (play.hips_in_place || !clip
                 .channels
                 .iter()
-                .any(|c| c.node == hip && c.kind == Property::Translation),
+                .any(|c| c.node == hip && c.kind == Property::Translation)),
             "Use a rotation-only in-place walk. Disable Include Hip Motion when retargeting."
         );
         let (from, to) = play.source_range(clip.duration).context("Bad walk trim")?;
@@ -104,6 +104,7 @@ impl Rig {
             let pose = self.sample_local(Some(Moment {
                 clip: play.clip,
                 hips_in_place: play.hips_in_place,
+                root_yaw_reference: None,
                 time: from + i as f32 * dt,
                 walk: None,
             }));
@@ -259,6 +260,7 @@ mod tests {
             springs: Default::default(),
             humanoid: [("hips", 0)].into(),
             legs: [Some([1, 2, 3]), Some([4, 5, 6])],
+            grounded_soles: [None; 2],
             skins: vec![],
             spans: vec![],
             source: vec![],

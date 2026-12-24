@@ -788,6 +788,18 @@ struct MovieScene {
     dialogue: Option<Vec<u8>>,
 }
 
+#[cfg(test)]
+pub(super) fn test_export_joint_position(
+    app: &mut Editor, actor: usize, node: usize, frame: u32,
+) -> Result<glam::Vec3> {
+    let options = Options::new(&app.project.root, "preview-test.mp4", [320, 180], frame, frame)?;
+    let scene = app.movie_snapshot(&options)?;
+    let rig = scene.rigs[actor].as_ref().context("missing export rig")?;
+    let world = scene.transforms_at(frame as f32)[actor];
+    let sample = scene.rig_pose_at(actor, rig, frame as f32, world);
+    Ok(world.transform_point3(rig.joint_position(sample, node).context("missing export joint")?))
+}
+
 impl MovieScene {
     fn transform(
         &self,
@@ -797,6 +809,18 @@ impl MovieScene {
     ) -> Mat4 {
         let actor = &self.actors[index];
         actor.authored_transform(self.sequence.sample_subframe(index, frame), procedural)
+    }
+
+    fn scene_pose(
+        &self, index: usize, rig: &crate::rig::Rig, subframe: f32, world: Mat4, eye: glam::Vec3,
+    ) -> crate::rig::Sample {
+        let actor = &self.actors[index];
+        let mut sample = self.blueprint.pose_sample(
+            index, actor, rig, subframe, self.sequence.fps, world, Some(eye),
+        );
+        let ground = self.physics_ground.as_ref().map(|(map, terrain)| (*map, terrain));
+        rig.apply_landscape_foot_ik(actor, world, ground, &mut sample);
+        sample
     }
 
     #[cfg(test)]
@@ -812,7 +836,7 @@ impl MovieScene {
             self.sequence.cut_at(subframe.max(0.) as u32), subframe, &transforms,
         );
         let eye = camera.ray_for(1., glam::Vec2::ZERO, config).0;
-        self.blueprint.pose_sample(index, &self.actors[index], rig, subframe, self.sequence.fps, world, Some(eye))
+        self.scene_pose(index, rig, subframe, world, eye)
     }
 
     #[cfg(test)]
@@ -988,9 +1012,10 @@ impl MovieScene {
             let mesh = self.meshes[i].as_ref().with_context(|| {
                 format!("Missing render mesh for {} at frame {frame}", self.actors[i].name)
             })?;
-            let sample = self.blueprint.pose_sample(
-                i, &self.actors[i], rig, subframe, self.sequence.fps, transforms[i], Some(camera_eye),
-            );
+            let mut sample = self.scene_pose(i, rig, subframe, transforms[i], camera_eye);
+            if !config.projection.is_orthographic() {
+                crate::skeleton::apply_bone_lod(&self.sequence.skeletons, rig, camera_eye, transforms[i], &mut sample);
+            }
             let data = rig.skin_sample(sample).with_context(|| {
                 format!("Cannot pose {} at frame {frame} ({subframe})", self.actors[i].name)
             })?;
@@ -1552,7 +1577,9 @@ impl Editor {
     fn movie_snapshot(&mut self, opts: &Options) -> Result<MovieScene> {
         self.prepare_asset_modes(false);
         let physics = super::physics_inputs(&self.project, |_, a| self.meshes.get(a.asset));
-        let physics_ground = (!physics.is_empty()).then(|| self.project.physics_landscape()).flatten()
+        let has_grounding = self.project.actors.iter().any(|actor| actor.visible && actor.landscape_foot_ik);
+        let physics_ground = (!physics.is_empty() || has_grounding)
+            .then(|| self.project.physics_landscape()).flatten()
             .map(|(_, map, terrain)| (map, terrain.clone()));
         let rigs = movie_rigs(&self.project);
         let dialogue = if opts.format == ExportFormat::Mp4 {
@@ -2369,6 +2396,62 @@ mod tests {
     use glam::Vec3;
 
     #[test]
+    #[ignore = "native viewport and export adapter"]
+    fn landscape_foot_ik_menu_matches_movie_snapshot() -> Result<()> {
+        use crate::{landscape::{GridSpec, TerrainRecord}, rig::Rig};
+        let gpu = offscreen_gpu()?;
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("landscape-ik.vrm");
+        Rig::test_groundable_avatar(&path)?;
+        let mut project = Project::create(folder.path(), "Grounded viewport and movie")?;
+        let asset = project.import(&path)?;
+        let id = project.place(asset)?;
+        project.actors[id].position.y = -1.365;
+        project.create_terrain_with_record(Some(TerrainRecord::flat().with_native_heightmap(
+            GridSpec::new(2, 2, [4., 4.])?, vec![32768; 4], 100.,
+        )?))?;
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        app.show_sequencer = true;
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let draw = |app: &mut Editor, events| {
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(650., 420.))),
+                events, ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.landscape_foot_ik_control(ui, id));
+            });
+        };
+        for _ in 0..2 { draw(&mut app, vec![]); }
+        let pos = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("test-landscape-foot-ik")))
+            .context("missing Landscape Foot Placement control")?.center();
+        for pressed in [true, false] {
+            draw(&mut app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert!(app.project.actors[id].landscape_foot_ik);
+        app.run_command(&ctx, super::super::commands::Action::Undo);
+        assert!(!app.project.actors[id].landscape_foot_ik);
+        app.run_command(&ctx, super::super::commands::Action::Redo);
+        assert!(app.project.actors[id].landscape_foot_ik);
+        let size = [160, 90];
+        let opts = Options::for_format(folder.path(), "ground-ik", size, 0, 3, ExportFormat::PngSequence)?;
+        let movie = app.movie_snapshot(&opts)?;
+        app.refresh_rig_poses(None);
+        let viewport = app.posed_meshes.get(&id).context("viewport did not pose character")?.sample;
+        let rig = movie.rigs[id].as_ref().context("movie took no character rig")?;
+        let evaluated = movie.rig_pose_at(id, rig, 0., movie.transforms_at(0.)[id]);
+        assert!(viewport.foot_targets[0].is_some());
+        assert_eq!(viewport.foot_targets, evaluated.foot_targets);
+        assert_eq!(viewport.foot_targets,
+            movie.rig_pose_at(id, rig, 0.375, movie.transforms_at(0.375)[id]).foot_targets);
+        let mut capture = Viewport::new_capture(&gpu);
+        movie.render(&mut capture, size, 0, 0., None)?;
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires a native adapter for viewport and movie socket parity"]
     fn live_socket_prop_matches_viewport_and_movie() -> Result<()> {
         let gpu = super::super::tests::offscreen_gpu()?;
@@ -2387,7 +2470,7 @@ mod tests {
             ..Default::default()
         };
         project.sequence.skeletons.push(crate::skeleton::Skeleton {
-            name: "Character".into(), hierarchy, hip_motion: false, sockets: vec![socket], joint_aliases: Default::default(),
+            name: "Character".into(), hierarchy, hip_motion: false, sockets: vec![socket], joint_aliases: Default::default(), bone_lod: None,
         });
         project.actors[owner].playback = Some(crate::rig::Playback::new(0));
         crate::skeleton::attach_live(&mut project, prop, owner, 0, "Grip")?;
@@ -2413,12 +2496,49 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "native GPU for Blueprint skeletal viewport and movie pose"]
-    fn blueprint_clip_blend_matches_viewport_and_movie_after_reopen() -> Result<()> {
-        use crate::{blueprint::{NodeKind, Wire}, rig::{Playback, Section}};
+    #[ignore = "requires a native adapter for perspective bone LOD movie output"]
+    fn distance_bone_lod_changes_far_movie_mesh_only() -> Result<()> {
         let gpu = offscreen_gpu()?;
         let folder = tempfile::tempdir()?;
-        let source = folder.path().join("two-clips.glb");
+        let mut project = Project::create(folder.path(), "Far deformation movie")?;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/two-joint-arm.glb");
+        let asset = project.import(&path)?;
+        let actor = project.place(asset)?;
+        project.actors[actor].playback = Some(crate::rig::Playback::new(0));
+        let hierarchy = project.assets[asset].mesh.rig.as_ref().unwrap().hierarchy();
+        let lod = crate::skeleton::BoneLod { distance: 3., joints: vec![*hierarchy.joints.last().unwrap()] };
+        project.sequence.skeletons.push(crate::skeleton::Skeleton {
+            name: "Arm".into(), hierarchy, hip_motion: false, sockets: Default::default(),
+            joint_aliases: Default::default(), bone_lod: Some(lod.clone()),
+        });
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        app.show_sequencer = true;
+        let size = [384, 216];
+        let opts = Options::for_format(folder.path(), "far-arm", size, 0, 20, ExportFormat::PngSequence)?;
+        let mut scene = app.movie_snapshot(&opts)?;
+        scene.view.projection = crate::viewport::Projection::Perspective;
+        scene.camera.target = Vec3::Y * 0.7;
+        let mut capture = Viewport::new_capture(&gpu);
+        let rgba = |capture: &mut Viewport, scene: &MovieScene| -> Result<Vec<u8>> {
+            scene.render(capture, size, 18, 18., None)?;
+            let mut rgba = Vec::new();
+            capture.read_rgba(size, &mut None, &mut rgba)?;
+            Ok(rgba)
+        };
+        scene.camera.distance = 6.;
+        let far_reduced = rgba(&mut capture, &scene)?;
+        scene.sequence.skeletons[0].bone_lod = None;
+        let far_full = rgba(&mut capture, &scene)?;
+        assert_ne!(far_full, far_reduced, "far movie ignored the reduced deformation");
+        scene.camera.distance = 2.;
+        let near_full = rgba(&mut capture, &scene)?;
+        scene.sequence.skeletons[0].bone_lod = Some(lod);
+        let near_with_tier = rgba(&mut capture, &scene)?;
+        assert_eq!(near_full, near_with_tier, "near movie deformation must not change");
+        Ok(())
+    }
+
+    fn write_two_clip_fixture(source: &std::path::Path) -> Result<()> {
         let mut glb = gltf::binary::Glb::from_slice(include_bytes!(
             "../../fixtures/import/two-joint-arm.glb"
         ))?;
@@ -2442,7 +2562,101 @@ mod tests {
             }
         }
         glb.json = serde_json::to_vec(&json)?.into();
-        std::fs::write(&source, glb.to_vec()?)?;
+        std::fs::write(source, glb.to_vec()?)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "native Vulkan for state-machine authoring and movie parity"]
+    fn timed_state_machine_adds_clip_in_ui_and_renders_after_reopen() -> Result<()> {
+        use crate::blueprint::{NodeKind, state_machine::Transition};
+        let gpu = offscreen_gpu()?;
+        let folder = tempfile::tempdir()?;
+        let source = folder.path().join("state-clips.glb");
+        write_two_clip_fixture(&source)?;
+        let mut project = Project::create(folder.path(), "State Machine")?;
+        let asset = project.import(&source)?;
+        let actor = project.place(asset)?;
+        let node = project.blueprint.add(NodeKind::StateMachine { actor: None }, [20., 60.])?;
+        let mut machine = project.blueprint.state_machines[&node].clone();
+        machine.push_state(0);
+        machine.states[0].name = "Gesture".into();
+        project.blueprint.set_state_machine(node, Some(actor), machine, project.actors.len())?;
+
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        app.show_sequencer = true;
+        app.select_actor(actor);
+        app.open_blueprints();
+        let draw = |app: &mut Editor, events| {
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1360., 980.))),
+                events, ..Default::default()
+            }, |ctx| app.draw(ctx));
+        };
+        let click = |app: &mut Editor, id| {
+            for _ in 0..3 { draw(app, vec![]); }
+            let pos = ctx.data(|d| d.get_temp::<egui::Rect>(id)).expect("missing authoring widget").center();
+            for pressed in [true, false] {
+                draw(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        };
+        click(&mut app, egui::Id::new(("test-blueprint-node", node)));
+        click(&mut app, egui::Id::new("test-blueprint-add-state"));
+        let mut config = app.project.blueprint.state_machines[&node].clone();
+        assert_eq!(config.states.len(), 2, "native inspector added a state");
+        assert_eq!(config.states[1].clip, 1, "new state picked an unused clip");
+        config.states[1].name = "Settle".into();
+        config.states[1].repeat = false;
+        config.states[0].transition = Some(Transition { to: 1, after: 0.75, fade: 0.5 });
+        app.project.blueprint.set_state_machine(node, Some(actor), config.clone(), app.project.actors.len())?;
+        assert!(app.save());
+
+        let project = Project::open_existing(&app.project.root)?;
+        assert_eq!(project.blueprint.state_machines[&node], config);
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        app.show_sequencer = true;
+        app.select_actor(actor);
+        app.frame_selected();
+        let fps = app.project.sequence.fps;
+        let rig = app.project.assets[asset].mesh.rig.as_ref().unwrap().clone();
+        let size = [320, 180];
+        let opts = Options::for_format(folder.path(), "state-transition", size, 0, fps * 2, ExportFormat::PngSequence)?;
+        let movie = app.movie_snapshot(&opts)?;
+        let mut capture = Viewport::new_capture(&gpu);
+        let mut poses = Vec::new();
+        let mut frames = Vec::new();
+        for frame in [fps * 3 / 2, fps, fps * 3 / 4, fps] {
+            app.transport.seek(frame);
+            app.refresh_rig_poses(Some(actor));
+            let actual = app.posed_meshes[&actor].sample;
+            let world = movie.transforms_at(frame as f32)[actor];
+            assert_eq!(actual, movie.rig_pose_at(actor, &rig, frame as f32, world));
+            poses.push(rig.skin_sample(actual).unwrap().iter().map(|v| v.position).collect::<Vec<_>>());
+            let mut rgba = Vec::new();
+            movie.render(&mut capture, size, frame, frame as f32, None)?;
+            capture.read_rgba(size, &mut None, &mut rgba)?;
+            frames.push(rgba);
+        }
+        assert_ne!(poses[0], poses[1], "mid-transition should differ from the destination");
+        assert_ne!(poses[1], poses[2], "mid-transition should differ from the entry clip");
+        assert_eq!(poses[1], poses[3], "seeking back to a transition is deterministic");
+        assert_ne!(frames[0], frames[1]);
+        assert_eq!(frames[1], frames[3]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "native GPU for Blueprint skeletal viewport and movie pose"]
+    fn blueprint_clip_blend_matches_viewport_and_movie_after_reopen() -> Result<()> {
+        use crate::{blueprint::{NodeKind, Wire}, rig::{Playback, Section}};
+        let gpu = offscreen_gpu()?;
+        let folder = tempfile::tempdir()?;
+        let source = folder.path().join("two-clips.glb");
+        write_two_clip_fixture(&source)?;
         let mut project = Project::create(folder.path(), "Blueprint clip test")?;
         let asset = project.import(&source)?;
         let actor = project.place(asset)?;

@@ -14,7 +14,7 @@ use std::{
 
 pub const EXTENSIONS: &[&str] = &["glb", "gltf", "vrm", "vrma", "bvh", "fbx", "obj"];
 const VERTEX_LIMIT: usize = 3_000_000;
-const ALLOCATOR_LIMIT: usize = 256 * 1024 * 1024;
+pub(crate) const ALLOCATOR_LIMIT: usize = 256 * 1024 * 1024;
 const COLOR: [f32; 3] = [0.58, 0.68, 0.78];
 
 pub fn load(path: &Path) -> Result<Mesh> {
@@ -35,6 +35,9 @@ pub fn load(path: &Path) -> Result<Mesh> {
         let mut bytes = Vec::new();
         if ext == "bvh" {
             file.take(crate::rig::bvh::MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        } else if ext == "fbx" {
+            file.take(ALLOCATOR_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+            ensure!(bytes.len() <= ALLOCATOR_LIMIT, "FBX file exceeds 256 MiB");
         } else {
             file.read_to_end(&mut bytes)?;
         }
@@ -48,12 +51,36 @@ pub fn load(path: &Path) -> Result<Mesh> {
             let label = path.file_stem().unwrap_or_default().to_string_lossy();
             mesh.rig = Some(Arc::new(crate::rig::Rig::read_bvh(&bytes, &label)?));
         }
-        "fbx" => fbx_or_obj(&bytes, ufbx::FileFormat::Fbx, &mut mesh.vertices)?,
-        "obj" => fbx_or_obj(&bytes, ufbx::FileFormat::Obj, &mut mesh.vertices)?,
+        "fbx" => {
+            let scene = load_ufbx(&bytes, ufbx::FileFormat::Fbx)?;
+            let rig = match crate::rig::Rig::read_native_fbx(&scene, &mut mesh) {
+                Ok(rig) => rig,
+                Err(err) if !scene.meshes.is_empty() => {
+                    // Preserve the previous static-import workflow for an unsupported skin.
+                    mesh.vertices.clear();
+                    mesh.warnings.push(format!("FBX imported as static geometry: {err:#}"));
+                    None
+                }
+                Err(err) => return Err(err),
+            };
+            if let Some(rig) = rig {
+                mesh.rig = Some(Arc::new(rig));
+            } else {
+                for node in &scene.nodes {
+                    ufbx_node_triangles(node, &mut mesh.vertices, |_, _| Ok(()))?;
+                }
+            }
+        }
+        "obj" => {
+            let scene = load_ufbx(&bytes, ufbx::FileFormat::Obj)?;
+            for node in &scene.nodes {
+                ufbx_node_triangles(node, &mut mesh.vertices, |_, _| Ok(()))?;
+            }
+        }
         _ => unreachable!(),
     }
     ensure!(
-        matches!(ext.as_str(), "vrma" | "bvh") || !mesh.vertices.is_empty(),
+        mesh.rig.as_ref().is_some_and(|rig| rig.animation_only()) || !mesh.vertices.is_empty(),
         "the asset contains no supported nondegenerate triangles"
     );
     mesh.name = path
@@ -542,6 +569,7 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
             rig.add_vrm_preview_clips(&container.json);
         }
         rig.source = out.vertices.clone();
+        rig.calibrate_grounded_soles();
         if let Some(rest) = rig.pose(None, 0., 24) {
             out.vertices = rest;
             out.rig = Some(Arc::new(rig));
@@ -792,12 +820,14 @@ fn vec3(v: ufbx::Vec3) -> Vec3 {
     Vec3::new(v.x as f32, v.y as f32, v.z as f32)
 }
 
-fn fbx_or_obj(bytes: &[u8], format: ufbx::FileFormat, out: &mut Vec<Vertex>) -> Result<()> {
-    let scene = ufbx::load_memory(
+fn load_ufbx(bytes: &[u8], format: ufbx::FileFormat) -> Result<ufbx::SceneRoot> {
+    ufbx::load_memory(
         bytes,
         ufbx::LoadOpts {
             file_format: format,
-            ignore_animation: true,
+            ignore_animation: format != ufbx::FileFormat::Fbx,
+            inherit_mode_handling: ufbx::InheritModeHandling::HelperNodes,
+            clean_skin_weights: true,
             ignore_embedded: true,
             load_external_files: false,
             generate_missing_normals: true,
@@ -816,47 +846,53 @@ fn fbx_or_obj(bytes: &[u8], format: ufbx::FileFormat, out: &mut Vec<Vertex>) -> 
             ..Default::default()
         },
     )
-    .map_err(|e| anyhow!("could not parse {format:?}: {e:?}"))?;
+    .map_err(|e| anyhow!("could not parse {format:?}: {e:?}"))
+}
+
+pub(crate) fn ufbx_node_triangles(
+    node: &ufbx::Node, out: &mut Vec<Vertex>,
+    mut on_triangle: impl FnMut([usize; 3], usize) -> Result<()>,
+) -> Result<()> {
     let mut indices = Vec::new();
-    for node in &scene.nodes {
-        let Some(mesh) = node.mesh.as_deref() else {
+    let Some(mesh) = node.mesh.as_deref() else { return Ok(()); };
+    let world = &node.geometry_to_world;
+    let normals = ufbx::matrix_for_normals(world);
+    let mirrored = ufbx::matrix_determinant(world) < 0.;
+    ensure!(
+        mesh.num_triangles <= (VERTEX_LIMIT - out.len()) / 3,
+        "the asset exceeds the 1,000,000 triangle import limit"
+    );
+    for (i, face) in mesh.faces.iter().copied().enumerate() {
+        if face.num_indices < 3 || mesh.face_hole.get(i).copied().unwrap_or(false) {
             continue;
-        };
-        let world = &node.geometry_to_world;
-        let normals = ufbx::matrix_for_normals(world);
-        let mirrored = ufbx::matrix_determinant(world) < 0.;
-        ensure!(
-            mesh.num_triangles <= (VERTEX_LIMIT - out.len()) / 3,
-            "the asset exceeds the 1,000,000 triangle import limit"
-        );
-        for (i, face) in mesh.faces.iter().copied().enumerate() {
-            if face.num_indices < 3 || mesh.face_hole.get(i).copied().unwrap_or(false) {
-                continue;
-            }
-            let count = ufbx::triangulate_face_vec(&mut indices, mesh, face) as usize;
-            indices.truncate(count * 3);
-            let color = mesh
-                .face_material
-                .get(i)
-                .and_then(|&id| node.materials.get(id as usize))
-                .filter(|mat| mat.pbr.base_color.has_value)
-                .map(|mat| {
-                    let v = mat.pbr.base_color.value_vec4;
-                    [v.x as f32, v.y as f32, v.z as f32]
-                })
-                .unwrap_or(COLOR);
-            for c in indices.chunks_exact(3) {
-                let [a, b, c] = [c[0] as usize, c[1] as usize, c[2] as usize];
-                let ids = if mirrored { [a, c, b] } else { [a, b, c] };
-                let p = ids.map(|i| vec3(ufbx::transform_position(world, mesh.vertex_position[i])));
-                let n = ids.map(|i| {
-                    if mesh.vertex_normal.exists {
-                        vec3(ufbx::transform_direction(&normals, mesh.vertex_normal[i]))
-                    } else {
-                        Vec3::ZERO
-                    }
-                });
-                emit(out, p, n, color)?;
+        }
+        let count = ufbx::triangulate_face_vec(&mut indices, mesh, face) as usize;
+        indices.truncate(count * 3);
+        let color = mesh
+            .face_material
+            .get(i)
+            .and_then(|&id| node.materials.get(id as usize))
+            .filter(|mat| mat.pbr.base_color.has_value)
+            .map(|mat| {
+                let v = mat.pbr.base_color.value_vec4;
+                [v.x as f32, v.y as f32, v.z as f32]
+            })
+            .unwrap_or(COLOR);
+        for c in indices.chunks_exact(3) {
+            let [a, b, c] = [c[0] as usize, c[1] as usize, c[2] as usize];
+            let ids = if mirrored { [a, c, b] } else { [a, b, c] };
+            let p = ids.map(|i| vec3(ufbx::transform_position(world, mesh.vertex_position[i])));
+            let n = ids.map(|i| {
+                if mesh.vertex_normal.exists {
+                    vec3(ufbx::transform_direction(&normals, mesh.vertex_normal[i]))
+                } else {
+                    Vec3::ZERO
+                }
+            });
+            let first = out.len();
+            emit(out, p, n, color)?;
+            if out.len() != first {
+                on_triangle(ids, first)?;
             }
         }
     }
@@ -887,6 +923,82 @@ pub(crate) fn transformed_material_fixture() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_fbx_skin_matches_ufbx_evaluation_and_reopens() -> anyhow::Result<()> {
+        use crate::rig::{Playback, Section};
+        let dir = tempfile::tempdir()?;
+        let input = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/import/skinned-animated-panel.fbx");
+        let bytes = std::fs::read(&input)?;
+        let reference = super::load_ufbx(&bytes, ufbx::FileFormat::Fbx)?;
+        let stack = &reference.anim_stacks[0];
+        let mut project = crate::project::Project::create(dir.path(), "Native FBX skin")?;
+        let asset = project.import(&input)?;
+        let actor = project.place(asset)?;
+        let rig = project.assets[asset].mesh.rig.as_ref().unwrap();
+        assert_eq!(rig.clips.len(), 1);
+        assert!(rig.clips[0].name.contains("Step and bend"));
+        let fps = project.sequence.fps;
+        let duration = rig.clips[0].duration;
+        let playback = Playback { start_frame: 3, repeat: false, ..Playback::new(0) };
+        project.actors[actor].animation_sections = vec![Section { playback, end: 3 + (duration * fps as f32).ceil() as u32 + 1 }];
+        project.save()?;
+        let reopened = crate::project::Project::open_existing(&project.root)?;
+        let rig = reopened.assets[asset].mesh.rig.as_ref().unwrap();
+        let item = &reopened.actors[actor];
+        assert_eq!(item.animation_sections[0].playback, playback);
+        let mut ends = Vec::new();
+        for time in [0., duration * 0.5, duration] {
+            let scene = ufbx::evaluate_scene(&reference, &stack.anim, stack.time_begin + f64::from(time),
+                ufbx::EvaluateOpts { evaluate_skinning: true, ..Default::default() })
+                .map_err(|e| anyhow::anyhow!("ufbx evaluator: {e:?}"))?;
+            let mut expected = Vec::new();
+            for node in &scene.nodes {
+                let Some(mesh) = node.mesh.as_deref() else { continue; };
+                let mut scratch = Vec::new();
+                super::ufbx_node_triangles(node, &mut scratch, |indices, _| {
+                    for i in indices {
+                        let v = mesh.skinned_position[i];
+                        let world = if mesh.skinned_is_local {
+                            ufbx::transform_position(&node.geometry_to_world, v)
+                        } else { v };
+                        expected.push(super::vec3(world));
+                    }
+                    Ok(())
+                })?;
+            }
+            let sample = item.rig_sample(rig, 3. + time * fps as f32, fps);
+            let actual = rig.skin_sample(sample).unwrap();
+            assert_eq!(actual.len(), 12);
+            assert_eq!(expected.len(), actual.len());
+            for (vertex, expected) in actual.iter().zip(expected) {
+                let p = glam::Vec3::from_array(vertex.position);
+                assert!(p.distance(expected) < 0.002, "time {time}: Rust3D {p:?}, ufbx {expected:?}");
+            }
+            ends.push(actual);
+        }
+        assert!(ends[0].iter().zip(&ends[2]).any(|(a, b)| {
+            glam::Vec3::from_array(a.position).distance(glam::Vec3::from_array(b.position)) > 0.4
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn skeleton_only_fbx_is_a_non_placeable_humanoid_take() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/import/skeleton-only-animated.fbx");
+        let mut project = crate::project::Project::create(dir.path(), "Native FBX motion")?;
+        let asset = project.import(&input)?;
+        assert!(project.assets[asset].animation_only());
+        assert!(project.assets[asset].mesh.vertices.is_empty());
+        assert!(project.place(asset).is_err());
+        let rig = project.assets[asset].mesh.rig.as_ref().unwrap();
+        assert_eq!(rig.retarget_sources().len(), 1);
+        assert!(rig.retarget_sources()[0].name.contains("Step and bend"));
+        Ok(())
+    }
+
 
     #[test]
     fn imports_and_reopens_glb_larger_than_old_file_limit() -> Result<()> {

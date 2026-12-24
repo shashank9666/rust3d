@@ -295,7 +295,7 @@ impl Editor {
                         }
                         let world = world_at(pose, procedural);
                         let posed = rig.and_then(|r| {
-                            r.skin_sample(self.project.blueprint.pose_sample(
+                            r.skin_sample(self.project.character_pose_sample(
                                 id, actor, r, frame as f32, seq.fps, world, Some(eye),
                             ))
                         });
@@ -340,7 +340,7 @@ impl Editor {
             let position = match target {
                 Some(TrailTarget::Joint(node)) => rig.and_then(|rig| {
                     let world = authored_world(frame);
-                    let pose = self.project.blueprint.pose_sample(
+                    let pose = self.project.character_pose_sample(
                         id, actor, rig, frame as f32, seq.fps, world, Some(eye),
                     );
                     rig.joint_position(pose, node).map(|p| world.transform_point3(p))

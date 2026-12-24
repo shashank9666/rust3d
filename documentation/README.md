@@ -13,6 +13,8 @@
 | [Animation and cameras](animation-and-cameras.md) | Timeline, rigged characters, dialogue, lenses and cuts |
 | [Animation authoring rules for AI editors](animation-authoring-rules.md) | Natural walking, contact, acting, dialogue, curves and QA |
 | [Shared skeletons and sockets](skeletons-and-sockets.md) | Skeleton files, joint search, virtual bones, prop attachments and hand IK |
+| [Hand Follow](hand-follow.md) | Bake an editable hand constraint against a moving prop |
+| [Automatic lip sync](automatic-lip-sync.md) | Turn a local speech WAV into editable mouth cues with Rhubarb |
 | [Motion and measurement](motion-and-measurement.md) | Transform retiming, onion skins, motion trails, Game View and measurement |
 | [Rendering and export](rendering-and-export.md) | Preview settings, image sequences, movies and troubleshooting |
 | [Renderer Preview](renderer-preview.md) | Custom shaders, MCP, and experimental rendering |

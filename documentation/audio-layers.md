@@ -1,7 +1,7 @@
 # Sequencer audio lanes
 
 Open Sequencer and choose **Audio > Add or replace WAV** to set primary dialogue.
-This is the only lane referenced by **Import Mouth Cues**. Choose **Add audio layer**
+**Import Dialogue Mouth Cues** uses this lane; [automatic lip sync](automatic-lip-sync.md) can analyze any lane. Choose **Add audio layer**
 at the playhead for up to seven additional WAV lanes, with or without primary
 dialogue. A layer does not replace dialogue or modify other audio or mouth keys.
 

@@ -1375,6 +1375,8 @@ pub struct Actor {
     pub(crate) smooth_face: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) spring_bones: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) landscape_foot_ik: bool,
     #[serde(default, skip_serializing_if = "crate::pose_ik::HandKeys::is_empty")]
     pub left_hand_keys: crate::pose_ik::HandKeys,
     #[serde(default, skip_serializing_if = "crate::pose_ik::HandKeys::is_empty")]
@@ -1681,6 +1683,7 @@ impl Actor {
             || !self.right_hand_pole_keys.is_empty()
             || !self.right_hand_ik_blend.is_empty()
             || self.spring_bones
+            || self.landscape_foot_ik
             || !self.foot_keys.is_empty()
             || !self.foot_target_keys.is_empty()
             || !self.foot_pole_keys.is_empty()
@@ -2847,6 +2850,7 @@ impl Project {
             body_pose_keys: Default::default(),
             smooth_face: false,
             spring_bones: false,
+            landscape_foot_ik: false,
             left_hand_keys: Default::default(),
             left_hand_pole_keys: Default::default(),
             left_hand_ik_blend: Default::default(),
@@ -2957,6 +2961,24 @@ impl Project {
         let actor = self.actors.get(index)?.visible.then_some(&self.actors[index])?;
         let ground = crate::physics::GroundTransform::new(actor.transform())?;
         Some((index, ground, self.terrain.as_ref()?))
+    }
+
+    pub(crate) fn character_pose_sample(
+        &self,
+        index: usize,
+        actor: &Actor,
+        rig: &crate::rig::Rig,
+        frame: f32,
+        fps: u32,
+        world: Mat4,
+        eye: Option<Vec3>,
+    ) -> crate::rig::Sample {
+        let mut sample = self.blueprint.pose_sample(index, actor, rig, frame, fps, world, eye);
+        if actor.landscape_foot_ik {
+            let ground = self.physics_landscape().map(|(_, map, terrain)| (map, terrain));
+            rig.apply_landscape_foot_ik(actor, world, ground, &mut sample);
+        }
+        sample
     }
 
     pub fn terrain_local_height(&self, x: f32, z: f32) -> Option<f32> {

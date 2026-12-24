@@ -5,13 +5,19 @@
 | **.gltf** | glTF 2.0 meshes, skins and supported embedded transform and raw blend-shape clips. Local buffer and PNG/JPEG sidecars are packed into a self-contained GLB in the project's Content folder. Accepted base64 data URIs are packed too. Remote URLs, paths outside the asset folder and unsupported compression are rejected. |
 | **.glb / .vrm** | Embedded glTF geometry, skinning and skeletal transform clips; compatible VRM avatars also expose their supported expression controls. Supported raw morph-weight curves play with the original skinned mesh. |
 | **.vrma** | VRM Animation 1.0 humanoid rotation channels, plus optional hip travel. The file must contain real VRMC_vrm_animation metadata and an embedded binary buffer. Motion sources cannot be added to the scene as meshes. |
-| **.fbx** | Static geometry only. Rigged FBX animation, skinning, and FBX animation export are not supported by this importer. Use the optional [Blender conversion tool](fbx-conversion.md) for baked skeletal motion. |
+| **.fbx** | Static meshes, native linear/rigid skinning, and embedded skeletal takes. Named humanoid skeleton-only takes can be retargeted. No FBX morphs, cameras, textures, or animation export. |
+
+## Native FBX skeletal animation
+
+Import the FBX directly and place the mesh. Select an embedded take on its **Skeletal Animation** row; it blends and saves as an ordinary skeletal clip. A skeleton-only file with recognizable humanoid joints appears as a non-placeable source in **Project Motion Library**. Recognizable humanoid takes from a skinned FBX can also be used there. No conversion process runs on import.
+
+Rust3D uses [ufbx](https://github.com/ufbx/ufbx) to resolve pivots, rotation order, bind matrices, and Y-up metre units. Takes sample local translation/rotation/scale at roughly 60 Hz with both endpoints kept. Sharp steps and procedural rigs should be baked before import. A supported mesh uses one linear or rigid deformer with the four strongest weights per point. More influences are renormalized, and unsupported skins such as dual-quaternion import only the static geometry with a warning, rather than silently changing skin mode. The importer bounds FBX file size, nodes, clips, samples and keys. Blend shapes, cameras, lights, textures, vertex caches, and FBX animation export are not part of this path. The [optional Blender converter](fbx-conversion.md) remains available as an alternative for skeletal assets outside these limits.
 
 ## Embedded blend-shape animation
 
 Select the original imported skinned actor and play its embedded clip using **Skeletal Animation**, or put that embedded clip on its Sequencer row. Custom blend shapes keep their imported names; morph curves blend with clip transitions and survive project reopen. LINEAR, STEP and CUBICSPLINE weight samplers are supported, including morph-only clips. Author a **Blend Shapes** track on that actor to override that entire raw channel, including an explicit zero.
 
-This path supports unambiguous raw blend shapes on skinned glTF meshes that have a single node instance, using Rust3D's 0–1 weight range. It does not animate canonical VRM expression bindings from those mesh weights, apply mesh default weights, or import native FBX animation. Unsupported or malformed morph weight channels leave skeletal animation available; see import warnings. [Epic Morph Target Pipeline reference](https://dev.epicgames.com/documentation/unreal-engine/fbx-morph-target-pipeline-in-unreal-engine).
+This path supports unambiguous raw blend shapes on skinned glTF meshes that have a single node instance, using Rust3D's 0–1 weight range. It does not animate canonical VRM expression bindings from those mesh weights, apply mesh default weights, or import FBX morph animation. Unsupported or malformed morph weight channels leave skeletal animation available; see import warnings. [Epic Morph Target Pipeline reference](https://dev.epicgames.com/documentation/unreal-engine/fbx-morph-target-pipeline-in-unreal-engine).
 
 ## Reuse named blend-shape curves on another skinned mesh
 

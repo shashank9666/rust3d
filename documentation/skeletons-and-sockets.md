@@ -31,6 +31,12 @@ Expand **Skeleton tree**, search source names or saved aliases, and select a ski
 
 With a shared profile, enter a short name and click **Save alias**. **Clear alias** restores the source label. Aliases are undoable, search-friendly, and shared across compatible meshes in the level. They survive project save/reopen and profile JSON export/import. They change only authoring labels, never hierarchy parents, skin weights, retargeting, animation, or saved socket joint IDs. Joint reparenting and bone LOD authoring are not supplied by this inspector.
 
+## Author a far deformation LOD
+
+In a shared profile, select a secondary joint in **Skeleton tree** and click **Mark branch for far LOD**. This marks that joint and all its skin descendants, including through non-skin helpers. Choose a distance in **Far deformation LOD** and click **Save far LOD**. **Clear marked joints** followed by **Save far LOD** restores full detail at all distances. Invalid selections, including root branches or joints used by saved sockets, do not change the profile.
+
+At the threshold or farther, perspective viewport and movie skinning use the retained ancestor's motion for the selected branches. Rest appearance is preserved. The saved skin, animation and rig stay intact, so joint inspection, contact solving and attachment evaluation still have their original controls. Inspect the result both near and far before using it in a shot. This is one discrete deformation tier (up to 32 selected joints), not topology editing, automatic bone selection, mesh simplification, a reduced GPU buffer or a guarantee of better frame times. Orthographic views and the isolated animation workspace always show full-detail deformation. Rig overlays still show the full skeleton. The workflow is informed by [Epic's Skeletal Mesh LODs guide](https://dev.epicgames.com/documentation/en-us/unreal-engine/skeletal-mesh-lods-in-unreal-engine).
+
 ## Share a profile
 
 Compatible meshes in the same level use the same profile automatically. They must have identical node order, parents, rest matrices, skin joint indices and humanoid bindings. Material differences are allowed. The mesh keeps its own skin weights and animation data.
@@ -44,9 +50,10 @@ Run from the source directory with the Rust toolchain installed.
 ```powershell
 cargo test --locked skeleton::tests::animated_attachment_roundtrip
 cargo test --locked socket_editor_roundtrip -- --ignored
+cargo test --locked bone_lod -- --include-ignored
 ```
 
-The second test requires a graphics adapter. The optional character test reads a local VRM selected by the user. It does not package that model.
+The last two commands include tests that require a graphics adapter. The optional character test reads a local VRM selected by the user. It does not package that model.
 
 ```powershell
 $env:RUST3D_CHARACTER = Read-Host "Absolute path of a VRM with a right hand and a supported left arm"

@@ -14,8 +14,12 @@ fn track_matches(query: &str, labels: &[&str]) -> bool {
         labels.iter().any(|label| label.to_lowercase().contains(term))
     })
 }
+#[path = "hand_follow.rs"]
+mod hand_follow;
 #[path = "face_controls.rs"]
 mod face_controls;
+#[path = "lip_sync.rs"]
+pub(super) mod lip_sync;
 #[path = "body_controls.rs"]
 mod body_controls;
 #[path = "skeletal_sections.rs"]
@@ -665,8 +669,9 @@ impl Editor {
             return;
         }
         ui.separator();
+        self.lip_sync_controls(ui, actor);
         if self.project.sequence.dialogue.is_none() {
-            ui.weak("Add a dialogue WAV to import timed mouth cues.");
+            ui.weak("Add a primary dialogue WAV to import manually timed mouth cues.");
             return;
         }
         #[cfg(target_os = "windows")]
@@ -1057,6 +1062,7 @@ impl Editor {
                 if !map.is_empty() { map.clear(); self.record_edit(if right { "Edit Right Hand IK" } else { "Edit Left Hand IK" }, before); }
             }
         });
+        self.hand_follow_menu(ui, actor, frame, right);
     }
 
     pub(super) fn edit_hand_pole(&mut self, index: usize, frame: u32, pole: Option<Vec3>, right: bool) -> bool {
@@ -1273,7 +1279,7 @@ impl Editor {
         let rig = self.project.assets.get(item.asset).and_then(|asset| asset.mesh.rig.as_ref())
             .filter(|rig| rig.supports_foot(foot)).context("This rig has no mapped leg for the chosen foot")?;
         let world = self.widget_ui.actor_transform(actor, self.actor_visual_transform(actor, item));
-        let sample = item.evaluated_rig_sample(rig, frame as f32, self.project.sequence.fps, || world);
+        let sample = self.project.character_pose_sample(actor, item, rig, frame as f32, self.project.sequence.fps, world, None);
         let pose = world * rig.foot_transform(sample, foot).context("Could not evaluate this foot")?;
         let position = pose.w_axis.truncate();
         let plant = crate::rig::similarity_rotation(pose).map_or(FootKey::Plant(position),
@@ -1287,6 +1293,27 @@ impl Editor {
         self.dirty = true;
         self.record_edit("Hold Foot Through Clip Blend", before);
         Ok(release)
+    }
+
+    fn landscape_foot_ik_control(&mut self, ui: &mut egui::Ui, index: usize) {
+        let actor = &self.project.actors[index];
+        let capable = self.project.assets[actor.asset].mesh.rig.as_ref()
+            .is_some_and(|rig| rig.supports_landscape_foot_ik());
+        let mut enabled = actor.landscape_foot_ik;
+        let checkbox = ui.add_enabled(capable || enabled, egui::Checkbox::new(&mut enabled, "Landscape Foot Placement"))
+            .on_hover_text("Follow the visible upright Landscape near the sole. A foot with manual IK or plant keys stays fully authored.");
+        #[cfg(test)]
+        ui.data_mut(|data| data.insert_temp(egui::Id::new("test-landscape-foot-ik"), checkbox.rect));
+        if checkbox.changed() {
+            let before = self.history_snapshot();
+            self.project.actors[index].landscape_foot_ik = enabled;
+            self.transport.pause();
+            self.dirty = true;
+            self.record_edit("Landscape Foot Placement", before);
+        }
+        if enabled && self.project.physics_landscape().is_none() {
+            ui.weak("Requires a visible, upright Landscape.");
+        }
     }
 
     pub(super) fn foot_plants_menu(&mut self, ui: &mut egui::Ui, index: usize, frame: u32, only: Option<crate::pose_ik::Foot>) {
@@ -1322,7 +1349,7 @@ impl Editor {
                     .unwrap_or(default_frames);
                 ui.horizontal(|ui| {
                     if ui.button("Plant Current Foot").on_hover_text("Hold the current foot position and angle through body motion.").clicked() {
-                        let sample = actor.evaluated_rig_sample(rig, frame as f32, self.project.sequence.fps, || world);
+                        let sample = self.project.character_pose_sample(index, actor, rig, frame as f32, self.project.sequence.fps, world, None);
                         if let Some(pose) = rig.foot_transform(sample, foot) {
                             let pose = world * pose;
                             let position = pose.w_axis.truncate();
@@ -1404,7 +1431,7 @@ impl Editor {
                 if ui.add_enabled(self.project.terrain_actor().is_some(), egui::Button::new("Plant on Landscape"))
                     .on_hover_text("Align the sole to a nearby floor or slope. Needs mapped ankle and toe bones.").clicked()
                 {
-                    let sample = actor.evaluated_rig_sample(rig, frame as f32, self.project.sequence.fps, || world);
+                    let sample = self.project.character_pose_sample(index, actor, rig, frame as f32, self.project.sequence.fps, world, None);
                     let key = rig.foot_transform(sample, foot).and_then(|pose| {
                         let pose = world * pose;
                         let scale = world.y_axis.truncate().length();
@@ -1870,6 +1897,7 @@ impl Editor {
                             });
                         }
                     });
+                    self.landscape_foot_ik_control(ui, actor);
                     self.foot_plants_menu(ui, actor, frame, None);
                 } else {
                     ui.weak("Select a rigged actor.");

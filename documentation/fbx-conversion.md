@@ -1,6 +1,6 @@
 # Bring a baked FBX animation into Rust3D
 
-Rust3D's direct **FBX** import is static geometry. For a rigged and animated FBX, this optional local converter uses Blender's FBX importer and glTF exporter to produce an animated **GLB**. The converter does not run inside Rust3D.
+Rust3D directly imports supported [skeletal FBX takes and linear skinning](animation-interchange.md#native-fbx-skeletal-animation). For assets outside the native path, this optional local converter uses Blender's FBX importer and glTF exporter to produce an animated **GLB**. The converter does not run inside Rust3D.
 
 ## Convert
 

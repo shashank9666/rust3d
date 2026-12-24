@@ -103,6 +103,15 @@ impl Dialogue {
         root.join("Content").join("Audio").join(format!("{}.wav", self.id))
     }
 
+    pub(crate) fn read_source(&self, root: &Path) -> Result<Vec<u8>> {
+        self.validate()?;
+        let data = read_bounded(&self.media_path(root)).context("Imported WAV is missing or cannot be read")?;
+        let wave = Wave::parse(&data)?;
+        ensure!(wave.sample_count() == self.samples && wave.rate == self.rate,
+            "Audio WAV changed since import; add it again");
+        Ok(data)
+    }
+
     pub fn end_frame(&self, fps: u32) -> u32 {
         self.start
             + (u64::from(self.samples) * u64::from(fps)).div_ceil(u64::from(self.rate)) as u32

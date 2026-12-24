@@ -111,6 +111,56 @@ impl Project {
         Ok(distance)
     }
 
+    /// Extract translation and planar heading into editable actor keys.
+    /// Compensate the first-frame hip pivot so the baked pose does not jump.
+    pub(crate) fn bake_root_heading(&mut self, actor: usize) -> Result<(Section, f32)> {
+        let item = self.actors.get(actor).context("Select a rigged character")?;
+        let [mut clip] = item.animation_sections.as_slice() else {
+            anyhow::bail!("Select a character with exactly one body section");
+        };
+        ensure!(self.sequence.tracks.get(&actor).is_none_or(|keys| keys.is_empty()),
+            "The existing Transform track was left untouched");
+        ensure!(self.sequence.time_dilation.is_empty(),
+            "Bake heading before adding sequence time dilation");
+        ensure!(!self.blueprint.affects_actor(actor) && !item.landscape_foot_ik,
+            "Disable procedural Transform and landscape placement before baking heading");
+        ensure!(!item.physics.is_some_and(|p| p.enabled)
+            && !self.sequence.socket_attachments.contains_key(&actor),
+            "Disable simulated motion and prop attachment before baking");
+        ensure!(item.left_hand_keys.is_empty() && item.right_hand_keys.is_empty()
+            && item.left_hand_pole_keys.is_empty() && item.right_hand_pole_keys.is_empty()
+            && item.foot_keys.is_empty() && item.foot_target_keys.is_empty()
+            && item.foot_pole_keys.is_empty() && item.body_pose_keys.is_empty()
+            && !item.spring_bones,
+            "Bake heading before authoring IK, FK offsets or spring simulation");
+        ensure!(item.rotation.x.rem_euclid(360.).min((-item.rotation.x).rem_euclid(360.)) < 1e-4
+            && item.rotation.z.rem_euclid(360.).min((-item.rotation.z).rem_euclid(360.)) < 1e-4,
+            "Keep the actor upright before baking planar heading");
+        let world = item.transform();
+        ensure!(crate::rig::similarity_rotation(world).is_some(),
+            "Baking heading requires uniform actor scale");
+        let rig = self.assets[item.asset].mesh.rig.as_ref().context("The selected actor has no rig")?;
+        let last = clip.end.saturating_sub(1).min(self.sequence.last_frame());
+        let (reference, frames) = rig.root_yaw_frames(clip.playback, last, self.sequence.fps)?;
+        let pivot = frames[0].position;
+        let base = Pose::capture(item);
+        let mut sequence = self.sequence.clone();
+        let degrees = frames.last().unwrap().yaw.to_degrees();
+        for (frame, root) in (clip.start()..=last).zip(frames) {
+            let corrected = root.position - glam::Quat::from_rotation_y(root.yaw) * pivot;
+            sequence.key(actor, frame, Pose {
+                position: base.position + world.transform_vector3(corrected),
+                rotation: Vec3::new(0., base.rotation.y + root.yaw.to_degrees(), 0.),
+                ..base
+            })?;
+        }
+        sequence.set_interpolation(actor, last, Interpolation::Hold);
+        clip.playback.root_yaw_reference = Some(reference);
+        self.sequence = sequence;
+        self.actors[actor].animation_sections[0] = clip;
+        Ok((clip, degrees))
+    }
+
     /// Starts at the actor's current position and stays at the final position.
     /// Intentionally limited to one non-looping section and an unkeyed actor:
     /// retiming or blending a baked path should not silently rewrite other keys.

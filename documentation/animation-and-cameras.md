@@ -45,7 +45,7 @@ Use **Cine Camera > Details > Exposure > Override Viewport Exposure** to set a f
 
 1. Import and place a compatible rigged GLB or VRM. Use **Skeletal Animation** to pick an embedded clip, or add a clip section in Sequencer.
 2. Move, trim and overlap clip sections for timing and blending. Keep world travel on the Transform track. For an in-place clip, leave hip travel off. Use authored foot plants at stance changes; retargeting does not add them automatically.
-3. On a compatible VRM character, use **Pose** to key a left-hand target. The target works in model space and is limited by arm reach. Use **Mouth** to key vowel expressions or import timed mouth cues as editable keys. This is not automatic lip sync.
+3. On a compatible VRM character, use **Pose** to key a left-hand target. The target works in model space and is limited by arm reach. Use **Mouth** to key vowel expressions, import timed mouth cues, or [generate editable mouth keys from a speech WAV](automatic-lip-sync.md) with the optional offline Rhubarb recognizer.
 4. Use **Audio → Add or replace WAV** to place dialogue. MP4 mixes the audio when the export overlaps the section. On Windows, **Audio > Preview Dialogue Audio** plays it through the default audio device during normal-speed playback. **Audible Scrubbing** plays an 80 ms, edge-faded grain when a paused playhead moves. Pause, closing/hiding Sequencer, project switching and project/import/preferences dialogs stop the preview. Shuttle playback is silent. These session-only switches do not mute exported audio. Device/file errors appear in Audio and the status bar; no device volume is changed.
 5. **Freeze Pose as Static Mesh** saves a separate GLB of the current pose. It does not export timeline animation.
 6. The animation node editor connects time and math to actor transform offsets for procedural motion.
@@ -63,6 +63,12 @@ The shared pose evaluator applies VRM 1.0 aim, roll and rotation constraints aft
 ## Foot plants
 
 On a compatible VRM or humanoid GLB, use **Sequencer → Pose → Plant Current Foot** under Left or Right Foot Plant. Move the character with the Transform track, then add **Release** at toe-off. Filled markers plant; hollow markers release. A plant holds the ankle position in world space until release or a new plant, subject to the leg's reach. New plants on compatible rigs also hold ankle orientation. Set the release duration (1-120 timeline frames) next to **Release**. To change a saved fade, seek to its release marker, adjust the duration and click **Update Release**. Existing four-frame and instant-release keys retain their previous behavior until edited. A new plant interrupts the fade. Plant Current Foot itself does not detect the ground, lift the heel or compensate the hips. For a slope-aligned plant and a separate authored toe-off, see Plant on Landscape below. Rigs need a mapped, consecutive thigh → shin → ankle chain without nonuniform joint scaling.
+
+### Extract root travel and heading
+
+In **Animation → Clips**, choose **Bake Root Travel and Heading** on a character with one non-looping section and no existing Transform keys. Rust3D moves the mapped hip's translation and up-axis turn to editable actor keys and locks the sampled skeleton to its first hip position and heading. The tool respects source trim, speed, and phase. The imported clip is unchanged, and one Undo restores both the section and actor track.
+
+Use an upright, uniformly scaled actor with a static hip parent and no separate skinned branches or unskinned geometry. Bake before adding time dilation, authored IK/FK, or spring simulation. This is a sampled cinematic bake: full turns unwrap across ±180°, integer-frame poses are preserved, and in-between transforms interpolate. Retime the two tracks together. Looping yaw, evaluating arbitrary root bones, and automatic gameplay extraction are not part of this tool.
 
 ### Keep a support foot planted across a clip blend
 
@@ -120,6 +126,10 @@ Baking requires a single non-looping section, an empty Transform track, and no s
 ### Plant a foot on a slope
 
 In **Pose > Left/Right Foot Plant**, choose **Plant on Landscape** at a stance frame. Rust3D samples a small patch below the ankle, aligns the sole and holds the toes, then saves an editable world-space contact. Use **Release** at toe-off. A contact fades out as the leg moves out of reach. This requires a nearby, visible Landscape and a mapped ankle/toe with usable sole weights; it does not automatically find stance frames or probe arbitrary imported meshes during playback.
+
+**Landscape Foot Placement** in **Sequencer > Pose** is an optional per-character setting for near-ground feet. With a visible upright Landscape and a rig with mapped ankle/toe joints and usable sole weights, it aligns the near-ground sole to the sampled slope. It fades away for lifted swing feet and outside a small support patch. A foot with any authored plant, target, pole or IK blend keys is left entirely to those keys, including before and after a contact. The other foot can still follow the terrain. Preview and movie export use the same stateless placement at the sampled pose; toggling it is undoable. Old projects default to off.
+
+This is **not** foot locking: the character's travel and gait still control horizontal motion. The placement does not solve hip height, infer support phases, collide with arbitrary props, follow animated Landscape transforms, or run while the actor is driven by rigid-body simulation. Use explicit plants and toe roll for timed contact.
 
 For toe-off, seek later than the grounded key and choose **Key Toe Roll** in the same foot menu. The angle and duration control a smooth heel lift around the mapped toe joint. Use **Release** after the roll to blend back to the clip. **Update Toe Roll** adjusts an existing roll at its key. A roll stores its own copy of the prior stance; update the roll if you reposition that stance. The tool does not infer heel strike or toe-off, compensate the pelvis, or solve collisions with shoe geometry. A contact can still lose reach. For the slope-alignment workflow reference, see [Epic's Pose Warping documentation](https://dev.epicgames.com/documentation/unreal-engine/pose-warping-in-unreal-engine?lang=en-US).
 

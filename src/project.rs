@@ -2203,12 +2203,6 @@ impl Project {
         &self.retargeted
     }
 
-    pub(crate) fn material_overrides(
-        &self,
-    ) -> &std::collections::BTreeMap<usize, std::collections::BTreeMap<usize, crate::mesh::MaterialParams>> {
-        &self.material_overrides
-    }
-
     pub fn rename_asset(&mut self, index: usize, new_name: &str) -> Result<()> {
         let trimmed = new_name.trim();
         ensure!(

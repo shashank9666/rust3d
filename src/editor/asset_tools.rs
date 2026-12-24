@@ -130,7 +130,6 @@ impl AssetToolsStore {
 pub(super) struct AssetSizeEntry {
     pub index: usize,
     pub name: String,
-    pub file: String,
     pub vertex_bytes: usize,
     pub texture_bytes: usize,
     pub rig_bytes: usize,
@@ -146,7 +145,6 @@ impl AssetSizeEntry {
 }
 
 pub(super) struct AssetDependencies {
-    pub asset_index: usize,
     pub materials: Vec<String>,
     pub textures: Vec<(String, u32, u32)>,
     pub retarget_sources: Vec<usize>,
@@ -180,7 +178,6 @@ pub(super) struct AssetToolsUi {
     smart_name: String,
     smart_query: String,
     folder_color_pick: [u8; 3],
-    selected_folder_key: String,
     source_input: String,
     last_watch_poll: Option<Instant>,
     watch_mtimes: BTreeMap<String, SystemTime>,
@@ -233,7 +230,6 @@ pub(super) fn compute_size_map(project: &Project) -> Vec<AssetSizeEntry> {
             AssetSizeEntry {
                 index,
                 name: asset.name.clone(),
-                file: asset.file.clone(),
                 vertex_bytes,
                 texture_bytes,
                 rig_bytes,
@@ -303,7 +299,6 @@ pub(super) fn build_asset_dependencies(project: &Project, index: usize) -> Optio
     }
 
     Some(AssetDependencies {
-        asset_index: index,
         materials,
         textures,
         retarget_sources,
@@ -1384,9 +1379,9 @@ mod tests {
 
         // Migration to another project preserves asset and overrides safely.
         let dest_dir = tempfile::tempdir()?;
-        let _dest = Project::create(dest_dir.path(), "Dest Project")?;
-        let new_slot = project.migrate_asset_to_project(imported, dest_dir.path())?;
-        let reopened = Project::open_existing(dest_dir.path())?;
+        let dest = Project::create(dest_dir.path(), "Dest Project")?;
+        let new_slot = project.migrate_asset_to_project(imported, &dest.root)?;
+        let reopened = Project::open_existing(&dest.root)?;
         assert!(reopened.assets.get(new_slot).is_some());
         let _ = project.place_scene_actor(SceneActorKind::PointLight, Vec3::ZERO)?;
         Ok(())

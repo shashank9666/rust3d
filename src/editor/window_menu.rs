@@ -184,7 +184,11 @@ impl Editor {
                         }
                     });
                 }
-                if m(&["Level Editor", "World Partition"]) { unavailable(ui, "World Partition"); }
+                if m(&["Level Editor", "World Partition"])
+                    && button(ui, "World Partition", self.large_worlds.partition_open, "window-world-partition")
+                {
+                    self.large_worlds.partition_open = !self.large_worlds.partition_open;
+                }
                 if m(&["Level Editor", "Post Effects"]) {
                     if button(ui, "Post Effects", false, "window-post-effects") {
                         self.open_post_effects(ui.ctx());
@@ -212,7 +216,11 @@ impl Editor {
                 {
                     self.hlod_outliner.open = !self.hlod_outliner.open;
                 }
-                if m(&["Level Editor", "Layers"]) { unavailable(ui, "Layers"); }
+                if m(&["Level Editor", "Layers"])
+                    && button(ui, "Layers", self.large_worlds.layers_open, "window-layers")
+                {
+                    self.large_worlds.layers_open = !self.large_worlds.layers_open;
+                }
                 if m(&["Level Editor", "Levels"]) {
                     if button(ui, "Levels", false, "window-levels") { self.file_command(commands::Action::LevelOpen); }
                 }
@@ -224,7 +232,11 @@ impl Editor {
                 if m(&["Level Editor", "Place Actors"]) {
                     if button(ui, "Place Actors", self.add_menu.panel_open, "window-place") { self.add_menu.panel_open = !self.add_menu.panel_open; }
                 }
-                if m(&["Level Editor", "Variant Manager"]) { unavailable(ui, "Variant Manager"); }
+                if m(&["Level Editor", "Variant Manager"])
+                    && button(ui, "Variant Manager", self.large_worlds.variant_open, "window-variant-manager")
+                {
+                    self.large_worlds.variant_open = !self.large_worlds.variant_open;
+                }
                 if m(&["Level Editor", "World Settings"]) {
                     if button(ui, "World Settings", !self.chrome.hide_sidebar && !self.window_ui.hide_details && self.chrome.world, "window-world") { self.show_world_window(); }
                 }

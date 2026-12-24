@@ -721,6 +721,7 @@ impl MovieScene {
         let adjustments = self
             .blueprint
             .evaluate_subframe(subframe, self.sequence.fps);
+        let subframe = self.sequence.dilated_frame(subframe);
         let time = subframe / self.sequence.fps.max(1) as f32;
         let physics = self.physics.borrow_mut().transforms(time, |x, z| {
             let (map, terrain) = self.physics_ground.as_ref()?;
@@ -746,6 +747,7 @@ impl MovieScene {
         temporal: Option<(usize, usize)>,
         velocity_window: Option<(f32, f32)>,
     ) -> Result<()> {
+        let subframe = self.sequence.dilated_frame(subframe);
         let time = subframe / self.sequence.fps.max(1) as f32;
         let transforms = self.transforms_at(subframe);
         let (camera, config) = self.view_at_camera(camera_index, subframe, &transforms);
@@ -806,7 +808,7 @@ impl MovieScene {
         viewport.cloud_time = time;
         viewport.set_timeline_scene_effects(
             self.actors.iter().zip(&transforms).enumerate()
-                .filter(|(_, (actor, _))| actor.visible)
+                .filter(|(_, (actor, _))| actor.visible && actor.spawn_visible(frame))
                 .map(|(index, (actor, &transform))| (index, actor, transform)),
             &self.sequence, &self.blueprint, true, None,
         );
@@ -836,11 +838,16 @@ impl MovieScene {
             .zip(&transforms)
             .enumerate()
             .filter_map(|(i, (mesh, &transform))| {
-                mesh.as_ref().map(|mesh| Instance {
-                    mesh: posed.get(&i).unwrap_or(mesh),
-                    transform,
-                    selected: false,
-                })
+                self.actors
+                    .get(i)
+                    .is_some_and(|a| a.spawn_visible(frame))
+                    .then_some(mesh.as_ref())
+                    .flatten()
+                    .map(|mesh| Instance {
+                        mesh: posed.get(&i).unwrap_or(mesh),
+                        transform,
+                        selected: false,
+                    })
             })
             .collect();
         if let Some((open, close)) = velocity_window {

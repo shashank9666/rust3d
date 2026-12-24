@@ -2362,6 +2362,7 @@ mod tests {
             outliner_folder: None,
             outliner_order: None,
             material_tint: None,
+            world: Default::default(),
         };
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
         let cam = OrbitCamera::default();

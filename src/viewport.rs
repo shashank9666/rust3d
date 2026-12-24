@@ -201,6 +201,10 @@ impl OrbitCamera {
         Vec3::new(sy * cp, sp, cy * cp)
     }
 
+    pub fn eye(self) -> Vec3 {
+        self.target + self.offset_direction() * self.distance
+    }
+
     pub fn orbit(&mut self, delta: Vec2) {
         self.yaw = (self.yaw - delta.x * 0.009).rem_euclid(std::f32::consts::TAU);
         self.pitch = (self.pitch + delta.y * 0.009).clamp(-1.54, 1.54);

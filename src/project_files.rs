@@ -27,6 +27,23 @@ impl Level {
         Ok(Self::Named(name.into()))
     }
 
+    pub(crate) fn from_manifest_path(path: &Path) -> Self {
+        let s = path.to_string_lossy();
+        if let Some(stem) = path.file_name().and_then(|n| n.to_str()) {
+            let base = stem
+                .strip_suffix(".autosave.level.re5.json")
+                .or_else(|| stem.strip_suffix(SUFFIX));
+            if let Some(name) = base {
+                if s.starts_with(LEVELS) {
+                    if let Ok(level) = Self::named(name) {
+                        return level;
+                    }
+                }
+            }
+        }
+        Self::Main
+    }
+
     pub(crate) fn label(&self) -> &str {
         match self { Self::Main => "Main", Self::Named(name) => name }
     }
@@ -145,7 +162,7 @@ impl Project {
         Self { root, level: Level::Main, retargeted: vec![], assets: vec![], material_overrides: Default::default(),
             actors: vec![], outliner_folders: vec![], sequence: Sequence::default(), blueprint: Blueprint::default(), widget_blueprint: Default::default(), viewport_bookmarks: Default::default(),
             pose_library: Default::default(),
-            outdoor: false, terrain: None }
+            outdoor: false, terrain: None, world: Default::default() }
     }
 
     pub(crate) fn recent_levels(&self) -> Vec<Level> {

@@ -23,6 +23,9 @@ mod skeletal_sections;
 mod vrm_pose_panel;
 #[path = "transform_curves.rs"]
 mod transform_curves;
+#[path = "dope_sheet.rs"]
+mod dope_sheet;
+pub(super) use dope_sheet::DopeSheetUi;
 
 #[test]
 #[ignore = "native Face menu and viewport preview"]
@@ -135,7 +138,12 @@ impl Editor {
                 return Some(pose);
             }
         }
-        self.project.sequence.sample(index, frame)
+        if self.project.sequence.time_dilation.is_empty() {
+            self.project.sequence.sample(index, frame)
+        } else {
+            let eff = self.project.sequence.dilated_frame(frame as f32);
+            self.project.sequence.sample_subframe(index, eff)
+        }
     }
 
     pub(super) fn sequencer_camera_index(&self) -> Option<usize> {
@@ -461,6 +469,7 @@ impl Editor {
             .show(ctx, |ui| self.sequencer_body(&mut super::workspace::dock_body(ui))).response;
         self.dock_grip(slot, &response, 152., max);
         self.transform_curve_window(ctx);
+        self.dope_sheet_window(ctx);
     }
 
     fn import_mouth_cues(&mut self, actor: usize, path: &std::path::Path) -> anyhow::Result<usize> {
@@ -1734,6 +1743,7 @@ impl Editor {
             if curves.clicked() {
                 self.show_transform_curves = !self.show_transform_curves;
             }
+            self.timeline_dope_toolbar_controls(ui, frame, selected);
             ui.menu_button("Track", |ui| {
                 if let Some(actor) = selected {
                     let has_keys = self.project.sequence.tracks.get(&actor).is_some_and(|keys| keys.len() >= 2);
@@ -1811,6 +1821,7 @@ impl Editor {
                     } else {
                         ui.weak("Select a bound actor");
                     }
+                    self.timeline_spawnable_and_crane_menu(ui, actor, frame);
                 } else {
                     ui.weak("Select a bound actor");
                 }
@@ -1902,6 +1913,9 @@ impl Editor {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let mut shown = self.camera_cut_row(ui, time, x);
+                self.timeline_extra_lanes(ui, time, &x, playhead, color, &mut scrub);
+                shown |= !self.project.sequence.time_dilation.is_empty()
+                    || !self.project.sequence.events.is_empty();
                 if let Some(clip) = self.project.sequence.dialogue.as_ref()
                     .filter(|clip| track_matches(&search, &["Dialogue Audio", &clip.label]))
                 {
@@ -2348,6 +2362,7 @@ impl Editor {
                                         Interpolation::Linear => DIM,
                                         Interpolation::Hold => C::from_rgb(223, 173, 79),
                                         Interpolation::EaseInOut | Interpolation::SmoothMotion => C::from_rgb(92, 186, 235),
+                                        Interpolation::Bezier => C::from_rgb(245, 200, 80),
                                         Interpolation::Spline | Interpolation::SplineConstantSpeed => C::from_rgb(194, 150, 248),
                                     }
                                 },
@@ -2406,6 +2421,7 @@ impl Editor {
                                     (Interpolation::Linear, "Linear"),
                                     (Interpolation::Hold, "Hold"),
                                     (Interpolation::EaseInOut, "Ease In/Out"),
+                                    (Interpolation::Bezier, "Bezier (Tangents)"),
                                     (Interpolation::SmoothMotion, "Smooth Motion"),
                                     (Interpolation::Spline, "Spline Position"),
                                     (Interpolation::SplineConstantSpeed, "Spline Position (Constant Speed)"),
@@ -2604,6 +2620,13 @@ impl Editor {
             {
                 self.seek_sequence(frame);
             }
+            ui.separator();
+            ui.monospace(
+                self.project
+                    .sequence
+                    .timecode
+                    .format_smpte(self.transport.frame(), fps),
+            );
         });
     }
 }

@@ -663,6 +663,20 @@ impl Editor {
                             }
                         });
                 }
+                if matches(&filter, "World Partition Streaming OFPA") {
+                    egui::CollapsingHeader::new("World Partition & OFPA (Live)")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            let mut wp = self.project.world.partition.enabled;
+                            if ui.checkbox(&mut wp, "Enable World Partition Streaming").changed() {
+                                self.project.world.partition.enabled = wp;
+                                self.dirty = true;
+                            }
+                            if ui.small_button("Open World Partition Window...").clicked() {
+                                self.large_worlds.partition_open = true;
+                            }
+                        });
+                }
                 for &(id, title, rows) in WORLD_GROUPS {
                     section(ui, id, title, &filter, rows, false);
                 }
@@ -850,6 +864,41 @@ impl Editor {
             );
         }
         if show(DetailPage::Streaming) {
+            if !fav_only && matches(filter, "Streaming Spatially Loaded Data Layers") {
+                egui::CollapsingHeader::new("Streaming & Data Layers (Live)")
+                    .id_salt("inspect-live-streaming-layers")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        let mut spatially = actor.world.spatially_loaded.unwrap_or(true);
+                        if ui.checkbox(&mut spatially, "Is Spatially Loaded").changed() {
+                            actor.world.spatially_loaded = Some(spatially);
+                        }
+                        if self.project.world.layers.is_empty() {
+                            ui.weak("No Data Layers created. Open Window > Layers to create layers.");
+                        } else {
+                            for layer in &self.project.world.layers {
+                                let mut member = actor.world.layer_ids.contains(&layer.id);
+                                if ui.checkbox(&mut member, &layer.name).changed() {
+                                    if member {
+                                        if !actor.world.layer_ids.contains(&layer.id) {
+                                            actor.world.layer_ids.push(layer.id);
+                                        }
+                                    } else {
+                                        actor.world.layer_ids.retain(|&id| id != layer.id);
+                                    }
+                                }
+                            }
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Layers...").clicked() {
+                                self.large_worlds.layers_open = true;
+                            }
+                            if ui.small_button("World Partition...").clicked() {
+                                self.large_worlds.partition_open = true;
+                            }
+                        });
+                    });
+            }
             detail_section(
                 ui,
                 &root,

@@ -1,8 +1,11 @@
 #[path = "project_files.rs"]
 mod project_files;
+#[path = "project_world.rs"]
+mod project_world;
 #[path = "root_motion.rs"]
 mod root_motion;
 pub(crate) use project_files::Level;
+pub(crate) use project_world::*;
 use crate::{blueprint::Blueprint, import, landscape, mesh::Mesh, sequence::Sequence};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use glam::{Mat4, Quat, Vec3};
@@ -289,6 +292,47 @@ impl CameraCrane {
             self.mast_height_m + self.boom_length_m * pitch.sin(),
             self.boom_length_m * pitch.cos() * yaw.cos(),
         )
+    }
+
+    /// Solve mechanical crane arm + operator head angles so the head reaches
+    /// `target_head_world` (within boom limits) and optionally aims at `look_at_world`.
+    pub(crate) fn solve_ik(
+        self,
+        base_world: Mat4,
+        target_head_world: Vec3,
+        look_at_world: Option<Vec3>,
+        allow_telescoping: bool,
+    ) -> Self {
+        let inv = base_world.inverse();
+        let local = inv.transform_point3(target_head_world);
+        let arm = Vec3::new(local.x, local.y - self.mast_height_m, local.z);
+        let horiz = arm.x.hypot(arm.z);
+        let mut solved = self;
+        if horiz > 1e-4 {
+            solved.boom_yaw_deg = arm.x.atan2(arm.z).to_degrees().clamp(-360., 360.);
+        }
+        let dist = arm.length();
+        if dist > 1e-4 {
+            solved.boom_pitch_deg = arm.y.atan2(horiz).to_degrees().clamp(-85., 85.);
+            if allow_telescoping {
+                solved.boom_length_m = dist.clamp(0.05, 100.);
+            }
+        }
+        if let Some(aim_world) = look_at_world {
+            let head_world = base_world.transform_point3(solved.local_offset());
+            let dir_local = inv
+                .transform_vector3(aim_world - head_world)
+                .normalize_or_zero();
+            if dir_local.length_squared() > 0.25 {
+                // Base look axis looks toward -Z when yaw/pitch = 0.
+                let horiz = dir_local.x.hypot(dir_local.z);
+                let yaw = (-dir_local.x).atan2(-dir_local.z).to_degrees();
+                let pitch = dir_local.y.atan2(horiz).to_degrees();
+                solved.head_yaw_deg = yaw.clamp(-180., 180.);
+                solved.head_pitch_deg = pitch.clamp(-85., 85.);
+            }
+        }
+        solved
     }
 }
 
@@ -1355,6 +1399,8 @@ pub struct Actor {
     pub lens_keys: crate::sequence::LensKeys,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<SceneActor>,
+    #[serde(default, skip_serializing_if = "ActorWorldMeta::is_empty")]
+    pub(crate) world: ActorWorldMeta,
 }
 
 pub(crate) fn unit_scale_axes() -> Vec3 {
@@ -1374,6 +1420,12 @@ pub(crate) fn effective_scale(uniform: f32, axes: Vec3) -> Vec3 {
 }
 
 impl Actor {
+    pub(crate) fn spawn_visible(&self, frame: u32) -> bool {
+        self.world
+            .spawn_window
+            .is_none_or(|[s, e]| frame >= s && frame <= e)
+    }
+
     pub(crate) fn effective_scale(&self) -> Vec3 {
         effective_scale(self.scale, self.scale_axes)
     }
@@ -1711,6 +1763,10 @@ struct Manifest {
     version: u32,
     assets: Vec<AssetRef>,
     actors: Vec<Actor>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    external_actors: bool,
+    #[serde(default, skip_serializing_if = "WorldMetadata::is_empty")]
+    world: WorldMetadata,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     retargeted: Vec<RetargetRecipe>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1793,6 +1849,7 @@ pub struct Project {
     pub pose_library: crate::pose_library::PoseLibrary,
     pub outdoor: bool,
     terrain: Option<landscape::Terrain>,
+    pub(crate) world: WorldMetadata,
 }
 
 impl Project {
@@ -2032,8 +2089,9 @@ impl Project {
             pose_library: Default::default(),
             outdoor: false,
             terrain: None,
+            world: WorldMetadata::default(),
         };
-        let manifest = match fs::File::open(project.root.join(name)) {
+        let manifest = match fs::File::open(project.root.join(name.as_ref())) {
             Ok(file) => file,
             Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(project)
@@ -2056,6 +2114,17 @@ impl Project {
         if manifest.version != 1 || manifest.assets.len() > 256 || manifest.actors.len() > 1024 {
             bail!("unsupported manifest version or scene size");
         }
+        let manifest_actors = if manifest.external_actors && manifest.actors.is_empty() {
+            let lvl = Level::from_manifest_path(name.as_ref());
+            load_external_actors(&project.root, &lvl)?
+        } else {
+            manifest.actors
+        };
+        if manifest_actors.len() > 1024 {
+            bail!("unsupported scene actor count");
+        }
+        ensure!(manifest.world.partition.valid(), "invalid world partition configuration");
+        project.world = manifest.world;
         project.outdoor = manifest.outdoor;
         ensure!(
             manifest.outliner_folders.len() <= 128,
@@ -2074,8 +2143,7 @@ impl Project {
             );
         }
         ensure!(
-            manifest
-                .actors
+            manifest_actors
                 .iter()
                 .all(|actor| actor.outliner_folder.is_none_or(|id| ids.contains(&id))),
             "invalid Outliner actor folder"
@@ -2153,20 +2221,20 @@ impl Project {
             project.install_retarget_recipe(recipe)
                 .context("Restore retargeted animation")?;
         }
-        Self::validate_simulation_budget(&manifest.actors)?;
-        for actor in &manifest.actors {
+        Self::validate_simulation_budget(&manifest_actors)?;
+        for actor in &manifest_actors {
             project.validate_actor(actor)?;
         }
-        manifest.sequence.validate(&manifest.actors)?;
-        manifest.blueprint.validate(manifest.actors.len())?;
+        manifest.sequence.validate(&manifest_actors)?;
+        manifest.blueprint.validate(manifest_actors.len())?;
         project.sequence = manifest.sequence;
         manifest.widget_blueprint.validate()?;
-        manifest.widget_blueprint.validate_actors(manifest.actors.len())?;
+        manifest.widget_blueprint.validate_actors(manifest_actors.len())?;
         project.widget_blueprint = manifest.widget_blueprint;
         Self::validate_viewport_bookmarks(&manifest.viewport_bookmarks)?;
         project.viewport_bookmarks = manifest.viewport_bookmarks;
         project.blueprint = manifest.blueprint;
-        project.actors = manifest.actors;
+        project.actors = manifest_actors;
         project.pose_library = manifest.pose_library;
         Ok(project)
     }
@@ -2723,6 +2791,11 @@ impl Project {
             name = format!("{stem} {suffix}");
             suffix += 1;
         }
+        let uid = if self.world.ofpa_enabled {
+            Some(self.world.alloc_uid())
+        } else {
+            None
+        };
         self.actors.push(Actor {
             name,
             asset,
@@ -2758,6 +2831,7 @@ impl Project {
             foot_ik_blend: Default::default(),
             lens_keys: Default::default(),
             scene,
+            world: ActorWorldMeta { uid, ..Default::default() },
         });
         Ok(self.actors.len() - 1)
     }
@@ -3028,6 +3102,15 @@ impl Project {
         self.blueprint.validate(self.actors.len())?;
         self.widget_blueprint.validate()?;
         self.widget_blueprint.validate_actors(self.actors.len())?;
+        ensure!(self.world.partition.valid(), "invalid world partition configuration");
+        let is_recovery = name.to_string_lossy().contains("autosave");
+        let mut world_copy = self.world.clone();
+        let mut actors_copy = self.actors.clone();
+        let use_ofpa = !is_recovery && world_copy.ofpa_enabled;
+        if use_ofpa {
+            let level = Level::from_manifest_path(name);
+            save_external_actors(&self.root, &level, &mut actors_copy, &mut world_copy)?;
+        }
         let manifest = Manifest {
             version: 1,
             assets: self
@@ -3045,7 +3128,9 @@ impl Project {
                         .unwrap_or_default(),
                 })
                 .collect(),
-            actors: self.actors.clone(),
+            actors: if use_ofpa { Vec::new() } else { actors_copy },
+            external_actors: use_ofpa,
+            world: world_copy,
             retargeted: self.retargeted.clone(),
             outliner_folders: self.outliner_folders.clone(),
             sequence: self.sequence.clone(),

@@ -18,6 +18,7 @@ mod measure;
 mod socket_tools;
 mod file_menu;
 mod landscape_weights;
+mod large_worlds;
 mod media_plate;
 mod menu_catalog;
 mod mesh_terrain_mode;
@@ -248,6 +249,7 @@ pub struct Editor {
     hlod_outliner: world_panels::HlodOutlinerUi,
     console_vars: world_panels::ConsoleVarsUi,
     device_log: world_panels::DeviceLogUi,
+    large_worlds: large_worlds::LargeWorldsUi,
     preferences: Option<EditorSettings>,
     preferences_error: Option<String>,
     project_settings: project_settings::ProjectSettingsUi,
@@ -273,6 +275,7 @@ pub struct Editor {
     selected_animation_section: Option<(usize, crate::rig::Section)>,
     game_view: bool,
     show_transform_curves: bool,
+    dope_sheet: sequencer::DopeSheetUi,
     motion_tools: motion_tools::Tools,
     measurement: measure::Measurement,
     animation_workspace: animation_workspace::AnimationWorkspace,
@@ -881,6 +884,7 @@ impl Editor {
             hlod_outliner: Default::default(),
             console_vars: Default::default(),
             device_log: Default::default(),
+            large_worlds: Default::default(),
             preferences: None,
             preferences_error: None,
             project_settings: Default::default(),
@@ -915,6 +919,7 @@ impl Editor {
             selected_animation_section: None,
             game_view: false,
             show_transform_curves: false,
+            dope_sheet: Default::default(),
             motion_tools: Default::default(),
             measurement: Default::default(),
             animation_workspace: Default::default(),
@@ -1785,7 +1790,8 @@ impl Editor {
             || actor.mobility != old.mobility
             || actor.physics != old.physics
             || actor.playback != old.playback
-            || actor.spring_bones != old.spring_bones;
+            || actor.spring_bones != old.spring_bones
+            || actor.world != old.world;
         let before = actor_edit.then(|| self.history_snapshot()).flatten();
         if actor.visible != self.project.actors[index].visible {
             self.project.actors[index].visible = actor.visible;
@@ -1793,6 +1799,10 @@ impl Editor {
         }
         if actor.mobility != self.project.actors[index].mobility {
             self.project.actors[index].mobility = actor.mobility;
+            self.dirty = true;
+        }
+        if actor.world != self.project.actors[index].world {
+            self.project.actors[index].world = actor.world.clone();
             self.dirty = true;
         }
         if actor.physics != self.project.actors[index].physics
@@ -3387,6 +3397,7 @@ impl Editor {
                 let hidden_pilot = (piloting && self.sequencer_camera_index().is_none())
                     .then_some(self.pilot_camera)
                     .flatten();
+                let cam_eye = view_camera.eye();
                 let instances: Vec<_> = self
                     .project
                     .actors
@@ -3396,6 +3407,7 @@ impl Editor {
                         let asset = &self.project.assets[a.asset];
                         Some(*i) != hidden_pilot
                             && self.widget_ui.actor_visible(*i, a.visible)
+                            && self.actor_world_visible(*i, cam_eye)
                             && a.scene.is_none()
                             && if asset.builtin == Some(crate::project::Builtin::Landscape) {
                                 self.chrome.show.landscape
@@ -3865,6 +3877,7 @@ impl Editor {
                 };
                 self.transport
                     .tick(ctx.input(|i| i.stable_dt) * time_scale, self.project.sequence.fps);
+                self.tick_sequence_events();
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64(
                     1. / f64::from(self.project.sequence.fps),
                 ));
@@ -3915,6 +3928,7 @@ impl Editor {
         self.poll_asset_watcher();
         self.asset_tools_window(ctx);
         self.draw_phase2_world_panels(ctx);
+        self.draw_large_world_windows(ctx);
         self.vrm_pose_panel(ctx);
         self.movie_export_ui(ctx);
         self.model_export_ui(ctx);

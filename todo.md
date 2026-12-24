@@ -28,9 +28,9 @@ Tracks both the **UI/UX improvements** from this session and the **UE5 parity ga
 - [x] **Vertex & surface snapping** (`#68`) — `V`-hold / Vertex toggle snapping, Surface snap toggle + normal alignment during drag, and `End` key surface drop with undo.
 - [x] **Interactive pivot editing** (`#69`) — `Alt+Middle-Click` / `Edit Pivot` temporary pivot offsets for orbiting & scaling, plus `Reset Pivot` and `Bake Pivot` to a derived mesh copy.
 - [x] **Property Matrix (bulk editor)** (`#77`) and **Details search/favorites** (`#78`) — spreadsheet-style multi-actor batch editor ([property_matrix.rs](src/editor/property_matrix.rs), `Window > Property Matrix` & Outliner context menu) with atomic Undo/Redo, plus multi-term Details search/clear and pin-to-favorites across categories ([details_panel.rs](src/editor/details_panel.rs)).
-- [ ] **Asset tools** (`#79–82`) — Reference Viewer, Size Map, Asset Audit/Redirectors, Collections/Smart Filters, and file-watcher Auto-Reimport.
-- [ ] **Collaboration & large worlds** (`#72–76`) — Data Layers, Packed Level Instances (`#74` partial), World Partition, and One File Per Actor (OFPA) / source control.
-- [ ] **Disabled Window Menu entries** ([window_menu.rs](src/editor/window_menu.rs)) — `Layers`, `Light Mixer`, `Hierarchical LOD Outliner`, `Console Variables`, `Variant Manager`, `World Partition`, `Device Output Log`.
+- [x] **Asset tools** (`#79–82`) — Reference Viewer, Size Map treemap & memory table, Asset Audit/Redirectors/Migrate, Collections/Smart Filters, and background file-watcher Auto-Reimport ([asset_tools.rs](src/editor/asset_tools.rs), [project.rs](src/project.rs)).
+- [x] **Collaboration & large worlds** (`#72–76`) — Data Layers, World Partition spatial grid streaming, Level Instances / Packed Level Actors, One File Per Actor (OFPA) + Git source control, and Actor Prefabs ([project_world.rs](src/project_world.rs), [large_worlds.rs](src/editor/large_worlds.rs)).
+- [x] **Disabled Window Menu entries** ([window_menu.rs](src/editor/window_menu.rs)) — implemented live `Layers`, `Light Mixer`, `Hierarchical LOD Outliner`, `Console Variables`, `Variant Manager`, `World Partition`, and `Device Output Log` panels ([world_panels.rs](src/editor/world_panels.rs), [large_worlds.rs](src/editor/large_worlds.rs)).
 
 ---
 

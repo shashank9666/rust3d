@@ -311,6 +311,7 @@ pub enum Interpolation {
     Linear,
     Hold,
     EaseInOut,
+    Bezier,
     Spline,
     SplineConstantSpeed,
     SmoothMotion,
@@ -329,8 +330,222 @@ impl Interpolation {
         match self {
             Self::Linear | Self::Spline | Self::SplineConstantSpeed | Self::SmoothMotion => t,
             Self::Hold => 0.,
-            Self::EaseInOut => t * t * (3. - 2. * t),
+            Self::EaseInOut | Self::Bezier => t * t * (3. - 2. * t),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TangentMode {
+    #[default]
+    Auto,
+    User,
+    Break,
+    Flat,
+    Linear,
+    Constant,
+}
+
+impl TangentMode {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Auto,
+        Self::User,
+        Self::Break,
+        Self::Flat,
+        Self::Linear,
+        Self::Constant,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::User => "User (Aligned)",
+            Self::Break => "Break (Free)",
+            Self::Flat => "Flat",
+            Self::Linear => "Linear",
+            Self::Constant => "Constant (Step)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct KeyTangent {
+    pub mode: TangentMode,
+    pub in_slope: f32,
+    pub in_weight: f32,
+    pub out_slope: f32,
+    pub out_weight: f32,
+}
+
+impl Default for KeyTangent {
+    fn default() -> Self {
+        Self {
+            mode: TangentMode::Auto,
+            in_slope: 0.,
+            in_weight: 1. / 3.,
+            out_slope: 0.,
+            out_weight: 1. / 3.,
+        }
+    }
+}
+
+impl KeyTangent {
+    pub(crate) fn valid(self) -> bool {
+        self.in_slope.is_finite()
+            && self.out_slope.is_finite()
+            && self.in_weight.is_finite()
+            && self.out_weight.is_finite()
+            && (0.01..=0.98).contains(&self.in_weight)
+            && (0.01..=0.98).contains(&self.out_weight)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InfinityMode {
+    #[default]
+    Constant,
+    Linear,
+    Cycle,
+    CycleWithOffset,
+    Oscillate,
+}
+
+impl InfinityMode {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Constant,
+        Self::Linear,
+        Self::Cycle,
+        Self::CycleWithOffset,
+        Self::Oscillate,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Constant => "Constant",
+            Self::Linear => "Linear",
+            Self::Cycle => "Cycle",
+            Self::CycleWithOffset => "Cycle with Offset",
+            Self::Oscillate => "Oscillate",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SequenceEventAction {
+    #[default]
+    LogMessage,
+    ShowActor,
+    HideActor,
+    ToggleVisibility,
+    ConsoleCommand,
+    TriggerBlueprint,
+}
+
+impl SequenceEventAction {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::LogMessage,
+        Self::ShowActor,
+        Self::HideActor,
+        Self::ToggleVisibility,
+        Self::ConsoleCommand,
+        Self::TriggerBlueprint,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::LogMessage => "Log Message",
+            Self::ShowActor => "Show Actor",
+            Self::HideActor => "Hide Actor",
+            Self::ToggleVisibility => "Toggle Visibility",
+            Self::ConsoleCommand => "Console Command",
+            Self::TriggerBlueprint => "Trigger Blueprint",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SequenceEvent {
+    pub name: String,
+    #[serde(default)]
+    pub action: SequenceEventAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<usize>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub arg: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenlockSource {
+    #[default]
+    Internal,
+    AudioClock,
+    ExternalSync,
+}
+
+impl GenlockSource {
+    pub(crate) const ALL: [Self; 3] = [Self::Internal, Self::AudioClock, Self::ExternalSync];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Internal => "Internal Quartz",
+            Self::AudioClock => "Audio Master Clock",
+            Self::ExternalSync => "External Genlock Pulse",
+        }
+    }
+}
+
+fn default_genlock_hz() -> f32 {
+    24.
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TimecodeConfig {
+    pub start_frame_offset: i64,
+    pub drop_frame: bool,
+    pub genlock_source: GenlockSource,
+    pub genlock_hz: f32,
+}
+
+impl Default for TimecodeConfig {
+    fn default() -> Self {
+        Self {
+            start_frame_offset: 0,
+            drop_frame: false,
+            genlock_source: GenlockSource::Internal,
+            genlock_hz: 24.,
+        }
+    }
+}
+
+impl TimecodeConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn valid(self) -> bool {
+        self.genlock_hz.is_finite() && (12. ..=240.).contains(&self.genlock_hz)
+    }
+
+    pub fn format_smpte(self, frame: u32, fps: u32) -> String {
+        let rate = i64::from(fps.max(1));
+        let total = (i64::from(frame) + self.start_frame_offset).max(0);
+        let frames_per_min = rate * 60;
+        let frames_per_hour = frames_per_min * 60;
+        let h = (total / frames_per_hour) % 24;
+        let rem = total % frames_per_hour;
+        let m = rem / frames_per_min;
+        let rem = rem % frames_per_min;
+        let s = rem / rate;
+        let f = rem % rate;
+        let sep = if self.drop_frame { ';' } else { ':' };
+        format!("{h:02}:{m:02}:{s:02}{sep}{f:02}")
     }
 }
 
@@ -348,6 +563,30 @@ pub struct Pose {
 }
 
 impl Pose {
+    pub(crate) fn channel(self, ch: usize) -> f32 {
+        match ch {
+            0 => self.position.x,
+            1 => self.position.y,
+            2 => self.position.z,
+            3 => self.rotation.x,
+            4 => self.rotation.y,
+            5 => self.rotation.z,
+            _ => self.scale,
+        }
+    }
+
+    pub(crate) fn set_channel(&mut self, ch: usize, value: f32) {
+        match ch {
+            0 => self.position.x = value,
+            1 => self.position.y = value,
+            2 => self.position.z = value,
+            3 => self.rotation.x = value,
+            4 => self.rotation.y = value,
+            5 => self.rotation.z = value,
+            _ => self.scale = value,
+        }
+    }
+
     pub fn capture(actor: &Actor) -> Self {
         Self {
             position: actor.position,
@@ -390,6 +629,41 @@ impl Pose {
             && self.rotation.abs().max_element() <= 360_000.
             && (0.001..=1000.).contains(&self.scale)
             && crate::project::valid_scale_axes(self.scale_axes)
+    }
+
+    /// Weighted cubic Bezier spline in frame time matching Blender/Maya/UE5 weighted handles.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_weighted_bezier(
+        dt: f32,
+        t: f32,
+        v0: f32,
+        out_slope: f32,
+        out_w: f32,
+        v1: f32,
+        in_slope: f32,
+        in_w: f32,
+    ) -> f32 {
+        let w0 = out_w.clamp(0.01, 0.98);
+        let w1 = in_w.clamp(0.01, 0.98);
+        let p0 = v0;
+        let p1 = v0 + out_slope * dt * w0;
+        let p2 = v1 - in_slope * dt * w1;
+        let p3 = v1;
+        // Solve normalized cubic x(u) = 3(1-u)^2 u w0 + 3(1-u)u^2(1-w1) + u^3 = t via Newton-Raphson.
+        let mut u = t.clamp(0., 1.);
+        for _ in 0..5 {
+            let om = 1. - u;
+            let x = 3. * om * om * u * w0 + 3. * om * u * u * (1. - w1) + u * u * u;
+            let dx = 3. * om * om * w0
+                + 6. * om * u * (1. - w1 - w0)
+                + 3. * u * u * w1;
+            if dx.abs() < 1e-6 {
+                break;
+            }
+            u = (u - (x - t) / dx).clamp(0., 1.);
+        }
+        let om = 1. - u;
+        om * om * om * p0 + 3. * om * om * u * p1 + 3. * om * u * u * p2 + u * u * u * p3
     }
 }
 
@@ -569,6 +843,16 @@ pub struct Sequence {
     pub(crate) season: crate::season::Season,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) environment: Option<crate::environment_probe::Settings>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub curve_tangents: BTreeMap<usize, BTreeMap<u32, [KeyTangent; 7]>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub track_infinity: BTreeMap<usize, [InfinityMode; 2]>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub time_dilation: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub events: BTreeMap<u32, Vec<SequenceEvent>>,
+    #[serde(default, skip_serializing_if = "TimecodeConfig::is_default")]
+    pub timecode: TimecodeConfig,
 }
 
 impl Default for Sequence {
@@ -585,6 +869,11 @@ impl Default for Sequence {
             weather: Default::default(),
             season: Default::default(),
             environment: None,
+            curve_tangents: BTreeMap::new(),
+            track_infinity: BTreeMap::new(),
+            time_dilation: BTreeMap::new(),
+            events: BTreeMap::new(),
+            timecode: TimecodeConfig::default(),
         }
     }
 }
@@ -666,6 +955,7 @@ impl Sequence {
             dialogue.validate()?;
         }
         if !RATES.contains(&self.fps)
+            || !self.timecode.valid()
             || self.camera_cuts.iter().any(|(&frame, &camera)| {
                 frame > self.last_frame() || !actors.get(camera).is_some_and(Actor::is_camera)
             })
@@ -682,6 +972,22 @@ impl Sequence {
                         f > self.last_frame()
                             || !progress.is_finite()
                             || !(0. ..=1.).contains(&progress)
+                    })
+            })
+            || self.curve_tangents.iter().any(|(&actor, keys)| {
+                actor >= actors.len()
+                    || keys.iter().any(|(&f, chs)| {
+                        f > self.last_frame() || !chs.iter().all(|k| k.valid())
+                    })
+            })
+            || self.time_dilation.iter().any(|(&f, &rate)| {
+                f > self.last_frame() || !rate.is_finite() || !(0.05..=8.0).contains(&rate)
+            })
+            || self.events.iter().any(|(&f, list)| {
+                f > self.last_frame()
+                    || list.iter().any(|ev| {
+                        ev.name.trim().is_empty()
+                            || ev.actor.is_some_and(|a| a >= actors.len())
                     })
             })
         {
@@ -743,29 +1049,122 @@ impl Sequence {
         changed
     }
 
+    pub fn time_dilation_at(&self, frame: f32) -> f32 {
+        if self.time_dilation.is_empty() {
+            return 1.;
+        }
+        Self::scalar_at(&self.time_dilation, frame)
+            .unwrap_or(1.)
+            .clamp(0.05, 8.)
+    }
+
+    pub fn dilated_frame(&self, display_frame: f32) -> f32 {
+        if self.time_dilation.is_empty() || !display_frame.is_finite() || display_frame <= 0. {
+            return display_frame.max(0.);
+        }
+        let target = display_frame.min(MAX_LAST_FRAME as f32);
+        let steps = ((target * 4.).ceil() as usize).clamp(1, 16_384);
+        let h = target / steps as f32;
+        let mut acc = 0.0_f32;
+        let mut prev_r = self.time_dilation_at(0.);
+        for s in 1..=steps {
+            let t = s as f32 * h;
+            let cur_r = self.time_dilation_at(t);
+            acc += 0.5 * (prev_r + cur_r) * h;
+            prev_r = cur_r;
+        }
+        acc.clamp(0., self.last_frame() as f32)
+    }
+
+    pub fn auto_slope(keys: &BTreeMap<u32, Pose>, at: u32, ch: usize) -> f32 {
+        let Some(&cur) = keys.get(&at) else {
+            return 0.;
+        };
+        let v = cur.channel(ch);
+        let prev = keys.range(..at).next_back().map(|(&f, p)| (f, p.channel(ch)));
+        let next = keys
+            .range((std::ops::Bound::Excluded(at), std::ops::Bound::Unbounded))
+            .next()
+            .map(|(&f, p)| (f, p.channel(ch)));
+        match (prev, next) {
+            (Some((pf, pv)), Some((nf, nv))) if nf > pf => (nv - pv) / (nf - pf) as f32,
+            (None, Some((nf, nv))) if nf > at => (nv - v) / (nf - at) as f32,
+            (Some((pf, pv)), None) if at > pf => (v - pv) / (at - pf) as f32,
+            _ => 0.,
+        }
+    }
+
+    fn resolve_bezier_segment(
+        &self,
+        actor: usize,
+        keys: &BTreeMap<u32, Pose>,
+        lo: u32,
+        a: Pose,
+        hi: u32,
+        b: Pose,
+        t: f32,
+    ) -> Pose {
+        let mut pose = a.lerp(b, t);
+        let dt = (hi - lo) as f32;
+        let tan_a = self.curve_tangents.get(&actor).and_then(|m| m.get(&lo));
+        let tan_b = self.curve_tangents.get(&actor).and_then(|m| m.get(&hi));
+        for ch in 0..7 {
+            let v0 = a.channel(ch);
+            let v1 = b.channel(ch);
+            let ka = tan_a.map_or_else(KeyTangent::default, |arr| arr[ch]);
+            let kb = tan_b.map_or_else(KeyTangent::default, |arr| arr[ch]);
+            if ka.mode == TangentMode::Constant {
+                pose.set_channel(ch, v0);
+                continue;
+            }
+            let out_slope = match ka.mode {
+                TangentMode::Auto => Self::auto_slope(keys, lo, ch),
+                TangentMode::Flat => 0.,
+                TangentMode::Linear => (v1 - v0) / dt,
+                TangentMode::User | TangentMode::Break => ka.out_slope,
+                TangentMode::Constant => 0.,
+            };
+            let in_slope = match kb.mode {
+                TangentMode::Auto => Self::auto_slope(keys, hi, ch),
+                TangentMode::Flat => 0.,
+                TangentMode::Linear => (v1 - v0) / dt,
+                TangentMode::User | TangentMode::Break => kb.in_slope,
+                TangentMode::Constant => 0.,
+            };
+            let val = Pose::eval_weighted_bezier(
+                dt,
+                t,
+                v0,
+                out_slope,
+                ka.out_weight,
+                v1,
+                in_slope,
+                kb.in_weight,
+            );
+            pose.set_channel(ch, val);
+        }
+        pose
+    }
+
     pub fn sample(&self, actor: usize, frame: u32) -> Option<Pose> {
         self.sample_subframe(actor, frame as f32)
     }
 
-    pub(crate) fn sample_subframe(&self, actor: usize, frame: f32) -> Option<Pose> {
-        if !frame.is_finite() {
-            return None;
-        }
-        let frame = frame.clamp(0., self.last_frame() as f32);
-        let keys = self.tracks.get(&actor)?;
-        let pose = match (
+    fn eval_track_in_range(&self, actor: usize, keys: &BTreeMap<u32, Pose>, frame: f32) -> Option<Pose> {
+        match (
             keys.range(..=frame.floor() as u32).next_back(),
             keys.range(frame.ceil() as u32..).next(),
         ) {
             (Some((&lo, &a)), Some((&hi, &b))) if hi > lo => {
                 let t = (frame - lo as f32) / (hi - lo) as f32;
                 let mut pose = a.lerp(b, a.interpolation.weight(t));
-                if a.interpolation.is_spline() {
+                if a.interpolation == Interpolation::Bezier {
+                    pose = self.resolve_bezier_segment(actor, keys, lo, a, hi, b, t);
+                } else if a.interpolation.is_spline() {
                     let previous = keys.range(..lo).next_back().map(|(&f, &p)| (f, p));
                     let next = keys.range((std::ops::Bound::Excluded(hi), std::ops::Bound::Unbounded))
                         .next().map(|(&f, &p)| (f, p));
                     if a.interpolation == Interpolation::SmoothMotion {
-                        // Keep authored Euler angles (including deliberate full turns).
                         pose.position = track_curve(previous, (lo, a), (hi, b), next, |k| k.position, true)(t);
                         pose.rotation = track_curve(previous, (lo, a), (hi, b), next, |k| k.rotation, true)(t);
                     } else {
@@ -776,6 +1175,91 @@ impl Sequence {
             }
             (Some((_, &pose)), _) | (_, Some((_, &pose))) => Some(pose),
             _ => None,
+        }
+    }
+
+    pub(crate) fn sample_subframe(&self, actor: usize, frame: f32) -> Option<Pose> {
+        if !frame.is_finite() {
+            return None;
+        }
+        let frame = frame.clamp(0., self.last_frame() as f32);
+        let keys = self.tracks.get(&actor)?;
+        let (&first_f, &first_pose) = keys.first_key_value()?;
+        let (&last_f, &last_pose) = keys.last_key_value()?;
+        let [pre_inf, post_inf] = self.track_infinity.get(&actor).copied().unwrap_or_default();
+
+        let pose = if frame < first_f as f32 && last_f > first_f && pre_inf != InfinityMode::Constant {
+            let span = (last_f - first_f) as f32;
+            let delta_f = first_f as f32 - frame;
+            let cycles = (delta_f / span).ceil();
+            match pre_inf {
+                InfinityMode::Linear => {
+                    let next = keys.iter().nth(1)?;
+                    let slope_dt = (*next.0 - first_f) as f32;
+                    let mut p = first_pose;
+                    for ch in 0..7 {
+                        let s = (next.1.channel(ch) - first_pose.channel(ch)) / slope_dt;
+                        p.set_channel(ch, first_pose.channel(ch) - s * delta_f);
+                    }
+                    Some(p)
+                }
+                InfinityMode::Cycle => {
+                    let wrapped = first_f as f32 + (span - (delta_f % span)).rem_euclid(span);
+                    self.eval_track_in_range(actor, keys, wrapped)
+                }
+                InfinityMode::CycleWithOffset => {
+                    let wrapped = first_f as f32 + (span - (delta_f % span)).rem_euclid(span);
+                    let mut p = self.eval_track_in_range(actor, keys, wrapped)?;
+                    for ch in 0..6 {
+                        let d = last_pose.channel(ch) - first_pose.channel(ch);
+                        p.set_channel(ch, p.channel(ch) - d * cycles);
+                    }
+                    Some(p)
+                }
+                InfinityMode::Oscillate => {
+                    let rem = delta_f.rem_euclid(span * 2.);
+                    let local = if rem <= span { first_f as f32 + rem } else { last_f as f32 - (rem - span) };
+                    self.eval_track_in_range(actor, keys, local)
+                }
+                InfinityMode::Constant => Some(first_pose),
+            }
+        } else if frame > last_f as f32 && last_f > first_f && post_inf != InfinityMode::Constant {
+            let span = (last_f - first_f) as f32;
+            let delta_f = frame - last_f as f32;
+            let cycles = (delta_f / span).floor() + 1.;
+            match post_inf {
+                InfinityMode::Linear => {
+                    let prev = keys.iter().rev().nth(1)?;
+                    let slope_dt = (last_f - *prev.0) as f32;
+                    let mut p = last_pose;
+                    for ch in 0..7 {
+                        let s = (last_pose.channel(ch) - prev.1.channel(ch)) / slope_dt;
+                        p.set_channel(ch, last_pose.channel(ch) + s * delta_f);
+                    }
+                    Some(p)
+                }
+                InfinityMode::Cycle => {
+                    let wrapped = first_f as f32 + delta_f.rem_euclid(span);
+                    self.eval_track_in_range(actor, keys, wrapped)
+                }
+                InfinityMode::CycleWithOffset => {
+                    let wrapped = first_f as f32 + delta_f.rem_euclid(span);
+                    let mut p = self.eval_track_in_range(actor, keys, wrapped)?;
+                    for ch in 0..6 {
+                        let d = last_pose.channel(ch) - first_pose.channel(ch);
+                        p.set_channel(ch, p.channel(ch) + d * cycles);
+                    }
+                    Some(p)
+                }
+                InfinityMode::Oscillate => {
+                    let rem = delta_f.rem_euclid(span * 2.);
+                    let local = if rem <= span { last_f as f32 - rem } else { first_f as f32 + (rem - span) };
+                    self.eval_track_in_range(actor, keys, local)
+                }
+                InfinityMode::Constant => Some(last_pose),
+            }
+        } else {
+            self.eval_track_in_range(actor, keys, frame)
         }?;
         Some(self.rail_pose(actor, frame, pose))
     }
@@ -914,6 +1398,29 @@ impl Sequence {
                 std::cmp::Ordering::Greater => Some((index - 1, keys)),
             })
             .collect();
+        self.curve_tangents = std::mem::take(&mut self.curve_tangents)
+            .into_iter()
+            .filter_map(|(index, keys)| match index.cmp(&removed) {
+                std::cmp::Ordering::Less => Some((index, keys)),
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some((index - 1, keys)),
+            })
+            .collect();
+        self.track_infinity = std::mem::take(&mut self.track_infinity)
+            .into_iter()
+            .filter_map(|(index, inf)| match index.cmp(&removed) {
+                std::cmp::Ordering::Less => Some((index, inf)),
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some((index - 1, inf)),
+            })
+            .collect();
+        for list in self.events.values_mut() {
+            for ev in list.iter_mut() {
+                ev.actor = ev
+                    .actor
+                    .and_then(|a| (a != removed).then(|| a - usize::from(a > removed)));
+            }
+        }
     }
 }
 

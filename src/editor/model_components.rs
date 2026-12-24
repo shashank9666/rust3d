@@ -275,6 +275,7 @@ mod tests {
             distance: 4.,
             yaw: 0.,
             pitch: 0.,
+            roll: 0.,
         };
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
         let tri = &app.project.assets[asset].mesh.vertices[..3];
@@ -332,7 +333,7 @@ mod tests {
         app.modes.active = modes::EditorMode::Modeling;
         app.select_actor(actor);
         app.modes.components.kind = PickKind::Triangle;
-        app.camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0. };
+        app.camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0., roll: 0., };
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
         let (camera, cfg) = app.displayed_view();
         let matrix = camera.matrix_for(rect.aspect_ratio(), cfg);

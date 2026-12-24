@@ -1667,6 +1667,7 @@ mod tests {
             distance: 10.,
             yaw: 0.,
             pitch: 0.,
+            roll: 0.,
         };
         let view = ViewConfig::default();
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 600.));

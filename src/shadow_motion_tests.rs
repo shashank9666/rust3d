@@ -34,6 +34,7 @@ fn camera(frame: usize) -> OrbitCamera {
         distance: 12.3 + t, // Cross the 16 -> 18 m sun map fit boundary.
         yaw: -0.22 + 0.44 * t,
         pitch: 0.91,
+        roll: 0.,
     }
 }
 

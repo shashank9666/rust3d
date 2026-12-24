@@ -158,7 +158,7 @@ impl SceneActorKind {
 pub(crate) fn orbit_view_from_transform(transform: Mat4) -> Option<crate::viewport::OrbitCamera> {
     let forward = transform.transform_vector3(-Vec3::Z).try_normalize()?;
     let right = transform.transform_vector3(Vec3::X);
-    orbit_view_from_basis(transform.w_axis.truncate(), forward, right, None)
+    orbit_view_from_basis(transform.w_axis.truncate(), forward, right, None, None)
 }
 
 fn orbit_view_from_basis(
@@ -166,15 +166,21 @@ fn orbit_view_from_basis(
     forward: Vec3,
     right: Vec3,
     head_offset_deg: Option<(f32, f32)>,
+    authored_roll: Option<f32>,
 ) -> Option<crate::viewport::OrbitCamera> {
     let back = -forward;
     let horizontal = back.x.hypot(back.z);
-    let mut yaw = if horizontal < 1e-4 {
+    let mut yaw = if horizontal < 1e-6 {
         (-right.z).atan2(right.x)
     } else {
         back.x.atan2(back.z)
     };
-    let limit = std::f32::consts::FRAC_PI_2 - 1e-5;
+    let limit = std::f32::consts::FRAC_PI_2 - 1e-6;
+    let roll = authored_roll.unwrap_or_else(|| {
+        let level_right = Vec3::new(yaw.cos(), 0., -yaw.sin());
+        let level_up = back.cross(level_right);
+        level_up.dot(right).atan2(level_right.dot(right))
+    });
     let mut pitch = back.y.atan2(horizontal);
     if let Some((head_yaw, head_pitch)) = head_offset_deg {
         yaw += head_yaw.to_radians();
@@ -188,6 +194,7 @@ fn orbit_view_from_basis(
         distance: 8.,
         yaw,
         pitch,
+        roll,
     })
 }
 
@@ -866,13 +873,16 @@ impl CameraSettings {
         let target = self
             .look_at
             .and_then(|track| track.point(index, target_transform));
+        let authored_forward = transform.transform_vector3(-Vec3::Z).try_normalize()?;
+        let right = transform.transform_vector3(Vec3::X);
         let forward = target
             .map(|point| point - eye)
             .filter(|delta| delta.length_squared() > 1e-8)
             .and_then(Vec3::try_normalize)
-            .or_else(|| transform.transform_vector3(-Vec3::Z).try_normalize())?;
-        let right = transform.transform_vector3(Vec3::X);
-        orbit_view_from_basis(eye, forward, right, self.crane.map(|c| (c.head_yaw_deg, c.head_pitch_deg)))
+            .unwrap_or(authored_forward);
+        // Tracking replaces aim, not bank. Crane head offsets likewise leave bank intact.
+        let authored_roll = target.and_then(|_| orbit_view_from_basis(eye, authored_forward, right, None, None)).map(|view| view.roll);
+        orbit_view_from_basis(eye, forward, right, self.crane.map(|c| (c.head_yaw_deg, c.head_pitch_deg)), authored_roll)
     }
 
     pub(crate) fn tracking_focus_distance(
@@ -3824,6 +3834,35 @@ fn camera_crane_offsets_boom_and_layers_head_controls_over_aim() -> anyhow::Resu
     Ok(())
 }
 
+
+#[test]
+fn camera_roll_preserves_tracked_aim_and_legacy_viewport_bookmarks() -> anyhow::Result<()> {
+    use crate::viewport::{OrbitCamera, ViewConfig};
+    let level = serde_json::to_value(OrbitCamera::default())?;
+    assert!(level.get("roll").is_none());
+    assert_eq!(serde_json::from_value::<OrbitCamera>(level)?.roll, 0.);
+    let angle = 0.62;
+    let transform = Mat4::from_rotation_z(angle);
+    let subject = Vec3::new(1., 1., -5.);
+    let SceneActor::Camera(base) = SceneActorKind::Camera.settings() else { unreachable!() };
+    let settings = CameraSettings {
+        look_at: Some(LookAtTracking { enabled: true, target: Some(1), offset: Vec3::ZERO }),
+        ..base
+    };
+    let config = ViewConfig::default();
+    let view = settings.orbit_view(0, transform, |_| Some(Mat4::from_translation(subject))).unwrap();
+    assert!(view.ray_for(1., glam::Vec2::ZERO, config).1.abs_diff_eq(subject.normalize(), 1e-5));
+    assert!((view.roll - angle).abs() < 1e-5);
+    let serialized = serde_json::to_vec(&view)?;
+    assert_eq!(serde_json::from_slice::<OrbitCamera>(&serialized)?, view);
+    // A vertical camera has no world-space horizon; recover its horizontal
+    // axis from the authored orientation rather than returning a singular view.
+    let vertical = Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2) * transform;
+    let view = orbit_view_from_transform(vertical).unwrap();
+    let right = view.matrix_for(1., config).row(0).truncate().normalize();
+    assert!(right.abs_diff_eq(vertical.transform_vector3(Vec3::X), 1e-5));
+    Ok(())
+}
 
 #[test]
 fn orbit_view_from_transform_pilots_any_actor_pose() {

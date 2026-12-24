@@ -1108,6 +1108,7 @@ impl Editor {
             return Some(OrbitCamera {
                 target: transform.transform_point3(Vec3::new(xz.x, y, xz.z)) + Vec3::Y * 0.8,
                 distance, yaw: 0.54, pitch: 0.32,
+                roll: 0.,
             });
         }
         if project.outdoor {

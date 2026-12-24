@@ -2397,6 +2397,59 @@ mod tests {
 
     #[test]
     #[ignore = "native viewport and export adapter"]
+    fn imported_camera_bank_matches_piloted_view_and_movie_frames() -> Result<()> {
+        use crate::editor::modes::Shape;
+        let gpu = offscreen_gpu()?;
+        let adapter = gpu.adapter.get_info();
+        eprintln!("FBX roll on {} ({:?})", adapter.name, adapter.backend);
+        let folder = tempfile::tempdir()?;
+        let mut app = Editor::from_project(Viewport::new(&gpu), Project::open(folder.path())?)?;
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/import/animated-perspective-camera.fbx");
+        let camera = app.import_fbx_camera_file(&fixture)?;
+        app.author_mesh_at(Shape::Stairs, Vec3::new(1.6, 1., 1.), 8, false, None,
+            Some(Vec3::new(1.4, 0.65, 0.8)));
+        app.project.sequence.set_cut(0, camera, &app.project.actors)?;
+        app.pilot_camera = Some(camera);
+        app.seek_sequence(12);
+        let (preview, config) = app.displayed_view();
+        assert!(preview.roll.abs() > 0.2);
+        let aspect = 16. / 9.;
+        let (eye, angles) = Editor::camera_pose_from_view(preview, config);
+        let mut pilot = app.project.actors[camera].clone();
+        pilot.position = eye;
+        pilot.rotation = angles;
+        let copied = crate::project::orbit_view_from_transform(pilot.transform()).unwrap();
+        assert!(copied.matrix_for(aspect, config).abs_diff_eq(preview.matrix_for(aspect, config), 1e-5));
+        let size = [160, 90];
+        let opts = Options::new(&app.project.root, "roll-validation.mp4", size, 0, 24)?;
+        let mut scene = app.movie_snapshot(&opts)?;
+        let (movie, movie_config) = scene.view_at(12, 12., &scene.transforms_at(12.));
+        assert!(movie.matrix_for(aspect, movie_config).abs_diff_eq(preview.matrix_for(aspect, config), 1e-5));
+        let (half, _) = scene.view_at(12, 12.5, &scene.transforms_at(12.5));
+        assert!((half.roll - movie.roll).abs() > 1e-4);
+        let mut viewport = Viewport::new_capture(&gpu);
+        let render = |scene: &MovieScene, viewport: &mut Viewport, frame, time| -> Result<Vec<u8>> {
+            scene.render(viewport, size, frame, time, None)?;
+            let mut pixels = Vec::new();
+            viewport.read_rgba(size, &mut None, &mut pixels)?;
+            Ok(pixels)
+        };
+        let rolled = render(&scene, &mut viewport, 12, 12.)?;
+        let _ = render(&scene, &mut viewport, 23, 23.)?;
+        assert_eq!(rolled, render(&scene, &mut viewport, 12, 12.)?);
+        let level = OrbitCamera { roll: 0., ..movie };
+        let (_, rotation) = Editor::camera_pose_from_view(level, movie_config);
+        scene.sequence.tracks.get_mut(&camera).unwrap().get_mut(&12).unwrap().rotation = rotation;
+        let level_frame = render(&scene, &mut viewport, 12, 12.)?;
+        let changed = level_frame.chunks_exact(4).zip(rolled.chunks_exact(4))
+            .filter(|(a, b)| a != b).count();
+        assert!(changed > 200, "only {changed} pixels changed with roll removed");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "native viewport and export adapter"]
     fn landscape_foot_ik_menu_matches_movie_snapshot() -> Result<()> {
         use crate::{landscape::{GridSpec, TerrainRecord}, rig::Rig};
         let gpu = offscreen_gpu()?;
@@ -3380,6 +3433,7 @@ mod tests {
             scene.camera = OrbitCamera {
                 target: centre + glam::Vec3::Y * 0.47,
                 distance: 3.9, yaw: -0.22, pitch: 0.23,
+                roll: 0.,
             };
             scene.view.fov_deg = 34.;
         }
@@ -3746,6 +3800,7 @@ mod tests {
             distance: 3.,
             yaw: 0.,
             pitch: 0.,
+            roll: 0.,
         };
         app.gpu.unlit = true;
         let opts = Options::new(dir.path(), "ninth.mp4", [320, 180], 0, 6)?;
@@ -3810,6 +3865,7 @@ mod tests {
             distance: 3.,
             yaw: 0.,
             pitch: 0.,
+            roll: 0.,
         };
         let opts = Options::new(dir.path(), "skeletal.mp4", [320, 180], 0, 6)?;
         let ctx = egui::Context::default();
@@ -4215,7 +4271,7 @@ mod tests {
         assert!(distances[0] > 0.01 && (distances[1] - distances[0] * 2.).abs() < 1e-4);
 
         let mut app = Editor::from_project(Viewport::new(&gpu), saved)?;
-        app.camera = OrbitCamera { target: Vec3::new(0., 0.8, 0.), distance: 3., yaw: 0., pitch: 0. };
+        app.camera = OrbitCamera { target: Vec3::new(0., 0.8, 0.), distance: 3., yaw: 0., pitch: 0., roll: 0., };
         app.transport.seek(1);
         app.refresh_rig_poses(Some(actor));
         assert_eq!(app.posed_meshes[&actor].sample.face[Face::Happy.slot()], 0.5);
@@ -4273,6 +4329,7 @@ mod tests {
             distance: 3.,
             yaw: 0.,
             pitch: 0.,
+            roll: 0.,
         };
         app.transport.seek(0);
         app.refresh_rig_poses(Some(actor));
@@ -4347,7 +4404,7 @@ mod tests {
         let project = Project::open(&app.project.root)?;
         let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
         app.show_sequencer = true;
-        app.camera = OrbitCamera { target: Vec3::Y * 0.8, distance: 3., yaw: 0., pitch: 0. };
+        app.camera = OrbitCamera { target: Vec3::Y * 0.8, distance: 3., yaw: 0., pitch: 0., roll: 0., };
         let movie = MovieScene {
             actors: app.project.actors.clone(),
             meshes: vec![],
@@ -4439,6 +4496,7 @@ mod tests {
             distance: 3.,
             yaw: 0.,
             pitch: 0.,
+            roll: 0.,
         };
         for (frame, target) in [(0, start), (5, end)] {
             app.transport.seek(frame);

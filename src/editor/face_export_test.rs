@@ -192,6 +192,7 @@ fn eye_jaw_keys_reach_sequencer_and_export_without_a_body_track() -> Result<()> 
         distance: 3.,
         yaw: 0.,
         pitch: 0.,
+        roll: 0.,
     };
     let movie = pose_snapshot(&app);
     let rig = movie.rigs[actor]

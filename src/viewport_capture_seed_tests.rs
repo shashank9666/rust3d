@@ -29,7 +29,7 @@ fn warm_movie_preserves_pixels_and_fresh_histories() -> Result<()> {
         temperature_kelvin: None, inverse_square_falloff: false,
     });
     let aim = Mat4::from_rotation_x(-0.42) * Mat4::from_rotation_y(0.17);
-    let camera = OrbitCamera { target: Vec3::ZERO, distance: 4.5, yaw: 0., pitch: 0. };
+    let camera = OrbitCamera { target: Vec3::ZERO, distance: 4.5, yaw: 0., pitch: 0., roll: 0., };
     let output = [96,64];
     let frame = |v: &mut Viewport| -> Result<Vec<u8>> {
         v.show_grid = false;

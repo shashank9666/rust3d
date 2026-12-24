@@ -208,7 +208,7 @@ fn hardware_msaa_adds_coverage_with_resolved_depth() -> anyhow::Result<()> {
         }).to_vec(), ..Default::default()
     });
     let obj = Instance { mesh: &gpu, transform: Mat4::IDENTITY, selected: false };
-    let camera = OrbitCamera { target: Vec3::ZERO, distance: 2.7, yaw: 0., pitch: 0. };
+    let camera = OrbitCamera { target: Vec3::ZERO, distance: 2.7, yaw: 0., pitch: 0., roll: 0., };
     let size = [128, 96];
     let draw = |v: &mut Viewport, camera: &OrbitCamera| -> anyhow::Result<Vec<u8>> {
         v.render(size, camera, std::slice::from_ref(&obj));

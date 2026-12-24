@@ -1706,6 +1706,7 @@ fn placed_cameras_pilot_and_scene_actor_properties_round_trip() -> Result<()> {
             distance: 10.,
             yaw: 0.55,
             pitch: 0.34,
+            roll: 0.,
         };
         demo.selected_actor = Some(camera);
         demo.transport.seek(24);

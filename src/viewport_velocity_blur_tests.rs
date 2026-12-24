@@ -60,7 +60,7 @@ fn one_shading_motion_vectors_blur_rigid_and_camera_motion_without_crossing_dept
     let mut view = Viewport::new_capture(&state);
     view.show_grid = false;
     view.unlit = true;
-    let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0. };
+    let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0., roll: 0., };
     let plate = view.upload(&panel(-0.35, 0.35, -0.65, 0.65, 0., 1.));
     // A dark foreground patch covers the upper part of the left-edge trail.
     let near_panel = view.upload(&panel(-0.40, -0.25, 0.12, 0.50, 1., 0.));

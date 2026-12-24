@@ -153,7 +153,12 @@ pub struct OrbitCamera {
     pub distance: f32,
     pub yaw: f32,
     pub pitch: f32,
+    /// Rotation about camera-local +Z (back), in radians.
+    #[serde(default, skip_serializing_if = "zero_camera_roll")]
+    pub roll: f32,
 }
+
+fn zero_camera_roll(value: &f32) -> bool { *value == 0. }
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ViewportBookmark {
@@ -167,7 +172,7 @@ impl ViewportBookmark {
         let config = self.config;
         let valid_clip = |value: f32| value.is_finite() && value > 0.;
         camera.target.is_finite() && camera.distance.is_finite() && camera.distance > 0.
-            && camera.yaw.is_finite() && camera.pitch.is_finite()
+            && camera.yaw.is_finite() && camera.pitch.is_finite() && camera.roll.is_finite()
             && config.fov_deg > 0. && config.fov_deg < 180.
             && config.near_clip.is_none_or(valid_clip)
             && config.far_clip.is_none_or(valid_clip)
@@ -182,6 +187,7 @@ impl Default for OrbitCamera {
             distance: 6.5,
             yaw: 0.76,
             pitch: 0.42,
+            roll: 0.,
         }
     }
 }
@@ -192,6 +198,7 @@ impl OrbitCamera {
             distance: 48.0,
             yaw: 0.11,
             pitch: 0.13,
+            roll: 0.,
         }
     }
 
@@ -199,6 +206,15 @@ impl OrbitCamera {
         let (sy, cy) = self.yaw.sin_cos();
         let (sp, cp) = self.pitch.sin_cos();
         Vec3::new(sy * cp, sp, cy * cp)
+    }
+
+    fn perspective_axes(self) -> (Vec3, Vec3, Vec3) {
+        let back = self.offset_direction();
+        let (sy, cy) = self.yaw.sin_cos();
+        let level_right = Vec3::new(cy, 0., -sy);
+        let level_up = back.cross(level_right);
+        let (s, c) = self.roll.sin_cos();
+        (level_right * c + level_up * s, level_up * c - level_right * s, back)
     }
 
     pub fn eye(self) -> Vec3 {
@@ -218,9 +234,8 @@ impl OrbitCamera {
     }
 
     pub fn fly(&mut self, [strafe, vertical, advance, local_up]: [f32; 4], step: f32) {
-        let forward = -self.offset_direction();
-        let right = forward.cross(Vec3::Y).normalize_or_zero();
-        let up = right.cross(forward);
+        let (right, up, back) = self.perspective_axes();
+        let forward = -back;
         let direction = right * strafe + Vec3::Y * vertical + forward * advance + up * local_up;
         self.target += direction.clamp_length_max(1.) * step;
     }
@@ -319,8 +334,7 @@ impl OrbitCamera {
                 grid_normal,
             }
         } else {
-            let back = self.offset_direction();
-            let right = Vec3::Y.cross(back).normalize();
+            let (right, up, back) = self.perspective_axes();
             let near = manual_near.unwrap_or((self.distance / 2500.0).max(0.0001));
             let far = manual_far
                 .unwrap_or((self.distance * 50.0).max(100.0))
@@ -329,7 +343,7 @@ impl OrbitCamera {
                 eye: self.target + self.distance * back,
                 back,
                 right,
-                up: back.cross(right),
+                up,
                 near,
                 far,
                 vertical_half: (sane_fov(config.fov_deg) * 0.5).tan(),
@@ -4895,7 +4909,7 @@ mod tests {
             color: [0.2 * i as f32, 0.4, 1.],
             ..Default::default()
         }, Mat4::from_translation(Vec3::new((i as f32 - 1.5) * 0.2, 0., 0.)))).collect();
-        let camera = OrbitCamera { target: Vec3::Y, yaw: 0., pitch: 0., distance: 5. };
+        let camera = OrbitCamera { target: Vec3::Y, yaw: 0., pitch: 0., distance: 5., roll: 0., };
         let eye = camera.basis(view.view_config()).eye;
         view.particle_time = 0.6;
         view.prepare_particles(eye);
@@ -4941,6 +4955,7 @@ mod tests {
             distance: 16.20 + frac * 1.80, // requested radii 20.25 through 22.5
             yaw: 0.8 + frac * 0.05,
             pitch: 0.45,
+            roll: 0.,
         };
         let texel = |m: Mat4, p: Vec3| m.transform_point3(p).truncate() * (edge as f32 * 0.5);
         let p = Vec3::new(-4.3, 0.6, -1.8);
@@ -5004,6 +5019,7 @@ mod tests {
             // pivot isolates shadow projection shimmer from actual parallax.
             let camera = OrbitCamera {
                 target: Vec3::Z * (4. - distance), distance, yaw: 0., pitch: 0.,
+                roll: 0.,
             };
             v.render(size, &camera, &instances);
             let mut rgba = Vec::new();
@@ -5065,7 +5081,7 @@ mod tests {
         let mut view = Viewport::new_capture(&state);
         view.show_grid = false;
         view.outdoor = false;
-        let camera = OrbitCamera {target:Vec3::ZERO,distance:8.,yaw:0.,pitch:0.35};
+        let camera = OrbitCamera {target:Vec3::ZERO,distance:8.,yaw:0.,pitch:0.35, roll: 0.,};
         let mut material=crate::import::load(
             &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/material-panels.glb"),
         )?.materials[0].clone();
@@ -5112,7 +5128,7 @@ mod tests {
         view.outdoor = false;
         view.show_grid = false;
         view.temporal_aa = false;
-        let camera = OrbitCamera { target: Vec3::ZERO, distance: 8., yaw: 0., pitch: 0. };
+        let camera = OrbitCamera { target: Vec3::ZERO, distance: 8., yaw: 0., pitch: 0., roll: 0., };
         let eye = camera.basis(view.view_config()).eye;
         let wall = view.upload(&Mesh {
             vertices: [[-20., -20., 0.], [20., -20., 0.], [0., 20., 0.]]
@@ -5168,7 +5184,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let mut project = Project::open(tmp.path())?;
         project.sequence.weather.mode = crate::weather::Mode::Manual;
-        let camera = OrbitCamera { target: Vec3::ZERO, distance: 8., yaw: 0., pitch: 0.48 };
+        let camera = OrbitCamera { target: Vec3::ZERO, distance: 8., yaw: 0., pitch: 0.48, roll: 0., };
         let plane = Mesh {
             vertices: [
                 [-6.,0.,6.], [6.,0.,6.], [6.,0.,-6.],
@@ -5278,7 +5294,7 @@ mod tests {
             }).collect(),
             ..Mesh::default()
         });
-        let camera = OrbitCamera { target: Vec3::ZERO, distance: 24., yaw: 0., pitch: 0.04 };
+        let camera = OrbitCamera { target: Vec3::ZERO, distance: 24., yaw: 0., pitch: 0.04, roll: 0., };
         let draw = |view: &mut Viewport, time: f32, live| {
             view.particle_time = time;
             view.cloud_time = time;
@@ -5525,7 +5541,7 @@ mod tests {
         let state = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
         let mut view = Viewport::new_capture(&state);
         view.show_grid = false;
-        let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0. };
+        let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0., roll: 0., };
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/material-panels.glb");
         let mut material = crate::import::load(&fixture)?.materials[0].clone();
         material.base_color = [0.12, 0.21, 0.32, 1.];
@@ -5596,9 +5612,9 @@ mod tests {
                 for m in &mut bare_car.materials { m.clearcoat = [0.;2]; }
                 let tight = std::env::var_os("RUST3D_CLEARCOAT_TIGHT").is_some();
                 let car_cam = if tight {
-                    OrbitCamera { target: Vec3::new(0.11,0.73,1.18), distance: 3.8, yaw: 0.57, pitch: 0.48 }
+                    OrbitCamera { target: Vec3::new(0.11,0.73,1.18), distance: 3.8, yaw: 0.57, pitch: 0.48, roll: 0., }
                 } else {
-                    OrbitCamera { target: Vec3::new(0.,0.6,0.), distance: 7.4, yaw: 0.66, pitch: 0.31 }
+                    OrbitCamera { target: Vec3::new(0.,0.6,0.), distance: 7.4, yaw: 0.66, pitch: 0.31, roll: 0., }
                 };
                 let warm = Mat4::from_rotation_y(0.31) * Mat4::from_rotation_x(-0.63);
                 let fill = SceneActor::SkyLight(LightSettings { intensity: 0.54, color:[0.83,0.91,1.], ..light });
@@ -5673,7 +5689,7 @@ mod tests {
         eprintln!("PBR adapter: {:?}", state.adapter.get_info());
         let mut viewport = Viewport::new_capture(&state);
         viewport.show_grid = false;
-        let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0. };
+        let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0., roll: 0., };
         let size = [65, 65];
         let asset = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("fixtures/import/material-panels.glb");
@@ -5904,7 +5920,7 @@ mod tests {
                 let near = i == 8;
                 let camera = OrbitCamera { target: center,
                     distance: extent * if near { 2.1 } else { 5.5 },
-                    yaw: 0.13 + i.min(7) as f32 * 0.006, pitch: 0.09 };
+                    yaw: 0.13 + i.min(7) as f32 * 0.006, pitch: 0.09, roll: 0. };
                 view.set_scene_effects([(&light, light_pose)]);
                 view.render(size, &camera, &[Instance { mesh: &gpu, transform: Mat4::IDENTITY, selected: false }]);
                 let mut rgba = Vec::new();
@@ -5960,7 +5976,7 @@ mod tests {
         project.place(idx)?;
         let state = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
         eprintln!("GLB mapping adapter: {:?}", state.adapter.get_info());
-        let camera = OrbitCamera { target: Vec3::ZERO, distance: 4.4, yaw: 0., pitch: 0. };
+        let camera = OrbitCamera { target: Vec3::ZERO, distance: 4.4, yaw: 0., pitch: 0., roll: 0., };
         let draw = |v: &mut Viewport, mesh: &Mesh| {
             v.show_grid = false;
             v.unlit = true;
@@ -6038,7 +6054,7 @@ mod tests {
             v.read_rgba(size, &mut None, &mut rgba).unwrap();
             rgba
         };
-        let mut camera = OrbitCamera { target: Vec3::ZERO, distance: 2.7, yaw: 0., pitch: 0. };
+        let mut camera = OrbitCamera { target: Vec3::ZERO, distance: 2.7, yaw: 0., pitch: 0., roll: 0., };
         let close = sample(&mut viewport, &camera, &baseline, [384,384]);
         assert_eq!(close, sample(&mut viewport, &camera, &filtered, [384,384]), "magnified level zero changed");
         camera.distance = 12.0;
@@ -6112,6 +6128,7 @@ mod tests {
             distance: 8.,
             yaw: 0.37,
             pitch: 1.18,
+            roll: 0.,
         };
         for distance in [0.1, 8., 240.] {
             let camera = OrbitCamera { distance, ..camera };
@@ -6187,6 +6204,7 @@ mod tests {
             distance: 4.4,
             yaw: 0.0,
             pitch: 0.0,
+            roll: 0.,
         };
         let draw = |viewport: &mut Viewport, mesh: &Mesh| {
             let gpu = viewport.upload(mesh);
@@ -6295,6 +6313,7 @@ mod tests {
             distance: 3.1,
             yaw: 0.,
             pitch: 0.,
+            roll: 0.,
         };
         let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("fixtures/import/two-joint-arm.glb");
@@ -6401,6 +6420,7 @@ mod tests {
             distance: 20.,
             yaw: 0.,
             pitch: 0.,
+            roll: 0.,
         };
         let mut settings = CloudSettings {
             coverage: 1.,
@@ -6507,6 +6527,7 @@ mod tests {
             distance: 20.,
             yaw: 0.,
             pitch: 0.18,
+            roll: 0.,
         };
         let size = [960, 540];
         let draw = |v: &mut Viewport, opacity| -> anyhow::Result<Vec<u8>> {
@@ -6572,6 +6593,7 @@ mod tests {
             distance: 100.,
             yaw: 0.,
             pitch: 0.17,
+            roll: 0.,
         };
         let clouds = SceneActor::VolumetricCloud(CloudSettings {
             coverage: 1.,
@@ -6636,6 +6658,7 @@ mod tests {
             distance: 20.,
             yaw: 0.,
             pitch: 0.,
+            roll: 0.,
         };
         let mut settings = CloudSettings {
             coverage: 0.72,
@@ -6810,6 +6833,7 @@ mod tests {
             yaw: 0.,
             pitch: 0.,
             distance: 4.5,
+            roll: 0.,
         };
         let actors = [Instance {
             mesh: &mesh,
@@ -6928,7 +6952,7 @@ mod tests {
         let old = viewport.upload(&mesh);
         mesh.materials[0].base_color_texture.as_mut().unwrap().mip_linear = Some(true);
         let new = viewport.upload(&mesh);
-        let mut camera = OrbitCamera { target: Vec3::ZERO, distance: 10., yaw: 0., pitch: 0. };
+        let mut camera = OrbitCamera { target: Vec3::ZERO, distance: 10., yaw: 0., pitch: 0., roll: 0., };
         let mut counts = [Vec::new(), Vec::new()];
         let mut previous = [Vec::<bool>::new(), Vec::<bool>::new()];
         let mut flips = [0usize; 2];
@@ -6974,6 +6998,7 @@ mod tests {
             distance: 4.0,
             yaw: 0.0,
             pitch: 0.0,
+            roll: 0.,
         };
         let mesh = |color| Mesh {
             name: "depth fixture".to_owned(),
@@ -7040,6 +7065,7 @@ mod tests {
             distance: 4.,
             yaw: 0.,
             pitch: 0.,
+            roll: 0.,
         };
         let plane = |rgba, unlit, alpha_blend| {
             let mut material = source.materials[0].clone();
@@ -7150,6 +7176,7 @@ mod tests {
             distance: 4.,
             yaw: 0.,
             pitch: 0.,
+            roll: 0.,
         };
         let mesh = v.upload(&Mesh {
             vertices: [
@@ -7217,6 +7244,7 @@ mod tests {
             distance: 4.,
             yaw: 0.,
             pitch: 0.,
+            roll: 0.,
         };
         let plane = |r: f32, color| Mesh {
             vertices: [
@@ -7288,7 +7316,7 @@ mod tests {
         let mut view = Viewport::new_capture(&state);
         view.unlit = true;
         view.show_grid = false;
-        let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0. };
+        let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0., roll: 0., };
         let mesh = view.upload(&Mesh {
             vertices: [[-1., -1., 0.], [1., -1., 0.], [0.13, 1., 0.]]
                 .into_iter().map(|position| Vertex {
@@ -7359,7 +7387,7 @@ mod tests {
         let posed = view.upload_variant(&optimized, &mesh.vertices, "unchecked variants draw normally");
         assert!(posed.opaque_section_bounds.is_empty());
         let draw = |view: &mut Viewport, mesh: &GpuMesh, x| {
-            let cam = OrbitCamera { target: Vec3::X * x, distance: 4., yaw: 0., pitch: 0. };
+            let cam = OrbitCamera { target: Vec3::X * x, distance: 4., yaw: 0., pitch: 0., roll: 0., };
             view.render([64, 64], &cam, &[Instance { mesh, transform: Mat4::IDENTITY, selected: false }]);
             (read64(&state, view), view.work.mesh_draws, view.work.triangles)
         };
@@ -7386,6 +7414,7 @@ mod tests {
             distance: 4.,
             yaw: 0.,
             pitch: 0.,
+            roll: 0.,
         };
         let dot = viewport.upload(&Mesh {
             vertices: [[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]]
@@ -7487,6 +7516,7 @@ mod tests {
             distance: 4.,
             yaw: 0.,
             pitch: 0.,
+            roll: 0.,
         };
         let dot = viewport.upload(&Mesh {
             vertices: [
@@ -7553,7 +7583,7 @@ mod tests {
         v.unlit = true;
         v.exposure_ev = 4.;
         v.display_grade.bloom_taps = 24;
-        let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0. };
+        let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0., roll: 0., };
         let panel = |value: f32| v.upload(&Mesh {
             vertices: [
                 [-0.5, -0.5, 0.], [0.5, -0.5, 0.], [0.5, 0.5, 0.],
@@ -7621,7 +7651,7 @@ mod tests {
         viewport.show_grid = false;
         viewport.unlit = true;
         viewport.exposure_ev = 3.;
-        let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0. };
+        let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0., roll: 0., };
         let mesh = viewport.upload(&Mesh {
             vertices: [
                 [-0.2, -0.7, 0.], [0.2, -0.7, 0.], [0.2, 0.7, 0.],
@@ -7696,6 +7726,7 @@ mod tests {
             distance: 4.,
             yaw: 0.,
             pitch: 0.,
+            roll: 0.,
         };
         for viewport in [&mut v, &mut movie] {
             viewport.show_grid = false;
@@ -7769,7 +7800,7 @@ mod tests {
         v.show_grid = false;
         v.unlit = true;
         v.exposure_ev = 3.;
-        let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0. };
+        let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0., roll: 0., };
         let panel = |color| v.upload(&Mesh {
             vertices: [
                 [0., -0.5, 0.], [1., -0.5, 0.], [1., 0.5, 0.],
@@ -7933,6 +7964,7 @@ mod tests {
             distance: 4.,
             yaw: 0.,
             pitch: 0.,
+            roll: 0.,
         };
         let mesh = v.upload(&Mesh {
             vertices: [
@@ -8037,7 +8069,7 @@ mod tests {
             inverse_square_falloff: false,
         });
         let pose = Mat4::from_quat(glam::Quat::from_rotation_arc(Vec3::Z, light));
-        let camera = OrbitCamera { target: Vec3::new(0., 0., -44.), distance: 48., yaw: 0., pitch: 0. };
+        let camera = OrbitCamera { target: Vec3::new(0., 0., -44.), distance: 48., yaw: 0., pitch: 0., roll: 0., };
         let size = [512, 320];
         let render = |v: &mut Viewport, tier: u32| -> anyhow::Result<Vec<u8>> {
             v.show_grid = false;
@@ -8113,7 +8145,7 @@ mod tests {
             contact_shadow_length: None, temperature_kelvin: None,
             inverse_square_falloff: false,
         };
-        let camera = OrbitCamera { target: Vec3::new(0., 0., -44.), distance: 48., yaw: 0., pitch: 0. };
+        let camera = OrbitCamera { target: Vec3::new(0., 0., -44.), distance: 48., yaw: 0., pitch: 0., roll: 0., };
         let light_dir = Vec3::new(0.96, 0.18, 0.20).normalize();
         let light = Mat4::from_quat(glam::Quat::from_rotation_arc(Vec3::Z, light_dir));
         let size = [512, 320];
@@ -8188,7 +8220,7 @@ mod tests {
                 position: points[i], normal: n, color: [0.45; 3],
             }).collect(), ..Mesh::default()
         }, false);
-        let camera = OrbitCamera { target: Vec3::ZERO, distance: 40., yaw: 0.22, pitch: 0.47 };
+        let camera = OrbitCamera { target: Vec3::ZERO, distance: 40., yaw: 0.22, pitch: 0.47, roll: 0., };
         let size = [640, 360];
         let light = Mat4::from_rotation_y(-0.65) * Mat4::from_rotation_x(-0.40);
         let capture = |v: &mut Viewport, tier| -> anyhow::Result<Vec<u8>> {
@@ -8250,6 +8282,7 @@ mod tests {
             distance: 4.,
             yaw: 0.,
             pitch: 0.,
+            roll: 0.,
         };
         let mut viewport = Viewport::new(&state);
         let mut export = Viewport::new_capture(&state);
@@ -8339,6 +8372,7 @@ mod tests {
             distance: 4.,
             yaw: 0.,
             pitch: 0.,
+            roll: 0.,
         };
         let mut viewport = Viewport::new(&state);
         let mut export = Viewport::new_capture(&state);
@@ -8433,7 +8467,7 @@ mod tests {
         };
         let floor = view.upload(&plane(1.5));
         let detail = view.upload(&plane(0.12));
-        let camera = OrbitCamera { target: Vec3::ZERO, distance: 3., yaw: 0., pitch: 0. };
+        let camera = OrbitCamera { target: Vec3::ZERO, distance: 3., yaw: 0., pitch: 0., roll: 0., };
         let sky = SceneActorKind::SkyLight.settings();
         assert!(matches!(sky, SceneActor::SkyLight(_)));
         view.set_scene_effects([(&sky, Mat4::IDENTITY)]);
@@ -8476,6 +8510,7 @@ mod tests {
         let pose = Mat4::from_translation(Vec3::new(0., 1., 3.));
         let camera = OrbitCamera {
             target: Vec3::new(0., -0.483, 0.), distance: 4., yaw: 0., pitch: 0.,
+            roll: 0.,
         };
         let plane = |r: f32| Mesh {
             vertices: [[-r,-r,0.], [r,-r,0.], [r,r,0.], [-r,-r,0.], [r,r,0.], [-r,r,0.]]
@@ -8606,6 +8641,7 @@ mod tests {
             distance: 4.,
             yaw: 0.,
             pitch: 0.,
+            roll: 0.,
         };
         let a = Vec3::new(-2., -2., 0.);
         let b = Vec3::new(2., -2., 0.);
@@ -8705,6 +8741,7 @@ mod tests {
             distance: 4.,
             yaw: 0.,
             pitch: 0.,
+            roll: 0.,
         };
         let geometry = Mesh {
             name: "effect fixture".into(),
@@ -8839,7 +8876,7 @@ mod tests {
         let mut view = Viewport::new_capture(&state);
         view.show_grid = false;
         view.outdoor = true;
-        let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0. };
+        let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0., roll: 0., };
         let mesh = view.upload(&Mesh {
             vertices: [[-3., -3., 0.], [3., -3., 0.], [3., 3., 0.],
                        [-3., -3., 0.], [3., 3., 0.], [-3., 3., 0.]]

@@ -72,7 +72,7 @@ fn hdri_native_yaw_strength_and_original_clear() -> Result<()> {
 
     let mut view=Viewport::new_capture(&state()?);
     view.show_grid=false;
-    let cam=OrbitCamera { target:Vec3::ZERO,distance:4.,yaw:0.,pitch:0. };
+    let cam=OrbitCamera { target:Vec3::ZERO,distance:4.,yaw:0.,pitch:0., roll: 0., };
     let size=[64,64];
     let initial=render_linear(&mut view,&cam,size,&[])?;
     let mut input=Resolved {settings,data};
@@ -109,7 +109,7 @@ fn matched_light_probe_native_fixture() -> Result<()> {
     let eye:[f32;3]=serde_json::from_value(spec["eye"].clone())?;
     let ray:[f32;3]=serde_json::from_value(spec["ray"].clone())?;
     assert_eq!(eye[..2],[0.,0.]);
-    let cam=OrbitCamera {target:Vec3::ZERO,distance:eye[2],yaw:0.,pitch:0.};
+    let cam=OrbitCamera {target:Vec3::ZERO,distance:eye[2],yaw:0.,pitch:0., roll: 0.,};
     let state=state()?;
     let mut view=Viewport::new_capture(&state);
     view.show_grid=false;

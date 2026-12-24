@@ -148,6 +148,7 @@ fn camera(c: Vec3) -> OrbitCamera {
         distance: delta.length(),
         yaw: delta.x.atan2(delta.z),
         pitch: (delta.y / delta.length()).asin(),
+        roll: 0.,
     }
 }
 
@@ -291,6 +292,7 @@ fn two_room_native_bounce_and_rough_reflection() -> Result<()> {
         distance: 0.12,
         yaw: 0.,
         pitch: 0.,
+        roll: 0.,
     };
     view.render(SIZE, &cam, &[instance(&card)]);
     let mut rgba = Vec::new();

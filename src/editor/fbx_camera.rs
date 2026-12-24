@@ -202,14 +202,8 @@ fn install_camera(project: &mut Project, take: CameraTake, start: u32) -> Result
 }
 
 impl Editor {
-    pub(super) fn import_fbx_camera_file(&mut self, path: &Path) -> Result<usize> {
+    pub(in crate::editor) fn import_fbx_camera_file(&mut self, path: &Path) -> Result<usize> {
         let take = read_camera(path, self.project.sequence.fps)?;
-        let has_roll = take.frames.iter().any(|frame| {
-            let r = frame.pose.rotation;
-            let rotation = Quat::from_euler(EulerRot::XYZ, r.x.to_radians(), r.y.to_radians(), r.z.to_radians());
-            Vec3::Y.cross(rotation * Vec3::Z).try_normalize()
-                .is_some_and(|level| level.dot(rotation * Vec3::X) < 0.999999)
-        });
         let before = self.history_snapshot();
         let index = install_camera(&mut self.project, take, self.transport.frame())?;
         let asset = self.project.actors[index].asset;
@@ -223,8 +217,7 @@ impl Editor {
         self.actors_search.clear();
         self.dirty = true;
         self.record_edit("Import FBX Camera", before);
-        let note = if has_roll { " (roll keys saved; viewport and render use a level horizon)" } else { "" };
-        self.status = (true, format!("Imported FBX camera {}{note}", self.project.actors[index].name));
+        self.status = (true, format!("Imported FBX camera {}", self.project.actors[index].name));
         Ok(index)
     }
 }
@@ -246,6 +239,13 @@ mod tests {
             1 => (Vec3::new(2.683981, 1.7, 3.020335), Vec3::new(-0.486549, -0.253919, -0.835940), 45.),
             _ => (Vec3::new(3.328966, 2., 2.175354), Vec3::new(-0.616569, -0.300963, -0.727506), 62.),
         }
+    }
+
+    fn expected_right(index: usize) -> Vec3 {
+        // Blender's world right axis: parent Z rotation times the camera's
+        // XYZ Euler rotation applied to X, converted to Rust3D Y-up.
+        let (y, z): (f32, f32) = [(0.2, 0.32), (0.32, 0.44), (0.45, 0.55)][index];
+        Vec3::new(y.cos() * z.cos(), -y.sin(), -y.cos() * z.sin())
     }
 
     #[test]
@@ -279,6 +279,8 @@ mod tests {
             let (moved, direction) = view.ray_for(16./9., glam::Vec2::ZERO, settings.view_config(Default::default()));
             assert!(moved.distance(eye) < 0.002, "frame {frame}: camera origin {moved:?} != {eye:?}");
             assert!(direction.distance(d) < 0.002, "frame {frame}: camera forward {direction:?} != {d:?}");
+            let screen_right = view.matrix_for(16./9., settings.view_config(Default::default())).row(0).truncate().normalize();
+            assert!(screen_right.distance(expected_right(i)) < 0.002, "frame {frame}: lost camera roll");
             let lens = settings.lens.unwrap();
             assert!((lens.focal_length(settings.fov_deg) - mm).abs() < 0.01,
                 "frame {frame}: imported focal {}", lens.focal_length(settings.fov_deg));
@@ -317,7 +319,7 @@ mod tests {
         }
         assert_eq!(app.project.actors.len(), prior + 1, "{}", app.status.1);
         assert_eq!(app.selected_actor, Some(prior));
-        assert!(app.status.1.contains("roll keys saved"));
+        assert!(app.status.1.contains("Imported FBX camera Panel Camera"));
         assert_eq!(app.transport.frame(), 15);
         assert!(app.show_sequencer);
         assert_eq!(app.project.sequence.tracks[&prior].keys().next(), Some(&15));

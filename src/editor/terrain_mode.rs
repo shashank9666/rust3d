@@ -1793,7 +1793,7 @@ mod tests {
         let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
         app.modes.active = modes::EditorMode::Landscape;
         app.select_actor(actor);
-        app.camera = OrbitCamera { target: Vec3::ZERO, distance: 14., yaw: 0., pitch: 0.55 };
+        app.camera = OrbitCamera { target: Vec3::ZERO, distance: 14., yaw: 0., pitch: 0.55, roll: 0., };
         let ctx = egui::Context::default();
         super::super::theme(&ctx);
         let refresh = |app: &mut Editor, events| {
@@ -2000,7 +2000,7 @@ mod tests {
             app.terrain_mode.page = Page::Sculpt;
             let y = app.project.terrain_local_height(0., 0.).unwrap();
             let point = app.project.actors[actor].transform().transform_point3(Vec3::new(0., y, 0.));
-            app.camera = OrbitCamera { target: point, distance: 28., yaw: 0., pitch: 0.8 };
+            app.camera = OrbitCamera { target: point, distance: 28., yaw: 0., pitch: 0.8, roll: 0., };
             frame(&mut app, vec![]);
             frame(&mut app, vec![]);
             let pos = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new("test-viewport-rect"))).unwrap().center();
@@ -2044,6 +2044,7 @@ mod tests {
             distance: 28.,
             yaw: 0.0,
             pitch: 0.8,
+            roll: 0.,
         };
         let textures = std::cell::RefCell::new(egui::TexturesDelta::default());
         let frame = |app: &mut Editor, events, modifiers| {

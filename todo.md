@@ -58,7 +58,7 @@ Checked child items are native Rust3D milestones, not UE feature parity. A paren
   - [x] Opt-in transfer of GLB/glTF morph curves by explicit, unambiguous names, including reordered slots and editable destination overrides.
   - [x] Native FBX linear skin and skeletal takes plus named humanoid motion-only FBX.
   - [x] Native FBX morph-only and combined skeletal/morph takes with named single-target blend shapes, editable overrides, and exact-name retargeting. Progressive blend shapes remain open.
-  - [x] Import a single perspective FBX camera with optional baked Transform and focal length keys, without modifying authored cuts. Multi-camera files, orthographic cameras and animated film gates remain open; the renderer stays horizon-level.
+  - [x] Import a single perspective FBX camera with optional baked Transform and focal length keys, without modifying authored cuts. Preview and movie render retain roll. Multi-camera files, orthographic cameras and animated film gates remain open.
   - [x] Bake mapped hip travel and planar heading to editable actor keys, with first-sampled-frame lock and no double travel. Single non-looping section only.
 - [ ] **Control Rig & IK Retargeting** (`#22–26, #30–33, #62`) — node-based Control Rig graph, Full-Body IK, space switching, visual IK Rig & side-by-side Retargeter with contact preservation, and general viewport constraints.
   - [x] Hold a chosen support foot through an overlapping clip blend with one editable plant/release pair. No automatic stance detection or full-body IK claim.

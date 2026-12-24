@@ -159,7 +159,7 @@ fn selection_outline_respects_depth_and_does_not_leak_to_movie() -> anyhow::Resu
         ..Default::default()
     };
     let gpu = view.upload(&mesh);
-    let camera = OrbitCamera { target: Vec3::ZERO, yaw: 0., pitch: 0., distance: 4. };
+    let camera = OrbitCamera { target: Vec3::ZERO, yaw: 0., pitch: 0., distance: 4., roll: 0., };
     let item = |selected| Instance { mesh: &gpu, transform: Mat4::IDENTITY, selected };
     let blocker = Instance { mesh: &gpu, transform: Mat4::from_scale_rotation_translation(
         Vec3::splat(1.7), glam::Quat::IDENTITY, Vec3::Z * 0.25), selected: false };

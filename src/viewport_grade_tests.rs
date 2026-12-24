@@ -20,7 +20,7 @@ fn film_curve_and_range_grades_change_rendered_pixels() -> Result<()> {
             .join("fixtures/demo/Studio sculpture.obj"),
     )?;
     let mesh = view.upload(&model);
-    let camera = OrbitCamera { target: Vec3::ZERO, distance: 4.5, yaw: 0., pitch: 0. };
+    let camera = OrbitCamera { target: Vec3::ZERO, distance: 4.5, yaw: 0., pitch: 0., roll: 0., };
     let output = [96, 64];
     view.show_grid = false;
     view.temporal_aa = false;

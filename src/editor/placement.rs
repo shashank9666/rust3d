@@ -982,10 +982,20 @@ impl Editor {
             }
             (SceneActor::ParticleEmitter(emitter), SceneActor::ParticleEmitter(defaults)) => {
                 ui.strong("Emission");
-                changed |= number(ui, "Rate / sec", &mut emitter.rate, 0.0..=96., 1., defaults.rate);
+                ui.horizontal(|ui| {
+                    ui.label("Burst Count");
+                    changed |= ui.add(egui::DragValue::new(&mut emitter.burst_count)
+                        .range(0..=crate::particles::MAX_PARTICLES as u16)).changed();
+                    changed |= reset_value(ui, "Burst Count", &mut emitter.burst_count, defaults.burst_count);
+                });
                 changed |= number(ui, "Start (sec)", &mut emitter.start_seconds, 0.0..=86_400., 0.01, defaults.start_seconds);
-                changed |= number(ui, "Duration (sec)", &mut emitter.duration_seconds, 0.0..=86_400., 0.01, defaults.duration_seconds);
-                ui.small("Duration 0 emits continuously. Existing particles fade out after emission stops.");
+                if emitter.burst_count == 0 {
+                    changed |= number(ui, "Rate / sec", &mut emitter.rate, 0.0..=96., 1., defaults.rate);
+                    changed |= number(ui, "Duration (sec)", &mut emitter.duration_seconds, 0.0..=86_400., 0.01, defaults.duration_seconds);
+                    ui.small("Duration 0 emits continuously. Set Burst Count above 0 to fire once at Start.");
+                } else {
+                    ui.small("All particles fire once at Start and expire after their Lifetime.");
+                }
                 changed |= number(ui, "Lifetime (sec)", &mut emitter.lifetime, 0.05..=8., 0.05, defaults.lifetime);
                 changed |= number(ui, "Speed", &mut emitter.speed, 0.0..=50., 0.1, defaults.speed);
                 changed |= number(
@@ -997,6 +1007,17 @@ impl Editor {
                 );
                 changed |= number(ui, "Size", &mut emitter.size, 0.01..=5., 0.02, defaults.size);
                 changed |= number(ui, "Gravity", &mut emitter.gravity, -30.0..=30., 0.1, defaults.gravity);
+                let mut collide = emitter.floor_collision.is_some();
+                if ui.checkbox(&mut collide, "Collide with Floor Plane").changed() {
+                    emitter.floor_collision = collide.then(crate::particles::FloorCollision::default);
+                    changed = true;
+                }
+                if let Some(floor) = &mut emitter.floor_collision {
+                    let defaults = crate::particles::FloorCollision::default();
+                    changed |= number(ui, "Floor Y", &mut floor.height, -100_000.0..=100_000., 0.1, defaults.height);
+                    changed |= number(ui, "Floor Bounce", &mut floor.restitution, 0.0..=1., 0.01, defaults.restitution);
+                    ui.small("World-space plane only. It does not follow the Landscape or collide with meshes.");
+                }
                 changed |= color(ui, "Color", &mut emitter.color, defaults.color);
                 ui.horizontal(|ui| {
                     ui.label("Seed");

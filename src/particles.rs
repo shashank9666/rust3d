@@ -17,6 +17,24 @@ fn is_zero(value: &f32) -> bool {
     *value == 0.
 }
 
+fn no_burst(value: &u16) -> bool {
+    *value == 0
+}
+
+/// A world-space plane, independent from rigid-body and Landscape colliders.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FloorCollision {
+    pub height: f32,
+    pub restitution: f32,
+}
+
+impl Default for FloorCollision {
+    fn default() -> Self {
+        Self { height: 0., restitution: 0.45 }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Emitter {
@@ -35,6 +53,11 @@ pub struct Emitter {
     /// Zero emits continuously after the start. Existing particles outlive the stop.
     #[serde(skip_serializing_if = "is_zero")]
     pub duration_seconds: f32,
+    /// Zero uses rate emission. Otherwise all particles are born at start_seconds.
+    #[serde(skip_serializing_if = "no_burst")]
+    pub burst_count: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub floor_collision: Option<FloorCollision>,
 }
 
 impl Default for Emitter {
@@ -50,6 +73,8 @@ impl Default for Emitter {
             seed: 1,
             start_seconds: 0.,
             duration_seconds: 0.,
+            burst_count: 0,
+            floor_collision: None,
         }
     }
 }
@@ -64,6 +89,10 @@ impl Emitter {
             && (-100. ..=100.).contains(&self.gravity)
             && (0. ..=MAX_TIMELINE_SECONDS).contains(&self.start_seconds)
             && (0. ..=MAX_TIMELINE_SECONDS).contains(&self.duration_seconds)
+            && usize::from(self.burst_count) <= MAX_PARTICLES
+            && self.floor_collision.is_none_or(|floor|
+                (-100_000. ..=100_000.).contains(&floor.height)
+                    && (0. ..=1.).contains(&floor.restitution))
             && self
                 .color
                 .into_iter()
@@ -123,12 +152,15 @@ impl RenderInput {
 
 fn live_births(settings: Emitter, time_seconds: f32) -> impl Iterator<Item = (u32, f32, f32)> {
     let valid = settings.valid()
-        && settings.rate > 0.
+        && (settings.burst_count > 0 || settings.rate > 0.)
         && (settings.start_seconds..=MAX_TIMELINE_SECONDS).contains(&time_seconds);
     let rate = f64::from(settings.rate);
     let start = f64::from(settings.start_seconds);
     let time = f64::from(time_seconds) - start;
-    let (earliest, latest) = if valid {
+    let burst = settings.burst_count > 0;
+    let (earliest, latest) = if valid && burst && time < f64::from(settings.lifetime) {
+        (0, u32::from(settings.burst_count) - 1)
+    } else if valid && !burst {
         let mut latest = (time * rate).floor() as u32;
         if settings.duration_seconds > 0. {
             let duration = f64::from(settings.duration_seconds);
@@ -142,10 +174,65 @@ fn live_births(settings: Emitter, time_seconds: f32) -> impl Iterator<Item = (u3
         (1, 0)
     };
     (earliest..=latest).filter_map(move |id| {
-        let birth_time = f64::from(id) / rate;
+        let birth_time = if burst { 0. } else { f64::from(id) / rate };
         let age = (time - birth_time) as f32;
         (age >= 0. && age < settings.lifetime).then_some((id, (start + birth_time) as f32, age))
     })
+}
+
+/// Evaluate vertical motion from the birth state without accumulating a simulation
+/// history. Repeated bounces form a geometric series under downward gravity.
+fn bounced_y(start: f32, vy: f32, acceleration: f32, age: f32, floor: FloorCollision) -> f32 {
+    let base = f64::from(floor.height);
+    let height = (f64::from(start) - base).max(0.);
+    let (v, a, t, r) = (f64::from(vy), f64::from(acceleration), f64::from(age),
+        f64::from(floor.restitution));
+    let ballistic = || height + v * t + 0.5 * a * t * t;
+    let discriminant = v * v - 2. * a * height;
+    let y = if a >= 0. && (v >= 0. || discriminant <= 0.) {
+        ballistic()
+    } else {
+        let impact = discriminant.sqrt();
+        let first = if v < 0. {
+            2. * height / (impact - v)
+        } else {
+            (impact + v) / -a
+        };
+        if t < first {
+            ballistic()
+        } else {
+            let remaining = t - first;
+            let kick = r * impact;
+            if a >= 0. {
+                kick * remaining + 0.5 * a * remaining * remaining
+            } else if kick <= 0.05 {
+                0.
+            } else {
+                let period = 2. * kick / -a;
+                if r == 1. {
+                    let dt = remaining.rem_euclid(period);
+                    kick * dt + 0.5 * a * dt * dt
+                } else {
+                    let fraction = (1. - r) * (remaining / period);
+                    if fraction >= 1. {
+                        0.
+                    } else {
+                        let n = ((-fraction).ln_1p() / r.ln()).floor();
+                        let log_decay = n * r.ln();
+                        let strength = kick * log_decay.exp();
+                        if strength <= 0.05 {
+                            0.
+                        } else {
+                            let elapsed = -period * log_decay.exp_m1() / (1. - r);
+                            let dt = (remaining - elapsed).max(0.);
+                            strength * dt + 0.5 * a * dt * dt
+                        }
+                    }
+                }
+            }
+        }
+    };
+    (base + y.max(0.)) as f32
 }
 
 fn draw_random(seed: u32, birth_index: u32, channel: u32) -> f32 {
@@ -269,9 +356,12 @@ pub fn mesh_with(
             .try_normalize()
             .unwrap_or(Vec3::Y);
         let velocity = direction * settings.speed * (0.65 + 0.7 * rng(3));
-        let position = transform.w_axis.truncate()
+        let mut position = transform.w_axis.truncate()
             + velocity * age
             + Vec3::Y * (0.5 * settings.gravity * age * age);
+        if let Some(floor) = settings.floor_collision {
+            position.y = bounced_y(transform.w_axis.y, velocity.y, settings.gravity, age, floor);
+        }
         if !position.is_finite() {
             continue;
         }
@@ -425,6 +515,73 @@ mod tests {
         assert_eq!(births(2.5), [2., 2.25], "seeking back is deterministic");
         assert!(!Emitter { duration_seconds: f32::NAN, ..e }.valid());
         Ok(())
+    }
+
+    #[test]
+    fn burst_fires_at_start_without_rate_and_roundtrips() -> anyhow::Result<()> {
+        let old: Emitter = serde_json::from_str(r#"{"rate":0.0,"start_seconds":2.5}"#)?;
+        let old_value = serde_json::to_value(old)?;
+        assert!(old_value.get("burst_count").is_none());
+        assert!(old_value.get("floor_collision").is_none());
+        let emitter = Emitter {
+            burst_count: 16,
+            lifetime: 0.75,
+            duration_seconds: 0.05,
+            floor_collision: Some(FloorCollision { height: -1.5, restitution: 0.3 }),
+            ..old
+        };
+        let mut project = {
+            let dir = tempfile::tempdir()?;
+            let mut project = crate::project::Project::open(dir.path())?;
+            let index = project.place_scene_actor(crate::project::SceneActorKind::ParticleEmitter, Vec3::Y)?;
+            project.actors[index].scene = Some(crate::project::SceneActor::ParticleEmitter(emitter));
+            project.save()?;
+            crate::project::Project::open_existing(dir.path())?
+        };
+        let restored = project.actors.pop().unwrap().scene.unwrap();
+        assert!(matches!(restored, crate::project::SceneActor::ParticleEmitter(e) if e == emitter));
+        let at = |t| mesh(emitter, t, Mat4::IDENTITY, Vec3::Z * 10.);
+        assert!(at(2.49).vertices.is_empty());
+        assert_eq!(at(2.5).primitives.len(), 16);
+        assert_eq!(at(3.).primitives.len(), 16);
+        assert!(at(3.25).vertices.is_empty());
+        let mut birth_calls = Vec::new();
+        let _ = mesh_with(emitter, 3., |birth| {
+            birth_calls.push(birth);
+            Mat4::IDENTITY
+        }, Vec3::Z);
+        assert_eq!(birth_calls, vec![2.5; 16]);
+        let mut invalid = emitter;
+        invalid.burst_count = MAX_PARTICLES as u16 + 1;
+        assert!(!invalid.valid());
+        Ok(())
+    }
+
+    #[test]
+    fn particles_bounce_analytically_and_hold_on_floor() {
+        let floor = FloorCollision { height: -1., restitution: 0.5 };
+        let at = |t| bounced_y(3., 0., -8., t, floor);
+        assert_eq!(at(0.5), 2.);
+        assert_eq!(at(1.), -1.);
+        assert_eq!(at(1.5), 0.);
+        assert_eq!(at(2.), -1.);
+        assert_eq!(at(2.25), -0.75);
+        assert_eq!(at(9.), -1.);
+        assert_eq!(at(1.5), 0., "seeking backward does not change the bounce");
+        let elastic = FloorCollision { restitution: 1., ..floor };
+        assert_eq!(bounced_y(3., 0., -8., 10., elastic), 3.);
+        assert_eq!(bounced_y(1., -4., 0., 1., floor), 0.);
+        assert_eq!(bounced_y(-5., 0., -8., 1., floor), -1.);
+        assert_eq!(bounced_y(-1., 0., 0., 1., floor), -1.);
+
+        let emitter = Emitter { burst_count: 1, lifetime: 10., speed: 0., gravity: -8.,
+            floor_collision: Some(floor), ..Emitter::default() };
+        let render = RenderInput::stationary(emitter, Mat4::from_translation(Vec3::Y * 3.));
+        let at = |time| render.mesh(time, Vec3::Z * 10.);
+        let a = positions(&at(1.5));
+        let b = positions(&at(3.));
+        assert_ne!(a, b);
+        assert_eq!(positions(&at(1.5)), a);
     }
 
     #[test]

@@ -1650,7 +1650,32 @@ impl Editor {
             }
             if !room { ui.weak("Physics body limit reached."); }
             if let Some(body) = &mut actor.physics {
+                use crate::physics::ColliderShape;
                 let defaults = crate::physics::PhysicsSettings::default();
+                let label = |shape| match shape {
+                    ColliderShape::LegacyBox => "Legacy Box (translation only)",
+                    ColliderShape::Box => "Box",
+                    ColliderShape::Sphere => "Sphere",
+                    ColliderShape::Capsule => "Capsule",
+                };
+                let prior = body.collider;
+                egui::ComboBox::from_label("Collider")
+                    .selected_text(label(body.collider))
+                    .show_ui(ui, |ui| {
+                        for shape in [ColliderShape::LegacyBox, ColliderShape::Box, ColliderShape::Sphere, ColliderShape::Capsule] {
+                            ui.selectable_value(&mut body.collider, shape, label(shape));
+                        }
+                    });
+                if body.collider != prior {
+                    body.lock_rotation = body.collider == ColliderShape::Capsule;
+                }
+                if body.collider != ColliderShape::LegacyBox {
+                    ui.add(egui::Slider::new(&mut body.friction, 0.0..=1.).text("Friction"));
+                    if body.enabled {
+                        ui.checkbox(&mut body.lock_rotation, "Lock Rotation");
+                    }
+                    ui.weak("A non-legacy collider enables Rapier for scene bodies. Legacy boxes keep their rotation locked.");
+                }
                 ui.horizontal(|ui| {
                     ui.add(egui::Slider::new(&mut body.restitution, 0.0..=1.).text("Bounciness"));
                     placement::reset_value(ui, "Bounciness", &mut body.restitution, defaults.restitution);
@@ -1671,7 +1696,7 @@ impl Editor {
                     reset_vector_header(ui, "Initial velocity (units/sec)", &mut body.linear_velocity, defaults.linear_velocity);
                     xyz(ui, &mut body.linear_velocity, -250.0..=250., 0.1, None);
                     ui.weak("Play previews physics from the frame 0 transform key (or actor pose). Pause or scrub to edit authored placement. Later transform keys do not drive simulation.");
-                    ui.weak("Contacts upright, visible Landscape at its actual height. Floor Y is used only where there is no Landscape surface. Mesh colliders use box bounds.");
+                    ui.weak("Contacts upright, visible Landscape at its actual height. Floor Y is used only where there is no Landscape surface. Collider size is fitted to mesh bounds.");
                 }
             }
         });

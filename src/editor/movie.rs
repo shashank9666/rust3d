@@ -1686,6 +1686,97 @@ mod tests {
     use glam::Vec3;
 
     #[test]
+    #[ignore = "requires adapter for native physics viewport and movie render"]
+    fn rapier_collision_matches_viewport_and_movie_after_reopen() -> Result<()> {
+        use crate::{editor::add_menu::AddItem, physics::{ColliderShape, PhysicsSettings}};
+        let gpu = super::super::tests::offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;
+        let adapter = gpu.adapter.get_info();
+        eprintln!("Physics preview and movie on {} ({:?})", adapter.name, adapter.backend);
+        let folder = tempfile::tempdir()?;
+        let mut app = Editor::from_project(Viewport::new(&gpu), Project::open(folder.path())?)?;
+        assert!(app.execute_add_item(AddItem::Cube, Some(Vec3::new(0., 4., 0.))));
+        let cube = app.selected_actor.unwrap();
+        app.project.actors[cube].physics = Some(PhysicsSettings {
+            enabled: true, collider: ColliderShape::Box, gravity_scale: 0., ..Default::default()
+        });
+        assert!(app.execute_add_item(AddItem::Sphere, Some(Vec3::new(-2., 4.38, 0.))));
+        let sphere = app.selected_actor.unwrap();
+        app.project.actors[sphere].scale = 0.4;
+        app.project.actors[sphere].physics = Some(PhysicsSettings {
+            enabled: true, collider: ColliderShape::Sphere, gravity_scale: 0.,
+            linear_velocity: Vec3::X * 5., ..Default::default()
+        });
+        assert!(app.save());
+        let project = Project::open_existing(folder.path())?;
+        assert_eq!(project.actors[sphere].physics.unwrap().collider, ColliderShape::Sphere);
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        app.camera.target = Vec3::new(0., 4., 0.);
+        app.camera.distance = 7.;
+        let size = [320, 180];
+        let options = Options::for_format(folder.path(), "impact", size, 0, 24, ExportFormat::PngSequence)?;
+        let scene = app.movie_snapshot(&options)?;
+        let mut capture = Viewport::new_capture(&gpu);
+        let mut first = Vec::new();
+        let mut last = Vec::new();
+        scene.render(&mut capture, size, 0, 0., None)?;
+        capture.read_rgba(size, &mut None, &mut first)?;
+
+        app.transport.seek(24);
+        app.transport.play();
+        app.refresh_physics();
+        let during_play = app.actor_visual_transform(cube, &app.project.actors[cube]);
+        assert!((during_play.x_axis.truncate() - Vec3::X).length() > 0.03,
+            "off-center collision should rotate the cube: {during_play:?}");
+        assert!(during_play.abs_diff_eq(scene.transforms_at(24.)[cube], 0.00001));
+        scene.render(&mut capture, size, 24, 24., None)?;
+        capture.read_rgba(size, &mut None, &mut last)?;
+        assert!(first.chunks_exact(4).zip(last.chunks_exact(4)).filter(|(a,b)| a != b).count() > 100);
+        app.transport.pause();
+        assert_eq!(
+            app.actor_visual_transform(cube, &app.project.actors[cube]),
+            app.project.actors[cube].transform()
+        );
+        assert!(during_play.abs_diff_eq(scene.transforms_at(24.)[cube], 0.00001));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires adapter for native movie particle rendering"]
+    fn timed_particle_burst_is_visible_in_movie_frames() -> Result<()> {
+        use crate::{editor::add_menu::AddItem, particles::{Emitter, FloorCollision}};
+        let gpu = offscreen_gpu()?;
+        let folder = tempfile::tempdir()?;
+        let mut app = Editor::from_project(Viewport::new(&gpu), Project::open(folder.path())?)?;
+        assert!(app.execute_add_item(AddItem::ParticleEmitter, Some(Vec3::new(0., 1., 0.))));
+        let emitter = app.selected_actor.unwrap();
+        app.project.actors[emitter].scene = Some(SceneActor::ParticleEmitter(Emitter {
+            rate: 0., start_seconds: 0.5, burst_count: 48, size: 0.26,
+            gravity: -18., floor_collision: Some(FloorCollision::default()),
+            ..Default::default()
+        }));
+        app.camera.target = Vec3::Y;
+        app.camera.distance = 5.;
+        let size = [320, 180];
+        let options = Options::for_format(folder.path(), "burst", size, 0, 60, ExportFormat::PngSequence)?;
+        let on = app.movie_snapshot(&options)?;
+        app.project.actors[emitter].visible = false;
+        let off = app.movie_snapshot(&options)?;
+        let mut camera = Viewport::new_capture(&gpu);
+        let mut render = |scene: &MovieScene, frame| -> Result<Vec<u8>> {
+            scene.render(&mut camera, size, frame, frame as f32, None)?;
+            let mut pixels = Vec::new();
+            camera.read_rgba(size, &mut None, &mut pixels)?;
+            Ok(pixels)
+        };
+        assert_eq!(render(&on, 11)?, render(&off, 11)?, "nothing before burst");
+        let visible = render(&on, 19)?;
+        let empty = render(&off, 19)?;
+        assert!(visible.chunks_exact(4).zip(empty.chunks_exact(4)).filter(|(a,b)| a != b).count() > 120);
+        assert_eq!(render(&on, 60)?, render(&off, 60)?, "nothing after the last particle expires");
+        Ok(())
+    }
+
+    #[test]
     fn zero_frame_export_reports_setup_and_first_shutter_sample_distinctly() {
         let progress = Progress::default();
         assert_eq!(progress.caption(51, Duration::ZERO), "Preparing export");

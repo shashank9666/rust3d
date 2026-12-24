@@ -34,6 +34,14 @@ See [Motion and measurement tools](motion-and-measurement.md) for commands, limi
 
 The transform regression suite covers all-track collisions, scaling, snapping, invalid destinations, Euler unwrapping, integer-frame baking and project reopening. The native motion overlay test checks two ghost meshes, drag projection and Undo using a rigid OBJ. Rigged ghost previews and joint trails still need visual validation with a character. No full-list parity claim is made.
 
+### Physics and particles
+
+| ID | Status | Scope |
+| --- | --- | --- |
+| 102 | Partial | [Particles](particles.md) support opt-in bounce on a world-space plane. No arbitrary scene collision, collision events, or secondary emitters. |
+| 108 | Partial | [Rigid bodies](rigid-body-physics.md) have box, sphere and capsule colliders fitted to mesh bounds. Mesh and convex-hull colliders are still open. |
+| 109 | Partial | Opt-in Rapier bodies support friction, angular contact response and a rotation lock. Landscape/floor support still uses deterministic height sampling rather than full contact manifolds. |
+
 ### Previous work
 
 | ID | Status | Evidence and acceptance |

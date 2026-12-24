@@ -1,4 +1,6 @@
-//! Deterministic translation-only rigid-body proxies for cinematic staging.
+//! Fixed-step rigid-body simulation for cinematic staging.
+//! Legacy worlds use translation-only proxies. A scene with an explicit
+//! Box, Sphere, or Capsule uses the opt-in Rapier solver.
 //!
 //! Simulate at 120 Hz from authored initial transforms regardless of playback
 //! direction. Bounds stay axis aligned in world space: no contact torque,
@@ -7,6 +9,27 @@
 
 use glam::{Mat4, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
+
+#[path = "physics_rapier.rs"]
+mod rigid;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColliderShape {
+    #[default]
+    LegacyBox,
+    Box,
+    Sphere,
+    Capsule,
+}
+
+impl ColliderShape {
+    const fn is_legacy(&self) -> bool { matches!(self, Self::LegacyBox) }
+}
+
+fn is_false(value: &bool) -> bool { !*value }
+const DEFAULT_FRICTION: f32 = 0.65;
+fn default_friction(value: &f32) -> bool { *value == DEFAULT_FRICTION }
 
 const STEP_HZ: f32 = 120.0;
 const STEP: f32 = 1.0 / STEP_HZ;
@@ -25,6 +48,12 @@ pub struct PhysicsSettings {
     pub linear_velocity: Vec3,
     /// Fallback ground plane used only when no visible landscape covers the body.
     pub floor_height: f32,
+    #[serde(skip_serializing_if = "ColliderShape::is_legacy")]
+    pub collider: ColliderShape,
+    #[serde(skip_serializing_if = "is_false")]
+    pub lock_rotation: bool,
+    #[serde(skip_serializing_if = "default_friction")]
+    pub friction: f32,
 }
 
 impl Default for PhysicsSettings {
@@ -36,6 +65,9 @@ impl Default for PhysicsSettings {
             restitution: 0.3,
             linear_velocity: Vec3::ZERO,
             floor_height: 0.0,
+            collider: ColliderShape::LegacyBox,
+            lock_rotation: false,
+            friction: DEFAULT_FRICTION,
         }
     }
 }
@@ -45,6 +77,7 @@ impl PhysicsSettings {
         (0.01..=100_000.0).contains(&self.mass)
             && (0.0..=8.0).contains(&self.gravity_scale)
             && (0.0..=1.0).contains(&self.restitution)
+            && (0.0..=1.0).contains(&self.friction)
             && self.linear_velocity.is_finite()
             && self.linear_velocity.abs().max_element() <= 250.0
             && self.floor_height.is_finite()
@@ -254,12 +287,16 @@ pub(crate) struct Playback {
     states: Vec<Option<State>>,
     tick: usize,
     order: Vec<usize>,
+    rigid: Option<rigid::RigidPlayback>,
 }
 
 impl Playback {
     pub(crate) fn new(inputs: Vec<(usize, Body)>) -> Self {
         let states: Vec<_> = inputs.iter().map(|(_, body)| State::from_body(body)).collect();
+        let rigid = inputs.iter().any(|(_, body)| !body.settings.collider.is_legacy())
+            .then(|| rigid::RigidPlayback::new(&inputs));
         Self {
+            rigid,
             inputs,
             checkpoints: vec![states.clone()],
             order: (0..states.len()).collect(),
@@ -293,6 +330,9 @@ impl Playback {
         let slowest_fps = crate::sequence::RATES.into_iter().min().unwrap_or(1);
         let max_time = crate::sequence::MAX_DURATION_FRAMES as f32 / slowest_fps as f32;
         let frame = time.min(max_time) * STEP_HZ;
+        if let Some(rigid) = &mut self.rigid {
+            return rigid.sample(&self.inputs, frame, ground);
+        }
         let target = frame.floor() as usize;
         let checkpoint = (target / CHECKPOINT_STEPS).min(self.checkpoints.len() - 1);
         let restore_tick = checkpoint * CHECKPOINT_STEPS;
@@ -500,6 +540,66 @@ mod tests {
         assert_eq!(solver.transforms(2., ground)[&1].w_axis.y, 0.5);
         assert_eq!(solver.transforms(0., ground)[&0], grounded.transform);
         assert_eq!(solver.transforms(2., ground)[&0].w_axis.y, -0.25);
+    }
+
+    #[test]
+    fn rigid_shapes_keep_legacy_defaults_serializable() {
+        let old: PhysicsSettings = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert_eq!(old.collider, ColliderShape::LegacyBox);
+        assert!(old.valid());
+        let json = serde_json::to_value(old).unwrap();
+        for field in ["collider", "lock_rotation", "friction"] {
+            assert!(json.get(field).is_none(), "{field}");
+        }
+        let settings = PhysicsSettings {
+            collider: ColliderShape::Capsule,
+            lock_rotation: true,
+            friction: 0.4,
+            ..old
+        };
+        assert_eq!(serde_json::from_value::<PhysicsSettings>(
+            serde_json::to_value(settings).unwrap()
+        ).unwrap(), settings);
+    }
+
+    #[test]
+    fn rigid_off_center_impact_rotates_and_replays() {
+        let mut block = body(0., 4.);
+        block.settings.collider = ColliderShape::Box;
+        block.settings.gravity_scale = 0.;
+        let mut striker = body(-2., 4.38);
+        striker.bounds_min = Vec3::splat(-0.2);
+        striker.bounds_max = Vec3::splat(0.2);
+        striker.settings.collider = ColliderShape::Sphere;
+        striker.settings.gravity_scale = 0.;
+        striker.settings.linear_velocity = Vec3::X * 5.;
+        let inputs = [block, striker];
+        let mut live = Playback::new(vec![(0, block), (1, striker)]);
+        let pose = live.transforms(1.05, |_, _| None)[&0];
+        assert!((pose.x_axis.truncate() - Vec3::X).length() > 0.06);
+        assert!(pose.w_axis.x > 0.1);
+        for time in [8.0, 4.25, 0.1, 1.05, 4.25, 8.0] {
+            let sampled = live.transforms(time, |_, _| None);
+            let cold = sample_bodies(&inputs, time);
+            for i in 0..2 {
+                assert!(sampled[&i].abs_diff_eq(cold[i], 0.00001), "frame {time} actor {i}");
+            }
+        }
+        block.settings.lock_rotation = true;
+        assert_eq!(sample_bodies(&[block, striker], 1.05)[0].x_axis.truncate(), Vec3::X);
+    }
+
+    #[test]
+    fn rigid_capsule_lands_on_landscape_below_fallback() {
+        let mut avatar = body(0., 2.);
+        avatar.bounds_min = Vec3::new(-0.3, 0., -0.3);
+        avatar.bounds_max = Vec3::new(0.3, 1.8, 0.3);
+        avatar.settings.collider = ColliderShape::Capsule;
+        avatar.settings.lock_rotation = true;
+        avatar.settings.restitution = 0.;
+        let projected = sample_bodies_with_ground(&[avatar], 3., |_, _| Some(-0.75))[0];
+        assert!((projected.w_axis.y + 0.75).abs() < 0.00001);
+        assert_eq!(projected.y_axis.truncate(), Vec3::Y);
     }
 
     #[test]

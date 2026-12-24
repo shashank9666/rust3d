@@ -2402,11 +2402,11 @@ mod tests {
         let gpu = offscreen_gpu()?;
         let folder = tempfile::tempdir()?;
         let path = folder.path().join("landscape-ik.vrm");
-        Rig::test_groundable_avatar(&path)?;
+        Rig::test_double_support_avatar(&path)?;
         let mut project = Project::create(folder.path(), "Grounded viewport and movie")?;
         let asset = project.import(&path)?;
         let id = project.place(asset)?;
-        project.actors[id].position.y = -1.365;
+        project.actors[id].position.y = -0.015;
         project.create_terrain_with_record(Some(TerrainRecord::flat().with_native_heightmap(
             GridSpec::new(2, 2, [4., 4.])?, vec![32768; 4], 100.,
         )?))?;
@@ -2442,8 +2442,12 @@ mod tests {
         let viewport = app.posed_meshes.get(&id).context("viewport did not pose character")?.sample;
         let rig = movie.rigs[id].as_ref().context("movie took no character rig")?;
         let evaluated = movie.rig_pose_at(id, rig, 0., movie.transforms_at(0.)[id]);
-        assert!(viewport.foot_targets[0].is_some());
+        assert!(viewport.foot_targets.into_iter().all(|target| target.is_some()));
+        assert!(viewport.landscape_pelvis_offset.y < -0.01);
+        assert_eq!(viewport.landscape_pelvis_offset, evaluated.landscape_pelvis_offset);
         assert_eq!(viewport.foot_targets, evaluated.foot_targets);
+        assert_eq!(viewport.landscape_pelvis_offset,
+            movie.rig_pose_at(id, rig, 0.375, movie.transforms_at(0.375)[id]).landscape_pelvis_offset);
         assert_eq!(viewport.foot_targets,
             movie.rig_pose_at(id, rig, 0.375, movie.transforms_at(0.375)[id]).foot_targets);
         let mut capture = Viewport::new_capture(&gpu);

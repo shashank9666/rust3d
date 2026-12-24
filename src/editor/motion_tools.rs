@@ -124,6 +124,7 @@ impl Editor {
         let last = self.project.sequence.last_frame();
         let current = self.transport.frame();
         let t = &mut self.motion_tools;
+        let mut seed_fk = None;
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut t.trail, "Motion trail").on_hover_text(
                 "Alt-click a knot to seek. Alt-drag to reposition it in the camera plane.",
@@ -171,8 +172,18 @@ impl Editor {
                             }
                         });
                     match target {
-                        Some(TrailTarget::Joint(_)) => {
-                            ui.weak("Solved joint path. Select a Hand or Foot IK target to edit its keys.");
+                        Some(TrailTarget::Joint(node)) => {
+                            if let Some(driver) = rig.trail_driver(node) {
+                                let body = &self.project.actors[actor].body_pose_keys;
+                                let keyed = body.get(&driver).is_some_and(|k| k.contains_key(&current));
+                                ui.weak(format!("FK trail · {}. Alt-drag a key to adjust this joint.", driver.label()));
+                                if ui.add_enabled(!keyed, egui::Button::new("Key current FK pose")).clicked() {
+                                    let value = crate::rig::body_pose::sample(body, driver, current as f32);
+                                    seed_fk = Some((driver, value));
+                                }
+                            } else {
+                                ui.weak("Read-only pose path: no mapped FK parent control.");
+                            }
                         }
                         Some(ik) => {
                             if ik.keys(&self.project.actors[actor]).is_none_or(|keys| keys.is_empty()) {
@@ -212,7 +223,11 @@ impl Editor {
             });
             ui.weak("Transform keys only. Cuts, audio, clips and lens keys stay at their original frames.");
         });
+        if let Some((driver, value)) = seed_fk {
+            self.edit_body_pose(actor, driver, current, Some(value));
+        }
         if let Some(op) = action {
+            let t = self.motion_tools;
             let result = t.edit(&self.project.sequence, actor, op).and_then(|s| {
                 s.validate(&self.project.actors)?;
                 Ok(s)
@@ -367,7 +382,35 @@ impl Editor {
             previous = point;
         }
         let mut selected = None;
-        if let Some(ik) = ik {
+        let mut fk_change = None;
+        if let (Some(TrailTarget::Joint(node)), Some(rig)) = (target, rig) {
+            if let Some(driver) = rig.trail_driver(node) {
+                if let Some(keys) = actor.body_pose_keys.get(&driver) {
+                    for (&frame, _) in keys.range(lo..=hi) {
+                        let world = authored_world(frame);
+                        let sample = self.project.character_pose_sample(
+                            id, actor, rig, frame as f32, seq.fps, world, Some(eye),
+                        );
+                        let Some(pos) = rig.joint_position(sample, node) else { continue; };
+                        if let Some(change) = trail_knot(
+                            ui, &painter, rect, matrix, id, target, frame, world.transform_point3(pos),
+                        ) {
+                            selected = Some((frame, None));
+                            fk_change = change.map(|goal| {
+                                use crate::rig::body_pose::Channel;
+                                let role = driver.role();
+                                let controlled_by_ground = driver == Channel::Pelvis
+                                    || driver == Channel::HipsRotation || role.ends_with("Leg")
+                                    || role.ends_with("Foot") || role.ends_with("Toes");
+                                anyhow::ensure!(!actor.landscape_foot_ik || !controlled_by_ground,
+                                    "Turn off automatic Landscape Foot Placement to edit this FK path");
+                                rig.move_trail_joint(sample, node, world.inverse().transform_point3(goal))
+                            });
+                        }
+                    }
+                }
+            }
+        } else if let Some(ik) = ik {
             let Some(keys) = ik.keys(actor) else { return; };
             for (&frame, &value) in keys.range(lo..=hi) {
                 let world = match ik {
@@ -389,6 +432,12 @@ impl Editor {
         }
 
         if let Some((frame, change)) = selected {
+            if let Some(result) = fk_change {
+                match result {
+                    Ok((driver, value)) => { self.edit_body_pose(id, driver, frame, Some(value)); }
+                    Err(error) => self.status = (false, error.to_string()),
+                }
+            }
             if let Some(pos) = change {
                 match ik {
                     Some(TrailTarget::Hand(right)) => {
@@ -783,5 +832,104 @@ fn ik_target_trail_drags_key_without_touching_pose_or_transform_tracks() -> anyh
         let loaded = Project::open_existing(&app.project.root)?;
         assert_eq!(target.keys(&loaded.actors[actor]).unwrap()[&2], moved);
     }
+    Ok(())
+}
+
+
+#[test]
+#[ignore = "native adapter for mapped FK trajectory interaction"]
+fn fk_joint_trail_rotates_parent_without_changing_bone_length() -> anyhow::Result<()> {
+    use crate::rig::body_pose::Channel;
+    let gpu = super::tests::offscreen_gpu()?;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let dir = tempfile::tempdir()?;
+    let fixture = dir.path().join("Arm.vrm");
+    crate::rig::test_hand_avatar(&fixture)?;
+    let mut project = Project::create(dir.path(), "FK trajectory")?;
+    let asset = project.import(&fixture)?;
+    let actor = project.place(asset)?;
+    project.actors[actor].position = Vec3::new(0.25, 0.1, 0.);
+    project.actors[actor].rotation.y = 16.;
+    let wrist = 3;
+    let driver = Channel::LeftLowerArm;
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    app.selected_actor = Some(actor);
+    app.show_sequencer = true;
+    app.drawer_open = false;
+    app.frame_selected();
+    app.camera.distance *= 1.5;
+    app.motion_tools = Tools {
+        trail: true, target: Some((actor, TrailTarget::Joint(wrist))), ..Default::default()
+    };
+    assert!(app.edit_body_pose(actor, driver, 2, Some(Vec3::ZERO)));
+    let next = Vec3::new(0., 0., 34.);
+    assert!(app.edit_body_pose(actor, driver, 9, Some(next)));
+
+    let bounds = Rect::from_min_size(Pos2::ZERO, egui::vec2(1100., 720.));
+    let mods = egui::Modifiers::ALT;
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(bounds), modifiers: mods, events, ..Default::default()
+        }, |ctx| app.draw(ctx));
+    };
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed, modifiers: mods,
+    };
+    let pose_points = |project: &Project| {
+        let item = &project.actors[actor];
+        let rig = project.assets[asset].mesh.rig.as_ref().unwrap();
+        assert_eq!(rig.trail_driver(wrist), Some(driver));
+        let world = item.transform();
+        let sample = project.character_pose_sample(actor, item, rig, 2., project.sequence.fps, world, None);
+        let m = rig.posed_joint_matrices(sample);
+        [rig.joint_parent(wrist).unwrap(), wrist].map(|j| world.transform_point3(m[j].w_axis.truncate()))
+    };
+    app.seek_sequence(2);
+    draw(&mut app, vec![]);
+    draw(&mut app, vec![]);
+    let rect = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new("test-viewport-rect")))
+        .expect("editor viewport");
+    let (camera, view) = app.displayed_view();
+    let projection = camera.matrix_for(rect.aspect_ratio(), view);
+    let [pivot, old] = pose_points(&app.project);
+    let start = gizmo::project(projection, rect, old).unwrap().0;
+    let end = start + egui::vec2(41., -14.);
+    assert!(rect.contains(start) && rect.contains(end));
+    app.seek_sequence(5);
+    for _ in 0..2 { draw(&mut app, vec![egui::Event::PointerMoved(start)]); }
+    draw(&mut app, vec![button(start, true)]);
+    draw(&mut app, vec![egui::Event::PointerMoved(end)]);
+    draw(&mut app, vec![button(end, false)]);
+    assert_eq!(app.transport.frame(), 2);
+    assert_eq!(app.displayed_view().0, camera);
+    let rig_keys = &app.project.actors[actor].body_pose_keys;
+    let key = rig_keys[&driver][&2];
+    assert_ne!(key, Vec3::ZERO, "{}", app.status.1);
+    assert_eq!(rig_keys[&driver][&9], next);
+    assert_eq!(rig_keys.len(), 1);
+    let [new_pivot, moved] = pose_points(&app.project);
+    assert!(new_pivot.distance(pivot) < 1e-5);
+    assert!((moved.distance(pivot) - old.distance(pivot)).abs() < 1e-5);
+    let point = gizmo::project(projection, rect, moved).unwrap().0;
+    assert!(point.distance(end) < start.distance(end) * 0.55, "{point:?} not nearer to {end:?}");
+    assert!(app.project.sequence.tracks.is_empty());
+    assert!(app.project.actors[actor].left_hand_keys.is_empty());
+    app.run_command(&ctx, super::commands::Action::Undo);
+    assert_eq!(app.project.actors[actor].body_pose_keys[&driver][&2], Vec3::ZERO);
+    app.run_command(&ctx, super::commands::Action::Redo);
+    assert!(app.save());
+    let restored = Project::open_existing(&app.project.root)?;
+    assert_eq!(restored.actors[actor].body_pose_keys[&driver][&2], key);
+    assert!(pose_points(&restored)[1].distance(moved) < 1e-5);
+
+    let item = &restored.actors[actor];
+    let rig = restored.assets[asset].mesh.rig.as_ref().unwrap();
+    let mut planted = item.rig_sample(rig, 2., restored.sequence.fps);
+    let hand = rig.joint_position(planted, wrist).unwrap();
+    planted.left_hand = Some(hand);
+    planted.left_hand_ik_blend = 1.;
+    assert!(rig.move_trail_joint(planted, wrist, hand + Vec3::Z * 0.35).is_err(),
+        "do not move a path marker currently held by an IK grip");
     Ok(())
 }

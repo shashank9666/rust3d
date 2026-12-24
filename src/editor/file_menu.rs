@@ -3,6 +3,9 @@ use crate::project::Level;
 use std::{fs, path::Path};
 use anyhow::{Context as _, Result};
 
+#[path = "fbx_camera.rs"]
+mod fbx_camera;
+
 #[derive(Clone, Debug)]
 enum Destination { Level(Level, bool), Blank(Level), Project(PathBuf, bool) }
 
@@ -147,9 +150,29 @@ impl Editor {
             ("IMPORT/EXPORT", &[Action::Import, Action::ExportAll, Action::ExportModel, Action::ExportUsd]),
             ("PROJECT", &[Action::New, Action::Open, Action::ZipProject, Action::ProjectDirectory]),
         ] {
-            if actions.iter().any(|a| m(section, a.label())) || section == "PROJECT" && m(section, "Recent Projects") {
+            let camera = section == "IMPORT/EXPORT" && m(section, "Import FBX Camera");
+            if camera || actions.iter().any(|a| m(section, a.label())) || section == "PROJECT" && m(section, "Recent Projects") {
                 menu_section(ui, section);
                 for &a in actions { if m(section, a.label()) { self.menu_action(ui, a); } }
+                if camera {
+                    let button = ui.button("Import FBX Camera");
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-import-fbx-camera"), button.rect));
+                    if button.clicked() {
+                        ui.close_menu();
+                        let choose = || rfd::FileDialog::new().add_filter("FBX camera", &["fbx"]).pick_file();
+                        #[cfg(test)]
+                        let path = ui.ctx().data(|d| d.get_temp::<PathBuf>(egui::Id::new("test-fbx-camera-path")))
+                            .or_else(choose);
+                        #[cfg(not(test))]
+                        let path = choose();
+                        if let Some(path) = path {
+                            if let Err(err) = self.import_fbx_camera_file(&path) {
+                                self.status = (false, format!("FBX camera import failed: {err:#}"));
+                            }
+                        }
+                    }
+                }
                 if section == "PROJECT" && m(section, "Recent Projects") {
                     ui.menu_button("Recent Projects", |ui| {
                         let saved = self.file_ui.recent_projects.clone();

@@ -146,6 +146,43 @@ impl Rig {
                 });
             }
         }
+
+        // Never move the pelvis from one guessed contact or change the basis
+        // under an authored foot. A lifted swing foot is not a second support.
+        if !allowed.into_iter().all(std::convert::identity) || self.landscape_pelvis_joint().is_none() {
+            return;
+        }
+        let ([Some(left), Some(right)], [Some(left_chain), Some(right_chain)], Some(up)) =
+            (sample.foot_targets, self.legs, inverse.transform_vector3(Vec3::Y).try_normalize())
+        else { return; };
+        let legs = [(left_chain, left), (right_chain, right)].map(|(chain, contact)| {
+            let joints = chain.map(|node| global[node].w_axis.truncate());
+            (joints, contact)
+        });
+        sample.landscape_pelvis_offset = -up * support_drop(up, legs);
+    }
+
+    fn landscape_pelvis_joint(&self) -> Option<usize> {
+        let hips = *self.humanoid.get("hips")?;
+        if self.local.get(hips)?.matrix.is_some() { return None; }
+        for foot in Foot::ALL {
+            let [upper, _, _] = self.legs[foot.slot()]?;
+            let mut node = self.parents[upper];
+            while node != Some(hips) {
+                node = self.parents[node?];
+            }
+        }
+        Some(hips)
+    }
+
+    pub(super) fn apply_landscape_pelvis_offset(&self, local: &mut [Pose], offset: Vec3) {
+        let Some(hips) = self.landscape_pelvis_joint() else { return; };
+        let offset = if let Some(parent) = self.parents[hips] {
+            self.global_poses(local)[parent].inverse().transform_vector3(offset)
+        } else {
+            offset
+        };
+        if crate::pose_ik::valid_target(offset) { local[hips].location += offset; }
     }
 
     pub(crate) fn toe_roll_plant(
@@ -174,6 +211,34 @@ impl Rig {
     }
 }
 
+/// Find the smallest downward shift that brings both targets within the
+/// legs' reachable spheres. Keep the knee off exact extension, and limit
+/// the shift so the second leg stays outside its over-folding radius.
+fn support_drop(up: Vec3, legs: [([Vec3; 3], FootContact); 2]) -> f32 {
+    let mut requested = 0_f32;
+    let mut maximum = 0.12_f32;
+    let mut confidence = 1_f32;
+    for ([hip, knee, ankle], contact) in legs {
+        let upper = hip.distance(knee);
+        let lower = knee.distance(ankle);
+        let short = upper.min(lower);
+        if !short.is_finite() || short < 1e-5 { return 0.; }
+
+        let outer = upper + lower - short * 0.01;
+        let inner = (upper - lower).abs() + short * 0.01;
+        let delta = hip - contact.position;
+        let height = delta.dot(up);
+        let horizontal2 = (delta - up * height).length_squared();
+        if height <= 0. || horizontal2 >= outer * outer { return 0.; }
+        let outer_height = (outer * outer - horizontal2).sqrt();
+        let inner_height = (inner * inner - horizontal2).max(0.).sqrt();
+        requested = requested.max(height - outer_height);
+        maximum = maximum.min((height - inner_height).max(0.)).min(short * 0.22);
+        confidence = confidence.min(contact.weight);
+    }
+    requested.min(maximum) * confidence
+}
+
 fn sample_support_patch(ankle: Vec3, scale: f32, map: GroundTransform, terrain: &Terrain)
     -> Option<(Vec3, Vec3)>
 {
@@ -195,6 +260,69 @@ fn sample_support_patch(ankle: Vec3, scale: f32, map: GroundTransform, terrain: 
 
 #[cfg(test)]
 impl Rig {
+    pub(crate) fn test_double_support_avatar(path: &std::path::Path) -> Result<()> {
+        use serde_json::json;
+        Self::test_groundable_avatar(path)?;
+        let bytes = std::fs::read(path)?;
+        let mut glb = gltf::binary::Glb::from_slice(&bytes)?;
+        let mut value: serde_json::Value = serde_json::from_slice(&glb.json)?;
+        value["nodes"] = json!([
+            {"name":"Mesh", "mesh":0, "skin":0},
+            {"name":"Hips", "translation":[0.,1.52,0.], "children":[2,6]},
+            {"name":"Left thigh", "translation":[-0.18,0.,0.], "children":[3]},
+            {"name":"Left shin", "translation":[0.,-0.7,0.], "children":[4]},
+            {"name":"Left foot", "translation":[0.,-0.7,0.], "children":[5]},
+            {"name":"Left toes", "translation":[0.,-0.04,0.15]},
+            {"name":"Right thigh", "translation":[0.18,0.,0.], "children":[7]},
+            {"name":"Right shin", "translation":[0.,-0.7,0.], "children":[8]},
+            {"name":"Right foot", "translation":[0.,-0.7,0.], "children":[9]},
+            {"name":"Right toes", "translation":[0.,-0.04,0.15]}
+        ]);
+        value["extensions"]["VRMC_vrm"]["humanoid"]["humanBones"] = json!({
+            "hips":{"node":1},
+            "leftUpperLeg":{"node":2}, "leftLowerLeg":{"node":3}, "leftFoot":{"node":4}, "leftToes":{"node":5},
+            "rightUpperLeg":{"node":6}, "rightLowerLeg":{"node":7}, "rightFoot":{"node":8}, "rightToes":{"node":9}
+        });
+        value["skins"][0]["joints"] = json!([1,2,3,4,5,6,7,8,9]);
+        let data = glb.bin.as_mut().unwrap().to_mut();
+        let points = [
+            [-0.23_f32, 0.04, 0.], [-0.13, 0.04, 0.1],
+            [-0.16, 1.52, 0.], [0.16, 1.52, 0.],
+            [0.13, 0.04, 0.1], [0.23, 0.04, 0.],
+        ];
+        for (vertex, point) in points.into_iter().enumerate() {
+            for (component, coordinate) in point.into_iter().enumerate() {
+                let at = vertex * 12 + 4 * component;
+                data[at..at+4].copy_from_slice(&coordinate.to_le_bytes());
+            }
+            let j = 144 + vertex * 8;
+            let joint = [3,3,0,0,7,7][vertex];
+            data[j..j+8].copy_from_slice(&[joint,0,0,0,0,0,0,0]);
+            let w = 192 + vertex * 16;
+            data[w..w+16].fill(0);
+            data[w..w+4].copy_from_slice(&1_f32.to_le_bytes());
+        }
+        value["accessors"][0]["min"] = json!([-0.23, 0.04, 0.]);
+        value["accessors"][0]["max"] = json!([0.23, 1.52, 0.1]);
+        let offset = data.len();
+        for p in [
+            [0.,1.52,0.],
+            [-0.18,1.52,0.], [-0.18,0.82,0.], [-0.18,0.12,0.], [-0.18,0.08,0.15],
+            [0.18,1.52,0.], [0.18,0.82,0.], [0.18,0.12,0.], [0.18,0.08,0.15],
+        ] {
+            for value in Mat4::from_translation(-Vec3::from_array(p)).to_cols_array() {
+                data.extend(value.to_le_bytes());
+            }
+        }
+        value["buffers"][0]["byteLength"] = json!(data.len());
+        value["bufferViews"][5]["byteOffset"] = json!(offset);
+        value["bufferViews"][5]["byteLength"] = json!(576);
+        value["accessors"][5]["count"] = json!(9);
+        glb.json = serde_json::to_vec(&value)?.into();
+        std::fs::write(path, glb.to_vec()?)?;
+        Ok(())
+    }
+
     pub(crate) fn test_groundable_avatar(path: &std::path::Path) -> Result<()> {
         use serde_json::json;
         Self::test_toed_avatar(path)?;
@@ -347,5 +475,66 @@ fn runtime_grounding_keeps_swing_and_authored_contacts_independent() -> Result<(
     let reopened = Project::open_existing(&scene.root)?;
     assert!(reopened.actors[id].landscape_foot_ik);
     assert_eq!(pose(&reopened, near, 10.).foot_targets[0], Some(key));
+    Ok(())
+}
+
+#[test]
+fn terrain_pelvis_reduces_ankle_error_and_leaves_swing_and_manual_feet() -> Result<()> {
+    use crate::{landscape::{GridSpec, TerrainRecord}, project::Project};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("double-support.vrm");
+    Rig::test_double_support_avatar(&path)?;
+    let mut project = Project::create(dir.path(), "Pelvis compensation")?;
+    let asset = project.import(&path)?;
+    let id = project.place(asset)?;
+    let rig = project.assets[asset].mesh.rig.clone().context("missing rig")?;
+    let hips = rig.landscape_pelvis_joint().context("missing common hips")?;
+    let both = rig.legs.map(|chain| chain.unwrap()[2]);
+    let terrain = project.create_terrain_with_record(Some(TerrainRecord::flat().with_native_heightmap(
+        GridSpec::new(2, 2, [4.,4.])?,
+        vec![32768 - 20, 32768 + 20, 32768 - 20, 32768 + 20],
+        100.,
+    )?))?;
+    project.actors[id].landscape_foot_ik = true;
+    project.actors[id].playback = Some(Playback::new(0));
+    let sample = |project: &Project, frame, world| {
+        project.character_pose_sample(id, &project.actors[id], &rig, frame, 24, world, None)
+    };
+    let world = Mat4::from_translation(Vec3::Y * -0.015);
+    let supported = sample(&project, 0., world);
+    assert!(supported.landscape_pelvis_offset.y < -0.01);
+    assert!(supported.landscape_pelvis_offset.y >= -0.12);
+    assert_eq!(supported.landscape_pelvis_offset.with_y(0.), Vec3::ZERO);
+    let (_, lowered) = rig.solved_pose(supported);
+    let (_, original) = rig.solved_pose(Sample { landscape_pelvis_offset: Vec3::ZERO, ..supported });
+    assert!((lowered[hips].w_axis.truncate() - original[hips].w_axis.truncate())
+        .abs_diff_eq(supported.landscape_pelvis_offset, 1e-5));
+    for (slot, ankle) in both.into_iter().enumerate() {
+        let target = supported.foot_targets[slot].context("missing support")?.position;
+        let error = |joints: &[Mat4]| target.distance(joints[ankle].w_axis.truncate());
+        assert!(error(&lowered) + 0.003 < error(&original),
+            "ankle {slot} did not approach its target: {} -> {}", error(&original), error(&lowered));
+    }
+
+    let swing = sample(&project, 24., world);
+    assert!(swing.foot_targets[0].is_none() && swing.foot_targets[1].is_some());
+    assert_eq!(swing.landscape_pelvis_offset, Vec3::ZERO);
+    assert_eq!(sample(&project, 0., world), supported, "jumping over a swing must not change a prior pose");
+    let subframe = sample(&project, 0.25, world);
+    assert!(subframe.landscape_pelvis_offset.distance(supported.landscape_pelvis_offset) < 0.001);
+    project.actors[terrain].visible = false;
+    assert_eq!(sample(&project, 0., world).landscape_pelvis_offset, Vec3::ZERO);
+    project.actors[terrain].visible = true;
+
+    let manual = Vec3::new(-0.18, 0.10, 0.);
+    project.actors[id].foot_keys.entry(Foot::Left).or_default().insert(0, FootKey::Plant(manual));
+    let authored = sample(&project, 0., world);
+    assert_eq!(authored.landscape_pelvis_offset, Vec3::ZERO);
+    assert_eq!(authored.foot_targets[1], supported.foot_targets[1]);
+    assert!(world.transform_point3(authored.foot_targets[0].unwrap().position)
+        .abs_diff_eq(manual, 1e-5));
+    project.save()?;
+    let reopened = Project::open_existing(&project.root)?;
+    assert_eq!(sample(&reopened, 0., world), authored);
     Ok(())
 }

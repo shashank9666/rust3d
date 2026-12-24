@@ -875,6 +875,7 @@ pub(crate) struct Sample {
     pub(crate) right_hand_pole: Option<Vec3>,
     pub(crate) right_hand_ik_blend: f32,
     pub(crate) foot_targets: [Option<crate::pose_ik::FootContact>; 2],
+    pub(crate) landscape_pelvis_offset: Vec3,
     pub(crate) foot_poles: [Option<Vec3>; 2],
     pub(crate) foot_ik_blend: [f32; 2],
     pub(crate) spring_history: Option<spring_bone::History>,
@@ -899,6 +900,7 @@ impl Default for Sample {
             right_hand_pole: None,
             right_hand_ik_blend: 1.0,
             foot_targets: [None; 2],
+            landscape_pelvis_offset: Vec3::ZERO,
             foot_poles: [None; 2],
             foot_ik_blend: [1.0; 2],
             spring_history: None,
@@ -2334,6 +2336,9 @@ impl Rig {
     fn solved_pose(&self, sample: Sample) -> (Vec<Pose>, Vec<Mat4>) {
         let mut local = self.blended_pose(sample);
         self.body_pose.apply(&mut local, &sample.body_offsets);
+        if sample.landscape_pelvis_offset != Vec3::ZERO {
+            self.apply_landscape_pelvis_offset(&mut local, sample.landscape_pelvis_offset);
+        }
         let angles = sample.eye_target.map_or(sample.face_angles, |(target, strength)| {
             self.face_bones.with_camera_gaze(sample.face_angles, &self.global_poses(&local), target, strength)
         });

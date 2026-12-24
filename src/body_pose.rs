@@ -188,6 +188,95 @@ impl Controls {
     }
 }
 
+impl Rig {
+    /// A joint's own rotation cannot move its origin. A supported path edits
+    /// the direct parent's local FK rotation, or the mapped pelvis offset.
+    pub(crate) fn trail_driver(&self, joint: usize) -> Option<Channel> {
+        if self.body_pose.pelvis.is_some_and(|(hips, _)| hips == joint) {
+            return Some(Channel::Pelvis);
+        }
+        let parent = self.joint_parent(joint)?;
+        Channel::ALL[1..].iter().copied().find(|&channel| {
+            self.body_pose.rotations[channel as usize] == Some(parent)
+        })
+    }
+
+    /// Solve a single frame without touching keyframes. A rotational edit
+    /// stays on the arc around its parent and does not change bone length.
+    pub(crate) fn move_trail_joint(
+        &self, sample: super::Sample, joint: usize, target: Vec3,
+    ) -> anyhow::Result<(Channel, Vec3)> {
+        use anyhow::{Context, ensure};
+        ensure!(target.is_finite(), "Invalid joint trail target");
+        let driver = self.trail_driver(joint).context("This joint path has no editable FK driver")?;
+        let (_, posed) = self.solved_pose(sample);
+        let origin = posed.get(joint).context("Missing posed joint")?.w_axis.truncate();
+        let current = sample.body_offsets[driver as usize];
+        let (next, expected) = if driver == Channel::Pelvis {
+            let parent = self.joint_parent(joint).map_or(Mat4::IDENTITY, |p| posed[p]);
+            let basis = self.body_pose.pelvis_drag_basis(parent, Mat4::IDENTITY)
+                .context("Could not solve the pelvis in its bind space")?;
+            (current + basis.transform_vector3(target - origin), target)
+        } else {
+            let parent = self.joint_parent(joint).context("Missing FK pivot")?;
+            let pivot = posed[parent].w_axis.truncate();
+            let radial = origin - pivot;
+            let radius = radial.length();
+            ensure!(radius > 1e-5, "This joint shares its FK parent's pivot");
+            let aim = (target - pivot).try_normalize().context("Drag away from the FK pivot")?;
+            let from = radial / radius;
+            ensure!(from.dot(aim) > -0.9995, "Drag through a smaller arc to avoid a 180-degree flip");
+            let parent = similarity_rotation(posed[parent])
+                .context("FK path edits need uniform scale at the pivot")?;
+            let arc = Quat::from_rotation_arc(from, aim);
+            let old = current * (std::f32::consts::PI / 180.);
+            let offset = Quat::from_euler(EulerRot::YXZ, old.y, old.x, old.z);
+            let updated = (offset * parent.conjugate() * arc * parent).normalize();
+            let (y, x, z) = updated.to_euler(EulerRot::YXZ);
+            let base = Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees());
+            // Choose the equivalent YXZ representation closest to the old
+            // key to reduce avoidable interpolation flips near gimbal lock.
+            let wrap = |v: f32| (v + 180.).rem_euclid(360.) - 180.;
+            let alt = Vec3::new(wrap(180. - base.x), wrap(base.y + 180.), wrap(base.z + 180.));
+            let next = if alt.distance_squared(current) < base.distance_squared(current) { alt } else { base };
+            (next, pivot + aim * radius)
+        };
+        ensure!(driver.valid(next), "That motion is beyond the supported FK range");
+        let mut changed = sample;
+        changed.body_offsets[driver as usize] = next;
+        let (_, result) = self.solved_pose(changed);
+        let pos = |j: usize| result[j].w_axis.truncate();
+        let tolerance = 0.001;
+        ensure!(pos(joint).distance(expected) < tolerance,
+            "An IK, spring or rig constraint controls this key; edit its target instead");
+        // An unrelated swing or gesture may still be edited, but not if the
+        // requested FK change would move a hand grip or a planted endpoint.
+        let oriented = sample.foot_targets.map(|foot| {
+            foot.is_some_and(|c| c.rotation.is_some() || c.toe_local.is_some())
+        });
+        for (chain, locked, keep_orientation) in [
+            (self.left_arm, (sample.left_hand.is_some() || sample.left_hand_pole.is_some()) && sample.left_hand_ik_blend > 0., false),
+            (self.right_arm, (sample.right_hand.is_some() || sample.right_hand_pole.is_some()) && sample.right_hand_ik_blend > 0., false),
+            (self.legs[0], (sample.foot_targets[0].is_some() || sample.foot_poles[0].is_some()) && sample.foot_ik_blend[0] > 0., oriented[0]),
+            (self.legs[1], (sample.foot_targets[1].is_some() || sample.foot_poles[1].is_some()) && sample.foot_ik_blend[1] > 0., oriented[1]),
+        ] {
+            if let Some(chain) = chain.filter(|_| locked) {
+                let endpoint = chain[2];
+                ensure!(pos(endpoint).distance(posed[endpoint].w_axis.truncate()) < tolerance,
+                    "That FK change would move an active IK target");
+                if keep_orientation {
+                    let preserved = [Vec3::X, Vec3::Y, Vec3::Z].into_iter().all(|axis| {
+                        result[endpoint].transform_vector3(axis).normalize_or_zero()
+                            .distance(posed[endpoint].transform_vector3(axis).normalize_or_zero()) < 0.005
+                    });
+                    ensure!(preserved, "That FK change would rotate an active foot contact");
+                }
+            }
+        }
+        Ok((driver, next))
+    }
+}
+
 #[test]
 fn layered_offsets_do_not_leak_before_first_key_and_interpolate_to_reset() {
     let keys = [(Channel::Pelvis, [(8, Vec3::ONE), (12, Vec3::ZERO)].into())].into();
@@ -196,4 +285,25 @@ fn layered_offsets_do_not_leak_before_first_key_and_interpolate_to_reset() {
     assert_eq!(sample(&keys, Channel::Pelvis, 9.5), Vec3::splat(0.625));
     assert_eq!(sample(&keys, Channel::Pelvis, 12.), Vec3::ZERO);
     assert_eq!(sample(&keys, Channel::Head, 8.), Vec3::ZERO);
+}
+
+
+#[test]
+fn pelvis_trail_maps_edit_through_bind_parent_scale() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (source, _) = crate::rig::test_retarget_pair_with_motion(dir.path())?;
+    let mut project = crate::project::Project::open(dir.path())?;
+    let index = project.import(&source)?;
+    let rig = project.assets[index].mesh.rig.as_ref().unwrap();
+    let hip = rig.body_pose.pelvis.unwrap().0;
+    let before = rig.sample(Some(super::Playback::new(0)), &[], 12., 24);
+    let original = rig.joint_position(before, hip).unwrap();
+    let target = original + Vec3::new(0.14, -0.08, 0.09);
+    let (channel, value) = rig.move_trail_joint(before, hip, target)?;
+    assert_eq!(channel, Channel::Pelvis);
+    let mut after = before;
+    after.body_offsets[channel as usize] = value;
+    assert!(target.distance(rig.joint_position(after, hip).unwrap()) < 1e-5);
+    assert_eq!(before.body_offsets[channel as usize], Vec3::ZERO);
+    Ok(())
 }

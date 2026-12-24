@@ -1,7 +1,7 @@
 //! Native Blueprint graph window. Wiring and evaluation live in the Blueprint model.
 use super::{Editor, BG, BLUE, DIM, ERROR, LINE, PANEL, TEXT, TOOL};
 use crate::blueprint::{Blueprint, Channel, Node, NodeId, NodeKind, Wire, PLACE_LIMIT};
-use crate::blueprint::state_machine::{Comparison, Guard, MAX_FADE, MAX_STATES, MAX_TIME, MIN_TIME, PARAMETER_LIMIT, Transition};
+use crate::blueprint::state_machine::{Comparison, DEFAULT_INPUT_NAME, Guard, MAX_FADE, MAX_NAMED_INPUTS, MAX_STATES, MAX_TIME, MIN_TIME, PARAMETER_LIMIT, Transition};
 use eframe::egui::{
     self, epaint::CubicBezierShape, Align2, Color32 as Color, FontId, Pos2, Rect, Sense, Stroke,
     StrokeKind, Vec2,
@@ -26,7 +26,8 @@ pub(super) struct BlueprintUi {
     context_spawn: [f32; 2],
     focus_context_search: bool,
     machine_state: Option<(NodeId, usize)>,
-    machine_parameter: Option<(NodeId, u32, f32)>,
+    machine_input: Option<(NodeId, u8)>,
+    machine_parameter: Option<(NodeId, u8, u32, f32)>,
 }
 
 impl BlueprintUi {
@@ -41,6 +42,7 @@ impl BlueprintUi {
         self.message = None;
         self.machine_state = None;
         self.machine_parameter = None;
+        self.machine_input = None;
         self.merge_pointer_edit = false;
     }
 }
@@ -469,13 +471,54 @@ fn machine_inspector(
         ui.label(timing);
     }
     ui.add_space(4.);
-    let parameter = egui::CollapsingHeader::new("State parameter")
+    let parameter = egui::CollapsingHeader::new("Transition Inputs")
         .id_salt(("state-parameter", id))
         .show(ui, |ui| {
-            let tracked = machine.parameter(frame);
+            let mut input = edit.machine_input.filter(|&(node, slot)| node == id && machine.input_keys(slot).is_some())
+                .map_or(0, |(_, slot)| slot);
+            egui::ComboBox::from_id_salt(("machine-input", id)).width(156.)
+                .selected_text(machine.inputs.get(&input).map_or(DEFAULT_INPUT_NAME, |track| &track.name))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut input, 0, DEFAULT_INPUT_NAME);
+                    for (&slot, track) in &machine.inputs {
+                        ui.selectable_value(&mut input, slot, &track.name);
+                    }
+                });
+            let add = ui.add_enabled(machine.inputs.len() < usize::from(MAX_NAMED_INPUTS),
+                egui::Button::new("Add input"));
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-blueprint-add-input"), add.rect));
+            if add.clicked() {
+                if let Some(slot) = machine.add_input() { input = slot; }
+            }
+            if let Some(track) = machine.inputs.get(&input) {
+                let name_id = egui::Id::new(("machine-input-name", id, input));
+                let mut name = ui.memory(|m| m.has_focus(name_id))
+                    .then(|| ui.ctx().data(|d| d.get_temp::<String>(name_id))).flatten()
+                    .unwrap_or_else(|| track.name.clone());
+                let response = ui.add(egui::TextEdit::singleline(&mut name).id(name_id)
+                    .desired_width(156.).hint_text("Input name").char_limit(32));
+                if response.changed() {
+                    let trimmed = name.trim();
+                    if machine.valid_input_name(input, trimmed) {
+                        machine.inputs.get_mut(&input).unwrap().name = trimmed.to_owned();
+                    } else {
+                        ui.weak("Use a distinct, non-empty name.");
+                    }
+                    ui.ctx().data_mut(|d| d.insert_temp(name_id, name));
+                }
+                if ui.add_enabled(!machine.input_in_use(input), egui::Button::new("Remove input and keys"))
+                    .on_disabled_hover_text("Reassign any transitions using this input first.").clicked()
+                {
+                    machine.inputs.remove(&input);
+                    input = 0;
+                }
+            }
+            edit.machine_input = Some((id, input));
+            let tracked = machine.input_value(input, frame);
             ui.monospace(format!("Frame {frame:04}  Value {tracked:.3}"));
-            let mut value = edit.machine_parameter.filter(|&(node, at, _)| node == id && at == frame)
-                .map_or(tracked, |(_, _, value)| value);
+            let mut value = edit.machine_parameter.filter(|&(node, slot, at, _)| node == id && at == frame && slot == input)
+                .map_or(tracked, |(_, _, _, value)| value);
             ui.add(egui::DragValue::new(&mut value).speed(0.05)
                 .range(-PARAMETER_LIMIT..=PARAMETER_LIMIT).prefix("Value "));
             let mut key = None;
@@ -489,17 +532,19 @@ fn machine_inspector(
                 if one.clicked() { key = Some(1.); }
             });
             if let Some(key) = key {
-                match machine.set_parameter(frame, key) {
+                match machine.set_input_key(input, frame, key) {
                     Ok(()) => { value = key; edit.message = None; }
                     Err(error) => { edit.message = Some(error.to_string()); }
                 }
             }
-            if ui.add_enabled(machine.parameters.contains_key(&frame), egui::Button::new("Remove key here")).clicked() {
-                machine.parameters.remove(&frame);
-                value = machine.parameter(frame);
+            if ui.add_enabled(machine.input_keys(input).is_some_and(|keys| keys.contains_key(&frame)),
+                egui::Button::new("Remove key here")).clicked()
+            {
+                if let Some(keys) = machine.input_keys_mut(input) { keys.remove(&frame); }
+                value = machine.input_value(input, frame);
             }
-            edit.machine_parameter = Some((id, frame, value));
-            ui.weak(format!("{} keys; holds between keys.", machine.parameters.len()));
+            edit.machine_parameter = Some((id, input, frame, value));
+            ui.weak(format!("{} keys; holds between keys.", machine.input_keys(input).map_or(0, |keys| keys.len())));
         });
     #[cfg(test)]
     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-blueprint-parameter-panel"), parameter.header_response.rect));
@@ -523,6 +568,7 @@ fn machine_inspector(
         ui.label("Edit state");
         choose_machine_state(ui, (id, "selected"), &labels, &mut slot);
         edit.machine_state = Some((id, slot));
+        let input_labels = &machine.inputs;
         let state = &mut machine.states[slot];
         let name_id = egui::Id::new(("machine-state-name", id, slot));
         let mut input = ui.memory(|m| m.has_focus(name_id))
@@ -597,8 +643,18 @@ fn machine_inspector(
                         });
                     edge.guard = compare.map(|comparison| Guard {
                         comparison, threshold: edge.guard.map_or(0.5, |old| old.threshold),
+                        input: edge.guard.map_or(0, |old| old.input),
                     });
                     if let Some(guard) = &mut edge.guard {
+                        ui.label("Transition input");
+                        egui::ComboBox::from_id_salt(("guard-input", id, slot, row)).width(156.)
+                            .selected_text(input_labels.get(&guard.input).map_or(DEFAULT_INPUT_NAME, |item| &item.name))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut guard.input, 0, DEFAULT_INPUT_NAME);
+                                for (&input, track) in input_labels {
+                                    ui.selectable_value(&mut guard.input, input, &track.name);
+                                }
+                            });
                         ui.add(egui::DragValue::new(&mut guard.threshold).speed(0.05)
                             .range(-PARAMETER_LIMIT..=PARAMETER_LIMIT).prefix("Threshold "));
                     }

@@ -8,6 +8,18 @@ pub(crate) const MIN_TIME: f32 = 0.02;
 pub(crate) const MAX_TIME: f32 = 3600.;
 pub(crate) const MAX_FADE: f32 = 60.;
 pub(crate) const MAX_PARAMETER_KEYS: usize = 256;
+pub(crate) const MAX_NAMED_INPUTS: u8 = 7;
+pub(crate) const DEFAULT_INPUT_NAME: &str = "Default";
+
+fn default_input(id: &u8) -> bool { *id == 0 }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NamedInput {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keys: BTreeMap<u32, f32>,
+}
 pub(crate) const PARAMETER_LIMIT: f32 = 1000.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +37,8 @@ impl Comparison {
 pub(crate) struct Guard {
     pub comparison: Comparison,
     pub threshold: f32,
+    #[serde(default, skip_serializing_if = "default_input")]
+    pub input: u8,
 }
 
 impl Guard {
@@ -39,7 +53,10 @@ pub(crate) struct StateMachine {
     pub entry: usize,
     pub states: Vec<State>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    // Input 0 preserves the legacy track and guards on older scenes.
     pub parameters: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: BTreeMap<u8, NamedInput>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -109,9 +126,18 @@ impl StateMachine {
             if self.states.is_empty() { self.entry == 0 } else { self.entry < self.states.len() },
             "Invalid entry state"
         );
-        ensure!(self.parameters.len() <= MAX_PARAMETER_KEYS && self.parameters.iter().all(|(&frame, &value)| {
-            frame <= crate::sequence::MAX_LAST_FRAME && (-PARAMETER_LIMIT..=PARAMETER_LIMIT).contains(&value)
-        }), "Invalid state parameter keys");
+        let valid_keys = |keys: &BTreeMap<u32, f32>| {
+            keys.len() <= MAX_PARAMETER_KEYS && keys.iter().all(|(&frame, &value)| {
+                frame <= crate::sequence::MAX_LAST_FRAME && (-PARAMETER_LIMIT..=PARAMETER_LIMIT).contains(&value)
+            })
+        };
+        ensure!(valid_keys(&self.parameters), "Invalid default input keys");
+        ensure!(self.inputs.len() <= usize::from(MAX_NAMED_INPUTS), "Too many named inputs");
+        for (&input, track) in &self.inputs {
+            ensure!((1..=MAX_NAMED_INPUTS).contains(&input) && self.valid_input_name(input, &track.name),
+                "Invalid or duplicate animation input name");
+            ensure!(valid_keys(&track.keys), "Invalid named input keys");
+        }
         let mut names = std::collections::HashSet::new();
         for (index, state) in self.states.iter().enumerate() {
             ensure!(!state.name.is_empty() && state.name.trim() == state.name
@@ -126,24 +152,53 @@ impl StateMachine {
                     "Only one transition to each destination is supported");
                 ensure!((MIN_TIME..=MAX_TIME).contains(&edge.after), "Invalid transition time");
                 ensure!((0. ..=MAX_FADE).contains(&edge.fade), "Invalid fade duration");
-                ensure!(edge.guard.is_none_or(|guard| (-PARAMETER_LIMIT..=PARAMETER_LIMIT).contains(&guard.threshold)),
-                    "Invalid transition threshold");
+                ensure!(edge.guard.is_none_or(|guard| self.input_keys(guard.input).is_some()
+                    && (-PARAMETER_LIMIT..=PARAMETER_LIMIT).contains(&guard.threshold)),
+                    "Invalid transition input or threshold");
             }
         }
         Ok(())
     }
 
-    pub(crate) fn parameter(&self, frame: u32) -> f32 {
-        self.parameters.range(..=frame).next_back().map_or(0., |(_, &value)| value)
+    pub(crate) fn input_keys(&self, input: u8) -> Option<&BTreeMap<u32, f32>> {
+        if input == 0 { Some(&self.parameters) } else { self.inputs.get(&input).map(|item| &item.keys) }
     }
 
-    pub(crate) fn set_parameter(&mut self, frame: u32, value: f32) -> Result<()> {
+    pub(crate) fn input_keys_mut(&mut self, input: u8) -> Option<&mut BTreeMap<u32, f32>> {
+        if input == 0 { Some(&mut self.parameters) } else { self.inputs.get_mut(&input).map(|item| &mut item.keys) }
+    }
+
+    pub(crate) fn input_value(&self, input: u8, frame: u32) -> f32 {
+        self.input_keys(input).and_then(|keys| keys.range(..=frame).next_back()).map_or(0., |(_, &value)| value)
+    }
+
+    pub(crate) fn set_input_key(&mut self, input: u8, frame: u32, value: f32) -> Result<()> {
         ensure!(frame <= crate::sequence::MAX_LAST_FRAME && (-PARAMETER_LIMIT..=PARAMETER_LIMIT).contains(&value),
-            "Invalid state parameter value or frame");
-        ensure!(self.parameters.contains_key(&frame) || self.parameters.len() < MAX_PARAMETER_KEYS,
-            "The state parameter track is full");
-        self.parameters.insert(frame, value);
+            "Invalid input value or frame");
+        let Some(keys) = self.input_keys_mut(input) else { anyhow::bail!("Input no longer exists"); };
+        ensure!(keys.contains_key(&frame) || keys.len() < MAX_PARAMETER_KEYS, "This input track is full");
+        keys.insert(frame, value);
         Ok(())
+    }
+
+    pub(crate) fn valid_input_name(&self, input: u8, name: &str) -> bool {
+        let folded = name.to_lowercase();
+        !name.is_empty() && name.trim() == name && name.chars().count() <= 32
+            && !name.chars().any(char::is_control) && folded != DEFAULT_INPUT_NAME.to_lowercase()
+            && !self.inputs.iter().any(|(&id, track)| id != input && track.name.to_lowercase() == folded)
+    }
+
+    pub(crate) fn add_input(&mut self) -> Option<u8> {
+        let slot = (1..=MAX_NAMED_INPUTS).find(|id| !self.inputs.contains_key(id))?;
+        let name = (1..=MAX_NAMED_INPUTS).map(|number| format!("Input {number}"))
+            .find(|name| self.valid_input_name(slot, name))?;
+        self.inputs.insert(slot, NamedInput { name, keys: BTreeMap::new() });
+        Some(slot)
+    }
+
+    pub(crate) fn input_in_use(&self, input: u8) -> bool {
+        self.states.iter().flat_map(State::transitions)
+            .any(|edge| edge.guard.is_some_and(|guard| guard.input == input))
     }
 
     pub(crate) fn push_state(&mut self, clip: usize) -> Option<usize> {
@@ -183,8 +238,9 @@ impl StateMachine {
             let time = if (exact - time).abs() < 1e-6 { exact } else { time };
             let Some(guard) = edge.guard else { return Some(time); };
             let key = time.floor() as u32;
-            if guard.passes(self.parameter(key)) { return Some(time); }
-            self.parameters.range((Excluded(key), Unbounded))
+            let keys = self.input_keys(guard.input)?;
+            if guard.passes(self.input_value(guard.input, key)) { return Some(time); }
+            keys.range((Excluded(key), Unbounded))
                 .find(|(_, &value)| guard.passes(value)).map(|(&next, _)| f64::from(next))
         };
         let mut index = self.entry;
@@ -194,18 +250,24 @@ impl StateMachine {
         let mut skipped = None;
         // Within any held-parameter interval, repeated state topology has a
         // fixed period. Skip entire cycles but never skip across a parameter key.
-        let limit = (MAX_STATES * 3 + 1) * (self.parameters.len() + 1);
+        // Guard selection can change at a key on any referenced track. Use
+        // the union of their key times for cycle boundaries without allocating.
+        let tracks: [Option<&BTreeMap<u32, f32>>; MAX_NAMED_INPUTS as usize + 1] =
+            std::array::from_fn(|slot| self.input_keys(slot as u8).filter(|_| self.input_in_use(slot as u8)));
+        let limit = (MAX_STATES * 3 + 1) * (tracks.iter().flatten().map(|keys| keys.len()).sum::<usize>() + 1);
         for _ in 0..limit {
             let state = self.states.get(index)?;
             let key = entry.floor() as u32;
-            let segment = self.parameters.range(..=key).next_back().map(|(&frame, _)| frame);
+            let segment = tracks.iter().flatten()
+                .filter_map(|keys| keys.range(..=key).next_back().map(|(&at, _)| at)).max();
             if skipped != Some(segment) {
                 if let Some((old_segment, old_entry)) = visited[index] {
                     if old_segment == segment {
                         let period: f64 = entry - old_entry;
                         if !(period > 0.) { return None; }
-                        let boundary = self.parameters.range((Excluded(key), Unbounded)).next()
-                            .map_or(f64::INFINITY, |(&key, _)| f64::from(key));
+                        let boundary = tracks.iter().flatten()
+                            .filter_map(|keys| keys.range((Excluded(key), Unbounded)).next().map(|(&at, _)| at))
+                            .min().map_or(f64::INFINITY, f64::from);
                         let cycles = ((frame.min(boundary) - entry) / period).floor();
                         let candidate = entry + cycles * period;
                         // An exact key instant belongs to the new parameter value.
@@ -291,14 +353,14 @@ mod tests {
         for clip in 0..3 { machine.push_state(clip); }
         let guarded = Transition {
             to: 1, after: 0.25, fade: 0.5,
-            guard: Some(Guard { comparison: Comparison::AtLeast, threshold: 1. }),
+            guard: Some(Guard { comparison: Comparison::AtLeast, threshold: 1., input: 0 }),
         };
         let fallback = Transition { to: 2, after: 0.75, fade: 0., guard: None };
         machine.states[0].replace_transitions([guarded, fallback]);
         machine.validate()?;
         assert_eq!(machine.at_frame(18., 24).unwrap().current.index, 2);
 
-        machine.set_parameter(18, 1.)?;
+        machine.set_input_key(0, 18, 1.)?;
         assert_eq!(machine.at_frame(17.999, 24).unwrap().current.index, 0);
         assert_eq!(machine.at_frame(18., 24).unwrap().current.index, 1);
         let during = machine.at_frame(21.5, 24).unwrap();
@@ -308,7 +370,7 @@ mod tests {
         machine.states[0].replace_transitions([fallback, guarded]);
         assert_eq!(machine.at_frame(18., 24).unwrap().current.index, 2);
 
-        machine.set_parameter(16, 1.)?;
+        machine.set_input_key(0, 16, 1.)?;
         assert_eq!(machine.at_frame(16., 24).unwrap().current.index, 1,
             "an earlier lower-priority exit still wins");
         let restored: StateMachine = serde_json::from_slice(&serde_json::to_vec(&machine)?)?;
@@ -317,6 +379,51 @@ mod tests {
         assert_eq!(machine.states[0].transitions().collect::<Vec<_>>(), vec![guarded]);
         machine.states[0].branches.push(guarded);
         assert!(machine.validate().is_err(), "duplicate destination");
+        Ok(())
+    }
+
+    #[test]
+    fn named_inputs_are_independent_stable_and_backward_compatible() -> Result<()> {
+        let mut m: StateMachine = serde_json::from_str(r#"{
+            "entry":0,"parameters":{"24":1.0},"states":[
+                {"name":"Idle","clip":0,"repeat":true,"transition":{"to":1,"after":0.25,"fade":0.2,
+                    "guard":{"comparison":"at_least","threshold":0.5}}},
+                {"name":"Walk","clip":1,"repeat":true},{"name":"Gesture","clip":2,"repeat":false}
+            ]
+        }"#)?;
+        assert!(m.inputs.is_empty());
+        m.validate()?;
+        assert_eq!(m.at_frame(24., 24).unwrap().current.index, 1);
+        let speed = m.add_input().unwrap();
+        let cue = m.add_input().unwrap();
+        m.inputs.get_mut(&speed).unwrap().name = "Speed".into();
+        m.inputs.get_mut(&cue).unwrap().name = "Gesture cue".into();
+        assert!(!m.valid_input_name(cue, "sPeEd"));
+        assert!(!m.valid_input_name(cue, DEFAULT_INPUT_NAME));
+        assert!(!m.valid_input_name(cue, "Bad\nname"));
+        assert!(!m.valid_input_name(cue, " Speed"));
+        m.states[0].transition.as_mut().unwrap().guard.as_mut().unwrap().input = speed;
+        m.states[0].branches.push(Transition { to: 2, after: 0.25, fade: 0.2,
+            guard: Some(Guard { input: cue, comparison: Comparison::AtLeast, threshold: 0.5 }),
+        });
+        m.set_input_key(speed, 48, 3.)?;
+        m.set_input_key(cue, 36, 1.)?;
+        assert_eq!(m.at_frame(24., 24).unwrap().current.index, 0);
+        assert_eq!(m.at_frame(35.999, 24).unwrap().current.index, 0);
+        assert_eq!(m.at_frame(36., 24).unwrap().current.index, 2);
+        m.input_keys_mut(cue).unwrap().remove(&36);
+        assert_eq!(m.at_frame(47.999, 24).unwrap().current.index, 0);
+        assert_eq!(m.at_frame(48., 24).unwrap().current.index, 1);
+        let during = m.at_frame(49.5, 24);
+        m.inputs.get_mut(&speed).unwrap().name = "Travel speed".into();
+        m.validate()?;
+        let reopened: StateMachine = serde_json::from_slice(&serde_json::to_vec(&m)?)?;
+        assert_eq!(reopened.at_frame(49.5, 24), during);
+        assert_eq!(reopened.input_value(speed, 48), 3.);
+        assert_eq!(reopened.input_value(cue, 48), 0.);
+        assert!(m.input_in_use(cue));
+        m.inputs.remove(&cue);
+        assert!(m.validate().is_err(), "dangling transition input must be rejected");
         Ok(())
     }
 
@@ -338,12 +445,12 @@ mod tests {
         let mut machine = StateMachine::default();
         machine.push_state(0);
         machine.push_state(1);
-        let above = Some(Guard { comparison: Comparison::AtLeast, threshold: 0.5 });
-        let below = Some(Guard { comparison: Comparison::Below, threshold: 0.5 });
+        let above = Some(Guard { comparison: Comparison::AtLeast, threshold: 0.5, input: 0 });
+        let below = Some(Guard { comparison: Comparison::Below, threshold: 0.5, input: 0 });
         machine.states[0].transition = Some(Transition { to: 1, after: 0.5, fade: 0.5, guard: above });
         machine.states[1].transition = Some(Transition { to: 0, after: 0.25, fade: 0., guard: below });
-        machine.set_parameter(36, 1.)?;
-        machine.set_parameter(60, 0.)?;
+        machine.set_input_key(0, 36, 1.)?;
+        machine.set_input_key(0, 60, 0.)?;
         machine.validate()?;
         assert_eq!(machine.at_frame(35.999, 24).unwrap().current.index, 0);
         assert_eq!(machine.at_frame(36., 24).unwrap(), PoseAt {
@@ -355,9 +462,9 @@ mod tests {
         assert!(alpha > 0.5 && alpha < 0.6);
         assert_eq!(machine.at_frame(60., 24).unwrap().current.index, 0);
         assert_eq!(machine.at_frame(42.5, 24), Some(during), "reverse seeks must not mutate state");
-        assert_eq!(machine.parameter(59), 1.);
-        assert_eq!(machine.parameter(60), 0.);
-        assert!(machine.set_parameter(1, f32::NAN).is_err());
+        assert_eq!(machine.input_value(0, 59), 1.);
+        assert_eq!(machine.input_value(0, 60), 0.);
+        assert!(machine.set_input_key(0, 1, f32::NAN).is_err());
 
         let old: StateMachine = serde_json::from_str(r#"{"entry":0,"states":[{"name":"Idle","clip":0,"repeat":true,"transition":{"to":1,"after":2.0,"fade":1.0}},{"name":"Run","clip":1,"repeat":true}]}"#)?;
         old.validate()?;
@@ -372,11 +479,13 @@ mod tests {
         machine.push_state(0);
         machine.push_state(1);
         machine.states[0].transition = Some(Transition {
-            to: 1, after: 1., fade: 0., guard: Some(Guard { comparison: Comparison::AtLeast, threshold: 0. }),
+            to: 1, after: 1., fade: 0., guard: Some(Guard { comparison: Comparison::AtLeast, threshold: 0., input: 0 }),
         });
         machine.states[1].transition = Some(Transition { to: 0, after: 1., fade: 0., guard: None });
-        machine.set_parameter(7224, -1.)?;
-        machine.set_parameter(8001, 1.)?;
+        let input = machine.add_input().unwrap();
+        machine.states[0].transition.as_mut().unwrap().guard.as_mut().unwrap().input = input;
+        machine.set_input_key(input, 7224, -1.)?;
+        machine.set_input_key(input, 8001, 1.)?;
         assert_eq!(machine.at_frame(7223.5, 24).unwrap().current.index, 0);
         assert_eq!(machine.at_frame(7224., 24).unwrap().current.index, 0);
         assert_eq!(machine.at_frame(8000., 24).unwrap().current.index, 0);

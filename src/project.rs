@@ -75,6 +75,7 @@ impl SceneActorKind {
             focus_blur_scale: 1.,
             look_at: None,
             focus_tracking: None,
+            focus_on_face: false,
             near_clip_m: None,
             far_clip_m: None,
             exposure_ev: None,
@@ -170,6 +171,9 @@ pub struct CameraSettings {
     /// Independent of framing; replaces manual focus only for a valid target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus_tracking: Option<LookAtTracking>,
+    /// Use the tracked humanoid's animated eyes or head instead of its pivot.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub focus_on_face: bool,
     /// Optional per-shot clipping distance for better depth precision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub near_clip_m: Option<f32>,
@@ -340,6 +344,12 @@ pub struct PostProcessSettings {
     pub exposure_max_ev: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chromatic_aberration_start: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lens_dirt: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixelation: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline: Option<f32>,
 }
 
 impl PostProcessSettings {
@@ -381,6 +391,9 @@ impl PostProcessSettings {
             && self.exposure_min_ev.is_none()
             && self.exposure_max_ev.is_none()
             && self.chromatic_aberration_start.is_none()
+            && self.lens_dirt.is_none()
+            && self.pixelation.is_none()
+            && self.outline.is_none()
     }
 
     pub(crate) fn valid(self) -> bool {
@@ -422,6 +435,9 @@ impl PostProcessSettings {
             && inside(self.exposure_min_ev, -8. ..=8.)
             && inside(self.exposure_max_ev, -8. ..=8.)
             && inside(self.chromatic_aberration_start, 0. ..=1.)
+            && inside(self.lens_dirt, 0. ..=2.)
+            && inside(self.pixelation, 0. ..=128.)
+            && inside(self.outline, 0. ..=1.)
     }
 
     /// Layer the authored overrides over an already-resolved project grade.
@@ -464,6 +480,9 @@ impl PostProcessSettings {
         if let Some(v) = self.exposure_min_ev { grade.exposure_min_ev = v; }
         if let Some(v) = self.exposure_max_ev { grade.exposure_max_ev = v; }
         if let Some(v) = self.chromatic_aberration_start { grade.chromatic_aberration_start = v; }
+        if let Some(v) = self.lens_dirt { grade.lens_dirt = v; }
+        if let Some(v) = self.pixelation { grade.pixelation = v; }
+        if let Some(v) = self.outline { grade.outline = v; }
         if let Some(v) = self.film_toe { grade.film_toe = v; }
         if let Some(v) = self.film_shoulder { grade.film_shoulder = v; }
         if let Some(v) = self.film_black_clip { grade.film_black_clip = v; }
@@ -521,6 +540,9 @@ impl PostProcessSettings {
         grade.exposure_max_ev += (target.exposure_max_ev - grade.exposure_max_ev) * t;
         grade.chromatic_aberration_start +=
             (target.chromatic_aberration_start - grade.chromatic_aberration_start) * t;
+        grade.lens_dirt += (target.lens_dirt - grade.lens_dirt) * t;
+        grade.pixelation += (target.pixelation - grade.pixelation) * t;
+        grade.outline += (target.outline - grade.outline) * t;
         grade.film_toe += (target.film_toe - grade.film_toe) * t;
         grade.film_shoulder += (target.film_shoulder - grade.film_shoulder) * t;
         grade.film_black_clip += (target.film_black_clip - grade.film_black_clip) * t;
@@ -531,6 +553,29 @@ impl PostProcessSettings {
             grade.aces_sdr = target.aces_sdr;
         }
     }
+}
+
+#[test]
+fn lens_dirt_and_pixelation_overrides_round_trip_and_blend() {
+    use crate::viewport::DisplayGrade;
+
+    let legacy: PostProcessSettings = serde_json::from_str(r#"{"bloom":0.8}"#).unwrap();
+    assert!(legacy.lens_dirt.is_none() && legacy.pixelation.is_none() && legacy.outline.is_none());
+    assert_eq!(legacy.apply(DisplayGrade::default()).lens_dirt, 0.);
+    let overrides = PostProcessSettings {
+        lens_dirt: Some(1.4),
+        pixelation: Some(28.),
+        outline: Some(0.8),
+        ..Default::default()
+    };
+    assert!(overrides.valid() && !overrides.is_empty());
+    assert_eq!(overrides, serde_json::from_value(serde_json::to_value(overrides).unwrap()).unwrap());
+    let mut grade = DisplayGrade::default();
+    overrides.blend_into(&mut grade, 0.5);
+    assert_eq!((grade.lens_dirt, grade.pixelation, grade.outline), (0.7, 14., 0.4));
+    assert!(!PostProcessSettings { lens_dirt: Some(2.01), ..Default::default() }.valid());
+    assert!(!PostProcessSettings { pixelation: Some(-1.), ..Default::default() }.valid());
+    assert!(!PostProcessSettings { outline: Some(1.01), ..Default::default() }.valid());
 }
 
 /// Procedural handheld camera motion. It is evaluated from authored time and
@@ -1263,10 +1308,14 @@ pub struct Actor {
     pub(crate) raw_morph_keys: crate::mouth::RawMorphKeys,
     #[serde(default, skip_serializing_if = "crate::rig::face_bones::Keys::is_empty")]
     pub(crate) face_bone_keys: crate::rig::face_bones::Keys,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) eye_motion: Option<crate::rig::face_bones::EyeMotion>,
     #[serde(default, skip_serializing_if = "crate::rig::body_pose::Keys::is_empty")]
     pub(crate) body_pose_keys: crate::rig::body_pose::Keys,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) smooth_face: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) spring_bones: bool,
     #[serde(default, skip_serializing_if = "crate::pose_ik::HandKeys::is_empty")]
     pub left_hand_keys: crate::pose_ik::HandKeys,
     #[serde(default, skip_serializing_if = "crate::pose_ik::HandKeys::is_empty")]
@@ -1361,7 +1410,19 @@ impl Actor {
                 sample.raw[slot] = crate::mouth::sample_raw(keys, frame);
             }
         }
-        if self.smooth_face {
+        let auto_blink = self.eye_motion.map_or(0., |eye| eye.blink_weight(frame, fps));
+        if auto_blink > 0. {
+            use crate::mouth::Face::*;
+            for channel in if rig.supports_face(Blink) { [Some(Blink), None] }
+                else { [Some(BlinkLeft), Some(BlinkRight)] }.into_iter().flatten()
+            {
+                if rig.supports_face(channel) {
+                    let weight = &mut sample.face[channel.slot()];
+                    *weight = weight.max(auto_blink);
+                }
+            }
+        }
+        if self.smooth_face || auto_blink > 0. {
             rig.blink_rules.apply(&mut sample.face, &rig.binary_morphs);
         }
         for (&channel, keys) in &self.face_bone_keys {
@@ -1369,6 +1430,9 @@ impl Actor {
         }
         for channel in crate::rig::body_pose::Channel::ALL {
             sample.body_offsets[channel as usize] = crate::rig::body_pose::sample(&self.body_pose_keys, channel, frame);
+        }
+        if self.spring_bones {
+            sample.spring_history = rig.spring_history(self.playback, &self.animation_sections, &self.body_pose_keys, frame, fps);
         }
         sample.left_hand = crate::pose_ik::sample_hand(&self.left_hand_keys, frame);
         sample.left_hand_pole = crate::pose_ik::sample_hand(&self.left_hand_pole_keys, frame);
@@ -1410,6 +1474,35 @@ impl Actor {
     ) -> crate::rig::Sample {
         let mut sample = self.rig_sample(rig, frame, fps);
         self.apply_foot_plants(&mut sample, frame, world);
+        sample
+    }
+
+    /// Lens target from the evaluated head/eyes, before camera-gaze feedback.
+    /// Keep axes in actor space so the focus offset keeps its usual meaning.
+    pub(crate) fn portrait_focus_transform(
+        &self, rig: Option<&crate::rig::Rig>, frame: f32, fps: u32, world: Mat4,
+    ) -> Mat4 {
+        let Some(rig) = rig.filter(|rig| self.visible && rig.has_portrait_anchor()) else { return world };
+        let sample = self.evaluated_rig_sample(rig, frame, fps, || world);
+        let Some(point) = rig.portrait_anchor(sample).map(|p| world.transform_point3(p))
+            .filter(|p| p.is_finite()) else { return world };
+        Mat4 { w_axis: point.extend(1.), ..world }
+    }
+
+    /// As above, with the actual perspective/ortho camera eye for bone gaze.
+    pub(crate) fn evaluated_rig_sample_for_eye(
+        &self, rig: &crate::rig::Rig, frame: f32, fps: u32,
+        world: impl FnOnce() -> Mat4, eye: Vec3,
+    ) -> crate::rig::Sample {
+        let Some(motion) = self.eye_motion.filter(|motion| motion.camera && motion.strength > 0.)
+            .filter(|_| rig.face_bones.supports_camera_gaze())
+        else { return self.evaluated_rig_sample(rig, frame, fps, world); };
+        let world = world();
+        let mut sample = self.evaluated_rig_sample(rig, frame, fps, || world);
+        let target = world.inverse().transform_point3(eye);
+        if target.is_finite() {
+            sample.eye_target = Some((target, motion.strength));
+        }
         sample
     }
 
@@ -1489,6 +1582,7 @@ impl Actor {
             || !self.face_keys.is_empty()
             || !self.raw_morph_keys.is_empty()
             || !self.face_bone_keys.is_empty()
+            || self.eye_motion.is_some_and(|motion| motion.blink || motion.camera)
             || !self.body_pose_keys.is_empty()
             || !self.left_hand_keys.is_empty()
             || !self.left_hand_pole_keys.is_empty()
@@ -1496,6 +1590,7 @@ impl Actor {
             || !self.right_hand_keys.is_empty()
             || !self.right_hand_pole_keys.is_empty()
             || !self.right_hand_ik_blend.is_empty()
+            || self.spring_bones
             || !self.foot_keys.is_empty()
             || !self.foot_target_keys.is_empty()
             || !self.foot_pole_keys.is_empty()
@@ -2090,7 +2185,14 @@ impl Project {
             return Ok(dst.clips.len() - count + pos);
         }
         ensure!(self.retargeted.len() < 16, "This project already has 16 retargeted clips");
-        let converted = dst.retarget_clip(get_rig(source)?, clip, hip_motion, align_facing)?;
+        let mut converted = dst.retarget_clip(get_rig(source)?, clip, hip_motion, align_facing)?;
+        // Most individual Mixamo FBXs call the take "mixamo.com". Use
+        // the portable source filename to distinguish them on the timeline.
+        if converted.name.contains("mixamo.com") {
+            if let Some(name) = Path::new(&self.assets[source].name).file_stem().and_then(|s| s.to_str()) {
+                converted.name = format!("Mixamo: {name}");
+            }
+        }
         let rig = std::sync::Arc::make_mut(self.assets[target].mesh.rig.as_mut().unwrap());
         let index = rig.clips.len();
         rig.clips.push(converted);
@@ -2273,9 +2375,16 @@ impl Project {
                     asset.mesh.rig.as_ref().is_some_and(|r| r.supports_foot(foot))
                         && keys.iter().all(|(&frame, &v)| frame <= crate::sequence::MAX_LAST_FRAME && v.is_finite() && (0.0..=1.0).contains(&v))
                 })
+                && (!actor.spring_bones || asset.mesh.rig.as_ref().is_some_and(|r| r.spring_link_count() > 0))
                 && actor.body_pose_keys.iter().all(|(&channel, keys)| {
                     !keys.is_empty() && asset.mesh.rig.as_ref().is_some_and(|rig| rig.body_pose.supports(channel))
                         && keys.iter().all(|(&frame, &value)| frame <= crate::sequence::MAX_LAST_FRAME && channel.valid(value))
+                })
+                && actor.eye_motion.is_none_or(|motion| {
+                    motion.valid() && asset.mesh.rig.as_ref().is_some_and(|rig| {
+                        (!motion.blink || crate::rig::face_bones::EyeMotion::supports_blink(rig))
+                            && (!motion.camera || rig.face_bones.supports_camera_gaze())
+                    })
                 })
                 && actor.face_bone_keys.iter().all(|(&channel, keys)| {
                     !keys.is_empty() && asset.mesh.rig.as_ref()
@@ -2407,8 +2516,10 @@ impl Project {
             face_keys: Default::default(),
             raw_morph_keys: Default::default(),
             face_bone_keys: Default::default(),
+            eye_motion: None,
             body_pose_keys: Default::default(),
             smooth_face: false,
+            spring_bones: false,
             left_hand_keys: Default::default(),
             left_hand_pole_keys: Default::default(),
             left_hand_ik_blend: Default::default(),

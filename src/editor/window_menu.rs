@@ -101,7 +101,7 @@ impl Editor {
             egui::ScrollArea::vertical().id_salt("window-scroll").max_height(620.).show(ui, |ui| {
                 let level_matches = m(&["Level Editor", "Cinematics", "Sequencer", "Animation Editor", "Animation Blueprint",
                     "Sequence Validator", "Movie Render Queue", "Content Browser", "Content Drawer", "Details",
-                    "Media", "Outliner", "Viewports", "World Partition", "Color Grading", "Layers", "Levels",
+                    "Media", "Outliner", "Viewports", "World Partition", "Color Grading", "Post Effects", "Layers", "Levels",
                     "Place Actors", "World Settings", "Asset Editors", "Hierarchical LOD Outliner", "Light Mixer", "Environment Light Mixer",
                     "Console Variables", "Variant Manager", "Camera Shake Previewer", "Take Recorder", "Takes Browser",
                     "Media Plate", "Import Still Image"]);
@@ -178,6 +178,11 @@ impl Editor {
                     });
                 }
                 if m(&["Level Editor", "World Partition"]) { unavailable(ui, "World Partition"); }
+                if m(&["Level Editor", "Post Effects"]) {
+                    if button(ui, "Post Effects", false, "window-post-effects") {
+                        self.open_post_effects(ui.ctx());
+                    }
+                }
                 if m(&["Level Editor", "Color Grading"]) {
                     if button(ui, "Color Grading", false, "window-color") { self.open_color_grading_settings(); }
                 }

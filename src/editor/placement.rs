@@ -1,4 +1,4 @@
-﻿//! Place Actors commands, inspector controls and camera pilot.
+//! Place Actors commands, inspector controls and camera pilot.
 use super::{add_menu::AddItem, modes::Shape, *};
 use crate::project::{Actor, SceneActor, SceneActorKind};
 use glam::{Mat4, Quat};
@@ -205,7 +205,130 @@ impl Editor {
             self.transport.frame as f32,
             self.project.sequence.fps,
         );
-        Some((view, settings.with_tracking_focus(index, view, target_world)))
+        Some((view, settings.with_tracking_focus(index, view, |target| {
+            self.focus_target_at(target, settings.focus_on_face)
+        })))
+    }
+
+    fn focus_target_at(&self, index: usize, face: bool) -> Option<Mat4> {
+        let actor = self.project.actors.get(index)?;
+        let world = self.actor_visual_transform(index, actor);
+        if !face || !actor.visible { return Some(world); }
+        Some(actor.portrait_focus_transform(
+            self.project.assets.get(actor.asset)?.mesh.rig.as_deref(), self.transport.frame as f32,
+            self.project.sequence.fps, world,
+        ))
+    }
+
+    pub(super) fn open_post_effects(&self, ctx: &egui::Context) {
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::new("camera-post-effects-open"), true);
+            data.remove::<usize>(egui::Id::new("camera-post-effects-camera"));
+        });
+    }
+
+    pub(super) fn post_effects_window(&mut self, ctx: &egui::Context) {
+        let open_id = egui::Id::new("camera-post-effects-open");
+        let camera_id = egui::Id::new("camera-post-effects-camera");
+        let mut open = ctx.data(|data| data.get_temp::<bool>(open_id)).unwrap_or(false);
+        if !open { return; }
+        let mut index = ctx.data(|data| data.get_temp::<usize>(camera_id)).filter(|&i| {
+            matches!(self.project.actors.get(i).and_then(|actor| actor.scene), Some(SceneActor::CineCamera(_)))
+        }).or_else(|| self.portrait_camera_candidate());
+        egui::Window::new("Post Effects")
+            .id(egui::Id::new("camera-post-effects-window"))
+            .open(&mut open)
+            .default_width(350.)
+            .default_height(450.)
+            .vscroll(true)
+            .show(ctx, |ui| {
+                egui::ComboBox::from_label("Cine Camera")
+                    .selected_text(index.and_then(|i| self.project.actors.get(i))
+                        .map_or("Select a camera", |actor| actor.name.as_str()))
+                    .show_ui(ui, |ui| {
+                        for (i, actor) in self.project.actors.iter().enumerate() {
+                            if matches!(actor.scene, Some(SceneActor::CineCamera(_))) {
+                                ui.selectable_value(&mut index, Some(i), format!("{} ({})", actor.name, i + 1));
+                            }
+                        }
+                    });
+                let Some(i) = index else {
+                    ui.weak("Add a Cine Camera to use shot-specific post effects.");
+                    return;
+                };
+                let Some(SceneActor::CineCamera(mut lens)) = self.project.actors[i].scene else { return };
+                let original = lens;
+                if self.active_camera_index() != Some(i) && ui.button("Pilot Camera").clicked() {
+                    self.follow_camera_cuts = false;
+                    self.pilot_camera = Some(i);
+                }
+                ui.separator();
+                ui.strong("Depth of Field");
+                checkbox(ui, "Enable Depth of Field", &mut lens.depth_of_field, false);
+                if lens.depth_of_field {
+                    number(ui, "Aperture (f-stop)", &mut lens.aperture, 0.7..=32., 0.1, 2.8);
+                    number(ui, "Blur Amount", &mut lens.focus_blur_scale, 1. ..=24., 0.1, 1.);
+                    number(ui, "Manual Focus Distance (m)", &mut lens.focus_distance, 0.01..=10_000., 0.1, 10.);
+                    if let Some(track) = lens.focus_tracking.filter(|target| target.enabled) {
+                        let subject = track.target.and_then(|i| self.project.actors.get(i))
+                            .map_or("no target", |actor| actor.name.as_str());
+                        ui.weak(format!("Tracking {subject}. Set the target in the camera’s Focus Settings."));
+                    } else {
+                        ui.weak("For eye focus, select the VRM and click Focus Camera on Character in Details.");
+                    }
+                }
+                ui.separator();
+                post_process_editor(ui, &mut lens.post);
+                let edited = SceneActor::CineCamera(lens);
+                if lens != original && edited.valid() {
+                    let before = self.history_snapshot();
+                    self.project.actors[i].scene = Some(edited);
+                    self.dirty = true;
+                    self.record_edit("Edit Camera Post Effects", before);
+                }
+            });
+        ctx.data_mut(|data| {
+            data.insert_temp(open_id, open);
+            if let Some(index) = index { data.insert_temp(camera_id, index); }
+        });
+    }
+
+    pub(super) fn portrait_camera_candidate(&self) -> Option<usize> {
+        let is_cine = |index| matches!(self.project.actors.get(index).and_then(|actor: &Actor| actor.scene),
+            Some(SceneActor::CineCamera(_)));
+        if let Some(active) = self.active_camera_index().filter(|&i| is_cine(i))
+            .or_else(|| self.project.sequence.cut_at(self.transport.frame()).filter(|&i| is_cine(i))) {
+            return Some(active);
+        }
+        let mut cameras = (0..self.project.actors.len()).filter(|&i| is_cine(i));
+        let only = cameras.next()?;
+        cameras.next().is_none().then_some(only)
+    }
+
+    pub(super) fn focus_camera_on_character(&mut self, character: usize) -> bool {
+        let Some(target) = self.project.actors.get(character) else { return false };
+        if !self.project.assets[target.asset].mesh.rig.as_ref().is_some_and(|r| r.has_portrait_anchor()) {
+            return false;
+        }
+        let name = target.name.clone();
+        let Some(camera) = self.portrait_camera_candidate() else { return false };
+        let before = self.history_snapshot();
+        let Some(SceneActor::CineCamera(lens)) = &mut self.project.actors[camera].scene else { return false };
+        lens.focus_tracking = Some(crate::project::LookAtTracking {
+            enabled: true, target: Some(character), offset: Vec3::ZERO,
+        });
+        lens.focus_on_face = true;
+        lens.depth_of_field = true;
+        lens.aperture = lens.aperture.min(2.8);
+        lens.focus_blur_scale = lens.focus_blur_scale.max(4.);
+        if self.active_camera_index() != Some(camera) {
+            self.follow_camera_cuts = false;
+            self.pilot_camera = Some(camera);
+        }
+        self.dirty = true;
+        self.status = (true, format!("Portrait focus on {name}. Adjust blur in Cine Camera Focus Settings."));
+        self.record_edit("Focus Camera on Character", before);
+        true
     }
 
     pub(super) fn pick_cine_focus(&mut self, camera_index: usize, viewport: Rect, cursor: Pos2) {
@@ -282,7 +405,9 @@ impl Editor {
                 .filter(|_| actor.has_skeletal_animation())
                 .and_then(|rig| {
                     let frame = self.transport.frame() as f32;
-                    let sample = actor.evaluated_rig_sample(rig, frame, self.project.sequence.fps, || world);
+                    let sample = actor.evaluated_rig_sample_for_eye(
+                        rig, frame, self.project.sequence.fps, || world, eye,
+                    );
                     rig.skin_sample(sample)
                 });
             let vertices = posed.as_deref().unwrap_or(&mesh.vertices);
@@ -724,12 +849,6 @@ impl Editor {
                                 if ui.add(egui::DragValue::new(&mut v).range(0.0..=360.0).speed(1.0)).changed() { camera.shutter_angle_deg = v; changed = true; }
                                 if ui.small_button("Reset").clicked() { camera.shutter_angle_deg = defaults.shutter_angle_deg; changed = true; }
                             });
-                            ui.horizontal(|ui| {
-                                ui.label("Focus Blur Scale");
-                                let mut v = camera.focus_blur_scale;
-                                if ui.add(egui::DragValue::new(&mut v).range(0.0..=8.0).speed(0.01)).changed() { camera.focus_blur_scale = v; changed = true; }
-                                if ui.small_button("Reset").clicked() { camera.focus_blur_scale = defaults.focus_blur_scale; changed = true; }
-                            });
                             let mut focus = camera.focus_tracking.unwrap_or_default();
                             checkbox(ui, "Track Focus Target", &mut focus.enabled, false);
                             if focus.enabled {
@@ -747,6 +866,10 @@ impl Editor {
                                         });
                                     reset_value(ui, "Focus Target", &mut focus.target, None);
                                 });
+                                changed |= checkbox(ui, "Focus on Eyes / Head", &mut camera.focus_on_face, false);
+                                if camera.focus_on_face {
+                                    ui.weak("Tracks the animated eye midpoint, falls back to head or actor pivot.");
+                                }
                                 ui.small("Focus Offset (target-local, metres)");
                                 number(ui, "Focus X", &mut focus.offset.x, -10_000. ..=10_000., 0.05, 0.);
                                 number(ui, "Focus Y", &mut focus.offset.z, -10_000. ..=10_000., 0.05, 0.);
@@ -754,11 +877,11 @@ impl Editor {
                                 let resolved = self.scene_camera_at(index).and_then(|(view, _)| {
                                     crate::project::CameraSettings { focus_tracking: Some(focus), ..*camera }
                                         .tracking_focus_distance(index, view, |target| {
-                                            Some(self.actor_visual_transform(target, self.project.actors.get(target)?))
+                                            self.focus_target_at(target, camera.focus_on_face)
                                         })
                                 });
                                 if let Some(metres) = resolved {
-                                    ui.weak(format!("Tracked focus: {metres:.2} m. Manual focus is the fallback."));
+                                    ui.weak(format!("Tracked focus: {metres:.2} m. Manual focus is the fallback if the target is missing or behind the camera."));
                                 } else {
                                     ui.weak("No valid target in front of the camera. Using manual focus.");
                                 }
@@ -1325,6 +1448,9 @@ fn post_process_fields(
     changed |= optional_number(ui, "Film Grain", &mut post.film_grain, 0.5, 0. ..=2., 0.01);
     changed |= optional_number(ui, "Bloom Intensity", &mut post.bloom, 1., 0. ..=8., 0.01);
     changed |= optional_number(ui, "Bloom Threshold", &mut post.bloom_threshold, 1., 0.01..=64., 0.05);
+    changed |= optional_number(ui, "Lens Dirt (uses bloom)", &mut post.lens_dirt, 0.45, 0. ..=2., 0.01);
+    changed |= optional_number(ui, "Pixelation (px at 1080p)", &mut post.pixelation, 16., 0. ..=128., 1.);
+    changed |= optional_number(ui, "Outline Intensity", &mut post.outline, 0.65, 0. ..=1., 0.01);
     changed |= optional_number(ui, "Lens Flare Intensity", &mut post.lens_flare, 0.5, 0. ..=4., 0.01);
     changed |= optional_number(ui, "Lens Flare Threshold", &mut post.lens_flare_threshold, 2., 0.01..=64., 0.05);
     changed |= optional_number(ui, "Chromatic Aberration", &mut post.chromatic_aberration, 0., 0. ..=1., 0.01);

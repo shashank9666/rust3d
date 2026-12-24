@@ -9,6 +9,16 @@ rack focus without changing the framing. The inset reports the predicted blur
 radius for a very distant surface at the current render size. The viewport **Show
 > Post Processing > Depth of Field** toggle controls the viewport only.
 
+For a portrait, select the VRM and choose **Details > Skeletal Animation >
+Focus Camera on Character**. This uses the active or only Cine Camera, enables
+DoF, and sets a visibly stronger portrait blur without reframing. Or set the
+camera up manually with **Track Focus Target > Focus on Eyes / Head**. The focus
+point is the animated eye midpoint, with head and actor-pivot fallbacks.
+Preview, movie shutter samples, and USD focus metadata use the same anchor.
+Picking a manual focus point still turns tracking off. **Window > Post Effects**
+puts the shot's DoF, aperture, blur amount and grade overrides in one window.
+The camera property panel still exposes the full tracking target and offset.
+
 Under **Visibility & Anti-Aliasing**, pick **Off**, **Edge (fast)**, or
 **FXAA-style**. Either spatial filter can be combined with stationary temporal
 accumulation. Spatial AA works on sharp areas with DoF enabled; it skips

@@ -1261,6 +1261,11 @@ impl Editor {
     }
 
     fn refresh_rig_poses(&mut self, selected: Option<usize>) -> usize {
+        let (camera, config) = self.displayed_view();
+        self.refresh_rig_poses_at_eye(selected, camera.ray_for(1., glam::Vec2::ZERO, config).0)
+    }
+
+    fn refresh_rig_poses_at_eye(&mut self, selected: Option<usize>, camera_eye: Vec3) -> usize {
         let frame = self.transport.frame();
         let fps = self.project.sequence.fps;
         let mut active = [usize::MAX; crate::rig::ACTIVE_RIGS];
@@ -1287,9 +1292,9 @@ impl Editor {
                 continue;
             }
             let actor = &self.project.actors[i];
-            let sample = actor.evaluated_rig_sample(rig, frame as f32, fps, || {
+            let sample = actor.evaluated_rig_sample_for_eye(rig, frame as f32, fps, || {
                 self.widget_ui.actor_transform(i, self.actor_visual_transform(i, actor))
-            });
+            }, camera_eye);
             active[slot] = i;
             let key = self.gpu.rig_mesh_key(base);
             if self.posed_meshes.get(&i).is_some_and(|old| {
@@ -1418,6 +1423,7 @@ impl Editor {
         let mut changed = false;
         let mut delete = false;
         let mut scene_changed = false;
+        let mut portrait_focus = false;
         egui::ScrollArea::vertical()
             .id_salt("object_details")
             .show(ui, |ui| {
@@ -1540,6 +1546,19 @@ impl Editor {
                 if let Some(rig) = self.project.assets[actor.asset].mesh.rig.as_ref() {
                     ui.separator();
                     ui.strong("Skeletal Animation");
+                    if rig.has_portrait_anchor() {
+                        let action = ui.add_enabled(self.portrait_camera_candidate().is_some(),
+                            egui::Button::new("Focus Camera on Character"))
+                            .on_hover_text("Enable portrait depth of field and track the eyes/head using the active or only Cine Camera.");
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-focus-camera-on-character"), action.rect));
+                        portrait_focus = action.clicked();
+                    }
+                    let spring_links = rig.spring_link_count();
+                    if spring_links != 0 {
+                        ui.checkbox(&mut actor.spring_bones, "Enable Spring Bones")
+                            .on_hover_text(format!("{spring_links} VRM 1.0 spring links. Timeline-driven hair and accessories; collider shapes are not simulated."));
+                    }
                     if !actor.animation_sections.is_empty() {
                         ui.small("Sequencer sections override the single-clip preview below.");
                     }
@@ -1586,7 +1605,8 @@ impl Editor {
             || actor.visible != old.visible
             || actor.mobility != old.mobility
             || actor.physics != old.physics
-            || actor.playback != old.playback;
+            || actor.playback != old.playback
+            || actor.spring_bones != old.spring_bones;
         let before = actor_edit.then(|| self.history_snapshot()).flatten();
         if actor.visible != self.project.actors[index].visible {
             self.project.actors[index].visible = actor.visible;
@@ -1603,6 +1623,10 @@ impl Editor {
             if actor.physics.is_some_and(|s| s.enabled) {
                 self.project.actors[index].mobility = crate::project::Mobility::Movable;
             }
+            self.dirty = true;
+        }
+        if actor.spring_bones != self.project.actors[index].spring_bones {
+            self.project.actors[index].spring_bones = actor.spring_bones;
             self.dirty = true;
         }
         if actor.playback != self.project.actors[index].playback {
@@ -1628,6 +1652,9 @@ impl Editor {
         }
         if actor_edit {
             self.record_edit("Edit Actor Details", before);
+        }
+        if portrait_focus {
+            self.focus_camera_on_character(index);
         }
     }
 
@@ -3540,6 +3567,7 @@ impl Editor {
             self.project_dialog(ctx, page);
         }
         self.draw_asset_editors(ctx);
+        self.post_effects_window(ctx);
         self.movie_export_ui(ctx);
         self.model_export_ui(ctx);
         self.blueprint_window(ctx);

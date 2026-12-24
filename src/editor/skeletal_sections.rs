@@ -1,6 +1,9 @@
 use super::*;
 use crate::rig::{Playback, Section};
 
+#[path = "mixamo_library.rs"]
+mod mixamo_library;
+
 fn slide_section(mut section: Section, delta: i32, last_frame: u32) -> Section {
     let len = section.end - section.start();
     section.playback.start_frame =
@@ -86,6 +89,58 @@ impl Editor {
         }
     }
 
+    fn add_mixamo_motion(&mut self, actor: usize, path: &std::path::Path, hips: bool) -> anyhow::Result<()> {
+        use anyhow::{Context, ensure};
+        let target = self.project.actors.get(actor).context("Choose a humanoid actor")?.asset;
+        ensure!(self.project.assets[target].mesh.rig.as_ref().is_some_and(|rig| rig.retarget_destination()),
+            "Choose a humanoid VRM or GLB actor");
+        let meta = mixamo_library::checked_motion_path(path)?;
+        let name = path.file_name().context("Missing motion filename")?;
+        let content = self.project.root.join("Content");
+        let mut existing = None;
+        let mut bytes = None;
+        for (i, asset) in self.project.assets.iter().enumerate().filter(|(_, a)| std::ffi::OsStr::new(&a.name) == name) {
+            if i == target || asset.builtin.is_some() {
+                continue;
+            }
+            let local = content.join(&asset.file);
+            if std::fs::metadata(&local).is_ok_and(|m| m.is_file() && m.len() == meta.len()) {
+                if bytes.is_none() { bytes = Some(std::fs::read(path)?); }
+                if std::fs::read(local).is_ok_and(|copy| Some(&copy) == bytes.as_ref()) {
+                    existing = Some(i);
+                    break;
+                }
+            }
+        }
+        let source = if let Some(i) = existing { i } else {
+            let check = crate::import::load(path)?;
+            ensure!(check.rig.as_ref().is_some_and(|rig| rig.retarget_sources().len() == 1),
+                "Expected one humanoid take in this prepared file");
+            let i = self.project.import(path)?;
+            self.meshes.push(self.gpu.upload(&self.project.assets[i].mesh));
+            self.dirty = true;
+            i
+        };
+        let index = self.project.install_retargeted_clip(target, source, 0, hips)?;
+        self.dirty = true;
+        self.posed_meshes.retain(|i, _| self.project.actors.get(*i).is_some_and(|a| a.asset != target));
+        let installed = &self.project.assets[target].mesh.rig.as_ref().unwrap().clips[index];
+        let frame = self.transport.frame();
+        let fps = self.project.sequence.fps;
+        let length = (installed.duration * fps as f32).ceil().max(1.) as u32;
+        // Mixamo seated-pose exports are typically just two identical samples.
+        // Hold them for a second so the initial section is easy to edit.
+        let length = if length <= 1 { fps } else { length };
+        let section = Section {
+            playback: Playback { start_frame: frame, repeat: false, ..Playback::new(index) },
+            end: frame.saturating_add(length).min(self.project.sequence.duration_frames()),
+        };
+        ensure!(self.set_skeletal_section(actor, None, Some(section), false),
+            "Motion is imported, but no section was added. Choose an available playhead frame.");
+        self.status = (true, format!("Added {} at frame {frame}", name.to_string_lossy()));
+        Ok(())
+    }
+
     fn set_skeletal_section(&mut self, actor: usize, edit: Option<usize>, value: Option<Section>, merge: bool) -> bool {
         let item = &self.project.actors[actor];
         let mut sections = item.animation_sections.clone();
@@ -158,6 +213,7 @@ impl Editor {
 
         let mut add = None;
         let mut retarget = None;
+        let mut mixamo = None;
         let mut smooth_motion = false;
         let picker = ui.scope_builder(
             egui::UiBuilder::new()
@@ -195,6 +251,17 @@ impl Editor {
                     }
                     if rig.retarget_destination() {
                         ui.separator();
+                        ui.menu_button("Local Mixamo Library", |ui| {
+                            let hierarchy = rig.hierarchy();
+                            let shared = self.project.sequence.skeletons.iter().find(|s| s.hierarchy == hierarchy);
+                            let mut hips = shared.map_or(self.chrome.retarget_hip_motion, |s| s.hip_motion);
+                            ui.add_enabled(shared.is_none(), egui::Checkbox::new(&mut hips, "Include Hip Motion"));
+                            if shared.is_none() { self.chrome.retarget_hip_motion = hips; }
+                            if let Some(path) = mixamo_library::menu(ui) {
+                                mixamo = Some((path, hips));
+                                ui.close_menu();
+                            }
+                        });
                         let submenu = ui.menu_button("Imported glTF / GLB / VRMA", |ui| {
                             let hierarchy = rig.hierarchy();
                             let shared = self.project.sequence.skeletons.iter().find(|s| s.hierarchy == hierarchy);
@@ -520,6 +587,11 @@ impl Editor {
             self.select_actor(actor);
             self.selected_animation_section = Some((actor, section));
         }
+        if let Some((path, hips)) = mixamo {
+            if let Err(err) = self.add_mixamo_motion(actor, &path, hips) {
+                self.status = (false, format!("Mixamo motion: {err:#}"));
+            }
+        }
         if let Some((source, clip, hip_motion)) = retarget {
             match self.project.install_retargeted_clip(target, source, clip, hip_motion) {
                 Ok(index) => {
@@ -580,6 +652,52 @@ impl Editor {
             self.seek_sequence(at);
         }
     }
+}
+
+#[test]
+#[ignore = "native GPU and R3D_MIXAMO_TEST_VRM required"]
+fn mixamo_shelf_applies_real_walk_and_reopens_without_the_shelf() -> anyhow::Result<()> {
+    use anyhow::Context;
+    let vrm = PathBuf::from(std::env::var_os("R3D_MIXAMO_TEST_VRM").context("VRM fixture")?);
+    let path = PathBuf::from(std::env::var_os("R3D_MIXAMO_TEST_WALK").context("Mixamo walk fixture")?);
+    let folder = tempfile::tempdir()?;
+    // Give the fixture its own local shelf so the test can remove the source
+    // after saving without changing the user's real library.
+    let shelf = tempfile::tempdir()?;
+    let motion = shelf.path().join("Walking.glb");
+    std::fs::copy(path, &motion)?;
+    let gpu = super::tests::offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;
+    let mut project = Project::open(folder.path())?;
+    let target = project.import(&vrm)?;
+    let actor = project.place(target)?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    app.add_mixamo_motion(actor, &motion, false)?;
+    let sections = &app.project.actors[actor].animation_sections;
+    let end = sections[0].end;
+    assert!(end >= 12, "real walk should span several timeline frames");
+    let rig = app.project.assets[target].mesh.rig.as_ref().context("imported VRM rig")?;
+    assert_eq!(rig.clips[sections[0].playback.clip].name, "Mixamo: Walking");
+    let before = rig.skin_sample(rig.sample(None, sections, 0., 24)).context("first pose")?;
+    let after = rig.skin_sample(rig.sample(None, sections, (end / 3) as f32, 24)).context("later pose")?;
+    let moving = before.iter().zip(&after).filter(|(a,b)| {
+        glam::Vec3::from(a.position).distance(glam::Vec3::from(b.position)) > 0.006
+    }).count();
+    assert!(moving > 150, "walk must move the avatar mesh, got {moving} vertices");
+    app.transport.seek(end + 3);
+    app.add_mixamo_motion(actor, &motion, false)?;
+    assert_eq!(app.project.assets.len(), 2, "the same source should be reused");
+    assert!(app.save());
+    shelf.close()?;
+    let reopened = Project::open_existing(folder.path())?;
+    let again = &reopened.actors[actor].animation_sections;
+    assert_eq!(again.len(), 2);
+    assert_eq!(again[0].playback.clip, again[1].playback.clip);
+    let rig = reopened.assets[target].mesh.rig.as_ref().unwrap();
+    let reopened_vertices = rig.skin_sample(rig.sample(None, again, (end / 3) as f32, 24)).unwrap();
+    assert!(after.iter().zip(reopened_vertices).all(|(a,b)| {
+        glam::Vec3::from(a.position).distance(glam::Vec3::from(b.position)) < 0.00001
+    }));
+    Ok(())
 }
 
 #[test]

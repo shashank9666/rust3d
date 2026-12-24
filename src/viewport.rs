@@ -875,6 +875,9 @@ pub struct DisplayGrade {
     pub chromatic_aberration: f32,
     /// Normalized radius where chromatic aberration starts fading in.
     pub chromatic_aberration_start: f32,
+    pub lens_dirt: f32,
+    pub pixelation: f32,
+    pub outline: f32,
     pub temperature: f32,
     pub tint: f32,
     pub gamma: f32,
@@ -925,6 +928,9 @@ impl Default for DisplayGrade {
             lens_flare_threshold: 2.,
             chromatic_aberration: 0.,
             chromatic_aberration_start: 0.,
+            lens_dirt: 0.,
+            pixelation: 0.,
+            outline: 0.,
             temperature: 0.,
             tint: 0.,
             gamma: 1.,
@@ -1063,6 +1069,20 @@ fn bloom_band(uv: vec2<f32>, diameter: f32) -> vec3<f32> {
     return textureSampleLevel(bloom_pyramid, bloom_sampler, uv, lod).rgb;
 }
 
+// A deterministic screen-space lens surface, not a change to scene lighting.
+// Distinct irregular spots and a broad smudge become visible only where
+// the HDR bloom pyramid contains light.
+fn lens_dirt_mask(uv: vec2<f32>) -> f32 {
+    let grid = uv * vec2<f32>(11.0, 8.0);
+    let cell = floor(grid);
+    let hash = fract(sin(dot(cell, vec2<f32>(47.13, 97.37))) * 831.7);
+    let center = vec2<f32>(0.22 + hash * 0.5, 0.22 + fract(hash * 5.37) * 0.5);
+    let spot = (1.0 - smoothstep(0.025, 0.14 + hash * 0.09, length(fract(grid) - center)))
+        * (0.25 + 0.75 * hash);
+    let smudge = 1.0 - smoothstep(0.09, 0.33, length((uv - vec2<f32>(0.41, 0.47)) * vec2<f32>(1.45, 1.0)));
+    return spot * 0.73 + smudge * 0.27;
+}
+
 fn bloom_light(pixel: vec2<i32>) -> vec3<f32> {
     let budget = display.bloom.z;
     if display.bloom.x <= 0. || budget <= 0. { return vec3<f32>(0.); }
@@ -1073,10 +1093,16 @@ fn bloom_light(pixel: vec2<i32>) -> vec3<f32> {
     // Blend positive, filtered scales; a sparse highlight never produces the
     // separate copies left by the old ring taps.
     let core = bloom_band(uv, 0.030);
-    if budget < 8. { return core * display.bloom.x * 0.32; }
-    let medium = bloom_band(uv, select(0.048, 0.065, budget >= 16.));
-    var glow = 0.32 * core + 0.48 * medium;
+    var glow = 0.32 * core;
+    if budget >= 8. {
+        glow += 0.48 * bloom_band(uv, select(0.048, 0.065, budget >= 16.));
+    }
     if budget >= 24. { glow += 0.20 * bloom_band(uv, 0.14); }
+    if display.extra3.y > 0. {
+        let gate_uv = (vec2<f32>(pixel - lo) + 0.5) / display.gate.zw;
+        let scatter = bloom_band(uv, 0.18);
+        glow += scatter * lens_dirt_mask(gate_uv) * display.extra3.y * vec3<f32>(1.0, 0.86, 0.70);
+    }
     return glow * display.bloom.x;
 }
 
@@ -1214,6 +1240,34 @@ fn depth_at(pixel: vec2<i32>) -> f32 {
     let dims = textureDimensions(scene_depth);
     let p = clamp(pixel, vec2<i32>(0), vec2<i32>(dims) - 1);
     return textureLoad(scene_depth, p, 0);
+}
+
+fn outline_view_depth(z: f32) -> f32 {
+    if display.midtones.w > 0.5 { return mix(display.lens.x, display.lens.y, z); }
+    return linear_depth(z);
+}
+
+// One-sided ink: darken only the foreground side of a visible depth step.
+// Gate-clamped cardinal taps never see a fake discontinuity at the film edge.
+fn with_depth_outline(pixel: vec2<i32>, color: vec3<f32>) -> vec3<f32> {
+    let strength = display.extra3.w;
+    if strength <= 0.0 { return color; }
+    let lo = vec2<i32>(display.gate.xy);
+    let hi = lo + vec2<i32>(display.gate.zw) - vec2<i32>(1);
+    if any(pixel < lo) || any(pixel > hi) { return color; }
+    let center = distorted_pixel(pixel);
+    let center_z = depth_at(center);
+    if center_z >= 1.0 { return color; }
+    let reach = max(1, i32(round(display.gate.w / 720.0)));
+    let horizontal = vec2<i32>(reach, 0);
+    let vertical = vec2<i32>(0, reach);
+    let farthest = max(
+        max(depth_at(clamp(center + horizontal, lo, hi)), depth_at(clamp(center - horizontal, lo, hi))),
+        max(depth_at(clamp(center + vertical, lo, hi)), depth_at(clamp(center - vertical, lo, hi))),
+    );
+    let foreground = outline_view_depth(center_z);
+    let gap = (outline_view_depth(farthest) - foreground) / max(foreground, 0.1);
+    return color * (1.0 - strength * smoothstep(0.015, 0.065, gap));
 }
 
 fn view_pos(pixel: vec2<i32>, depth: f32) -> vec3<f32> {
@@ -1428,12 +1482,23 @@ fn apply_grade(source: vec3<f32>, pixel: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(rgb, 1.0);
 }
 
+// Quantize the center sample relative to the picture gate. Keep letterbox
+// pixels intact and size blocks by gate height, not preview window pixels.
+fn display_pixel(pixel: vec2<i32>) -> vec2<i32> {
+    let block = i32(round(display.extra3.z * display.gate.w / 1080.0));
+    if block <= 1 { return pixel; }
+    let lo = vec2<i32>(display.gate.xy);
+    let hi = lo + vec2<i32>(display.gate.zw) - vec2<i32>(1);
+    if any(pixel < lo) || any(pixel > hi) { return pixel; }
+    return min(lo + (pixel - lo) / block * block + vec2<i32>(block / 2), hi);
+}
+
 @fragment
 fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(p.xy);
+    let pixel = display_pixel(vec2<i32>(p.xy));
     let lit = ssgi(pixel, spatial_edge(pixel, scene_with_focus(pixel)));
     let base = ssr(pixel, lit);
-    return apply_grade(base + bloom_light(pixel) + lens_ghosts(pixel), p.xy);
+    return apply_grade(with_depth_outline(pixel, base) + bloom_light(pixel) + lens_ghosts(pixel), vec2<f32>(pixel) + 0.5);
 }
 
 @fragment
@@ -1441,15 +1506,16 @@ fn accumulate(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(p.xy);
     // Bloom extraction includes a threshold, so filtering the resolved exposure
     // would erase a highlight that crosses the threshold for only part of the shutter.
-    let rgb = scene_with_focus(pixel) + bloom_light(pixel) + lens_ghosts(pixel);
+    let rgb = with_depth_outline(pixel, scene_with_focus(pixel)) + bloom_light(pixel) + lens_ghosts(pixel);
     return vec4<f32>(rgb * display.grade.w, display.grade.w);
 }
 
 @fragment
 fn resolve_motion(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
-    let accumulated = textureLoad(scene, vec2<i32>(p.xy), 0);
+    let pixel = display_pixel(vec2<i32>(p.xy));
+    let accumulated = textureLoad(scene, pixel, 0);
     let rgb = accumulated.rgb / max(accumulated.a, 0.00001);
-    return apply_grade(rgb, p.xy);
+    return apply_grade(rgb, vec2<f32>(pixel) + 0.5);
 }
 "#;
 
@@ -4479,10 +4545,10 @@ impl Viewport {
             [grade.ssr, grade.ssr_max_roughness, grade.ao_radius, grade.ao_intensity],
             [grade.film_toe, grade.film_shoulder, grade.film_black_clip, grade.film_white_clip],
             [grade.shadows[0], grade.shadows[1], grade.shadows[2], self.custom_lut.map_or(0.0, |size| size as f32)],
-            [grade.midtones[0], grade.midtones[1], grade.midtones[2], 0.0],
+            [grade.midtones[0], grade.midtones[1], grade.midtones[2], f32::from(ortho)],
             [grade.highlights[0], grade.highlights[1], grade.highlights[2], 0.0],
             [grade.gi, grade.gi_radius, grade.exposure_min_ev, grade.exposure_max_ev],
-            [grade.chromatic_aberration_start, 0.0, 0.0, 0.0],
+            [grade.chromatic_aberration_start, grade.lens_dirt, grade.pixelation, grade.outline],
         ];
         queue.write_buffer(&self.grade_buffer, 0, bytemuck::cast_slice(&display_values));
         let bloom_group = self.bloom_filter.encode(
@@ -7736,6 +7802,61 @@ mod tests {
         let both = read64(&state, &v);
         assert_eq!((delta(&both, 14), ghost_peak(&both)), (halo, peak));
         v.display_grade.bloom = 0.;
+
+        // Lens dirt only scatters a qualifying bloom signal, and stays
+        // frame-stable across the stationary shutter path.
+        v.display_grade.lens_flare = 0.;
+        v.display_grade.lens_dirt = 2.;
+        draw(&mut v, None);
+        assert_eq!(read64(&state, &v), off, "no bloom means no lens dirt");
+        v.display_grade.bloom = 1.;
+        draw(&mut v, None);
+        let dusty = read64(&state, &v);
+        assert_ne!(dusty, bloom, "bright sources illuminate lens dirt");
+        assert_eq!(dusty, read64(&state, &v));
+        draw(&mut v, Some((0, 2)));
+        draw(&mut v, Some((1, 2)));
+        let parity = read64(&state, &v).iter().zip(&dusty)
+            .map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(parity <= 1, "lens dirt preview/shutter delta: {parity}");
+        v.display_grade.lens_dirt = 0.;
+        v.display_grade.bloom = 0.;
+        v.display_grade.pixelation = 128.;
+        draw(&mut v, None);
+        let pixelated = read64(&state, &v);
+        assert_ne!(pixelated, off, "pixelation must change a visible edge");
+        assert_eq!(pixelated[center_byte(8)], pixelated[center_byte(15)], "shared 8px block");
+        draw(&mut v, Some((0, 2)));
+        draw(&mut v, Some((1, 2)));
+        let parity = read64(&state, &v).iter().zip(&pixelated)
+            .map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(parity <= 1, "pixelation preview/shutter delta: {parity}");
+        v.display_grade.pixelation = 0.;
+        // The bloom source above is intentionally clipped in SDR. Lower
+        // exposure so an intermediate outline step can be measured.
+        v.exposure_ev = -1.;
+        draw(&mut v, None);
+        let outline_off = read64(&state, &v);
+        v.display_grade.outline = 1.;
+        draw(&mut v, None);
+        let outlined = read64(&state, &v);
+        assert!(outlined[center_byte(13)] + 32 < outline_off[center_byte(13)], "outline darkens the foreground edge");
+        for x in [4, 8, 14, 30] {
+            assert_eq!(outlined[center_byte(x)], outline_off[center_byte(x)], "no ink away from the foreground edge at {x}");
+        }
+        v.display_grade.outline = 0.5;
+        draw(&mut v, None);
+        let half = read64(&state, &v)[center_byte(13)];
+        assert!(half > outlined[center_byte(13)] && half < outline_off[center_byte(13)], "intermediate ink intensity: {half}");
+        v.display_grade.outline = 1.;
+        draw(&mut v, Some((0, 2)));
+        draw(&mut v, Some((1, 2)));
+        let parity = read64(&state, &v).iter().zip(&outlined)
+            .map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(parity <= 1, "depth outline preview/shutter delta: {parity}");
+        v.display_grade.outline = 0.;
+        v.exposure_ev = 3.;
+        v.display_grade.lens_flare = 0.6;
 
         // Opaque foreground geometry hides progressively more of the lamp.
         let energy = |rgba: &[u8]| (38..56).map(|x| u32::from(delta(rgba, x))).sum::<u32>();

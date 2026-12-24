@@ -36,6 +36,64 @@ fn pose_snapshot(app: &Editor) -> MovieScene {
 }
 
 #[test]
+#[ignore = "native wgpu adapter required"]
+fn auto_blink_and_camera_gaze_match_viewport_and_movie_samples() -> Result<()> {
+    use crate::{mouth::Face, rig::face_bones::EyeMotion};
+    let gpu = offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;
+    eprintln!("Eye Motion adapter: {:?}", gpu.adapter.get_info());
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("eye-motion.vrm");
+    face_bones::test_avatar(&file)?;
+    let mut project = Project::open(dir.path())?;
+    let asset = project.import(&file)?;
+    let actor = project.place(asset)?;
+    project.actors[actor].eye_motion = Some(EyeMotion {
+        blink: false, interval: 1., close: 0.125, hold: 0.125,
+        open: 0.25, camera: false, strength: 0.8,
+    });
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    app.camera.target = Vec3::new(0.4, 0.6, 0.);
+    app.camera.distance = 2.;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720., 500.))),
+            events,
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.eye_motion_menu(ui, actor, 0));
+        });
+    };
+    for id in ["test-eye-camera", "test-eye-auto-blink"] {
+        draw(&mut app, vec![]);
+        let pos = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(id))).unwrap().center();
+        for pressed in [true, false] {
+            draw(&mut app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+    }
+    let settings = app.project.actors[actor].eye_motion.unwrap();
+    assert!(settings.camera && settings.blink);
+    let movie = pose_snapshot(&app);
+    for frame in [27, 0, 35, 27] {
+        app.transport.seek(frame);
+        app.refresh_rig_poses(None);
+        let posed = &app.posed_meshes[&actor];
+        let sample = movie.rig_pose_at(actor, &posed.rig, frame as f32, Mat4::IDENTITY);
+        assert_eq!(posed.sample, sample);
+        assert!(sample.eye_target.is_some());
+        if frame == 27 { assert_eq!(sample.face[Face::Blink.slot()], 1.); }
+    }
+    let previous = app.posed_meshes[&actor].sample;
+    app.camera.yaw += 0.7;
+    app.refresh_rig_poses(None);
+    assert_ne!(app.posed_meshes[&actor].sample.eye_target, previous.eye_target);
+    Ok(())
+}
+
+#[test]
 #[ignore = "native wgpu adapter and FFmpeg required"]
 fn eye_jaw_keys_reach_sequencer_and_export_without_a_body_track() -> Result<()> {
     let gpu = offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;

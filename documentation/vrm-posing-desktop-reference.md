@@ -11,3 +11,16 @@
 | VRMA interchange | Use the existing Rust3D VRMA import/retarget path. | Export a short reference VRMA from the installed app, import it on the same model first, then a differently proportioned model. Check orientation, duration, and visible motion after reopening. |
 
 Start with one avatar, a fixed camera, 24 fps, and a 3–5 second stance-to-turn-to-stance sequence. Disable simulated physics for the baseline so playback is driven by authored motion. Measure planted-foot drift, inspect the loop seam, and compare viewport and offline samples before expanding to a full shot.
+
+## Post-effects reference
+
+Rust3D uses a single camera post stack rather than duplicating the reference app's Unity and non-Unity bloom entries. **Window > Post Effects** exposes the Cine Camera controls; use a piloted camera or camera cut to preview depth of field.
+
+| Reference control | Rust3D equivalent or limit |
+| --- | --- |
+| Depth of field / Focus on active VRM | Portrait focus tracks a chosen avatar's animated eye midpoint or head, with manual focus fallback and optical/artistic blur. |
+| ACES, bloom, chromatic aberration, vignette and lens distortion | Grade and lens overrides. Bloom has intensity and threshold; exact Unity diffusion/knee controls are not copied. |
+| Ambient occlusion and grade | AO radius/intensity, exposure, contrast, saturation, and color controls. |
+| Outline, lens dirt and pixelate | Depth-contrast outline, bloom-driven procedural dirt, and a gate-relative pixel size. Outline is scene-depth based, not an actor mask or full toon-line renderer. |
+| Grain, sharpen, rain | Film grain and sharpen in camera overrides; rain is an environment setting. |
+| Glitch, manga/comic looks, rain-on-lens, water distortion, digital matrix and broken-screen looks | Not implemented as matching post effects. No transparent-render parity claim. |

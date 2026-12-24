@@ -58,7 +58,7 @@ Select a humanoid VRM or fully mapped humanoid GLB actor and use **Animation > I
 
 When the source has a clear A-pose and the VRM has a T-pose, the converter can align both arm segments before transferring animated rotations. This requires consecutive upper arm, forearm and hand joints and rotation keys on both segments. It never edits the original mesh or bind pose. Retarget recipes are evaluated on reopen, so review arm poses and existing foot anchors in older projects.
 
-The shared pose evaluator applies VRM 1.0 aim, roll and rotation constraints after limb IK. This helps sleeves and twist bones follow the body. Cyclic dependencies and invalid bindings fall back to the base animation. This is not spring-bone physics or full cloth simulation.
+The shared pose evaluator applies VRM 1.0 aim, roll and rotation constraints after limb IK. This helps sleeves and twist bones follow the body. Cyclic dependencies and invalid bindings fall back to the base animation. For secondary hair and accessory motion, see [VRM Spring Bones](vrm-spring-bones.md). It is distinct from these constraints and is not cloth simulation.
 
 ## Foot plants
 
@@ -82,6 +82,12 @@ These controls do not change the Mouth track or imported clip curves. Facial cap
 ## Raw blend shapes
 
 Select a rigged actor and open **Sequencer > Blend Shapes**. Rust3D lists morph targets imported from the model that are not already used by the canonical VRM/Mouth/Face channels (up to 128). Drag a value (0..1) to set a key at the playhead, then scrub to see the pose. **Reset at playhead** removes mouth, expression, raw blend-shape and face-bone keys at the current frame.
+
+## Character motion tools
+
+- [Local Mixamo library](mixamo-library.md): select a prepared FBX-to-GLB motion and retarget it at the playhead.
+- [Pose & Expressions editor](vrm-pose-editor.md): key supported controls with sliders or a local rig-cue JSON file.
+- [Eye Motion](eye-motion.md): enable timeline-timed blinks, manual gaze, and camera gaze on supported VRMs.
 
 ## Pose library
 

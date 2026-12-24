@@ -28,6 +28,54 @@ impl Channel {
 
 pub(crate) type Keys = BTreeMap<Channel, BTreeMap<u32, f32>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct EyeMotion {
+    pub blink: bool,
+    pub interval: f32,
+    pub close: f32,
+    pub hold: f32,
+    pub open: f32,
+    pub camera: bool,
+    pub strength: f32,
+}
+
+impl Default for EyeMotion {
+    fn default() -> Self {
+        Self { blink: false, interval: 2., close: 0.08, hold: 0.04, open: 0.14,
+            camera: false, strength: 1. }
+    }
+}
+
+impl EyeMotion {
+    pub(crate) fn valid(self) -> bool {
+        (0.2..=30.).contains(&self.interval) && (0.01..=0.8).contains(&self.close)
+            && (0. ..=0.8).contains(&self.hold) && (0.01..=0.8).contains(&self.open)
+            && self.close + self.hold + self.open <= self.interval + 1e-6
+            && (0. ..=1.).contains(&self.strength)
+    }
+
+    pub(crate) fn blink_weight(self, frame: f32, fps: u32) -> f32 {
+        if !self.blink || !self.valid() || !frame.is_finite() || frame < 0. { return 0.; }
+        let seconds = f64::from(frame) / f64::from(fps.max(1));
+        if seconds < f64::from(self.interval) { return 0.; }
+        let t = seconds.rem_euclid(f64::from(self.interval)) as f32;
+        let ease = |x: f32| { let x = x.clamp(0., 1.); x * x * (3. - 2. * x) };
+        if t < self.close {
+            ease(t / self.close)
+        } else if t < self.close + self.hold {
+            1.
+        } else {
+            ease(1. - (t - self.close - self.hold) / self.open)
+        }
+    }
+
+    pub(crate) fn supports_blink(rig: &Rig) -> bool {
+        use crate::mouth::Face::*;
+        rig.supports_face(Blink) || (rig.supports_face(BlinkLeft) && rig.supports_face(BlinkRight))
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Joint {
     node: usize,
@@ -38,6 +86,9 @@ struct Joint {
 #[derive(Clone, Debug)]
 struct Eyes {
     pair: [Joint; 2],
+    head: usize,
+    head_right: Vec3,
+    head_up: Vec3,
     yaw: f32,
     down: f32,
     up: f32,
@@ -123,12 +174,18 @@ impl Controls {
         let eyes = if morph_gaze {
             None
         } else {
-            joint("leftEye").zip(joint("rightEye")).map(|(l, r)| Eyes {
-                pair: [l, r],
-                yaw: limit("rangeMapHorizontalInner", 30.)
-                    .min(limit("rangeMapHorizontalOuter", 30.)),
-                up: limit("rangeMapVerticalUp", 20.),
-                down: limit("rangeMapVerticalDown", 25.),
+            joint("leftEye").zip(joint("rightEye")).and_then(|(l, r)| {
+                let head_inverse = similarity_rotation(global[head])?.conjugate();
+                Some(Eyes {
+                    pair: [l, r],
+                    head,
+                    head_right: head_inverse * right,
+                    head_up: head_inverse * Vec3::Y,
+                    yaw: limit("rangeMapHorizontalInner", 30.)
+                        .min(limit("rangeMapHorizontalOuter", 30.)),
+                    up: limit("rangeMapVerticalUp", 20.),
+                    down: limit("rangeMapVerticalDown", 25.),
+                })
             })
         };
         Self {
@@ -153,6 +210,37 @@ impl Controls {
             }
         };
         (allowed.start() < allowed.end()).then_some(allowed)
+    }
+
+    pub(crate) fn supports_camera_gaze(&self) -> bool {
+        self.range(Channel::EyeYaw).is_some() || self.range(Channel::EyePitch).is_some()
+    }
+
+    pub(super) fn with_camera_gaze(
+        &self, mut degrees: [f32; 3], global: &[Mat4], target: Vec3, strength: f32,
+    ) -> [f32; 3] {
+        let Some(eyes) = &self.eyes else { return degrees; };
+        let points = eyes.pair.map(|eye| global[eye.node].w_axis.truncate());
+        let origin = (points[0] + points[1]) * 0.5;
+        let (Some(direction), Some(head)) = (
+            (target - origin).try_normalize(),
+            similarity_rotation(global[eyes.head]),
+        ) else { return degrees; };
+        let right = head * eyes.head_right;
+        let up = head * eyes.head_up;
+        let forward = up.cross(right);
+        let x = direction.dot(right);
+        let y = direction.dot(up);
+        let z = direction.dot(forward);
+        // Do not turn the pupils backwards or snap when a camera crosses
+        // behind the head; fade authority smoothly near the side of the face.
+        let side = (z / 0.2).clamp(0., 1.);
+        let blend = strength.clamp(0., 1.) * side * side * (3. - 2. * side);
+        let yaw = x.atan2(z).to_degrees().clamp(-eyes.yaw, eyes.yaw);
+        let pitch = y.atan2(x.hypot(z)).to_degrees().clamp(-eyes.down, eyes.up);
+        degrees[Channel::EyeYaw as usize] += blend * (yaw - degrees[Channel::EyeYaw as usize]);
+        degrees[Channel::EyePitch as usize] += blend * (pitch - degrees[Channel::EyePitch as usize]);
+        degrees
     }
 
     pub(super) fn apply(&self, local: &mut [Pose], degrees: [f32; 3]) {
@@ -324,6 +412,54 @@ mod tests {
         assert!(p.save().is_err());
         p.actors[actor].face_bone_keys = [(EyePitch, BTreeMap::new())].into();
         assert!(p.save().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn auto_eye_settings_roundtrip_and_procedural_pose_is_deterministic() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("procedural-eyes.vrm");
+        test_avatar(&path)?;
+        let mut project = Project::open(dir.path())?;
+        let asset = project.import(&path)?;
+        let actor = project.place(asset)?;
+        project.save()?;
+        assert!(Project::open_existing(dir.path())?.actors[actor].eye_motion.is_none());
+        let motion = EyeMotion { blink: true, interval: 1., close: 0.125, hold: 0.125,
+            open: 0.25, camera: true, strength: 0.5 };
+        project.actors[actor].eye_motion = Some(motion);
+        project.save()?;
+        let reopened = Project::open_existing(dir.path())?;
+        let item = &reopened.actors[actor];
+        let rig = reopened.assets[asset].mesh.rig.as_ref().unwrap();
+        assert_eq!(item.eye_motion, Some(motion));
+        assert!(item.has_skeletal_animation());
+        let blink_at = |f| item.rig_sample(rig, f, 24).face[Face::Blink.slot()];
+        for (frame, weight) in [(27., 1.), (0., 0.), (25.5, 0.5), (33., 0.5), (36., 0.), (51., 1.)] {
+            assert!((blink_at(frame) - weight).abs() < 1e-6, "frame {frame}");
+        }
+        let neutral = item.rig_sample(rig, 0., 24);
+        let (_, poses) = rig.solved_pose(neutral);
+        let eyes = rig.face_bones.eyes.as_ref().unwrap();
+        let head = similarity_rotation(poses[eyes.head]).unwrap();
+        let right = head * eyes.head_right;
+        let up = head * eyes.head_up;
+        let origin = eyes.pair.into_iter().map(|j| poses[j.node].w_axis.truncate()).sum::<Vec3>() * 0.5;
+        let eye = origin + 2. * up.cross(right) + right;
+        let world = Mat4::from_translation(Vec3::new(3., 2., -4.));
+        let sample = item.evaluated_rig_sample_for_eye(rig, 0., 24, || world, world.transform_point3(eye));
+        assert!((sample.eye_target.unwrap().0 - eye).length() < 1e-5);
+        let angles = rig.face_bones.with_camera_gaze(neutral.face_angles, &poses, eye, 0.5);
+        assert!((angles[EyeYaw as usize] - 7.5).abs() < 1e-5);
+        let changed = rig.solved_pose(sample).1;
+        assert_eq!(changed[eyes.head], poses[eyes.head]);
+        assert!(!changed[eyes.pair[0].node].abs_diff_eq(poses[eyes.pair[0].node], 1e-4));
+        assert_eq!(
+            rig.face_bones.with_camera_gaze(neutral.face_angles, &poses, origin - up.cross(right), 1.),
+            neutral.face_angles,
+        );
+        project.actors[actor].eye_motion = Some(EyeMotion { interval: 0.2, ..motion });
+        assert!(project.save().is_err());
         Ok(())
     }
 

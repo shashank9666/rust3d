@@ -290,7 +290,7 @@ impl Editor {
             .enumerate()
             .map(|(i, actor)| self.actor_visual_transform(i, actor))
             .collect();
-        self.refresh_rig_poses(None);
+        self.refresh_rig_poses_at_eye(None, camera.ray_for(1., glam::Vec2::ZERO, config).0);
         let cine_settings = shot
             .filter(|&i| matches!(self.project.actors[i].scene, Some(crate::project::SceneActor::CineCamera(_))))
             .and(camera_settings);

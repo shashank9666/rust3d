@@ -236,6 +236,7 @@ mod tests {
                 channels,
             }],
             constraints: Default::default(),
+            springs: Default::default(),
             humanoid: [("hips", 0)].into(),
             legs: [Some([1, 2, 3]), Some([4, 5, 6])],
             skins: vec![],

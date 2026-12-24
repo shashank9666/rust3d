@@ -850,6 +850,7 @@ pub(crate) struct Sample {
     pub(crate) face: [f32; crate::mouth::Face::ALL.len()],
     pub(crate) raw: [f32; crate::mouth::RAW_MORPH_LIMIT],
     pub(crate) face_angles: [f32; face_bones::Channel::ALL.len()],
+    pub(crate) eye_target: Option<(Vec3, f32)>,
     pub(crate) body_offsets: [Vec3; body_pose::Channel::ALL.len()],
     pub(crate) left_hand: Option<Vec3>,
     pub(crate) left_hand_pole: Option<Vec3>,
@@ -860,6 +861,7 @@ pub(crate) struct Sample {
     pub(crate) foot_targets: [Option<crate::pose_ik::FootContact>; 2],
     pub(crate) foot_poles: [Option<Vec3>; 2],
     pub(crate) foot_ik_blend: [f32; 2],
+    pub(crate) spring_history: Option<spring_bone::History>,
 }
 
 impl Default for Sample {
@@ -871,6 +873,7 @@ impl Default for Sample {
             face: [0.; crate::mouth::Face::ALL.len()],
             raw: [0.; crate::mouth::RAW_MORPH_LIMIT],
             face_angles: [0.; face_bones::Channel::ALL.len()],
+            eye_target: None,
             body_offsets: [Vec3::ZERO; body_pose::Channel::ALL.len()],
             left_hand: None,
             left_hand_pole: None,
@@ -881,6 +884,7 @@ impl Default for Sample {
             foot_targets: [None; 2],
             foot_poles: [None; 2],
             foot_ik_blend: [1.0; 2],
+            spring_history: None,
         }
     }
 }
@@ -1015,6 +1019,9 @@ mod grounded_feet;
 #[path = "vrm_constraints.rs"]
 mod vrm_constraints;
 
+#[path = "rig/spring_bone.rs"]
+pub(crate) mod spring_bone;
+
 #[path = "retarget_facing.rs"]
 mod retarget_facing;
 
@@ -1022,6 +1029,7 @@ mod retarget_facing;
 pub struct Rig {
     node_names: Vec<String>,
     constraints: vrm_constraints::Plan,
+    springs: spring_bone::Plan,
     local: Vec<Pose>,
     order: Vec<usize>,
     parents: Vec<Option<usize>>,
@@ -1295,6 +1303,7 @@ impl Rig {
             embedded_count: clips.len(),
             clips,
             constraints: Default::default(),
+            springs: Default::default(),
             humanoid: animation_bones.unwrap_or_default(),
             vrm_humanoid: false,
             spans: Vec::new(),
@@ -1328,6 +1337,7 @@ impl Rig {
                 ["rightUpperLeg", "rightLowerLeg", "rightFoot"],
             ];
             let global = self.global_poses(&self.local);
+            self.springs = spring_bone::Plan::read(self, &value, &global);
             self.face_bones = face_bones::Controls::read(self, &global, &value);
             self.legs = bounds.map(|names| {
                 let [Some(upper), Some(lower), Some(foot)] = names.map(|name| self.humanoid.get(name).copied()) else {
@@ -1360,6 +1370,19 @@ impl Rig {
             joints,
             bindings: self.humanoid.iter().map(|(&key,&node)|(key.to_owned(),node)).collect(),
         }
+    }
+
+    pub(crate) fn has_portrait_anchor(&self) -> bool {
+        self.humanoid.contains_key("head")
+            || (self.humanoid.contains_key("leftEye") && self.humanoid.contains_key("rightEye"))
+    }
+
+    pub(crate) fn portrait_anchor(&self, sample: Sample) -> Option<Vec3> {
+        let (_, global) = self.solved_pose(sample);
+        let point = |name| self.humanoid.get(name).and_then(|&index| global.get(index))
+            .map(|matrix| matrix.w_axis.truncate()).filter(|point| point.is_finite());
+        point("leftEye").zip(point("rightEye")).map(|(left, right)| (left + right) * 0.5)
+            .or_else(|| point("head"))
     }
 
     pub(crate) fn socket_pose(&self, sample: Sample, joint: usize, aim: Option<usize>) -> Option<Mat4> {
@@ -2045,7 +2068,10 @@ impl Rig {
     fn solved_pose(&self, sample: Sample) -> (Vec<Pose>, Vec<Mat4>) {
         let mut local = self.blended_pose(sample);
         self.body_pose.apply(&mut local, sample.body_offsets);
-        self.face_bones.apply(&mut local, sample.face_angles);
+        let angles = sample.eye_target.map_or(sample.face_angles, |(target, strength)| {
+            self.face_bones.with_camera_gaze(sample.face_angles, &self.global_poses(&local), target, strength)
+        });
+        self.face_bones.apply(&mut local, angles);
         let mut global = self.global_poses(&local);
         if let Some(target) = sample
             .left_hand
@@ -2131,6 +2157,9 @@ impl Rig {
             }
         }
         self.constraints.apply(&self.parents, &self.local, &mut local, &mut global);
+        if let Some(history) = sample.spring_history {
+            self.springs.apply(self, history, &mut local, &mut global);
+        }
         (local, global)
     }
 

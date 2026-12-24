@@ -14,6 +14,7 @@ import sys
 import tempfile
 
 import bpy
+import mathutils
 
 
 FBX_SIGNATURE = b"Kaydara FBX Binary  \x00\x1a\x00"
@@ -159,7 +160,36 @@ def skeleton_action_names(armature):
     return names
 
 
-def make_glb(source, staged):
+def make_motion_proxy(arm):
+    # Retain the skeleton and takes, not the character geometry or textures.
+    # Rust3D's skinned GLB importer needs a mesh bound to the joint hierarchy.
+    for obj in list(bpy.context.scene.objects):
+        if obj.type == "MESH":
+            bpy.data.objects.remove(obj, do_unlink=True)
+    bones = list(arm.data.bones)
+    # A marker around the hips keeps rest-facing inference close to the root.
+    bone = next((b for b in bones if b.name.lower().endswith("hips")), None)
+    if bone is None:
+        raise ValueError("This source does not have a Mixamo-style Hips bone.")
+    point = bone.head_local
+    size = max(0.001, bone.length * 0.04)
+    mesh = bpy.data.meshes.new("Motion Source")
+    mesh.from_pydata(
+        [tuple(point + delta) for delta in (
+            mathutils.Vector((-size, 0, -size)), mathutils.Vector((size, 0, -size)),
+            mathutils.Vector((0, size, size)),
+        )], [], [(0, 1, 2)],
+    )
+    mesh.update()
+    obj = bpy.data.objects.new("Motion source marker", mesh)
+    bpy.context.collection.objects.link(obj)
+    obj.parent = arm
+    obj.vertex_groups.new(name=bone.name).add([0, 1, 2], 1.0, "REPLACE")
+    mod = obj.modifiers.new("Source Skeleton", "ARMATURE")
+    mod.object = arm
+
+
+def make_glb(source, staged, motion_only=False):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     status = bpy.ops.import_scene.fbx(
         filepath=str(source),
@@ -179,6 +209,8 @@ def make_glb(source, staged):
             "This converter expects a single armature. For multiple characters, export each separately."
         )
     arm = arms[0]
+    if motion_only:
+        make_motion_proxy(arm)
     if not any(obj.type == "MESH" and obj.find_armature() == arm for obj in objects):
         raise ValueError("No mesh is bound to the armature; export one FBX with the character skin included.")
     imported_actions = skeleton_action_names(arm)

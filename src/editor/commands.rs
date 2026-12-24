@@ -417,6 +417,14 @@ impl Editor {
         self.record_scene_edit("Edit Weather", before, merge)
     }
 
+    pub(super) fn record_pose_panel_edit(&mut self, before: Option<Snapshot>, merge: bool) -> bool {
+        self.record_scene_edit("Edit Pose and Expressions", before, merge)
+    }
+
+    pub(super) fn record_eye_settings_edit(&mut self, before: Option<Snapshot>, merge: bool) -> bool {
+        self.record_scene_edit("Edit Eye Settings", before, merge)
+    }
+
     pub(super) fn record_face_bone_edit(&mut self, before: Option<Snapshot>, merge: bool) -> bool {
         self.record_scene_edit("Edit Eye or Jaw Key", before, merge)
     }

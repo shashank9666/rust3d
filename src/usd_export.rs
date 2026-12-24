@@ -350,7 +350,14 @@ fn camera_at(project: &Project, i: usize, frame: u32) -> Result<Camera> {
     let view = settings
         .orbit_view(i, world, target)
         .context("Invalid USD camera view")?;
-    let settings = settings.with_tracking_focus(i, view, target);
+    let settings = settings.with_tracking_focus(i, view, |index| {
+        let world = target(index)?;
+        if !settings.focus_on_face { return Some(world); }
+        let actor = project.actors.get(index)?;
+        Some(actor.portrait_focus_transform(
+            project.assets.get(actor.asset)?.mesh.rig.as_deref(), frame as f32, project.sequence.fps, world,
+        ))
+    });
     let (eye, forward) = view.ray_for(1., Vec2::ZERO, Default::default());
     let right = forward.cross(Vec3::Y).normalize();
     let up = right.cross(forward).normalize();

@@ -19,6 +19,8 @@ mod face_controls;
 mod body_controls;
 #[path = "skeletal_sections.rs"]
 mod skeletal_sections;
+#[path = "vrm_pose_panel.rs"]
+mod vrm_pose_panel;
 #[path = "transform_curves.rs"]
 mod transform_curves;
 
@@ -446,6 +448,7 @@ impl Editor {
     pub(super) fn sequencer(&mut self, ctx: &egui::Context) {
         if self.animation_workspace.detached {
             self.animation_editor(ctx);
+            self.vrm_pose_panel(ctx);
             return;
         }
         egui::TopBottomPanel::bottom("sequencer")
@@ -455,6 +458,7 @@ impl Editor {
             .frame(surface(PANEL, 4))
             .show(ctx, |ui| self.sequencer_body(ui));
         self.transform_curve_window(ctx);
+        self.vrm_pose_panel(ctx);
     }
 
     fn import_mouth_cues(&mut self, actor: usize, path: &std::path::Path) -> anyhow::Result<usize> {
@@ -1631,6 +1635,7 @@ impl Editor {
                 }
             });
             ui.menu_button("Audio", |ui| self.dialogue_menu(ui, frame));
+            self.pose_panel_button(ui);
             ui.menu_button("Pose", |ui| {
                 if let Some(actor) = selected {
                     let rigged = self.project.assets[self.project.actors[actor].asset].mesh.rig.is_some();
@@ -1665,6 +1670,13 @@ impl Editor {
             ui.menu_button("Face", |ui| {
                 if let Some(actor) = selected {
                     self.face_keys_menu(ui, actor, frame);
+                } else {
+                    ui.weak("Select a rigged GLB or VRM character.");
+                }
+            });
+            ui.menu_button("Eye", |ui| {
+                if let Some(actor) = selected {
+                    self.eye_motion_menu(ui, actor, frame);
                 } else {
                     ui.weak("Select a rigged GLB or VRM character.");
                 }

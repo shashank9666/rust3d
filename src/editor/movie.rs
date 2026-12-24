@@ -600,9 +600,17 @@ struct RenderPreflight {
 // ACTIVE_RIGS is an interactive CPU budget, not a limit on the cast.
 // Preserve actor indices, including holes for hidden and static actors.
 fn movie_rigs(project: &crate::project::Project) -> Vec<Option<Arc<crate::rig::Rig>>> {
-    project.actors.iter()
-        .map(|actor| crate::editor::animated_rig(project, actor).cloned())
-        .collect()
+    let focus_subjects: std::collections::BTreeSet<_> = project.actors.iter().filter_map(|actor| {
+        let Some(SceneActor::CineCamera(camera)) = actor.scene else { return None };
+        let focus = camera.focus_tracking.filter(|focus| focus.enabled && camera.focus_on_face)?;
+        focus.target
+    }).collect();
+    project.actors.iter().enumerate().map(|(index, actor)| {
+        crate::editor::animated_rig(project, actor).cloned().or_else(|| {
+            if !actor.visible || actor.scene.is_some() || !focus_subjects.contains(&index) { return None; }
+            project.assets.get(actor.asset)?.mesh.rig.clone()
+        })
+    }).collect()
 }
 
 struct MovieScene {
@@ -639,6 +647,7 @@ impl MovieScene {
         actor.authored_transform(self.sequence.sample_subframe(index, frame), procedural)
     }
 
+    #[cfg(test)]
     fn rig_pose_at(
         &self,
         index: usize,
@@ -646,7 +655,12 @@ impl MovieScene {
         subframe: f32,
         world: Mat4,
     ) -> crate::rig::Sample {
-        self.actors[index].evaluated_rig_sample(rig, subframe, self.sequence.fps, || world)
+        let transforms = self.transforms_at(subframe);
+        let (camera, config) = self.view_at_camera(
+            self.sequence.cut_at(subframe.max(0.) as u32), subframe, &transforms,
+        );
+        let eye = camera.ray_for(1., glam::Vec2::ZERO, config).0;
+        self.actors[index].evaluated_rig_sample_for_eye(rig, subframe, self.sequence.fps, || world, eye)
     }
 
     #[cfg(test)]
@@ -780,7 +794,13 @@ impl MovieScene {
         viewport.focus_blur = shot.and_then(|(i, scene)| {
             let SceneActor::CineCamera(settings) = scene else { return None; };
             // Resolve using animated actor transforms at the shutter sample time.
-            settings.with_tracking_focus(i, camera, |target| transforms.get(target).copied()).focus_blur()
+            settings.with_tracking_focus(i, camera, |target| {
+                let world = *transforms.get(target)?;
+                if !settings.focus_on_face { return Some(world); }
+                Some(self.actors.get(target)?.portrait_focus_transform(
+                    self.rigs.get(target).and_then(Option::as_deref), subframe, self.sequence.fps, world,
+                ))
+            }).focus_blur()
         });
         viewport.particle_time = time;
         viewport.cloud_time = time;
@@ -796,12 +816,15 @@ impl MovieScene {
             viewport.apply_shadow_tier(crate::viewport::CINEMATIC_SHADOW_TIER);
         }
         let mut posed = std::collections::HashMap::new();
+        let camera_eye = camera.ray_for(1., glam::Vec2::ZERO, config).0;
         for (i, rig) in self.rigs.iter().enumerate() {
             let Some(rig) = rig else { continue };
             let mesh = self.meshes[i].as_ref().with_context(|| {
                 format!("Missing render mesh for {} at frame {frame}", self.actors[i].name)
             })?;
-            let sample = self.rig_pose_at(i, rig, subframe, transforms[i]);
+            let sample = self.actors[i].evaluated_rig_sample_for_eye(
+                rig, subframe, self.sequence.fps, || transforms[i], camera_eye,
+            );
             let data = rig.skin_sample(sample).with_context(|| {
                 format!("Cannot pose {} at frame {frame} ({subframe})", self.actors[i].name)
             })?;
@@ -2441,6 +2464,92 @@ mod tests {
             Ok(pixels)
         };
         assert_ne!(render(5, 5.)?, render(10, 10.)?);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "native GPU and R3D_PORTRAIT_VRM model fixture required"]
+    fn portrait_focus_button_tracks_animated_avatar_in_preview_and_export() -> Result<()> {
+        use crate::editor::add_menu::AddItem;
+        use eframe::egui::{Pos2, Rect};
+        let path = std::env::var_os("R3D_PORTRAIT_VRM").context("portrait VRM fixture")?;
+        let gpu = super::super::tests::offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;
+        let adapter = gpu.adapter.get_info();
+        eprintln!("Portrait DoF on {} ({:?})", adapter.name, adapter.backend);
+        let folder = tempfile::tempdir()?;
+        let mut project = Project::open(folder.path())?;
+        let asset = project.import(std::path::Path::new(&path))?;
+        let avatar = project.place(asset)?;
+        project.actors[avatar].position = Vec3::ZERO;
+        let camera = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::new(0., 1.35, 3.2))?;
+        project.actors[camera].rotation = Vec3::new(-5., 0., 0.);
+        let standing = crate::sequence::Pose::capture(&project.actors[avatar]);
+        project.sequence.tracks.insert(avatar, [(0, standing), (24, crate::sequence::Pose {
+            position: Vec3::new(0., 0., 0.55), ..standing
+        })].into());
+        project.sequence.set_cut(0, camera, &project.actors)?;
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        for x in [-1.35, -0.85, -0.35, 0.2, 0.75, 1.25] {
+            assert!(app.execute_add_item(AddItem::Cube, Some(Vec3::new(x, 1.15, -2.4))));
+            app.project.actors[app.selected_actor.unwrap()].scale = 0.28;
+        }
+
+        app.select_actor(avatar);
+        let ctx = egui::Context::default();
+        let draw = |app: &mut Editor, events| {
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(740., 980.))),
+                events, ..Default::default()
+            }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| app.actor_details(ui)); });
+        };
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![]);
+        let btn = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new("test-focus-camera-on-character")))
+            .context("portrait button")?.center();
+        for pressed in [true,false] {
+            draw(&mut app, vec![egui::Event::PointerMoved(btn), egui::Event::PointerButton {
+                pos: btn, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        let Some(SceneActor::CineCamera(lens)) = app.project.actors[camera].scene else { unreachable!() };
+        assert!(lens.depth_of_field && lens.focus_on_face);
+        assert_eq!(lens.focus_tracking.unwrap().target, Some(avatar));
+        assert!(app.save());
+        let mut app = Editor::from_project(Viewport::new(&gpu), Project::open_existing(folder.path())?)?;
+        app.show_sequencer = true;
+        let size = [480, 272];
+        let opts = Options::for_format(folder.path(), "portrait", size, 0, 24, ExportFormat::PngSequence)?;
+        let scene = app.movie_snapshot(&opts)?;
+        let mut capture = Viewport::new_capture(&gpu);
+        let mut focused = Vec::new();
+        let mut focus_depths = Vec::new();
+        for frame in [0, 12, 24] {
+            app.transport.seek(frame);
+            let (view, lens) = app.resolved_scene_camera_at(camera).context("preview focus")?;
+            let pivot = app.actor_visual_transform(avatar, &app.project.actors[avatar]).w_axis.truncate();
+            let (eye, forward) = view.ray_for(1., glam::Vec2::ZERO, ViewConfig::default());
+            let pivot_depth = (pivot - eye).dot(forward);
+            assert!((lens.focus_distance - pivot_depth).abs() > 0.03, "must not focus the avatar pivot");
+            scene.render(&mut capture, size, frame, frame as f32, None)?;
+            assert!((capture.focus_blur.context("export focus")?.focal_distance - lens.focus_distance).abs() < 1e-5);
+            focus_depths.push(lens.focus_distance);
+        }
+        assert!((focus_depths[2] - focus_depths[0]).abs() > 0.35);
+        capture.read_rgba(size, &mut None, &mut focused)?;
+        if let Some(SceneActor::CineCamera(lens)) = &mut app.project.actors[camera].scene {
+            lens.depth_of_field = false;
+        }
+        let mut sharp = Vec::new();
+        app.movie_snapshot(&opts)?.render(&mut capture, size, 24, 24., None)?;
+        capture.read_rgba(size, &mut None, &mut sharp)?;
+        assert!(focused.chunks_exact(4).zip(sharp.chunks_exact(4)).filter(|(a,b)| a != b).count() > 100);
+        if let Some(output) = std::env::var_os("R3D_PORTRAIT_PROOF") {
+            let folder = std::path::Path::new(&output);
+            image::save_buffer(folder.join("Portrait - DoF on.png"), &focused,
+                size[0], size[1], image::ColorType::Rgba8)?;
+            image::save_buffer(folder.join("Portrait - DoF off.png"), &sharp,
+                size[0], size[1], image::ColorType::Rgba8)?;
+        }
         Ok(())
     }
 

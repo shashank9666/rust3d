@@ -2663,15 +2663,17 @@ impl Editor {
 
 impl Editor {
     /// Capture the selected actor's body pose layers at the playhead frame.
-    pub(super) fn capture_pose_library(&mut self, actor: usize) -> bool {
+    pub(super) fn capture_pose_library(&mut self, actor: usize, name: &str) -> bool {
         let frame = self.transport.frame();
         let fps = self.project.sequence.fps;
         let Some(item) = self.project.actors.get(actor) else { return false };
         let Some(rig) = self.project.assets[item.asset].mesh.rig.as_ref() else { return false };
         let world = self.widget_ui.actor_transform(actor, self.actor_visual_transform(actor, item));
         let sample = item.evaluated_rig_sample(rig, frame as f32, fps, || world);
-        let mut preset = crate::pose_library::PosePreset::capture(rig, &sample);
-        preset.name = format!("Pose {actor} @{frame:04}");
+        let mut preset = crate::pose_library::PosePreset::capture(rig, &sample, item, frame);
+        preset.name = if name.trim().is_empty() {
+            format!("Pose {actor} @{frame:04}")
+        } else { name.trim().to_owned() };
         let before = self.history_snapshot();
         if !self.project.pose_library.upsert(preset) {
             self.status = (false, "Could not capture pose: library is full or pose data is invalid.".into());
@@ -2801,38 +2803,59 @@ impl Editor {
         changed
     }
 
-    /// Pose library menu: capture the selected actor, then list saved poses
-    /// with apply / favorite / delete.
+    /// Capture and browse named project-local poses.
     pub(super) fn pose_library_menu(&mut self, ui: &mut egui::Ui, actor: usize) {
-        if ui.button("Capture Pose").on_hover_text("Snapshot the selected actor's body pose layers at the playhead.").clicked() {
-            if self.capture_pose_library(actor) {
-                ui.close_menu();
-                return;
+        let id = ui.id().with("pose-library-state");
+        let (mut name, mut filter, mut favorites): (String, String, bool) = ui.ctx().data(|data| data.get_temp(id)).unwrap_or_default();
+        ui.label("Pose Library");
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut name).hint_text("New pose name")
+                .char_limit(crate::pose_library::MAX_POSE_NAME).desired_width(148.));
+            if ui.button("Save Pose").on_hover_text("Save the selected avatar's editable pose at the playhead. Reuse a name to replace that pose.").clicked()
+                && self.capture_pose_library(actor, &name) {
+                name.clear();
             }
-        }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut filter).hint_text("Find a pose").desired_width(132.));
+            ui.checkbox(&mut favorites, "Favorites");
+        });
+        ui.ctx().data_mut(|data| data.insert_temp(id, (name, filter.clone(), favorites)));
         ui.separator();
+        let filter = filter.trim().to_lowercase();
         let presets = self.project.pose_library.poses.clone();
         if presets.is_empty() {
             ui.weak("No poses yet.");
             return;
         }
-        for (index, preset) in presets.iter().enumerate() {
-            ui.push_id(("pose-library", index), |ui| {
-                ui.horizontal(|ui| {
-                    let star = if preset.favorite { "★" } else { "☆" };
-                    if ui.button(star).on_hover_text("Toggle favorite").clicked() {
-                        self.toggle_pose_favorite(index);
-                    }
-                    ui.label(&preset.name);
-                    if ui.button("Apply").clicked() {
-                        self.apply_pose_library(actor, preset);
-                    }
-                    if ui.button("Delete").clicked() {
-                        self.delete_pose_library(index);
-                    }
+        let mut shown = false;
+        egui::ScrollArea::vertical().id_salt("pose-library-rows").max_height(230.).show(ui, |ui| {
+            for (index, preset) in presets.iter().enumerate() {
+                if (favorites && !preset.favorite) || !preset.name.to_lowercase().contains(&filter) { continue; }
+                shown = true;
+                ui.push_id(("pose-library", index), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let star = if preset.favorite { "★" } else { "☆" };
+                        if ui.button(star).on_hover_text("Toggle favorite").clicked() {
+                            self.toggle_pose_favorite(index);
+                        }
+                        ui.label(&preset.name);
+                        if ui.button("Apply").clicked() {
+                            let applied = self.apply_pose_library(actor, preset);
+                            self.status = (applied, if applied {
+                                format!("Applied pose: {}", preset.name)
+                            } else {
+                                "The pose could not be applied to this rig.".into()
+                            });
+                        }
+                        if ui.small_button("Delete").clicked() {
+                            self.delete_pose_library(index);
+                        }
+                    });
                 });
-            });
-        }
+            }
+        });
+        if !shown { ui.weak("No matching poses."); }
     }
 
     /// Raw blend shape list with drag values plus a playhead reset.

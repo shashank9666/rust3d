@@ -1,10 +1,7 @@
-//! Named body-pose presets stored in the project manifest.
-//!
-//! A preset snapshots the body layers only: body pose channels (Pelvis,
-//! Head), hand IK targets/poles/blends and foot targets/poles/blends in
-//! rig model space. Face and expression tracks are intentionally excluded,
-//! matching the reference posing workflow.
-use glam::Vec3;
+//! Named humanoid posing snapshots stored in the project manifest.
+use glam::{Quat, Vec3};
+use std::collections::BTreeMap;
+use crate::{mouth::{Face, Shape}, rig::{body_pose::Channel as Bone, face_bones::Channel as FacialJoint}};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_POSES: usize = 64;
@@ -35,7 +32,47 @@ pub struct FootPose {
     pub blend: Option<f32>,
 }
 
-/// A named snapshot of an actor's body pose layers.
+/// Present for full snapshots; omitted legacy files remain additive.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct CompletePose {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    bones: BTreeMap<Bone, Vec3>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    face: BTreeMap<Face, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    face_joints: BTreeMap<FacialJoint, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    morphs: BTreeMap<String, f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mouth: Option<Shape>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    left_orientation: Option<FootOrientation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    right_orientation: Option<FootOrientation>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct FootOrientation {
+    ankle_model: Quat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    toe_local: Option<Quat>,
+}
+
+fn weight_valid(value: f32) -> bool { (0. ..=1.).contains(&value) }
+
+impl CompletePose {
+    fn valid(&self) -> bool {
+        self.bones.iter().all(|(&c, &v)| c.valid(v))
+            && self.face.values().copied().all(weight_valid)
+            && self.face_joints.values().all(|v| (-180. ..=180.).contains(v))
+            && self.morphs.len() <= crate::mouth::RAW_MORPH_LIMIT
+            && self.morphs.iter().all(|(name, &v)| name.len() <= 4096 && weight_valid(v))
+            && [self.left_orientation, self.right_orientation].into_iter().flatten().all(|v|
+                v.ankle_model.is_normalized() && v.toe_local.is_none_or(|t| t.is_normalized()))
+    }
+}
+
+/// A named snapshot of an actor's editable pose layers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PosePreset {
     pub name: String,
@@ -53,12 +90,15 @@ pub struct PosePreset {
     pub left_foot: Option<FootPose>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub right_foot: Option<FootPose>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) complete: Option<CompletePose>,
 }
 
 impl PosePreset {
     pub fn valid(&self) -> bool {
         !self.name.trim().is_empty()
             && self.name.chars().count() <= MAX_POSE_NAME
+            && self.complete.as_ref().is_none_or(CompletePose::valid)
             && (self.left_hand.as_ref().is_none_or(|h| {
                 h.target.as_ref().is_none_or(|t| t.is_finite() && t.abs().max_element() <= 100_000.)
                     && h.pole.as_ref().is_none_or(|p| p.is_finite() && p.abs().max_element() <= 100_000.)
@@ -95,6 +135,7 @@ impl Default for PosePreset {
             right_hand: None,
             left_foot: None,
             right_foot: None,
+            complete: None,
         }
     }
 }
@@ -155,6 +196,7 @@ mod tests {
             right_hand: None,
             left_foot: None,
             right_foot: None,
+            complete: None,
         });
         library.upsert(PosePreset {
             name: "Hands".into(),
@@ -169,6 +211,7 @@ mod tests {
             right_hand: None,
             left_foot: None,
             right_foot: None,
+            complete: None,
         });
         let json = serde_json::to_value(&library).unwrap();
         let restored: PoseLibrary = serde_json::from_value(json).unwrap();
@@ -214,10 +257,9 @@ mod tests {
     }
 }
 
-/// Convert a sampled body pose into a preset. Channels the target rig does
-/// not support are left out.
+/// Convert the current editable pose layers to a portable snapshot.
 impl PosePreset {
-    pub fn capture(rig: &crate::rig::Rig, sample: &crate::rig::Sample) -> PosePreset {
+    pub fn capture(rig: &crate::rig::Rig, sample: &crate::rig::Sample, actor: &crate::project::Actor, frame: u32) -> PosePreset {
         use crate::pose_ik::Foot;
         use crate::rig::body_pose::Channel;
         let mut preset = PosePreset {
@@ -229,6 +271,7 @@ impl PosePreset {
             right_hand: None,
             left_foot: None,
             right_foot: None,
+            complete: None,
         };
         if rig.body_pose.supports(Channel::Pelvis) {
             preset.pelvis = Some(sample.body_offsets[0]);
@@ -269,6 +312,37 @@ impl PosePreset {
                 });
             }
         }
+        let orientation = |foot: Foot| {
+            let contact = sample.foot_targets[foot.slot()]?;
+            Some(FootOrientation { ankle_model: contact.rotation?, toe_local: contact.toe_local })
+        };
+        preset.complete = Some(CompletePose {
+            bones: Bone::ALL.into_iter()
+                .filter(|&joint| !matches!(joint, Bone::Pelvis | Bone::Head) && rig.body_pose.supports(joint))
+                .map(|joint| (joint, sample.body_offsets[joint as usize])).collect(),
+            // Use authored expression weights; live blink/gaze applies once at evaluation.
+            face: Face::ALL.into_iter().filter(|&c| rig.supports_face(c))
+                .map(|c| (c, actor.face_keys.get(&c).map_or(0., |track|
+                    crate::mouth::face_value(track, frame as f32, actor.smooth_face))))
+                .collect(),
+            face_joints: FacialJoint::ALL.into_iter().filter(|&c| rig.face_bones.range(c).is_some())
+                .map(|c| (c, sample.face_angles[c as usize])).collect(),
+            morphs: unique_morphs(rig).map(|(slot, name)| (name.to_owned(), sample.raw[slot])).collect(),
+            mouth: Shape::VOWELS.into_iter().filter(|&s| rig.supports_mouth(s))
+                .map(|s| (s, sample.mouth[s.slot().unwrap()]))
+                .filter(|(_, v)| *v > 0.)
+                .max_by(|a,b| a.1.total_cmp(&b.1)).map(|(shape,_)| shape)
+                .or_else(|| rig.supports_mouth(Shape::Rest).then_some(Shape::Rest)),
+            left_orientation: orientation(Foot::Left),
+            right_orientation: orientation(Foot::Right),
+        });
+        for (foot, data) in [(Foot::Left, &mut preset.left_foot), (Foot::Right, &mut preset.right_foot)] {
+            if let Some(data) = data {
+                if let Some(contact) = sample.foot_targets[foot.slot()] {
+                    data.blend = data.blend.map(|blend| blend * contact.weight);
+                }
+            }
+        }
         preset
     }
 }
@@ -286,6 +360,9 @@ pub fn apply(
     use crate::rig::body_pose::Channel;
     if frame > crate::sequence::MAX_LAST_FRAME || !preset.valid() {
         return false;
+    }
+    if let Some(full) = &preset.complete {
+        return apply_complete(actor, rig, frame, world, preset, full);
     }
     // Validate first to avoid partial mutation.
     let mut foot_world: Vec<(crate::pose_ik::Foot, Option<Vec3>, Option<Vec3>, Option<f32>)> = Vec::new();
@@ -363,4 +440,155 @@ fn valid_foot(pose: &FootPose) -> bool {
     pose.target.as_ref().is_none_or(|t| t.is_finite() && t.abs().max_element() <= 100_000.)
         && pose.pole.as_ref().is_none_or(|p| p.is_finite() && p.abs().max_element() <= 100_000.)
         && pose.blend.is_none_or(|b| (0.0..=1.0).contains(&b) && b.is_finite())
+}
+
+fn unique_morphs(rig: &crate::rig::Rig) -> impl Iterator<Item = (usize, &str)> {
+    rig.raw_names.iter().enumerate().filter(|(slot, name)| {
+        name.len() <= 4096 && rig.supports_raw_morph(*slot)
+            && rig.raw_names.iter().filter(|candidate| *candidate == *name).take(2).count() == 1
+    }).map(|(slot, name)| (slot, name.as_str()))
+}
+
+/// An IK blend with no authored keys previously defaults to one, including
+/// before its first key. Preserve that default up to the pose's frame.
+fn key_ik_blend(track: &mut BTreeMap<u32, f32>, frame: u32, blend: f32) {
+    if track.is_empty() && frame > 0 && blend != 1. {
+        track.insert(frame - 1, 1.);
+    }
+    track.insert(frame, blend);
+}
+
+fn apply_complete(
+    actor: &mut crate::project::Actor, rig: &crate::rig::Rig, frame: u32,
+    world: glam::Mat4, preset: &PosePreset, pose: &CompletePose,
+) -> bool {
+    use crate::pose_ik::{valid_target, Foot, FootKey};
+    // Work on a draft, including checks on model-to-world IK conversion.
+    let mut draft = actor.clone();
+    for c in Bone::ALL.into_iter().filter(|&c| rig.body_pose.supports(c)) {
+        let value = match c {
+            Bone::Pelvis => preset.pelvis,
+            Bone::Head => preset.head,
+            _ => pose.bones.get(&c).copied(),
+        }.unwrap_or(Vec3::ZERO);
+        if !c.valid(value) { return false; }
+        draft.body_pose_keys.entry(c).or_default().insert(frame, value);
+    }
+    for c in Face::ALL.into_iter().filter(|&c| rig.supports_face(c)) {
+        draft.face_keys.entry(c).or_default().insert(frame, pose.face.get(&c).copied().unwrap_or(0.));
+    }
+    for (c, range) in FacialJoint::ALL.into_iter().filter_map(|c| Some((c, rig.face_bones.range(c)?))) {
+        draft.face_bone_keys.entry(c).or_default().insert(frame,
+            pose.face_joints.get(&c).copied().unwrap_or(0.).clamp(*range.start(), *range.end()));
+    }
+    for (slot, name) in unique_morphs(rig) {
+        draft.raw_morph_keys.entry(slot).or_default().insert(frame, pose.morphs.get(name).copied().unwrap_or(0.));
+    }
+    if rig.supports_mouth(Shape::Rest) {
+        draft.mouth_keys.insert(frame, pose.mouth.filter(|&s| rig.supports_mouth(s)).unwrap_or(Shape::Rest));
+    }
+    for (data, supported, targets, poles, blends) in [
+        (&preset.left_hand, rig.supports_left_hand(), &mut draft.left_hand_keys, &mut draft.left_hand_pole_keys, &mut draft.left_hand_ik_blend),
+        (&preset.right_hand, rig.supports_right_hand(), &mut draft.right_hand_keys, &mut draft.right_hand_pole_keys, &mut draft.right_hand_ik_blend),
+    ] {
+        if !supported { continue; }
+        if let Some((data, target)) = data.as_ref().and_then(|data| Some((data, data.target?))) {
+            targets.insert(frame, target);
+            // A local fallback pole supplies the current target (collinear with the IK direction);
+            // the solver then uses its normal anatomical bend fallback.
+            poles.insert(frame, data.pole.unwrap_or(target));
+            key_ik_blend(blends, frame, data.blend.unwrap_or(1.));
+        } else {
+            // Keep existing target animation intact while disabling it at this playhead.
+            key_ik_blend(blends, frame, 0.);
+        }
+    }
+    for (foot, data, orientation) in [
+        (Foot::Left, &preset.left_foot, pose.left_orientation),
+        (Foot::Right, &preset.right_foot, pose.right_orientation),
+    ] {
+        if !rig.supports_foot(foot) { continue; }
+        let key = if let Some((data, target)) = data.as_ref().and_then(|data| Some((data, data.target?))) {
+            let target = world.transform_point3(target);
+            let pole = data.pole.map_or(target, |pole| world.transform_point3(pole));
+            if !valid_target(target) || !valid_target(pole) { return false; }
+            draft.foot_target_keys.entry(foot).or_default().insert(frame, target);
+            draft.foot_pole_keys.entry(foot).or_default().insert(frame, pole);
+            key_ik_blend(draft.foot_ik_blend.entry(foot).or_default(), frame, data.blend.unwrap_or(1.));
+            if let Some((rotation, orientation)) = orientation.zip(crate::rig::similarity_rotation(world))
+                .map(|(o, w)| ((w * o.ankle_model).normalize(), o)) {
+                if let Some(toe_local) = orientation.toe_local {
+                    FootKey::Grounded { position: target, rotation, toe_local }
+                } else {
+                    FootKey::Oriented { position: target, rotation }
+                }
+            } else {
+                FootKey::Plant(target)
+            }
+        } else {
+            key_ik_blend(draft.foot_ik_blend.entry(foot).or_default(), frame, 0.);
+            FootKey::Release
+        };
+        if !key.valid() { return false; }
+        draft.foot_keys.entry(foot).or_default().insert(frame, key);
+    }
+    *actor = draft;
+    true
+}
+
+#[test]
+fn legacy_preset_without_complete_data_keeps_legacy_shape() -> anyhow::Result<()> {
+    let p: PosePreset = serde_json::from_str(r#"{"name":"Old","head":[0,2,0]}"#)?;
+    assert!(p.complete.is_none());
+    assert_eq!(p.head, Some(Vec3::Y * 2.));
+    assert!(serde_json::to_value(p)?.get("complete").is_none());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires R3D_RIG_TEST_VRM with humanoid fingers, expressions and limbs"]
+fn named_snapshot_rekeys_fingers_faces_and_disables_stale_ik() -> anyhow::Result<()> {
+    use crate::pose_ik::{Foot, FootKey};
+    use glam::Mat4;
+    use anyhow::Context;
+    let folder = tempfile::tempdir()?;
+    let mut project = crate::project::Project::open(folder.path())?;
+    let path = std::env::var_os("R3D_RIG_TEST_VRM").context("test avatar")?;
+    let asset = project.import(std::path::Path::new(&path))?;
+    let index = project.place(asset)?;
+    let rig = project.assets[asset].mesh.rig.clone().context("avatar rig")?;
+    assert!(rig.body_pose.supports(Bone::LeftIndexIntermediate));
+    assert!(rig.supports_face(Face::Happy));
+    let actor = &mut project.actors[index];
+    actor.body_pose_keys.entry(Bone::LeftIndexIntermediate).or_default().insert(6, Vec3::Z * 48.);
+    actor.face_keys.entry(Face::Happy).or_default().insert(6, 0.55);
+    let local_contact = Vec3::new(0.15, 0.14, 0.25);
+    let ankle = Quat::from_rotation_y(0.15);
+    actor.foot_keys.entry(Foot::Right).or_default().insert(6, FootKey::Oriented { position: local_contact, rotation: ankle });
+    let sample = actor.evaluated_rig_sample(&rig, 6., 24, || Mat4::IDENTITY);
+    let mut pose = PosePreset::capture(&rig, &sample, actor, 6);
+    pose.name = "Named grip".into();
+    pose.favorite = true;
+    let pose: PosePreset = serde_json::from_slice(&serde_json::to_vec(&pose)?)?;
+    actor.left_hand_keys.insert(7, Vec3::new(0.3, 1.1, 0.25));
+    actor.foot_keys.entry(Foot::Left).or_default().insert(7, FootKey::Plant(Vec3::X));
+    actor.face_keys.entry(Face::Happy).or_default().insert(7, 0.1);
+    let world = Mat4::from_rotation_translation(Quat::from_rotation_y(0.35), Vec3::X * 4.);
+    assert!(apply(actor, &rig, 10, world, &pose));
+    assert_eq!(actor.evaluated_rig_sample(&rig, 8., 24, || world).left_hand_ik_blend, 1.);
+    let applied = actor.evaluated_rig_sample(&rig, 10., 24, || world);
+    assert_eq!(applied.body_offsets[Bone::LeftIndexIntermediate as usize], Vec3::Z * 48.);
+    assert_eq!(applied.face[Face::Happy.slot()], 0.55);
+    assert_eq!(applied.left_hand_ik_blend, 0.);
+    assert_eq!(applied.foot_ik_blend[Foot::Left.slot()], 0.);
+    let contact = applied.foot_targets[Foot::Right.slot()].context("restored ankle")?;
+    assert!(contact.position.distance(local_contact) < 0.00001);
+    assert!(contact.rotation.context("restored ankle orientation")?.dot(ankle).abs() > 0.99999);
+    assert!(project.pose_library.upsert(pose));
+    project.save()?;
+    let reopened = crate::project::Project::open_existing(folder.path())?;
+    assert_eq!(reopened.pose_library.poses[0].name, "Named grip");
+    assert!(reopened.pose_library.poses[0].favorite);
+    assert_eq!(reopened.actors[index].body_pose_keys[&Bone::LeftIndexIntermediate][&10], Vec3::Z * 48.);
+    Ok(())
 }

@@ -592,6 +592,14 @@ impl Editor {
                     let rig = ui.button("Rig & Face").on_hover_text("Open bones, IK and facial expression controls");
                     record(ui, "test-toolbar-rig-face", &rig);
                     if rig.clicked() { self.open_character_rig(ctx); }
+                    ui.toggle_value(&mut self.gizmo.fk_enabled, "Rig Gizmos")
+                        .on_hover_text("Show FK bones for the selected avatar. Click a joint, then drag a local rotation ring. Turn off to use the normal transform and IK handles.");
+                    if ui.button("Face").on_hover_text("Open expression sliders, blend shapes and eye behavior").clicked() {
+                        self.open_character_face(ctx);
+                    }
+                    if ui.button("Hands").on_hover_text("Open left/right hand presets and individual finger curls").clicked() {
+                        self.open_character_hands(ctx);
+                    }
                     ui.separator();
                     let playing = self.transport.playing;
                     let play = shell_icon(ui, if playing { Icon::Pause } else { Icon::Play },

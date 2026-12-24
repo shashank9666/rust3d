@@ -1411,6 +1411,14 @@ impl Rig {
         joints.into_iter().collect()
     }
 
+    pub(crate) fn posed_joint_matrices(&self, sample: Sample) -> Vec<Mat4> {
+        self.solved_pose(sample).1
+    }
+
+    pub(crate) fn joint_parent(&self, node: usize) -> Option<usize> {
+        self.parents.get(node).copied().flatten()
+    }
+
     pub(crate) fn joint_position(&self, sample: Sample, node: usize) -> Option<Vec3> {
         let (_, global) = self.solved_pose(sample);
         let position = global.get(node)?.w_axis.truncate();

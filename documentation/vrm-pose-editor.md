@@ -25,3 +25,23 @@ Generate a local JSON file and choose **Import Pose Keys (JSON)** in the panel w
 - An explicit inner `"value": null` removes that key; use zero to key a neutral offset.
 
 The Body & Finger Rig section supplies additive FK rotations for mapped humanoid joints, including limbs, feet and fingers. It is not a weight painting or skeleton creation tool: unmapped/helper bones, arbitrary constraints, mirror editing, and finger presets are not exposed here. Active IK still takes precedence over FK on its chain.
+
+## Viewport posing and dedicated panels
+
+Select a visible humanoid in the Outliner, leave any piloted/locked shot view,
+and turn on **Rig Gizmos** in the toolbar. The mapped skeleton appears in the
+main viewport. Click a joint marker to select it, then drag one of its colored
+local rotation rings. The viewport previews the drag; releasing writes one
+key at the playhead, and one Undo reverses the gesture. The Body picker and
+viewport use the same selected joint and additive timeline channel. Pinning or
+targeting a hand/foot via IK can override FK rotation on that chain. Turn off
+Rig Gizmos to use the existing transform and IK handles.
+
+Use the toolbar **Face** and **Hands** shortcuts, or the tabs in **Rig & Face**.
+Face separates expression presets, raw blend shapes, and eyes/jaw. Hands has
+left/right preset buttons and independent joint curls. The **Pose Library** tab
+captures named editable pose controls at the playhead and can filter favorites.
+It stores controls, not the source motion clip or a flattened skin deformation.
+
+No skin weight painting, extra bone creation, or viewport mirror editing is
+added by these controls.

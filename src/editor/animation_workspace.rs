@@ -6,9 +6,9 @@ pub(super) struct AnimationWorkspace {
     pub(super) detached: bool,
     pub(super) portrait: bool,
     pub(super) preview: Option<Viewport>,
-    joint: Option<(usize, usize)>,
+    pub(super) joint: Option<(usize, usize)>,
     focus_joint: bool,
-    pose_controls: bool,
+    pub(super) pose_controls: bool,
 }
 
 impl Editor {

@@ -1277,7 +1277,10 @@ impl Editor {
             .chain((0..self.project.actors.len()).filter(|&i| Some(i) != priority))
             .filter_map(|i| {
                 let actor = self.project.actors.get(i)?;
-                let rig = animated_rig(&self.project, actor)?;
+                let rig = animated_rig(&self.project, actor).or_else(|| {
+                    self.fk_draft(i, frame)?;
+                    self.project.assets.get(actor.asset)?.mesh.rig.as_ref()
+                })?;
                 let base = self
                     .asset_modes
                     .mesh_for(&self.project, selected, i)
@@ -1292,9 +1295,12 @@ impl Editor {
                 continue;
             }
             let actor = &self.project.actors[i];
-            let sample = actor.evaluated_rig_sample_for_eye(rig, frame as f32, fps, || {
+            let mut sample = actor.evaluated_rig_sample_for_eye(rig, frame as f32, fps, || {
                 self.widget_ui.actor_transform(i, self.actor_visual_transform(i, actor))
             }, camera_eye);
+            if let Some((channel, value)) = self.fk_draft(i, frame) {
+                sample.body_offsets[channel as usize] = value;
+            }
             active[slot] = i;
             let key = self.gpu.rig_mesh_key(base);
             if self.posed_meshes.get(&i).is_some_and(|old| {
@@ -3367,6 +3373,7 @@ impl Editor {
                             self.paint_measurement(ui, rect);
                             self.paint_gizmo(ui, rect);
                             self.paint_ik_gizmo(ui, rect);
+                            self.paint_fk_gizmo(ui, rect);
                         }
                     }
                 }

@@ -79,6 +79,7 @@ impl SceneActorKind {
             look_at: None,
             focus_tracking: None,
             focus_on_face: false,
+            orthographic_height_m: None,
             near_clip_m: None,
             far_clip_m: None,
             exposure_ev: None,
@@ -220,6 +221,9 @@ pub struct CameraSettings {
     /// Use the tracked humanoid's animated eyes or head instead of its pivot.
     #[serde(default, skip_serializing_if = "is_false")]
     pub focus_on_face: bool,
+    /// World-space image height for a parallel-projection camera.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orthographic_height_m: Option<f32>,
     /// Optional per-shot clipping distance for better depth precision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub near_clip_m: Option<f32>,
@@ -852,7 +856,8 @@ impl CameraSettings {
     pub(crate) fn view_config(self, fallback: crate::viewport::ViewConfig) -> crate::viewport::ViewConfig {
         crate::viewport::ViewConfig {
             fov_deg: self.fov_deg,
-            projection: crate::viewport::Projection::Perspective,
+            projection: self.orthographic_height_m.map_or(crate::viewport::Projection::Perspective,
+                |height_m| crate::viewport::Projection::CameraOrthographic { height_m }),
             near_clip: self.near_clip_m.or(fallback.near_clip),
             far_clip: self.far_clip_m.or(fallback.far_clip),
             ..fallback
@@ -912,7 +917,7 @@ impl CameraSettings {
     }
 
     pub(crate) fn focus_blur(self) -> Option<crate::viewport::FocusBlur> {
-        if !self.depth_of_field {
+        if !self.depth_of_field || self.orthographic_height_m.is_some() {
             return None;
         }
         let lens = self.lens.unwrap_or_default();
@@ -1268,6 +1273,7 @@ impl SceneActor {
                     && (0.7..=64.).contains(&c.aperture)
                     && (0.01..=100_000.).contains(&c.focus_distance)
                     && (1. ..=24.).contains(&c.focus_blur_scale)
+                    && c.orthographic_height_m.is_none_or(|height| (0.01..=100_000.).contains(&height))
                     && c.near_clip_m.is_none_or(|near| (0.001..=10.).contains(&near))
                     && c.far_clip_m.is_none_or(|far| (0.1..=1_000_000.).contains(&far))
                     && c.near_clip_m.zip(c.far_clip_m).is_none_or(|(n, f)| n < f)

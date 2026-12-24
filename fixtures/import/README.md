@@ -13,3 +13,5 @@
 - `material-panels.glb`: Original two-material regression model with embedded PNG base color, metallic/roughness and normal maps. Its second UV set intentionally reverses the first.
 
 - multi-perspective-cameras.fbx: original Blender scene with two moving/zooming cameras and one still camera on a shared take; regenerate with make-fbx-camera-fixture.py and --multiple after the output path.
+- `animated-orthographic-camera.fbx`: Same original camera motion in parallel projection with a 6.4 m width at 16:9. Generate with the camera fixture script and `--orthographic`.
+- `animated-orthographic-zoom.fbx`: Original camera with a scalar curve authored on OrthoZoom (6.4, 4.4, 1.0 m width). Regenerate with the camera fixture script and `--ortho-zoom`.

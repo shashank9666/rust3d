@@ -20,6 +20,9 @@ camera.data.sensor_width = 36
 camera.data.sensor_height = 24
 camera.data.clip_start, camera.data.clip_end = 0.15, 245
 scene.camera = camera
+if "--orthographic" in sys.argv or "--ortho-zoom" in sys.argv:
+    camera.data.type = "ORTHO"
+    camera.data.ortho_scale = 6.4
 
 for frame, location, rotation, focal in [
     (1, (1.2, -3.5, 1.1), (1.35, 0.2, 0.12), 35),
@@ -60,6 +63,42 @@ path = Path(sys.argv[sys.argv.index("--") + 1])
 bpy.ops.export_scene.fbx(filepath=str(path), use_selection=True, object_types={'EMPTY','CAMERA'},
                          bake_anim_use_all_actions=False, bake_anim_use_nla_strips=False,
                          bake_anim_simplify_factor=0., axis_forward="-Z", axis_up="Y")
+if "--ortho-zoom" in sys.argv:
+    # Blender bakes camera focal length but not OrthoZoom in its FBX exporter.
+    # Rebind the generated scalar curve for this regression fixture only.
+    from io_scene_fbx import parse_fbx, encode_bin
+
+    root, version = parse_fbx.parse(str(path))
+    child = lambda node, name: next(value for value in node.elems if value.id == name)
+    objects = child(root, b"Objects").elems
+    links = child(root, b"Connections").elems
+    binding = next(link for link in links if link.props[-1] == b"FocalLength")
+    node_id = binding.props[1]
+    binding.props[3] = b"OrthoZoom"
+    curve_id = next(link.props[1] for link in links if link.props[2] == node_id)
+    curve = next(obj for obj in objects if obj.props[0] == curve_id)
+    values = child(curve, b"KeyValueFloat").props[0]
+    for i, value in enumerate(values):
+        values[i] = 13.4 - value * 0.2  # Widths in metres: 6.4, 4.4, 1.0.
+
+    methods = {
+        "B": "bool", "C": "char", "Z": "int8", "Y": "int16", "I": "int32",
+        "L": "int64", "F": "float32", "D": "float64", "R": "bytes", "S": "string",
+        "i": "int32_array", "l": "int64_array", "f": "float32_array",
+        "d": "float64_array", "b": "bool_array", "c": "byte_array",
+    }
+
+    def encode(node):
+        elem = encode_bin.FBXElem(node.id)
+        for typ, val in zip(node.props_type.decode("ascii"), node.props):
+            getattr(elem, "add_" + methods[typ])(val)
+        elem.elems.extend(map(encode, node.elems))
+        return elem
+
+    with encode_bin.FBXElem.enable_multithreading_cm():
+        encoded = encode(root)
+    encode_bin.write(str(path), encoded, version)
+
 for frame in [1,13,25]:
     scene.frame_set(frame)
     def rust3d(v): return (v.x, v.z, -v.y)

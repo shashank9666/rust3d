@@ -25,12 +25,13 @@ const ACES_LUT_SIZE: u32 = 49;
 const ACES_LUT: &[u8; (ACES_LUT_SIZE as usize).pow(3) * 8] =
     include_bytes!("shaders/luts/aces13_srgb_49_rgba16f.bin");
 
-/// Perspective orbit or one of the six cardinal, world-aligned editor views.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// Perspective orbit, a camera-aligned orthographic view, or a cardinal editor view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Projection {
     #[default]
     Perspective,
+    CameraOrthographic { height_m: f32 },
     Top,
     Bottom,
     Left,
@@ -47,7 +48,7 @@ impl Projection {
     // Back and up vectors, followed by the normal coordinate of the grid plane.
     fn cardinal(self) -> Option<(Vec3, Vec3, f32)> {
         Some(match self {
-            Self::Perspective => return None,
+            Self::Perspective | Self::CameraOrthographic { .. } => return None,
             Self::Top => (Vec3::Y, -Vec3::Z, 1.0),
             Self::Bottom => (-Vec3::Y, Vec3::Z, 1.0),
             Self::Left => (-Vec3::X, Vec3::Y, 0.0),
@@ -174,6 +175,10 @@ impl ViewportBookmark {
         camera.target.is_finite() && camera.distance.is_finite() && camera.distance > 0.
             && camera.yaw.is_finite() && camera.pitch.is_finite() && camera.roll.is_finite()
             && config.fov_deg > 0. && config.fov_deg < 180.
+            && match config.projection {
+                Projection::CameraOrthographic { height_m } => (0.01..=100_000.).contains(&height_m),
+                _ => true,
+            }
             && config.near_clip.is_none_or(valid_clip)
             && config.far_clip.is_none_or(valid_clip)
             && config.near_clip.zip(config.far_clip).is_none_or(|(near, far)| near < far)
@@ -346,7 +351,10 @@ impl OrbitCamera {
                 up,
                 near,
                 far,
-                vertical_half: (sane_fov(config.fov_deg) * 0.5).tan(),
+                vertical_half: match config.projection {
+                    Projection::CameraOrthographic { height_m } => height_m * 0.5,
+                    _ => (sane_fov(config.fov_deg) * 0.5).tan(),
+                },
                 grid_normal: 1.0,
             }
         }

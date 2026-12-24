@@ -119,6 +119,7 @@ pub(in crate::editor) fn retime_sequence_range(
         }
         let lk = &mut actor.lens_keys;
         lk.focal = remap_f32_map(&lk.focal, start, end, last, mapper);
+        lk.ortho_height = remap_f32_map(&lk.ortho_height, start, end, last, mapper);
         lk.focus = remap_f32_map(&lk.focus, start, end, last, mapper);
         lk.aperture = remap_f32_map(&lk.aperture, start, end, last, mapper);
         lk.exposure = remap_f32_map(&lk.exposure, start, end, last, mapper);
@@ -700,6 +701,7 @@ mod tests {
         project.sequence.key(cam, 10, pose)?;
         project.sequence.key(cam, 30, pose)?;
         project.actors[cam].lens_keys.focal.insert(20, 50.);
+        project.actors[cam].lens_keys.ortho_height.insert(20, 4.);
         project.sequence.time_dilation.insert(10, 0.5);
         project.sequence.events.insert(
             20,
@@ -715,6 +717,7 @@ mod tests {
         assert!(project.sequence.tracks[&cam].contains_key(&20));
         assert!(project.sequence.tracks[&cam].contains_key(&60));
         assert_eq!(project.actors[cam].lens_keys.focal.get(&40), Some(&50.));
+        assert_eq!(project.actors[cam].lens_keys.ortho_height.get(&40), Some(&4.));
         assert_eq!(project.sequence.time_dilation.get(&20), Some(&0.5));
         assert!(project.sequence.events.contains_key(&40));
         Ok(())

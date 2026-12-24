@@ -728,6 +728,12 @@ impl Editor {
                 &mut keys.focal,
             ),
             (
+                "Ortho Height (m)",
+                settings.orthographic_height_m.unwrap_or(5.),
+                0.01..=100_000.,
+                &mut keys.ortho_height,
+            ),
+            (
                 "Focus Distance (m)",
                 settings.focus_distance,
                 0.01..=10_000.,
@@ -884,6 +890,9 @@ impl Editor {
                 &mut keys.crane_head_pitch,
             ),
         ] {
+            if label == "Ortho Height (m)" && settings.orthographic_height_m.is_none() && keys.is_empty() {
+                continue;
+            }
             let mut value = keys.get(&frame).copied().unwrap_or(initial);
             ui.push_id(label, |ui| {
                 ui.horizontal(|ui| {
@@ -899,8 +908,12 @@ impl Editor {
                     let keyed = keys.contains_key(&frame);
                     let add = ui.button(if keyed { "Update Key" } else { "Add Key" });
                     #[cfg(test)]
-                    if label == "Exposure (EV)" {
-                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-exposure-key"), add.rect));
+                    if let Some(id) = match label {
+                        "Exposure (EV)" => Some("test-exposure-key"),
+                        "Ortho Height (m)" => Some("test-ortho-height-key"),
+                        _ => None,
+                    } {
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(id), add.rect));
                     }
                     if ui.add_enabled(keyed, egui::Button::new("Delete")).clicked() {
                         keys.remove(&frame);

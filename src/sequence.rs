@@ -22,6 +22,8 @@ pub struct LensKeys {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub focal: BTreeMap<u32, f32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ortho_height: BTreeMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub focus: BTreeMap<u32, f32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub aperture: BTreeMap<u32, f32>,
@@ -77,6 +79,7 @@ pub struct LensKeys {
 impl LensKeys {
     pub(crate) fn is_empty(&self) -> bool {
         self.focal.is_empty()
+            && self.ortho_height.is_empty()
             && self.focus.is_empty()
             && self.aperture.is_empty()
             && self.exposure.is_empty()
@@ -105,9 +108,10 @@ impl LensKeys {
             && self.crane_head_pitch.is_empty()
     }
     /// Every keyed track, for frame-limit checks and timeline rows.
-    pub(crate) fn tracks(&self) -> [(&'static str, &BTreeMap<u32, f32>); 27] {
+    pub(crate) fn tracks(&self) -> [(&'static str, &BTreeMap<u32, f32>); 28] {
         [
             ("Focal Length", &self.focal),
+            ("Ortho Height", &self.ortho_height),
             ("Focus Distance", &self.focus),
             ("Aperture", &self.aperture),
             ("Exposure", &self.exposure),
@@ -139,6 +143,7 @@ impl LensKeys {
     pub(crate) fn valid(&self) -> bool {
         [
             (&self.focal, 1. ..=2000.),
+            (&self.ortho_height, 0.01..=100_000.),
             (&self.focus, 0.01..=10_000.),
             (&self.aperture, 0.7..=64.),
             (&self.exposure, crate::project::CAMERA_EXPOSURE_RANGE),
@@ -197,6 +202,11 @@ impl LensKeys {
             let lens = settings.lens.unwrap_or_default();
             settings.fov_deg = lens.vertical_fov(focal);
             settings.lens = Some(lens);
+        }
+        if settings.orthographic_height_m.is_some() {
+            if let Some(height) = Self::sample(&self.ortho_height, frame) {
+                settings.orthographic_height_m = Some(height);
+            }
         }
         if let Some(focus) = Self::sample(&self.focus, frame) {
             settings.focus_distance = focus;

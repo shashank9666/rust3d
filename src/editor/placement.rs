@@ -163,7 +163,8 @@ impl Editor {
     pub(super) fn camera_pose_from_view(camera: OrbitCamera, config: ViewConfig) -> (Vec3, Vec3) {
         let view = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.));
         let (eye, forward) = Self::screen_ray(camera, config, view, view.center());
-        let eye = if config.projection.is_orthographic() {
+        let eye = if config.projection.is_orthographic()
+            && !matches!(config.projection, Projection::CameraOrthographic { .. }) {
             camera.target - forward * camera.distance
         } else {
             eye
@@ -933,6 +934,15 @@ impl Editor {
                     0.1, defaults.aperture,
                 );
                 if kind == SceneActorKind::CineCamera {
+                    let mut orthographic = camera.orthographic_height_m.is_some();
+                    if checkbox(ui, "Orthographic Projection", &mut orthographic, false) {
+                        camera.orthographic_height_m = orthographic.then_some(5.);
+                        changed = true;
+                    }
+                    if let Some(height) = &mut camera.orthographic_height_m {
+                        changed |= number(ui, "Ortho Height (m)", height, 0.01..=100_000., 0.05, 5.);
+                        ui.weak("Parallel projection. Focal length and optical depth of field do not affect this view.");
+                    }
                     let mut custom_near = camera.near_clip_m.is_some();
                     if checkbox(ui, "Override Near Clip", &mut custom_near, false) {
                         camera.near_clip_m = custom_near.then_some(0.10);

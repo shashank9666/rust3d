@@ -2397,6 +2397,79 @@ mod tests {
 
     #[test]
     #[ignore = "native viewport and export adapter"]
+    fn orthographic_fbx_preview_and_movie_use_same_parallel_projection() -> Result<()> {
+        use crate::editor::modes::Shape;
+        let gpu = offscreen_gpu()?;
+        let folder = tempfile::tempdir()?;
+        let mut app = Editor::from_project(Viewport::new(&gpu), Project::open(folder.path())?)?;
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/import/animated-orthographic-zoom.fbx");
+        let camera = app.import_fbx_camera_file(&fixture)?;
+        app.author_mesh_at(Shape::Stairs, Vec3::splat(1.4), 8, false, None,
+            Some(Vec3::new(1.4, 0.65, 0.8)));
+        app.project.sequence.set_cut(0, camera, &app.project.actors)?;
+        app.pilot_camera = Some(camera);
+        app.seek_sequence(12);
+        let (preview, config) = app.displayed_view();
+        assert!(matches!(config.projection, crate::viewport::Projection::CameraOrthographic { .. }));
+        assert!(Editor::camera_pose_from_view(preview, config).0.distance(preview.eye()) < 1e-5);
+        assert_eq!(app.project.actors[camera].lens_keys.ortho_height.len(), 25);
+        // Exercise the actual Sequencer menu to add a first key on another
+        // orthographic camera, without altering the imported Zoom track.
+        let edit_camera = app.project.place_scene_actor(SceneActorKind::CineCamera, Vec3::ZERO)?;
+        if let Some(SceneActor::CineCamera(settings)) = &mut app.project.actors[edit_camera].scene {
+            settings.orthographic_height_m = Some(3.);
+        }
+        let ctx = egui::Context::default();
+        let draw = |app: &mut Editor, events| {
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(960., 1200.))),
+                events, ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.lens_keys_menu(ui, edit_camera, 12));
+            });
+        };
+        for _ in 0..3 { draw(&mut app, vec![]); }
+        let button = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("test-ortho-height-key")))
+            .context("Ortho Height key button")?.center();
+        for pressed in [true, false] {
+            draw(&mut app, vec![egui::Event::PointerMoved(button), egui::Event::PointerButton {
+                pos: button, pressed, button: egui::PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert_eq!(app.project.actors[edit_camera].lens_keys.ortho_height.get(&12), Some(&3.));
+        app.run_command(&ctx, crate::editor::commands::Action::Undo);
+        assert!(app.project.actors[edit_camera].lens_keys.ortho_height.is_empty());
+        let size = [160, 90];
+        let opts = Options::new(&app.project.root, "parallel-validation.mp4", size, 0, 24)?;
+        let mut scene = app.movie_snapshot(&opts)?;
+        let (movie, movie_config) = scene.view_at(12, 12., &scene.transforms_at(12.));
+        assert_eq!(config.projection, movie_config.projection);
+        let (_, between_config) = scene.view_at(12, 12.5, &scene.transforms_at(12.5));
+        assert_ne!(between_config.projection, movie_config.projection);
+        let aspect = 16. / 9.;
+        assert!(movie.matrix_for(aspect, movie_config).abs_diff_eq(preview.matrix_for(aspect, config), 1e-5));
+        let mut viewport = Viewport::new_capture(&gpu);
+        let render = |scene: &MovieScene, viewport: &mut Viewport| -> Result<Vec<u8>> {
+            scene.render(viewport, size, 12, 12., None)?;
+            let mut pixels = Vec::new();
+            viewport.read_rgba(size, &mut None, &mut pixels)?;
+            Ok(pixels)
+        };
+        let orthographic = render(&scene, &mut viewport)?;
+        let Some(SceneActor::CineCamera(settings)) = &mut scene.actors[camera].scene else {
+            panic!("missing camera");
+        };
+        settings.orthographic_height_m = None;
+        let perspective = render(&scene, &mut viewport)?;
+        assert!(orthographic.chunks_exact(4).zip(perspective.chunks_exact(4))
+            .filter(|(a, b)| a != b).count() > 200);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "native viewport and export adapter"]
     fn imported_camera_bank_matches_piloted_view_and_movie_frames() -> Result<()> {
         use crate::editor::modes::Shape;
         let gpu = offscreen_gpu()?;

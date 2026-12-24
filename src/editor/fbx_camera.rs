@@ -1,4 +1,4 @@
-//! Import perspective FBX cameras into normal scene and Sequencer tracks.
+//! Import perspective and fixed-scale orthographic FBX cameras into normal scene and Sequencer tracks.
 use super::*;
 use crate::{project::{CineLens, SceneActor, SceneActorKind}, sequence::{Interpolation, Pose}};
 use anyhow::{ensure, Context, Result};
@@ -14,6 +14,7 @@ const MEMORY: usize = 64 * 1024 * 1024;
 struct Frame {
     pose: Pose,
     tan_y: f32,
+    ortho_height_m: Option<f32>,
     aspect: f32,
     focal_mm: f32,
     near: f32,
@@ -41,8 +42,6 @@ fn v3(v: ufbx::Vec3) -> Vec3 { Vec3::new(v.x as f32, v.y as f32, v.z as f32) }
 
 fn camera_frame(node: &ufbx::Node) -> Result<Frame> {
     let cam = node.camera.as_deref().context("Missing FBX camera")?;
-    ensure!(cam.projection_mode == ufbx::ProjectionMode::Perspective,
-        "Only perspective FBX cameras are supported");
     let axes = cam.projection_axes;
     let world = &node.node_to_world;
     let direction = |value| -> Result<Vec3> {
@@ -63,19 +62,32 @@ fn camera_frame(node: &ufbx::Node) -> Result<Frame> {
     let pos = Vec3::new(world.m03 as f32, world.m13 as f32, world.m23 as f32);
     let rot = Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees());
     ensure!(pos.is_finite() && pos.abs().max_element() <= 100_000. && rot.is_finite(), "FBX camera transform is out of range");
-    let tan_y = cam.field_of_view_tan.y as f32;
-    let aspect = (cam.field_of_view_tan.x / cam.field_of_view_tan.y) as f32;
-    let focal_mm = cam.focal_length_mm as f32;
+    let (tan_y, aspect, focal_mm, ortho_height_m) = match cam.projection_mode {
+        ufbx::ProjectionMode::Perspective => (
+            cam.field_of_view_tan.y as f32,
+            (cam.field_of_view_tan.x / cam.field_of_view_tan.y) as f32,
+            cam.focal_length_mm as f32,
+            None,
+        ),
+        ufbx::ProjectionMode::Orthographic => (
+            // A neutral perspective fallback if the editor toggles projection.
+            (45_f32.to_radians() * 0.5).tan(),
+            (cam.orthographic_size.x / cam.orthographic_size.y) as f32,
+            35.,
+            Some(cam.orthographic_size.y as f32),
+        ),
+    };
     let near = cam.near_plane as f32;
     let far = cam.far_plane as f32;
     ensure!((5. ..=170.).contains(&(2. * tan_y.atan()).to_degrees())
         && aspect.is_finite() && aspect > 0.
+        && ortho_height_m.is_none_or(|height| (0.01..=100_000.).contains(&height))
         && (1. ..=2000.).contains(&focal_mm)
         && (0.001..=10.).contains(&near) && (0.1..=1_000_000.).contains(&far) && far > near,
         "FBX camera lens or clipping planes are out of range");
     Ok(Frame {
         pose: Pose { position: pos, rotation: rot, scale: 1., scale_axes: Vec3::ONE, interpolation: Interpolation::Linear },
-        tan_y, aspect, focal_mm, near, far,
+        tan_y, ortho_height_m, aspect, focal_mm, near, far,
     })
 }
 
@@ -149,6 +161,8 @@ fn camera_take(name: String, mut frames: Vec<Frame>) -> Result<CameraTake> {
     let first = frames[0];
     ensure!(frames.iter().all(|frame| (frame.aspect - first.aspect).abs() < 1e-4),
         "Animated FBX film gate aspect is not supported");
+    ensure!(frames.iter().all(|f| f.ortho_height_m.is_some() == first.ortho_height_m.is_some()),
+        "Animated switching between perspective and orthographic FBX projection is not supported");
     // Derive the effective film gate from the resolved projection, not the
     // unfit film dimensions. This preserves the rendered FOV and aspect.
     let height = 2. * first.focal_mm * first.tan_y;
@@ -169,7 +183,10 @@ fn camera_take(name: String, mut frames: Vec<Frame>) -> Result<CameraTake> {
             || frame.pose.rotation.distance(first.pose.rotation) > 1e-4
     });
     let zoom = frames.iter().any(|frame| (frame.tan_y - first.tan_y).abs() > 1e-6);
-    if !moved && !zoom {
+    let ortho_zoom = first.ortho_height_m.is_some_and(|height| {
+        frames.iter().any(|frame| (frame.ortho_height_m.unwrap() - height).abs() > height * 1e-6)
+    });
+    if !moved && !zoom && !ortho_zoom {
         frames.truncate(1);
     }
     let animated = moved;
@@ -224,9 +241,15 @@ fn apply_camera(project: &mut Project, index: usize, take: CameraTake, start: u3
     let Some(SceneActor::CineCamera(settings)) = actor.scene.as_mut() else { unreachable!() };
     settings.lens = Some(take.lens);
     settings.fov_deg = (first.tan_y.atan() * 2.).to_degrees();
+    settings.orthographic_height_m = first.ortho_height_m;
     settings.near_clip_m = Some(first.near);
     settings.far_clip_m = Some(first.far);
-    if zoom {
+    if let Some(height) = first.ortho_height_m {
+        if take.frames.iter().any(|frame| (frame.ortho_height_m.unwrap() - height).abs() > height * 1e-6) {
+            actor.lens_keys.ortho_height = take.frames.iter().enumerate()
+                .map(|(offset, frame)| (start + offset as u32, frame.ortho_height_m.unwrap())).collect();
+        }
+    } else if zoom {
         actor.lens_keys.focal = take.frames.iter().enumerate()
             .map(|(offset, frame)| (start + offset as u32, focal(*frame))).collect();
     }
@@ -325,6 +348,75 @@ mod tests {
             assert!((settings.near_clip_m.unwrap() - 0.15).abs() < 0.0001);
             assert!((settings.far_clip_m.unwrap() - 245.).abs() < 0.01);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn orthographic_fbx_camera_preserves_blender_gate_and_parallel_projection() -> Result<()> {
+        let source = fixture().with_file_name("animated-orthographic-camera.fbx");
+        let takes = read_cameras(&source, 24)?;
+        assert_eq!(takes.len(), 1);
+        assert_eq!(takes[0].frames.len(), 25);
+        let folder = tempfile::tempdir()?;
+        let mut project = Project::create(folder.path(), "Ortho camera")?;
+        let actor = install_cameras(&mut project, takes, 8)?.start;
+        project.save()?;
+        let loaded = Project::open_existing(&project.root)?;
+        let mut item = loaded.actors[actor].clone();
+        assert!(item.lens_keys.focal.is_empty());
+        loaded.sequence.sample(actor, 20).unwrap().apply(&mut item);
+        let Some(SceneActor::CineCamera(settings)) = item.scene_at(20.) else { panic!("missing camera") };
+        let width = 6.4;
+        let aspect = 16. / 9.;
+        assert!((settings.orthographic_height_m.unwrap() - width / aspect).abs() < 1e-5,
+            "ortho height: {:?}", settings.orthographic_height_m);
+        assert!((settings.lens.unwrap().aspect() - aspect).abs() < 1e-5);
+        let view = settings.orbit_view(actor, item.transform(), |_| None).unwrap();
+        let config = settings.view_config(Default::default());
+        let (eye, forward) = view.ray_for(aspect, glam::Vec2::ZERO, config);
+        let (right_edge, right_ray) = view.ray_for(aspect, glam::Vec2::X, config);
+        let (expected_eye, expected_direction, _) = expected(1);
+        assert!(eye.distance(expected_eye) < 0.002);
+        assert!(forward.distance(expected_direction) < 0.002);
+        assert_eq!(right_ray, forward);
+        assert!((right_edge - eye).distance(expected_right(1) * (width * 0.5)) < 0.002);
+        let offset = (right_edge - eye) * 0.4;
+        let matrix = view.matrix_for(aspect, config);
+        for depth in [0.5, 50.] {
+            let ndc = matrix.project_point3(eye + forward * depth + offset);
+            assert!((ndc.x - 0.4).abs() < 1e-5 && ndc.y.abs() < 1e-5);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fbx_ortho_zoom_becomes_editable_height_keys_and_reopens() -> Result<()> {
+        let source = fixture().with_file_name("animated-orthographic-zoom.fbx");
+        let takes = read_cameras(&source, 24)?;
+        let folder = tempfile::tempdir()?;
+        let mut project = Project::create(folder.path(), "Orthographic zoom")?;
+        let actor = install_cameras(&mut project, takes, 8)?.start;
+        project.save()?;
+        let mut loaded = Project::open_existing(&project.root)?;
+        let item = &mut loaded.actors[actor];
+        assert!(item.lens_keys.focal.is_empty());
+        assert_eq!(item.lens_keys.ortho_height.len(), 25);
+        let aspect = 16. / 9.;
+        for (frame, width) in [(8, 6.4), (20, 4.4), (32, 1.)] {
+            let Some(SceneActor::CineCamera(settings)) = item.scene_at(frame as f32) else {
+                panic!("missing camera");
+            };
+            let actual = settings.orthographic_height_m.unwrap() * aspect;
+            assert!((actual - width).abs() < 0.002, "frame {frame}: width {actual} != {width}");
+        }
+        item.lens_keys.ortho_height = [(8, 7.), (20, 4.)].into();
+        let Some(SceneActor::CineCamera(settings)) = item.scene_at(14.5) else { panic!("missing camera") };
+        assert!((settings.orthographic_height_m.unwrap() - 5.375).abs() < 1e-5);
+        let Some(SceneActor::CineCamera(base)) = &mut item.scene else { panic!("missing camera") };
+        base.orthographic_height_m = None;
+        let Some(SceneActor::CineCamera(perspective)) = item.scene_at(14.5) else { panic!("missing camera") };
+        assert!(perspective.orthographic_height_m.is_none());
+        assert_eq!(item.lens_keys.ortho_height.len(), 2);
         Ok(())
     }
 

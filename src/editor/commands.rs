@@ -433,6 +433,10 @@ impl Editor {
         self.record_scene_edit(ANIMATION_SECTION_EDIT, before, merge)
     }
 
+    pub(super) fn record_pilot_edit(&mut self, before: Option<Snapshot>, merge: bool) -> bool {
+        self.record_scene_edit("Pilot Actor", before, merge)
+    }
+
     fn record_scene_edit(&mut self, title: &'static str, before: Option<Snapshot>, merge: bool) -> bool {
         let Some((before, after)) = before.zip(self.history_snapshot()) else {
             self.command_ui.undo.clear();

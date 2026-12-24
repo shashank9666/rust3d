@@ -152,6 +152,42 @@ impl SceneActorKind {
     }
 }
 
+pub(crate) fn orbit_view_from_transform(transform: Mat4) -> Option<crate::viewport::OrbitCamera> {
+    let forward = transform.transform_vector3(-Vec3::Z).try_normalize()?;
+    let right = transform.transform_vector3(Vec3::X);
+    orbit_view_from_basis(transform.w_axis.truncate(), forward, right, None)
+}
+
+fn orbit_view_from_basis(
+    eye: Vec3,
+    forward: Vec3,
+    right: Vec3,
+    head_offset_deg: Option<(f32, f32)>,
+) -> Option<crate::viewport::OrbitCamera> {
+    let back = -forward;
+    let horizontal = back.x.hypot(back.z);
+    let mut yaw = if horizontal < 1e-4 {
+        (-right.z).atan2(right.x)
+    } else {
+        back.x.atan2(back.z)
+    };
+    let limit = std::f32::consts::FRAC_PI_2 - 1e-5;
+    let mut pitch = back.y.atan2(horizontal);
+    if let Some((head_yaw, head_pitch)) = head_offset_deg {
+        yaw += head_yaw.to_radians();
+        pitch += head_pitch.to_radians();
+    }
+    pitch = pitch.clamp(-limit, limit);
+    let (s, c) = pitch.sin_cos();
+    let back = Vec3::new(yaw.sin() * c, s, yaw.cos() * c);
+    Some(crate::viewport::OrbitCamera {
+        target: eye - back * 8.,
+        distance: 8.,
+        yaw,
+        pitch,
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CameraSettings {
@@ -791,29 +827,8 @@ impl CameraSettings {
             .filter(|delta| delta.length_squared() > 1e-8)
             .and_then(Vec3::try_normalize)
             .or_else(|| transform.transform_vector3(-Vec3::Z).try_normalize())?;
-        let back = -forward;
-        let horizontal = back.x.hypot(back.z);
-        let mut yaw = if horizontal < 1e-4 {
-            let right = transform.transform_vector3(Vec3::X);
-            (-right.z).atan2(right.x)
-        } else {
-            back.x.atan2(back.z)
-        };
-        let limit = std::f32::consts::FRAC_PI_2 - 1e-5;
-        let mut pitch = back.y.atan2(horizontal);
-        if let Some(crane) = self.crane {
-            yaw += crane.head_yaw_deg.to_radians();
-            pitch += crane.head_pitch_deg.to_radians();
-        }
-        pitch = pitch.clamp(-limit, limit);
-        let (s, c) = pitch.sin_cos();
-        let back = Vec3::new(yaw.sin() * c, s, yaw.cos() * c);
-        Some(crate::viewport::OrbitCamera {
-            target: eye - back * 8.,
-            distance: 8.,
-            yaw,
-            pitch,
-        })
+        let right = transform.transform_vector3(Vec3::X);
+        orbit_view_from_basis(eye, forward, right, self.crane.map(|c| (c.head_yaw_deg, c.head_pitch_deg)))
     }
 
     pub(crate) fn tracking_focus_distance(
@@ -3489,4 +3504,18 @@ fn camera_crane_offsets_boom_and_layers_head_controls_over_aim() -> anyhow::Resu
         assert!(!SceneActor::Camera(CameraSettings { crane: Some(bad), ..base }).valid());
     }
     Ok(())
+}
+
+
+#[test]
+fn orbit_view_from_transform_pilots_any_actor_pose() {
+    let tf = Mat4::from_rotation_translation(
+        Quat::from_euler(glam::EulerRot::XYZ, -0.3, 0.7, 0.0),
+        Vec3::new(4.0, 2.5, -3.0),
+    );
+    let view = orbit_view_from_transform(tf).expect("valid transform");
+    let (eye, forward) = view.ray_for(1., glam::Vec2::ZERO, crate::viewport::ViewConfig::default());
+    let expected_forward = tf.transform_vector3(-Vec3::Z).normalize();
+    assert!(eye.abs_diff_eq(Vec3::new(4.0, 2.5, -3.0), 1e-4));
+    assert!(forward.abs_diff_eq(expected_forward, 1e-4));
 }

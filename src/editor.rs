@@ -1502,6 +1502,7 @@ impl Editor {
         let mut delete = false;
         let mut scene_changed = false;
         let mut portrait_focus = false;
+        let mut toggle_pilot = false;
         egui::ScrollArea::vertical()
             .id_salt("object_details")
             .show(ui, |ui| {
@@ -1530,6 +1531,22 @@ impl Editor {
                         #[cfg(not(test))]
                         let _ = movable;
                     });
+                }
+                if !matches!(
+                    actor.scene,
+                    Some(crate::project::SceneActor::Camera(_) | crate::project::SceneActor::CineCamera(_))
+                ) {
+                    let active = self.pilot_camera == Some(index);
+                    if ui
+                        .add_enabled(
+                            actor.visible || active,
+                            egui::Button::new(if active { "Stop Piloting" } else { "Pilot Actor" }),
+                        )
+                        .on_hover_text("Look through this actor and steer it with RMB + WASD.")
+                        .clicked()
+                    {
+                        toggle_pilot = true;
+                    }
                 }
                 if actor.scene.is_none() {
                     ui.add(egui::Label::new(&self.project.assets[actor.asset].name).truncate());
@@ -1733,6 +1750,14 @@ impl Editor {
         }
         if portrait_focus {
             self.focus_camera_on_character(index);
+        }
+        if toggle_pilot {
+            self.follow_camera_cuts = false;
+            self.pilot_camera = if self.pilot_camera == Some(index) {
+                None
+            } else {
+                Some(index)
+            };
         }
     }
 
@@ -2602,8 +2627,12 @@ impl Editor {
     fn displayed_camera(&self) -> (OrbitCamera, ViewConfig, Option<crate::project::CameraSettings>) {
         let config = self.free_view_config();
         if let Some((camera, settings)) = self.active_camera_index()
-            .and_then(|index| self.resolved_scene_camera_at(index)) {
-            (camera, settings.view_config(config), Some(settings))
+            .and_then(|index| self.active_pilot_view(index)) {
+            let view = settings.map_or_else(
+                || ViewConfig { projection: Projection::Perspective, ..config },
+                |s| s.view_config(config),
+            );
+            (camera, view, settings)
         } else {
             (self.camera, config, None)
         }
@@ -2740,6 +2769,91 @@ impl Editor {
             self.adjust_flight_fov(zoom * dt * 60.);
             ctx.request_repaint();
         }
+    }
+
+    fn navigate_pilot(
+        &mut self,
+        ctx: &egui::Context,
+        _rect: Rect,
+        response: &egui::Response,
+        actor_index: usize,
+    ) {
+        use egui::{Key, PointerButton as Button};
+        let Some(actor) = self.project.actors.get(actor_index) else {
+            return;
+        };
+        if matches!(
+            actor.scene,
+            Some(crate::project::SceneActor::Camera(c) | crate::project::SceneActor::CineCamera(c))
+            if c.crane.is_some() || c.look_at.is_some_and(|t| t.enabled)
+        ) {
+            return;
+        }
+        let Some((mut view, settings)) = self.active_pilot_view(actor_index) else {
+            return;
+        };
+        let config = settings.map_or_else(
+            || ViewConfig { projection: Projection::Perspective, ..self.free_view_config() },
+            |s| s.view_config(self.free_view_config()),
+        );
+        let captured = response.is_pointer_button_down_on();
+        let (secondary, just_pressed, alt, scroll, motion, flight, dt) = ctx.input(|i| {
+            let axis = |positive: &[Key], negative: &[Key]| {
+                let held = |keys: &[Key]| keys.iter().any(|&key| i.key_down(key));
+                f32::from(held(positive)) - f32::from(held(negative))
+            };
+            let keys = i.focused && !i.modifiers.ctrl && !i.modifiers.command;
+            (
+                i.focused && i.pointer.secondary_down(),
+                i.pointer.button_pressed(Button::Secondary),
+                i.modifiers.alt,
+                i.raw_scroll_delta.y,
+                i.pointer.motion().unwrap_or_else(|| i.pointer.delta()),
+                if keys {
+                    [
+                        axis(&[Key::D, Key::ArrowRight], &[Key::A, Key::ArrowLeft]),
+                        axis(&[Key::E, Key::PageUp], &[Key::Q, Key::PageDown]),
+                        axis(&[Key::W, Key::ArrowUp], &[Key::S, Key::ArrowDown]),
+                        axis(&[Key::R], &[Key::F]),
+                    ]
+                } else {
+                    [0.; 4]
+                },
+                i.stable_dt.clamp(0., 0.05),
+            )
+        });
+        let fly = captured && secondary && !alt && !ctx.wants_keyboard_input();
+        if scroll != 0. && captured && secondary && !alt {
+            self.change_camera_speed_by_scroll(scroll);
+        }
+        let merge_id = egui::Id::new("pilot-fly-merge");
+        if !fly {
+            ctx.data_mut(|d| d.remove::<bool>(merge_id));
+            return;
+        }
+        let speed = self.camera_speed_multiplier(view);
+        let original = view;
+        if !just_pressed && motion != Vec2::ZERO {
+            view.look(motion * 0.5);
+        }
+        if flight != [0.; 4] {
+            view.fly(flight, 6. * speed * dt);
+        }
+        if view == original {
+            return;
+        }
+        let (pos, rot) = Self::camera_pose_from_view(view, config);
+        let before = self.history_snapshot();
+        if let Some(a) = self.project.actors.get_mut(actor_index) {
+            a.position = pos;
+            a.rotation = rot;
+        }
+        self.transport.playing = false;
+        self.dirty = true;
+        let merge = ctx.data(|d| d.get_temp::<bool>(merge_id) == Some(true));
+        let recorded = self.record_pilot_edit(before, merge);
+        ctx.data_mut(|d| d.insert_temp(merge_id, recorded));
+        ctx.request_repaint();
     }
 
     fn drop_position(&self, rect: Rect, position: Pos2) -> Vec3 {
@@ -2990,6 +3104,15 @@ impl Editor {
                             }
                         }
                     }
+                } else if piloting
+                    && self.sequencer_camera_index().is_none()
+                    && !self.gizmo_active()
+                    && !modal_blocks_view
+                    && !drop_highlight
+                {
+                    if let Some(pilot) = self.pilot_camera {
+                        self.navigate_pilot(ctx, rect, &res, pilot);
+                    }
                 }
                 if self.gizmo_active() || piloting || modal_blocks_view || drop_highlight {
                     self.clear_flight_fov();
@@ -3134,6 +3257,9 @@ impl Editor {
                 let variants = &self.asset_modes;
                 let posed = &self.posed_meshes;
                 let mode_tools = &self.modes;
+                let hidden_pilot = (piloting && self.sequencer_camera_index().is_none())
+                    .then_some(self.pilot_camera)
+                    .flatten();
                 let instances: Vec<_> = self
                     .project
                     .actors
@@ -3141,7 +3267,8 @@ impl Editor {
                     .enumerate()
                     .filter(|(i, a)| {
                         let asset = &self.project.assets[a.asset];
-                        self.widget_ui.actor_visible(*i, a.visible)
+                        Some(*i) != hidden_pilot
+                            && self.widget_ui.actor_visible(*i, a.visible)
                             && a.scene.is_none()
                             && if asset.builtin == Some(crate::project::Builtin::Landscape) {
                                 self.chrome.show.landscape

@@ -190,7 +190,24 @@ impl Editor {
     }
 
     pub(super) fn active_scene_camera(&self) -> Option<(OrbitCamera, f32)> {
-        self.scene_camera_at(self.active_camera_index()?)
+        let index = self.active_camera_index()?;
+        let (view, settings) = self.active_pilot_view(index)?;
+        Some((view, settings.map_or_else(|| self.free_view_config().fov_deg, |s| s.fov_deg)))
+    }
+
+    pub(super) fn active_pilot_view(
+        &self,
+        index: usize,
+    ) -> Option<(OrbitCamera, Option<crate::project::CameraSettings>)> {
+        if let Some((view, settings)) = self.resolved_scene_camera_at(index) {
+            return Some((view, Some(settings)));
+        }
+        let actor = self.project.actors.get(index)?;
+        if !actor.visible {
+            return None;
+        }
+        let transform = self.actor_visual_transform(index, actor);
+        crate::project::orbit_view_from_transform(transform).map(|view| (view, None))
     }
 
     pub(super) fn scene_camera_at(&self, index: usize) -> Option<(OrbitCamera, f32)> {

@@ -24,7 +24,7 @@ Tracks both the **UI/UX improvements** from this session and the **UE5 parity ga
 
 *(Checklist items already complete: `#64` Bookmarks & Camera Speed, `#66` Game/Immersive View, `#70` Measure Tool, `#121` Undo History.)*
 
-- [ ] **Pilot any actor** (`#67` partial → complete) — extend camera piloting beyond scene cameras to arbitrary actors and lights.
+- [x] **Pilot any actor** (`#67`) — extended piloting beyond scene cameras to lights, meshes, and arbitrary actors (`Pilot Actor` in Details & Viewport `Pilot` menu, plus interactive RMB + WASD steering with undo).
 - [ ] **Vertex & surface snapping** (`#68`) — `V`-hold vertex-to-vertex snapping and surface-normal alignment during drag.
 - [ ] **Interactive pivot editing** (`#69`) — temporary and baked pivot offsets in the viewport.
 - [ ] **Property Matrix (bulk editor)** (`#77`) and **Details search/favorites** (`#78`).

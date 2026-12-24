@@ -257,8 +257,12 @@ impl Editor {
         if self.sequencer_camera_index().is_some() {
             return "Camera Cuts";
         }
-        if self.pilot_camera.is_some() {
-            return "Pilot Camera";
+        if let Some(index) = self.pilot_camera {
+            let is_camera = matches!(
+                self.project.actors.get(index).and_then(|a| a.scene),
+                Some(SceneActor::Camera(_) | SceneActor::CineCamera(_))
+            );
+            return if is_camera { "Pilot Camera" } else { "Pilot Actor" };
         }
         VIEWS
             .iter()
@@ -352,8 +356,8 @@ impl Editor {
 
     pub(super) fn camera_view_popup(&mut self, ui: &mut egui::Ui) {
         ui.set_width(263.);
-        ui.spacing_mut().item_spacing.y = 5.;
-        ui.spacing_mut().interact_size.y = 26.;
+        ui.spacing_mut().item_spacing.y = 4.;
+        ui.spacing_mut().interact_size.y = 22.;
         let r = ui.add(
             egui::TextEdit::singleline(&mut self.camera_menu.search)
                 .id_salt("viewport-camera-menu-search")
@@ -368,7 +372,7 @@ impl Editor {
         let words: Vec<_> = words.split_whitespace().collect();
         let visible = |tags: &str| words.iter().all(|term| tags.to_lowercase().contains(term));
         let menu_height =
-            (ui.ctx().screen_rect().bottom() - ui.cursor().top() - 16.).clamp(250., 550.);
+            (ui.ctx().screen_rect().bottom() - ui.cursor().top() - 16.).clamp(250., 680.);
         egui::ScrollArea::vertical()
             .id_salt("viewport-camera-menu-rows")
             .min_scrolled_height(menu_height)
@@ -559,7 +563,7 @@ impl Editor {
     }
 
     fn pilot_popup(&mut self, ui: &mut egui::Ui) {
-        ui.set_width(225.);
+        ui.set_width(245.);
         if self.pilot_camera.is_some() && ui.button("Stop Piloting").clicked() {
             self.follow_camera_cuts = false;
             self.pilot_camera = None;
@@ -567,35 +571,45 @@ impl Editor {
             ui.close_menu();
             return;
         }
-        let entries = self
-            .project
-            .actors
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| {
-                a.visible
-                    && matches!(
-                        a.scene,
-                        Some(SceneActor::Camera(_) | SceneActor::CineCamera(_))
-                    )
-            })
-            .map(|(index, a)| (index, a.name.clone()))
-            .collect::<Vec<_>>();
-        if entries.is_empty() {
-            ui.small("Add a Camera Actor or Cine Camera Actor first.");
+        let mut cameras = Vec::new();
+        let mut lights = Vec::new();
+        let mut others = Vec::new();
+        for (index, a) in self.project.actors.iter().enumerate() {
+            if !a.visible {
+                continue;
+            }
+            match a.scene {
+                Some(SceneActor::Camera(_) | SceneActor::CineCamera(_)) => cameras.push((index, a.name.clone())),
+                Some(
+                    SceneActor::DirectionalLight(_)
+                    | SceneActor::PointLight(_)
+                    | SceneActor::SpotLight(_)
+                    | SceneActor::RectLight(_),
+                ) => lights.push((index, a.name.clone())),
+                _ => others.push((index, a.name.clone())),
+            }
+        }
+        if cameras.is_empty() && lights.is_empty() && others.is_empty() {
+            ui.small("Add a visible actor first.");
         }
         egui::ScrollArea::vertical()
-            .max_height(240.)
+            .max_height(260.)
             .show(ui, |ui| {
-                for (index, label) in entries {
-                    if ui
-                        .selectable_label(self.pilot_camera == Some(index), label)
-                        .clicked()
-                    {
-                        self.follow_camera_cuts = false;
-                        self.pilot_camera = Some(index);
-                        self.camera_menu.search.clear();
-                        ui.close_menu();
+                for (heading, entries) in [("Cameras", cameras), ("Lights", lights), ("Actors", others)] {
+                    if entries.is_empty() {
+                        continue;
+                    }
+                    ui.weak(heading);
+                    for (index, label) in entries {
+                        if ui
+                            .selectable_label(self.pilot_camera == Some(index), label)
+                            .clicked()
+                        {
+                            self.follow_camera_cuts = false;
+                            self.pilot_camera = Some(index);
+                            self.camera_menu.search.clear();
+                            ui.close_menu();
+                        }
                     }
                 }
             });

@@ -1764,15 +1764,15 @@ pub(crate) struct OutlinerFolder {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RetargetRecipe {
-    target: usize,
-    source: usize,
-    clip: usize,
+pub(crate) struct RetargetRecipe {
+    pub target: usize,
+    pub source: usize,
+    pub clip: usize,
     #[serde(default, skip_serializing_if = "is_false")]
-    hip_motion: bool,
+    pub hip_motion: bool,
     /// Missing on older projects: preserve their original retarget result.
     #[serde(default, skip_serializing_if = "is_false")]
-    align_facing: bool,
+    pub align_facing: bool,
 }
 
 pub struct Project {
@@ -2197,6 +2197,195 @@ impl Project {
             .or_default()
             .insert(slot, edits);
         Ok(())
+    }
+
+    pub(crate) fn retargeted(&self) -> &[RetargetRecipe] {
+        &self.retargeted
+    }
+
+    pub(crate) fn material_overrides(
+        &self,
+    ) -> &std::collections::BTreeMap<usize, std::collections::BTreeMap<usize, crate::mesh::MaterialParams>> {
+        &self.material_overrides
+    }
+
+    pub fn rename_asset(&mut self, index: usize, new_name: &str) -> Result<()> {
+        let trimmed = new_name.trim();
+        ensure!(
+            !trimmed.is_empty() && trimmed.len() <= 128,
+            "Enter a valid asset name (1–128 characters)"
+        );
+        let asset = self.assets.get_mut(index).context("invalid asset index")?;
+        ensure!(asset.builtin.is_none(), "Built-in assets cannot be renamed");
+        asset.name = trimmed.to_owned();
+        Ok(())
+    }
+
+    pub fn reimport_asset(&mut self, index: usize, source_override: Option<&Path>) -> Result<()> {
+        let (file, builtin, mut name) = {
+            let asset = self.assets.get(index).context("invalid asset index")?;
+            (asset.file.clone(), asset.builtin, asset.name.clone())
+        };
+        ensure!(builtin.is_none(), "Built-in assets cannot be reimported");
+        let content = self.root.join("Content").canonicalize()?;
+        let dest = content.join(&file);
+        let load_from = match source_override {
+            Some(src) => {
+                let ext = src
+                    .extension()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                ensure!(
+                    import::EXTENSIONS.contains(&ext.as_str()),
+                    "Unsupported source file extension for reimport"
+                );
+                let mut temp = tempfile::Builder::new()
+                    .prefix(".reimport-")
+                    .suffix(&format!(".{ext}"))
+                    .tempfile_in(&content)?;
+                if ext == "gltf" {
+                    let bytes = crate::gltf_package::pack(src)
+                        .with_context(|| format!("pack {}", src.display()))?;
+                    temp.as_file_mut().write_all(&bytes)?;
+                } else {
+                    let mut input = fs::File::open(src)
+                        .with_context(|| format!("open {}", src.display()))?;
+                    ensure!(input.metadata()?.is_file(), "Source is not a regular file");
+                    if ext == "bvh" {
+                        use std::io::Read as _;
+                        let copied = std::io::copy(
+                            &mut input.take(crate::rig::bvh::MAX_BYTES + 1),
+                            temp.as_file_mut(),
+                        )?;
+                        ensure!(
+                            copied <= crate::rig::bvh::MAX_BYTES,
+                            "BVH file exceeds 16 MiB"
+                        );
+                    } else {
+                        std::io::copy(&mut input, temp.as_file_mut())?;
+                    }
+                }
+                let loaded = import::load(temp.path())
+                    .with_context(|| format!("reimport {}", src.display()))?;
+                temp.persist(&dest).context("replace Content asset file")?;
+                if let Some(stem) = src.file_name().and_then(|n| n.to_str()) {
+                    name = stem.to_owned();
+                }
+                loaded
+            }
+            None => {
+                ensure!(dest.is_file(), "Content file Content/{file} is missing");
+                import::load(&dest).with_context(|| format!("reload Content/{file}"))?
+            }
+        };
+        let mut mesh = load_from;
+        if file.ends_with(".bvh") {
+            set_bvh_name(&mut mesh, &name);
+        }
+        if let Some(overrides) = self.material_overrides.get(&index) {
+            for (&slot, &edits) in overrides {
+                if let Some(mat) = mesh.materials.get_mut(slot) {
+                    if edits.valid() {
+                        edits.apply(mat);
+                    }
+                }
+            }
+        }
+        let recipes: Vec<_> = self
+            .retargeted
+            .iter()
+            .filter(|r| r.target == index)
+            .copied()
+            .collect();
+        self.retargeted.retain(|r| r.target != index);
+        self.assets[index].mesh = mesh;
+        for recipe in recipes {
+            let _ = self.install_retarget_recipe(recipe);
+        }
+        Ok(())
+    }
+
+    pub fn remove_unused_asset(&mut self, index: usize) -> Result<String> {
+        let asset = self.assets.get(index).context("invalid asset index")?;
+        ensure!(asset.builtin.is_none(), "Built-in assets cannot be removed");
+        ensure!(
+            self.actors.iter().all(|a| a.asset != index),
+            "Asset is still placed in the current level"
+        );
+        ensure!(
+            self.retargeted
+                .iter()
+                .all(|r| r.source != index && r.target != index),
+            "Asset is used by a retargeted animation recipe"
+        );
+        let removed = self.assets.remove(index);
+        for actor in &mut self.actors {
+            if actor.asset > index {
+                actor.asset -= 1;
+            }
+        }
+        self.material_overrides.remove(&index);
+        let mut remapped_overrides = std::collections::BTreeMap::new();
+        for (k, v) in std::mem::take(&mut self.material_overrides) {
+            remapped_overrides.insert(if k > index { k - 1 } else { k }, v);
+        }
+        self.material_overrides = remapped_overrides;
+        for recipe in &mut self.retargeted {
+            if recipe.source > index {
+                recipe.source -= 1;
+            }
+            if recipe.target > index {
+                recipe.target -= 1;
+            }
+        }
+        let still_referenced = self.assets.iter().any(|a| a.file == removed.file);
+        if !still_referenced && !removed.file.is_empty() {
+            let file_path = self.root.join("Content").join(&removed.file);
+            if file_path.is_file() {
+                let _ = fs::remove_file(file_path);
+            }
+        }
+        Ok(removed.file)
+    }
+
+    pub fn migrate_asset_to_project(
+        &self,
+        index: usize,
+        destination_root: &Path,
+    ) -> Result<usize> {
+        let asset = self.assets.get(index).context("invalid asset index")?;
+        ensure!(asset.builtin.is_none(), "Built-in assets do not need migration");
+        ensure!(
+            destination_root.canonicalize().ok() != Some(self.root.clone()),
+            "Choose a different destination project folder"
+        );
+        let mut dest = Project::open_existing(destination_root)
+            .context("Destination must be an existing Rust3D project directory")?;
+        let src_file = self.root.join("Content").join(&asset.file);
+        ensure!(src_file.is_file(), "Source Content/{} is missing", asset.file);
+        let mut temp = tempfile::Builder::new()
+            .prefix(".migrate-")
+            .suffix(&format!(
+                ".{}",
+                src_file.extension().and_then(|e| e.to_str()).unwrap_or("glb")
+            ))
+            .tempfile_in(&dest.root)?;
+        std::io::copy(&mut fs::File::open(&src_file)?, temp.as_file_mut())?;
+        let new_idx = dest.import(temp.path())?;
+        dest.assets[new_idx].name = asset.name.clone();
+        if let Some(overrides) = self.material_overrides.get(&index) {
+            dest.material_overrides.insert(new_idx, overrides.clone());
+            for (&slot, &edits) in overrides {
+                if let Some(mat) = dest.assets[new_idx].mesh.materials.get_mut(slot) {
+                    if edits.valid() {
+                        edits.apply(mat);
+                    }
+                }
+            }
+        }
+        dest.save()?;
+        Ok(new_idx)
     }
 
     pub(crate) fn install_retargeted_clip(

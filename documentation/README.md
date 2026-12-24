@@ -6,6 +6,7 @@
 | [Projects and files](projects-and-files.md) | Levels, imports, recovery, and archives |
 | [Interchange acceptance](interchange-acceptance.md) | Format priorities and cross-application validation |
 | [Editor and scene tools](editor-and-scene.md) | Viewport, Outliner, materials, modeling, terrain, lighting and effects |
+| [Unreal Engine reference](unreal-reference.md) | Official Epic documentation for feature and UI work |
 | [Particle emitters](particles.md) | Timed bursts, seeded motion, and floor bounce |
 | [Landscape and environment](landscape-environment-editor.md) | Landscape, weather, seasons and HDRI |
 | [Baked room lighting](room-lighting.md) | Local diffuse bounce and rough reflections |

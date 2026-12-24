@@ -104,7 +104,7 @@ impl Editor {
                     "Sequence Validator", "Movie Render Queue", "Content Browser", "Content Drawer", "Details",
                     "Property Matrix",
                     "Media", "Outliner", "Viewports", "World Partition", "Color Grading", "Post Effects", "Layers", "Levels",
-                    "Place Actors", "World Settings", "Asset Editors", "Hierarchical LOD Outliner", "Light Mixer", "Environment Light Mixer",
+                    "Place Actors", "World Settings", "Asset Editors", "Asset Tools", "Hierarchical LOD Outliner", "Light Mixer", "Environment Light Mixer",
                     "Console Variables", "Variant Manager", "Camera Shake Previewer", "Take Recorder", "Takes Browser",
                     "Media Plate", "Import Still Image"]);
                 if level_matches { menu_section(ui, "LEVEL EDITOR"); }
@@ -193,17 +193,34 @@ impl Editor {
                 if m(&["Level Editor", "Color Grading"]) {
                     if button(ui, "Color Grading", false, "window-color") { self.open_color_grading_settings(); }
                 }
-                if m(&["Level Editor", "Console Variables"]) { unavailable(ui, "Console Variables"); }
+                if m(&["Level Editor", "Console Variables"])
+                    && button(ui, "Console Variables", self.console_vars.open, "window-cvars")
+                {
+                    self.console_vars.open = !self.console_vars.open;
+                }
                 if m(&["Level Editor", "Environment Light Mixer"])
                     && button(ui, "Environment Light Mixer", self.environment_mixer.open, "window-environment-mixer") {
                     self.environment_mixer.open = !self.environment_mixer.open;
                 }
-                if m(&["Level Editor", "Hierarchical LOD Outliner"]) { unavailable(ui, "Hierarchical LOD Outliner"); }
+                if m(&["Level Editor", "Asset Tools"])
+                    && button(ui, "Asset Tools (Refs / Size / Audit)", self.asset_tools.open, "window-asset-tools")
+                {
+                    self.open_asset_tools(super::asset_tools::AssetToolTab::ReferenceViewer, self.selected_asset);
+                }
+                if m(&["Level Editor", "Hierarchical LOD Outliner"])
+                    && button(ui, "Hierarchical LOD Outliner", self.hlod_outliner.open, "window-hlod")
+                {
+                    self.hlod_outliner.open = !self.hlod_outliner.open;
+                }
                 if m(&["Level Editor", "Layers"]) { unavailable(ui, "Layers"); }
                 if m(&["Level Editor", "Levels"]) {
                     if button(ui, "Levels", false, "window-levels") { self.file_command(commands::Action::LevelOpen); }
                 }
-                if m(&["Level Editor", "Light Mixer"]) { unavailable(ui, "Light Mixer"); }
+                if m(&["Level Editor", "Light Mixer"])
+                    && button(ui, "Light Mixer", self.light_mixer.open, "window-light-mixer")
+                {
+                    self.light_mixer.open = !self.light_mixer.open;
+                }
                 if m(&["Level Editor", "Place Actors"]) {
                     if button(ui, "Place Actors", self.add_menu.panel_open, "window-place") { self.add_menu.panel_open = !self.add_menu.panel_open; }
                 }
@@ -214,7 +231,11 @@ impl Editor {
                 if m(&["Level Editor", "Asset Editors"]) { self.asset_editor_menu(ui); }
                 if m(&["Log", "Output Log", "Message Log", "Device Output Log"]) {
                     menu_section(ui, "LOG");
-                    if m(&["Log", "Device Output Log"]) { unavailable(ui, "Device Output Log"); }
+                    if m(&["Log", "Device Output Log"])
+                        && button(ui, "Device Output Log", self.device_log.open, "window-device-log")
+                    {
+                        self.device_log.open = !self.device_log.open;
+                    }
                     if m(&["Log", "Message Log"]) && button(ui, "Message Log", self.window_ui.message_log, "window-messages") {
                         self.window_ui.message_log = !self.window_ui.message_log;
                     }

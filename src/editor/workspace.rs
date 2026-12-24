@@ -267,7 +267,7 @@ pub(super) struct Workspace {
     lighting_collapsed: bool,
     hlod_open: bool,
     hlod_layer_open: bool,
-    hlod_selected: Option<[i32; 2]>,
+    pub(super) hlod_selected: Option<[i32; 2]>,
     hlod_page: u8,
     folder_closed: std::collections::BTreeSet<u32>,
     folder_selected: Option<u32>,
@@ -2009,17 +2009,17 @@ fn record(_ui: &egui::Ui, _name: &'static str, _r: &egui::Response) {
 const HLOD_CELL_SIZE: f32 = 64.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct GridCell([i32; 2]);
+pub(super) struct GridCell(pub(super) [i32; 2]);
 
 impl GridCell {
-    fn at(position: Vec3) -> Self {
+    pub(super) fn at(position: Vec3) -> Self {
         Self([
             (position.x / HLOD_CELL_SIZE).floor() as i32,
             (position.z / HLOD_CELL_SIZE).floor() as i32,
         ])
     }
 
-    fn center(self) -> Vec3 {
+    pub(super) fn center(self) -> Vec3 {
         let [x, z] = self.0;
         Vec3::new(
             (x as f32 + 0.5) * HLOD_CELL_SIZE,
@@ -2028,14 +2028,14 @@ impl GridCell {
         )
     }
 
-    fn label(self) -> String {
+    pub(super) fn label(self) -> String {
         let [x, y] = self.0;
         format!("HLOD0_Instancing/OpenWorld_MainGrid_L0_X{x}_Y{y}_Z0")
     }
 }
 
 impl Editor {
-    fn hlod_cells(&self) -> std::collections::BTreeMap<[i32; 2], usize> {
+    pub(super) fn hlod_cells(&self) -> std::collections::BTreeMap<[i32; 2], usize> {
         let mut cells = std::collections::BTreeMap::new();
         let Some((actor, record)) = self
             .project

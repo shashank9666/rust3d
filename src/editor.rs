@@ -2,6 +2,7 @@ mod add_menu;
 mod animation_workspace;
 mod asset_editors;
 mod asset_modes;
+mod asset_tools;
 mod autosave;
 mod baked_lighting;
 mod room_lighting;
@@ -32,6 +33,7 @@ mod terrain_mode;
 mod workspace;
 mod window_menu;
 mod widget_ui;
+mod world_panels;
 
 use crate::sequence::{Pose, Transport};
 use crate::{launcher::Page, settings::EditorSettings};
@@ -241,6 +243,11 @@ pub struct Editor {
     environment_mixer: environment_mixer::EnvironmentMixer,
     environment_probe_ui: environment_probe_ui::EnvironmentProbeUi,
     property_matrix: property_matrix::PropertyMatrixUi,
+    asset_tools: asset_tools::AssetToolsUi,
+    light_mixer: world_panels::LightMixerUi,
+    hlod_outliner: world_panels::HlodOutlinerUi,
+    console_vars: world_panels::ConsoleVarsUi,
+    device_log: world_panels::DeviceLogUi,
     preferences: Option<EditorSettings>,
     preferences_error: Option<String>,
     project_settings: project_settings::ProjectSettingsUi,
@@ -869,6 +876,11 @@ impl Editor {
             environment_mixer: Default::default(),
             environment_probe_ui: Default::default(),
             property_matrix: Default::default(),
+            asset_tools: Default::default(),
+            light_mixer: Default::default(),
+            hlod_outliner: Default::default(),
+            console_vars: Default::default(),
+            device_log: Default::default(),
             preferences: None,
             preferences_error: None,
             project_settings: Default::default(),
@@ -955,6 +967,8 @@ impl Editor {
             Ok(index) => {
                 let asset = &self.project.assets[index];
                 self.meshes.push(self.gpu.upload(&asset.mesh));
+                self.track_imported_source(index, &path);
+                let asset = &self.project.assets[index];
                 self.status = (
                     true,
                     format!("Imported {} · select Add to Scene to place it", asset.name),
@@ -2344,6 +2358,7 @@ impl Editor {
                                     }
                                 }
                             });
+                            self.content_browser_collections_sidebar(ui);
                         });
                     });
                 },
@@ -2369,6 +2384,28 @@ impl Editor {
                     if tool(ui, Icon::Save, "Save All", true).clicked() {
                         self.save();
                     }
+                    ui.menu_button("Tools", |ui| {
+                        if ui.button("Reference Viewer...").clicked() {
+                            self.open_asset_tools(asset_tools::AssetToolTab::ReferenceViewer, self.selected_asset);
+                            ui.close_menu();
+                        }
+                        if ui.button("Size Map...").clicked() {
+                            self.open_asset_tools(asset_tools::AssetToolTab::SizeMap, self.selected_asset);
+                            ui.close_menu();
+                        }
+                        if ui.button("Audit & Redirectors...").clicked() {
+                            self.open_asset_tools(asset_tools::AssetToolTab::AuditRedirectors, self.selected_asset);
+                            ui.close_menu();
+                        }
+                        if ui.button("Collections & Smart Filters...").clicked() {
+                            self.open_asset_tools(asset_tools::AssetToolTab::Collections, self.selected_asset);
+                            ui.close_menu();
+                        }
+                        if ui.button("Auto-Reimport Watcher...").clicked() {
+                            self.open_asset_tools(asset_tools::AssetToolTab::WatchReimport, self.selected_asset);
+                            ui.close_menu();
+                        }
+                    });
                     ui.separator();
 
                     ui.weak("All >");
@@ -2489,14 +2526,16 @@ impl Editor {
                         _ => {}
                     }
                 }
-                for (i, asset) in self.project.assets.iter().enumerate() {
+                for i in 0..self.project.assets.len() {
+                    let asset = &self.project.assets[i];
                     use crate::project::Builtin;
                     if !match path {
                         ContentPath::Model(index, _) => index == i,
                         ContentPath::Landscape => asset.builtin == Some(Builtin::Landscape),
                         ContentPath::Root if filter.is_empty() && kind == ContentKind::All => asset.builtin == Some(Builtin::Stage),
                         ContentPath::Root => asset.builtin != Some(Builtin::SceneProxy),
-                    } {
+                    } || !self.asset_matches_browser_filters(i)
+                    {
                         continue;
                     }
                     let owner_matches = asset.name.to_lowercase().contains(&filter);
@@ -2628,23 +2667,27 @@ impl Editor {
                         .data_mut(|d| d.insert_temp(egui::Id::new(("test-asset-tile", i)), r));
 
                     let landscape = asset.builtin == Some(crate::project::Builtin::Landscape);
-                    let tip = if asset.animation_only() {
+                    let is_builtin = asset.builtin.is_some();
+                    let is_anim_only = asset.animation_only();
+                    let asset_title = asset.name.clone();
+                    let tip = if is_anim_only {
                         "Animation source only. Apply to a humanoid via the Sequencer Animation track."
                     } else if landscape {
                         "Select the scene landscape. Use Landscape mode to edit its surface."
-                    } else if asset.builtin.is_some() {
+                    } else if is_builtin {
                         "Drag into the viewport to place."
                     } else {
                         "Drag into the viewport to place, or double-click to open Static Mesh Editor."
                     };
-                    let res = res.on_hover_text(format!("{}\n{tip}", asset.name));
+                    let res = res.on_hover_text(format!("{asset_title}\n{tip}"));
+                    res.context_menu(|ui| self.content_browser_asset_context_menu(ui, i));
                     if res.clicked() || res.double_clicked() {
                         if landscape {
                             self.selected_asset = None;
                             self.selected_actor = self.project.terrain_actor();
                         } else { self.selected_asset = Some(i); }
                     }
-                    if res.double_clicked() && asset.builtin.is_none() && !asset.animation_only() { inspect_mesh=Some(i); }
+                    if res.double_clicked() && !is_builtin && !is_anim_only { inspect_mesh=Some(i); }
                 }
             });
             if !any {
@@ -3815,8 +3858,13 @@ impl Editor {
                 && !self.show_import
                 && self.preferences.is_none()
             {
+                let time_scale = if self.console_vars.time_scale > 0. {
+                    self.console_vars.time_scale
+                } else {
+                    1.
+                };
                 self.transport
-                    .tick(ctx.input(|i| i.stable_dt), self.project.sequence.fps);
+                    .tick(ctx.input(|i| i.stable_dt) * time_scale, self.project.sequence.fps);
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64(
                     1. / f64::from(self.project.sequence.fps),
                 ));
@@ -3864,6 +3912,9 @@ impl Editor {
         self.draw_asset_editors(ctx);
         self.post_effects_window(ctx);
         self.property_matrix_window(ctx);
+        self.poll_asset_watcher();
+        self.asset_tools_window(ctx);
+        self.draw_phase2_world_panels(ctx);
         self.vrm_pose_panel(ctx);
         self.movie_export_ui(ctx);
         self.model_export_ui(ctx);

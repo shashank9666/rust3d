@@ -1885,6 +1885,20 @@ struct PreviewLight {
     shadow_optics: [f32; 4],
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct DeviceInfo {
+    pub name: String,
+    pub backend: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub device_type: String,
+    pub driver: String,
+    pub driver_info: String,
+    pub max_texture_2d: u32,
+    pub msaa4: bool,
+    pub lakes: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ViewMode {
@@ -2747,6 +2761,23 @@ impl Viewport {
 
     pub(crate) fn supports_lakes(&self) -> bool {
         crate::water::supported(self.state.adapter.get_info().backend)
+    }
+
+    pub(crate) fn device_info(&self) -> DeviceInfo {
+        let info = self.state.adapter.get_info();
+        let limits = self.state.device.limits();
+        DeviceInfo {
+            name: info.name,
+            backend: format!("{:?}", info.backend),
+            vendor_id: info.vendor,
+            device_id: info.device,
+            device_type: format!("{:?}", info.device_type),
+            driver: info.driver,
+            driver_info: info.driver_info,
+            max_texture_2d: limits.max_texture_dimension_2d,
+            msaa4: self.msaa4_supported,
+            lakes: crate::water::supported(info.backend),
+        }
     }
 
     pub(crate) fn render_state(&self) -> egui_wgpu::RenderState {

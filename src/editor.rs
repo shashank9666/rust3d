@@ -305,6 +305,12 @@ pub(crate) fn theme(ctx: &egui::Context) {
     visual.widgets.active.bg_fill = C::from_rgb(0, 83, 157);
     visual.widgets.active.weak_bg_fill = visual.widgets.active.bg_fill;
     ctx.set_visuals(visual);
+    ctx.style_mut(|style| {
+        style.spacing.button_padding = egui::vec2(6., 3.);
+        style.spacing.item_spacing = egui::vec2(6., 4.);
+        style.interaction.resize_grab_radius_side = 7.;
+        style.interaction.resize_grab_radius_corner = 11.;
+    });
 }
 
 fn surface(fill: C, margin: i8) -> egui::Frame {
@@ -1867,38 +1873,38 @@ impl Editor {
     fn content(&mut self, ctx: &egui::Context) {
         let dock = self.settings.browser_dock;
         if dock == 4 || dock == 5 {
-            let panel = if dock == 4 {
-                egui::SidePanel::left("content_browser_left")
-            } else {
-                egui::SidePanel::right("content_browser_right")
-            };
-            let max_width = (ctx.screen_rect().width() * 0.38).clamp(270., 520.);
-            panel.resizable(true)
-                .default_width(max_width.min(405.))
-                .width_range(260. ..=max_width)
+            use workspace::DockPanel;
+            let slot = if dock == 4 { DockPanel::BrowserLeft } else { DockPanel::BrowserRight };
+            let panel = if dock == 4 { egui::SidePanel::left(slot.key()) }
+                else { egui::SidePanel::right(slot.key()) };
+            let max_width = (ctx.available_rect().width() * 0.48).clamp(260., 620.);
+            let width = self.dock_size(slot, 405., 260., max_width);
+            let response = panel.resizable(false).exact_width(width)
                 .frame(surface(PANEL, 5))
-                .show(ctx, |ui| self.docked_content_ui(ui, true));
+                .show(ctx, |ui| self.docked_content_ui(&mut workspace::dock_body(ui), true)).response;
+            self.dock_grip(slot, &response, 260., max_width);
         } else {
-            let panel = if dock == 1 {
-                egui::TopBottomPanel::top("content_browser_top")
-            } else {
-                egui::TopBottomPanel::bottom("content_browser")
-            };
-            panel.resizable(true)
-                .default_height(221.)
-                .height_range(155. ..=340.)
+            use workspace::DockPanel;
+            let slot = if dock == 1 { DockPanel::BrowserTop } else { DockPanel::BrowserBottom };
+            let panel = if dock == 1 { egui::TopBottomPanel::top(slot.key()) }
+                else { egui::TopBottomPanel::bottom(slot.key()) };
+            let max_height = (ctx.available_rect().height() * 0.45).clamp(155., 480.);
+            let height = self.dock_size(slot, 221., 155., max_height);
+            let response = panel.resizable(false).exact_height(height)
                 .frame(surface(PANEL, 5))
-                .show(ctx, |ui| self.docked_content_ui(ui, false));
+                .show(ctx, |ui| self.docked_content_ui(&mut workspace::dock_body(ui), false)).response;
+            self.dock_grip(slot, &response, 155., max_height);
         }
     }
 
     fn docked_content_ui(&mut self, ui: &mut egui::Ui, narrow: bool) {
         let grab = ui.horizontal(|ui| {
-            let grab = ui
-                .add(egui::Label::new("Content Browser").sense(Sense::drag()))
+            let width = (ui.available_width() - 36.).max(40.);
+            let grab = ui.add_sized([width, 25.], egui::Label::new(RichText::new("Content Browser").strong())
+                .halign(egui::Align::LEFT).sense(Sense::click_and_drag()))
                 .on_hover_cursor(egui::CursorIcon::Grab)
-                .on_hover_text("Drag to float or drop near any screen edge to dock.");
-            if narrow && ui.small_button("x").on_hover_text("Close Content Browser").clicked() {
+                .on_hover_text("Drag this header to float. Drop near any screen edge to dock.");
+            if ui.small_button("×").on_hover_text("Close Content Browser").clicked() {
                 self.show_content = false;
             }
             grab

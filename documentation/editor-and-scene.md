@@ -35,3 +35,13 @@ Hold the right mouse button over the viewport and scroll to tune flight speed.
 Open **Edit > Undo History** and select a recorded state to jump straight to it.
 You can move backward or forward without repeating Undo or Redo. Making a new
 edit discards later states. Landscape sculpts still have separate Undo/Redo.
+
+
+### Workspace panels
+
+- Drag the dotted edge of the **Inspector**, **Sequencer**, or a docked **Content Browser** to resize.
+- Drag the divider between **Outliner** and **Details** to adjust their split, or double-click it to reset.
+- Drag the **Content Browser** title bar to float it; drop near an edge to dock it there.
+- Drag the **Sequencer** title out or double-click it to open the floating, resizable **Animation Editor**. Choose **Dock Timeline** to return.
+- The **Character Rig & Face** window moves by its title bar and resizes from its edges or corners.
+- Active and named workspace layouts remember panel sizes. **Window → Load Layout → Default Editor Layout** clears the custom sizes.

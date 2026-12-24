@@ -414,7 +414,12 @@ impl Editor {
             return;
         }
         egui::Window::new("Character Rig & Face")
-            .default_width(378.)
+            .default_size([405., 535.])
+            .min_size([290., 240.])
+            .max_size((ctx.screen_rect().size() - egui::vec2(24., 44.)).max(egui::vec2(290., 240.)))
+            .constrain_to(ctx.screen_rect())
+            .resizable(true)
+            .collapsible(false)
             .open(&mut open)
             .show(ctx, |ui| {
                 let Some(actor) = self.selected_actor else { ui.weak("Select a rigged character."); return; };
@@ -424,7 +429,10 @@ impl Editor {
                     return;
                 };
                 let frame = self.transport.frame();
-                ui.label(format!("{} · Frame {frame:04}", item.name));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&item.name).strong());
+                    ui.weak(format!("Frame {frame:04}"));
+                });
                 ui.weak("Sliders key the current frame over the underlying clip.");
                 let page_id = egui::Id::new(RIG_PAGE);
                 let mut page = ctx.data(|d| d.get_temp::<RigPage>(page_id)).unwrap_or_default();
@@ -435,6 +443,7 @@ impl Editor {
                     ui.selectable_value(&mut page, RigPage::Library, "Pose Library");
                 });
                 ctx.data_mut(|d| d.insert_temp(page_id, page));
+                ui.separator();
                 let mut changed = None;
                 let mut batch = None;
                 let mut smooth_face = item.smooth_face;
@@ -442,7 +451,8 @@ impl Editor {
                 let mut import = false;
                 let face_id = ui.id().with("face-page");
                 let mut face = ctx.data(|d| d.get_temp::<FacePage>(face_id)).unwrap_or_default();
-                egui::ScrollArea::vertical().max_height(460.).show(ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false])
+                    .max_height(ui.available_height().max(80.)).show(ui, |ui| {
                     if page == RigPage::Body { ui.group(|ui| {
                         let available: Vec<_> = Body::ALL.into_iter().filter(|&j| rig.body_pose.supports(j)).collect();
                         ui.small(format!("{} pose controls mapped on this avatar", available.len()));

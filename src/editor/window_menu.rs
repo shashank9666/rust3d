@@ -60,6 +60,7 @@ fn default_layout(classic: bool) -> LayoutPreset {
         browser_visible: classic,
         sidebar_visible: true,
         outliner_fraction: None,
+        panel_sizes: Default::default(),
         hide_outliner: false,
         hide_details: false,
         hide_viewport_toolbar: false,

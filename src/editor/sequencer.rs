@@ -450,12 +450,16 @@ impl Editor {
             self.animation_editor(ctx);
             return;
         }
-        egui::TopBottomPanel::bottom("sequencer")
-            .resizable(true)
-            .height_range(152. ..=300.)
-            .default_height(205.)
-            .frame(surface(PANEL, 4))
-            .show(ctx, |ui| self.sequencer_body(ui));
+        let slot = super::workspace::DockPanel::Sequencer;
+        let available = ctx.available_rect().height();
+        let max = (available * 0.59).clamp(152., 540.);
+        let height = self.dock_size(slot, 205., 152., max);
+        let response = egui::TopBottomPanel::bottom(slot.key())
+            .resizable(false)
+            .exact_height(height)
+            .frame(surface(PANEL, 5))
+            .show(ctx, |ui| self.sequencer_body(&mut super::workspace::dock_body(ui))).response;
+        self.dock_grip(slot, &response, 152., max);
         self.transform_curve_window(ctx);
     }
 
@@ -1530,13 +1534,27 @@ impl Editor {
         let bound = selected.is_some_and(|i| self.project.sequence.tracks.contains_key(&i));
         ui.horizontal(|ui| {
             glyph(ui, Icon::Scene, 14., DIM);
-            ui.label(RichText::new("Sequencer").strong());
+            if self.animation_workspace.detached {
+                ui.label(RichText::new("Sequencer").strong());
+            } else {
+                let title = ui.add(egui::Label::new(RichText::new("Sequencer").strong())
+                    .sense(Sense::click_and_drag()))
+                    .on_hover_cursor(egui::CursorIcon::Grab)
+                    .on_hover_text("Drag out of the timeline or double-click to open the floating Animation Editor.");
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-seq-drag-title"), title.rect));
+                if title.double_clicked() || (title.drag_stopped() && ui.ctx().pointer_interact_pos()
+                    .is_some_and(|p| p.distance(title.rect.center()) > 38.)) {
+                    self.open_animation_editor();
+                    ui.ctx().request_repaint();
+                }
+            }
             ui.separator();
             ui.label("Shot_1");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .small_button("Ã—")
-                    .on_hover_text("Close Sequencer")
+                    .small_button("Hide")
+                    .on_hover_text("Hide Sequencer")
                     .clicked()
                 {
                     self.toggle_sequencer();

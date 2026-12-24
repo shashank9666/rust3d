@@ -281,11 +281,117 @@ pub(super) struct Workspace {
     landscape_expanded: std::collections::BTreeSet<usize>,
     landscape_proxy: Option<(usize, [usize; 2])>,
     outliner_fraction: Option<f32>,
+    panel_sizes: [Option<f32>; 6],
     #[cfg(test)]
     layout_name: String,
     pub(super) log_open: bool,
     last: Option<(bool, String)>,
     pub(super) log: std::collections::VecDeque<(bool, String)>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum DockPanel {
+    Inspector,
+    Sequencer,
+    BrowserLeft,
+    BrowserRight,
+    BrowserTop,
+    BrowserBottom,
+}
+
+impl DockPanel {
+    pub(super) fn key(self) -> &'static str {
+        match self {
+            Self::Inspector => "scene_inspector",
+            Self::Sequencer => "sequencer",
+            Self::BrowserLeft => "content_browser_left",
+            Self::BrowserRight => "content_browser_right",
+            Self::BrowserTop => "content_browser_top",
+            Self::BrowserBottom => "content_browser",
+        }
+    }
+
+    fn across(self) -> bool {
+        matches!(self, Self::Inspector | Self::BrowserLeft | Self::BrowserRight)
+    }
+
+    fn grip(self, r: Rect) -> Pos2 {
+        match self {
+            Self::Inspector | Self::BrowserRight => r.left_center(),
+            Self::BrowserLeft => r.right_center(),
+            Self::Sequencer | Self::BrowserBottom => r.center_top(),
+            Self::BrowserTop => r.center_bottom(),
+        }
+    }
+}
+
+/// A dock reserves exactly its viewport space. Long rows may scroll or clip,
+/// but cannot grow the native panel behind the user's resize grip.
+pub(super) fn dock_body(ui: &mut egui::Ui) -> egui::Ui {
+    let rect = ui.available_rect_before_wrap();
+    ui.allocate_space(rect.size());
+    let mut child = ui.new_child(egui::UiBuilder::new().id_salt("dock-body").max_rect(rect));
+    child.set_clip_rect(ui.clip_rect().intersect(rect));
+    child
+}
+
+impl Editor {
+    pub(super) fn dock_size(&self, panel: DockPanel, default: f32, min: f32, max: f32) -> f32 {
+        self.chrome.panel_sizes[panel as usize].unwrap_or(default).clamp(min, max)
+    }
+
+    pub(super) fn dock_grip(&mut self, panel: DockPanel, response: &egui::Response, min: f32, max: f32) {
+        let ctx = &response.ctx;
+        let center = panel.grip(response.rect);
+        let across = panel.across();
+        let extent = if across { Vec2::new(14., 48.) } else { Vec2::new(48., 14.) };
+        let resize = egui::Area::new(egui::Id::new(("dock-resize", panel.key())))
+            .fixed_pos(center - extent * 0.5)
+            .constrain(false)
+            .movable(false)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let (rect, handle) = ui.allocate_exact_size(extent, Sense::click_and_drag());
+                let active = handle.hovered() || handle.dragged();
+                let color = if active { ACCENT } else { DIM };
+                let dir = if across { Vec2::Y } else { Vec2::X };
+                for n in -1..=1 {
+                    ui.painter().circle_filled(rect.center() + dir * (n as f32 * 5.), 1.25, color);
+                }
+                handle.on_hover_cursor(if across { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical })
+                    .on_hover_text("Drag to resize. Double-click for the default size.")
+            }).inner;
+        #[cfg(test)]
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(("test-dock-grip", panel.key())), resize.rect.center()));
+        let size = &mut self.chrome.panel_sizes[panel as usize];
+        let gesture = resize.id.with("drag-origin");
+        if resize.double_clicked() {
+            *size = None;
+            self.persist_layout_settings();
+            ctx.request_repaint();
+        } else if resize.dragged() || resize.drag_stopped() {
+            if let (Some(pointer), Some(origin)) =
+                (resize.interact_pointer_pos(), ctx.input(|i| i.pointer.press_origin())) {
+                let rendered = if across { response.rect.width() } else { response.rect.height() };
+                let start = ctx.data_mut(|d| {
+                    if resize.drag_started() { d.insert_temp(gesture, rendered); }
+                    *d.get_temp_mut_or_insert_with(gesture, || rendered)
+                });
+                let delta = match panel {
+                    DockPanel::Inspector | DockPanel::BrowserRight => origin.x - pointer.x,
+                    DockPanel::BrowserLeft => pointer.x - origin.x,
+                    DockPanel::Sequencer | DockPanel::BrowserBottom => origin.y - pointer.y,
+                    DockPanel::BrowserTop => pointer.y - origin.y,
+                };
+                *size = Some((start + delta).clamp(min, max));
+                ctx.request_repaint();
+            }
+            if resize.drag_stopped() {
+                ctx.data_mut(|d| d.remove::<f32>(gesture));
+                self.persist_layout_settings();
+            }
+        }
+    }
 }
 
 fn strip(ui: &mut egui::Ui, color: C, height: f32, f: impl FnOnce(&mut egui::Ui)) {
@@ -589,31 +695,10 @@ impl Editor {
                     if fx.clicked() {
                         self.open_post_effects(ctx);
                     }
-                    let rig = ui.button("Rig & Face").on_hover_text("Open bones, IK and facial expression controls");
-                    record(ui, "test-toolbar-rig-face", &rig);
-                    if rig.clicked() { self.open_character_rig(ctx); }
-                    ui.toggle_value(&mut self.gizmo.fk_enabled, "Rig Gizmos")
-                        .on_hover_text("Show FK bones with the selected avatar's IK targets and poles. Shift-click a bone when it overlaps an IK handle.");
-                    if self.gizmo.fk_enabled {
-                        if let Some(index) = self.selected_actor.filter(|&i| self.project.actors.get(i)
-                            .and_then(|a| self.project.assets.get(a.asset))
-                            .is_some_and(|a| a.mesh.rig.as_ref().is_some_and(|r|
-                                crate::pose_ik::Foot::ALL.into_iter().any(|f| r.supports_foot(f))))) {
-                            ui.menu_button("Foot Pins", |ui| {
-                                ui.weak("Pin either foot before moving or rotating the pelvis.");
-                                self.foot_plants_menu(ui, index, self.transport.frame(), None);
-                            });
-                        }
-                        let mut show_ik = !self.gizmo.ik_hidden;
-                        if ui.toggle_value(&mut show_ik, "IK Handles").on_hover_text("Show hand and foot targets and elbow/knee poles alongside the bones").changed() {
-                            self.gizmo.ik_hidden = !show_ik;
-                        }
-                    }
-                    if ui.button("Face").on_hover_text("Open expression sliders, blend shapes and eye behavior").clicked() {
-                        self.open_character_face(ctx);
-                    }
-                    if ui.button("Hands").on_hover_text("Open left/right hand presets and individual finger curls").clicked() {
-                        self.open_character_hands(ctx);
+                    if ui.available_width() < 650. {
+                        ui.menu_button("Character", |ui| self.character_toolbar(ui, true));
+                    } else {
+                        self.character_toolbar(ui, false);
                     }
                     ui.separator();
                     let playing = self.transport.playing;
@@ -655,6 +740,40 @@ impl Editor {
                     }
                 });
             });
+    }
+
+    fn character_toolbar(&mut self, ui: &mut egui::Ui, in_menu: bool) {
+        let rig = ui.button("Rig & Face").on_hover_text("Open bones, IK and facial expression controls");
+        record(ui, "test-toolbar-rig-face", &rig);
+        if rig.clicked() {
+            self.open_character_rig(ui.ctx());
+            if in_menu { ui.close_menu(); }
+        }
+        ui.toggle_value(&mut self.gizmo.fk_enabled, "Rig Gizmos")
+            .on_hover_text("Show FK bones with the selected avatar's IK targets and poles. Shift-click a bone when it overlaps an IK handle.");
+        if self.gizmo.fk_enabled {
+            if let Some(index) = self.selected_actor.filter(|&i| self.project.actors.get(i)
+                .and_then(|a| self.project.assets.get(a.asset))
+                .is_some_and(|a| a.mesh.rig.as_ref().is_some_and(|r|
+                    crate::pose_ik::Foot::ALL.into_iter().any(|f| r.supports_foot(f))))) {
+                ui.menu_button("Foot Pins", |ui| {
+                    ui.weak("Pin either foot before moving or rotating the pelvis.");
+                    self.foot_plants_menu(ui, index, self.transport.frame(), None);
+                });
+            }
+            let mut show_ik = !self.gizmo.ik_hidden;
+            if ui.toggle_value(&mut show_ik, "IK Handles").on_hover_text("Show hand and foot targets and elbow/knee poles alongside the bones").changed() {
+                self.gizmo.ik_hidden = !show_ik;
+            }
+        }
+        if ui.button("Face").on_hover_text("Open expression sliders, blend shapes and eye behavior").clicked() {
+            self.open_character_face(ui.ctx());
+            if in_menu { ui.close_menu(); }
+        }
+        if ui.button("Hands").on_hover_text("Open left/right hand presets and individual finger curls").clicked() {
+            self.open_character_hands(ui.ctx());
+            if in_menu { ui.close_menu(); }
+        }
     }
 
     pub(super) fn view_mode_shortcuts(&mut self, ctx: &egui::Context) {
@@ -1190,9 +1309,13 @@ impl Editor {
                 self.actors_search.clear();
             }
         }
-        egui::SidePanel::right("scene_inspector")
-            .default_width((ctx.screen_rect().width() * 0.265).clamp(235., 560.))
-            .width_range(210. ..=600.)
+        let panel = DockPanel::Inspector;
+        let max_width = (ctx.screen_rect().width() * 0.50).clamp(235., 720.);
+        let default_width = (ctx.screen_rect().width() * 0.265).clamp(235., 560.);
+        let width = self.dock_size(panel, default_width, 205., max_width);
+        let response = egui::SidePanel::right(panel.key())
+            .exact_width(width)
+            .resizable(false)
             .frame(egui::Frame::new().fill(TAB).inner_margin(egui::Margin {
                 left: 4,
                 right: 4,
@@ -1200,6 +1323,8 @@ impl Editor {
                 bottom: 0,
             }))
             .show(ctx, |ui| {
+                let mut body = dock_body(ui);
+                let ui = &mut body;
                 ui.spacing_mut().item_spacing.y = 0.;
                 let region_height = ui.available_height();
                 let split = self.chrome.outliner_fraction.unwrap_or(0.38);
@@ -1539,16 +1664,31 @@ impl Editor {
                 });
                 if !self.window_ui.hide_details {
                 let (divider, drag) =
-                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 7.), Sense::drag());
-                let drag = drag.on_hover_cursor(egui::CursorIcon::ResizeVertical);
+                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 10.), Sense::click_and_drag());
+                let drag = drag.on_hover_cursor(egui::CursorIcon::ResizeVertical)
+                    .on_hover_text("Drag to resize Outliner and Details. Double-click to reset.");
                 ui.painter()
                     .rect_filled(divider, 0., if drag.hovered() || drag.dragged() { COLUMN } else { BG });
                 ui.painter().hline(divider.center().x - 12. ..=divider.center().x + 12.,
                     divider.center().y, Stroke::new(1_f32, if drag.hovered() || drag.dragged() { ACCENT } else { DIM }));
-                if drag.dragged() && region_height > 0. {
-                    self.chrome.outliner_fraction =
-                        Some((split + drag.drag_delta().y / region_height).clamp(0.30, 0.78));
+                if drag.double_clicked() {
+                    self.chrome.outliner_fraction = None;
+                    self.persist_layout_settings();
                     ui.ctx().request_repaint();
+                } else if drag.dragged() && region_height > 0. {
+                    if let (Some(pointer), Some(origin)) =
+                        (drag.interact_pointer_pos(), ui.input(|i| i.pointer.press_origin())) {
+                        let (anchor, initial) = ui.ctx().data_mut(|d| {
+                            if drag.drag_started() { d.insert_temp(drag.id, (origin.y, split)); }
+                            *d.get_temp_mut_or_insert_with(drag.id, || (origin.y, split))
+                        });
+                        self.chrome.outliner_fraction =
+                            Some((initial + (pointer.y - anchor) / region_height).clamp(0.30, 0.78));
+                    }
+                    ui.ctx().request_repaint();
+                } else if drag.drag_stopped() {
+                    ui.ctx().data_mut(|d| d.remove::<(f32, f32)>(drag.id));
+                    self.persist_layout_settings();
                 }
                 #[cfg(test)]
                 record(ui, "test-outliner-divider", &drag);
@@ -1565,7 +1705,7 @@ impl Editor {
                         self.chrome.world = true;
                     }
                 });
-                egui::Frame::new().inner_margin(egui::Margin::symmetric(9, 7)).show(ui, |ui| {
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 5.;
                     if self.chrome.world {
                         self.world_settings_details(ui);
@@ -1574,7 +1714,8 @@ impl Editor {
                     }
                 });
                 }
-            });
+            }).response;
+        self.dock_grip(panel, &response, 205., max_width);
     }
 
     pub(super) fn workspace_error_messages(&self) -> Vec<String> {
@@ -3097,6 +3238,7 @@ impl Editor {
             browser_visible: self.show_content,
             sidebar_visible: !self.chrome.hide_sidebar,
             outliner_fraction: self.chrome.outliner_fraction,
+            panel_sizes: self.chrome.panel_sizes,
             hide_outliner: self.window_ui.hide_outliner,
             hide_details: self.window_ui.hide_details,
             hide_viewport_toolbar: self.window_ui.hide_viewport_toolbar,
@@ -3120,6 +3262,8 @@ impl Editor {
         self.drawer_open = false;
         self.chrome.hide_sidebar = !preset.sidebar_visible;
         self.chrome.outliner_fraction = preset.outliner_fraction;
+        self.chrome.panel_sizes = preset.panel_sizes;
+        self.animation_workspace.detached = false;
         self.window_ui.hide_outliner = preset.hide_outliner;
         self.window_ui.hide_details = preset.hide_details;
         self.window_ui.hide_viewport_toolbar = preset.hide_viewport_toolbar;
@@ -3198,6 +3342,7 @@ impl Editor {
             record(ui, "test-layout-reset", &reset);
             if reset.clicked() {
                 self.chrome.outliner_fraction = None;
+                self.chrome.panel_sizes = Default::default();
                 self.chrome.hide_sidebar = false;
                 self.chrome.immersive = false;
                 self.chrome.aux_zoom = [1.; 3];
@@ -3217,6 +3362,101 @@ impl Editor {
         #[cfg(not(test))]
         let _ = menu;
     }
+}
+
+
+#[test]
+#[ignore = "native wgpu adapter required"]
+fn workspace_panel_drags_persist_and_keep_the_viewport_usable() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let state = super::tests::offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let project = Project::create(dir.path(), "Workspace Resize")?;
+    let root = project.root.clone();
+    let mut app = Editor::from_project(Viewport::new(&state), project)?;
+    app.show_sequencer = true;
+    app.drawer_open = false;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let textures = std::cell::RefCell::new(egui::TexturesDelta::default());
+    let draw = |app: &mut Editor, events| {
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1470., 900.))),
+            events, ..Default::default()
+        }, |ctx| app.draw(ctx));
+        textures.borrow_mut().append(output.textures_delta);
+        output.shapes
+    };
+    let settle = |app: &mut Editor| {
+        for _ in 0..3 { draw(app, vec![]); }
+    };
+    let grip = |slot: DockPanel| ctx.data(|d| d.get_temp::<Pos2>(egui::Id::new(("test-dock-grip", slot.key()))))
+        .context("dock resize grip");
+    let rect = |id: &'static str| ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(id))).context(id);
+    let button = |pos, pressed| vec![egui::Event::PointerMoved(pos),
+        egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE }];
+    let drag = |app: &mut Editor, start: Pos2, delta: Vec2| {
+        draw(app, vec![egui::Event::PointerMoved(start)]);
+        draw(app, button(start, true));
+        for fraction in [0.35, 0.67, 1.] {
+            draw(app, vec![egui::Event::PointerMoved(start + delta * fraction)]);
+        }
+        draw(app, vec![]);
+        draw(app, button(start + delta, false));
+        settle(app);
+    };
+    settle(&mut app);
+    let initial = rect("test-viewport-rect")?;
+    let inspector = grip(DockPanel::Inspector)?;
+    drag(&mut app, inspector, Vec2::new(-94., 0.));
+    let after_width = grip(DockPanel::Inspector)?;
+    assert!((after_width.x - inspector.x + 94.).abs() < 5., "{inspector:?} -> {after_width:?}");
+    let sequencer = grip(DockPanel::Sequencer)?;
+    drag(&mut app, sequencer, Vec2::new(0., -103.));
+    let after_height = grip(DockPanel::Sequencer)?;
+    assert!((after_height.y - sequencer.y + 103.).abs() < 5., "{sequencer:?} -> {after_height:?}");
+    let outliner = rect("test-outliner-divider")?.center();
+    drag(&mut app, outliner, Vec2::new(0., 61.));
+    assert!((rect("test-outliner-divider")?.center().y - outliner.y - 61.).abs() < 5.);
+    let resized = rect("test-viewport-rect")?;
+    assert!(resized.width() < initial.width() && resized.height() < initial.height());
+    assert!(resized.width() > 820. && resized.height() > 420.);
+    assert!(app.chrome.panel_sizes[DockPanel::Inspector as usize].is_some(), "Inspector size not saved");
+    assert!(app.chrome.panel_sizes[DockPanel::Sequencer as usize].is_some(), "Sequencer size not saved");
+
+    let title = rect("test-seq-drag-title")?.center();
+    drag(&mut app, title, Vec2::new(30., -72.));
+    assert!(app.animation_workspace.detached, "Dragging the title floats the timeline");
+    let dock = rect("test-seq-dock")?.center();
+    draw(&mut app, button(dock, true));
+    draw(&mut app, button(dock, false));
+    settle(&mut app);
+    assert!(!app.animation_workspace.detached && app.show_sequencer);
+    assert!(grip(DockPanel::Sequencer)?.distance(after_height) < 3.);
+
+    let saved = app.current_layout_preset();
+    app.save_layout_preset("Wide editing", false)?;
+    let mut reopened = Editor::from_project(Viewport::new(&state), Project::open(&root)?)?;
+    assert_eq!(reopened.current_layout_preset().panel_sizes, saved.panel_sizes);
+    assert_eq!(reopened.settings.layouts["Wide editing"].panel_sizes, saved.panel_sizes);
+    let outliner = rect("test-outliner-divider")?.center();
+    settle(&mut reopened);
+    assert!(grip(DockPanel::Inspector)?.distance(after_width) < 3.);
+    assert!(grip(DockPanel::Sequencer)?.distance(after_height) < 3.);
+    assert!(rect("test-outliner-divider")?.center().distance(outliner) < 3.);
+    assert!(!reopened.dirty, "Workspace edits must not dirty the scene");
+    if let Some(file) = std::env::var_os("R3D_WORKSPACE_UI_CAPTURE") {
+        let shapes = draw(&mut reopened, vec![]);
+        super::tests::snapshot(&state, &ctx, shapes, textures.take(), [1470, 900], file)?;
+    }
+    let mut default_sizes = saved;
+    default_sizes.panel_sizes = Default::default();
+    default_sizes.outliner_fraction = None;
+    reopened.recall_layout_preset(default_sizes);
+    settle(&mut reopened);
+    assert!(grip(DockPanel::Inspector)?.x > after_width.x + 70.);
+    assert!(grip(DockPanel::Sequencer)?.y > after_height.y + 70.);
+    Ok(())
 }
 
 #[test]

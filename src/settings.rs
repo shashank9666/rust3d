@@ -26,6 +26,9 @@ pub(crate) struct LayoutPreset {
     pub browser_visible: bool,
     pub sidebar_visible: bool,
     pub outliner_fraction: Option<f32>,
+    /// Logical-point sizes of the Inspector, Sequencer, and the four Browser docks.
+    #[serde(default)]
+    pub panel_sizes: [Option<f32>; 6],
     #[serde(default)]
     pub hide_outliner: bool,
     #[serde(default)]
@@ -53,6 +56,7 @@ impl LayoutPreset {
     pub(crate) fn valid(self) -> bool {
         self.viewport_layout < 12 && self.browser_dock < 6
             && self.outliner_fraction.is_none_or(|f| (0.30..=0.78).contains(&f))
+            && self.panel_sizes.into_iter().flatten().all(|n| (120. ..=2048.).contains(&n))
     }
 }
 

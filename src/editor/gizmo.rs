@@ -49,6 +49,7 @@ pub(super) struct Gizmo {
     ik_hover: Option<IkHandle>,
     ik_drag: Option<IkDrag>,
     pub(super) fk_enabled: bool,
+    pub(super) ik_hidden: bool,
     fk_hover: Option<usize>,
     fk_drag: Option<FkDrag>,
 }
@@ -100,8 +101,9 @@ impl IkHandle {
 struct IkDrag {
     actor: usize,
     handle: IkHandle,
+    asset: usize,
     start: Vec3,
-    model: Vec3,
+    value: Vec3,
     plane: Vec3,
     normal: Vec3,
     inverse: Mat4,
@@ -119,11 +121,58 @@ const FK_COLORS: [C; 3] = [
 struct FkDrag {
     actor: usize, asset: usize, frame: u32, channel: crate::rig::body_pose::Channel,
     axis: usize, tangent: Vec2, pointer: Pos2, start: Vec3, value: Vec3, guide: Guide,
+    translation: Option<PelvisTranslation>,
+}
+
+struct PelvisTranslation {
+    basis: Mat4,
+    camera: OrbitCamera,
+    view: ViewConfig,
+}
+
+impl PelvisTranslation {
+    fn delta(&self, guide: Guide, axis: usize, from: Pos2, to: Pos2) -> Option<Vec3> {
+        let ray = |p| Editor::screen_ray(self.camera, self.view, guide.rect, p);
+        let delta = to - from;
+        if axis < 3 {
+            let direction = AXES[axis];
+            let projected = guide.axis(axis)? - guide.origin;
+            let fallback = delta.dot(projected.normalized()) * guide.radius / projected.length();
+            let amount = closest_axis(guide.world, direction, ray(to))
+                .zip(closest_axis(guide.world, direction, ray(from)))
+                .map(|(b, a)| b - a)
+                .filter(|v| v.signum() == fallback.signum() && v.abs() <= fallback.abs() * 3.)
+                .unwrap_or(fallback);
+            Some(direction * amount)
+        } else {
+            let normal = guide.matrix.row(2).truncate().normalize_or_zero();
+            let intersect = |p| {
+                let (eye, dir) = ray(p);
+                let denominator = dir.dot(normal);
+                (denominator.abs() > 1e-6).then(|| eye + dir * (guide.world - eye).dot(normal) / denominator)
+            };
+            Some(intersect(to)? - intersect(from)?)
+        }
+    }
 }
 impl FkDrag {
-    fn preview(&self, point: Pos2, snap: Option<f32>) -> Vec3 {
+    fn preview(&self, point: Pos2, settings: &EditorSettings) -> Vec3 {
         let delta = point - self.pointer;
         if delta.length_sq() <= 1. { return self.start; }
+        if let Some(translation) = &self.translation {
+            let Some(mut movement) = translation.delta(self.guide, self.axis, self.pointer, point) else {
+                return self.start;
+            };
+            if settings.translation_snap {
+                for i in 0..3 {
+                    movement[i] = snapped(movement[i], Some(settings.translation_step), -100_000. ..=100_000.);
+                }
+            }
+            let limit = self.channel.limit();
+            let value = (self.start + translation.basis.transform_vector3(movement)).clamp(Vec3::splat(-limit), Vec3::splat(limit));
+            return if self.channel.valid(value) { value } else { self.start };
+        }
+        let snap = settings.rotation_snap.then_some(settings.rotation_step);
         let r = (self.guide.radius * self.guide.rect.height() * self.guide.matrix.row(1).truncate().length()
             / (self.guide.matrix * self.guide.world.extend(1.)).w * 0.5).max(22.);
         let degrees = snapped(delta.dot(self.tangent) / r * 180. / std::f32::consts::PI, snap, -179. ..=179.);
@@ -141,6 +190,7 @@ struct FkOverlay {
     markers: Vec<FkMarker>,
     lines: Vec<(Pos2, Pos2)>,
     active: Option<(crate::rig::body_pose::Channel, usize, Guide)>,
+    pelvis_basis: Option<Mat4>,
 }
 struct FkMarker {
     channel: crate::rig::body_pose::Channel,
@@ -612,10 +662,11 @@ impl Editor {
             }
             return;
         }
+        if self.gizmo.fk_drag.is_some() && self.update_fk_gizmo(ui, rect, res, drawer_rect) { return; }
+        let prefer_fk = self.gizmo.fk_enabled && ui.input(|i| i.modifiers.shift);
+        if (!prefer_fk || self.gizmo.ik_drag.is_some())
+            && self.update_ik_gizmo(ui, rect, res, drawer_rect) { return; }
         if self.update_fk_gizmo(ui, rect, res, drawer_rect) { return; }
-        if self.update_ik_gizmo(ui, rect, res) {
-            return;
-        }
         if self.gizmo.consumed_primary
             || (!res.hovered() && !res.is_pointer_button_down_on())
             || self.show_import
@@ -682,6 +733,7 @@ impl Editor {
         if let Some((joint, value)) = self.fk_draft(actor, frame) {
             sample.body_offsets[joint as usize] = value;
         }
+        self.apply_ik_draft(actor, frame, world, &mut sample);
         let bones = rig.posed_joint_matrices(sample);
         let view_proj = camera.matrix_for(rect.aspect_ratio(), config);
         let mut markers = Vec::new();
@@ -725,12 +777,23 @@ impl Editor {
                 guide.ring_directions = marker.directions;
                 Some((marker.channel, marker.node, guide))
             });
-        Some(FkOverlay { actor, markers, lines, active })
+        let pelvis_basis = active.filter(|(c, _, _)| *c == Channel::HipsRotation)
+            .and_then(|(_, node, _)| {
+                let parent = rig.joint_parent(node).map_or(Mat4::IDENTITY, |index| bones[index]);
+                rig.body_pose.pelvis_drag_basis(parent, world)
+            });
+        Some(FkOverlay { actor, markers, lines, active, pelvis_basis })
     }
 
     pub(super) fn fk_draft(&self, actor: usize, frame: u32) -> Option<(crate::rig::body_pose::Channel, Vec3)> {
-        self.gizmo.fk_drag.as_ref().filter(|d| d.actor == actor && d.frame == frame)
+        self.gizmo.fk_drag.as_ref().filter(|d| d.actor == actor && d.frame == frame
+            && self.gizmo.fk_enabled && self.selected_actor == Some(actor)
+            && self.project.actors.get(actor).is_some_and(|a| a.asset == d.asset))
             .map(|d| (d.channel, d.value))
+    }
+
+    fn pelvis_move_mode(&self, overlay: &FkOverlay) -> bool {
+        overlay.pelvis_basis.is_some() && self.gizmo.mode == Mode::Move
     }
 
     fn update_fk_gizmo(&mut self, ui: &egui::Ui, rect: Rect, response: &egui::Response, drawer_rect: Option<Rect>) -> bool {
@@ -747,7 +810,7 @@ impl Editor {
                 && self.project.actors.get(drag.actor).is_some_and(|a| a.asset == drag.asset);
             if cancel || !valid { return true; }
             if let Some(point) = pointer {
-                drag.value = drag.preview(point, self.settings.rotation_snap.then_some(self.settings.rotation_step));
+                drag.value = drag.preview(point, &self.settings);
             }
             if down {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -769,7 +832,10 @@ impl Editor {
             .filter(|m| m.point.distance(pointer) <= if m.small { 4.5 } else { 7. })
             .min_by(|a,b| a.point.distance(pointer).total_cmp(&b.point.distance(pointer))
                 .then(a.depth.total_cmp(&b.depth)));
-        if let Some(marker) = marker {
+        let pelvis_move = self.pelvis_move_mode(&overlay);
+        let on_active_pelvis = pelvis_move && marker.is_some_and(|m|
+            self.animation_workspace.joint == Some((overlay.actor, m.node)));
+        if let Some(marker) = marker.filter(|_| !on_active_pelvis) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             if pressed && response.is_pointer_button_down_on() {
                 self.gizmo.consumed_primary = true;
@@ -780,16 +846,28 @@ impl Editor {
             return true;
         }
         if let Some((channel, _, guide)) = overlay.active {
-            if let Some(Hit::Rotate(axis, tangent)) = guide.hit(Mode::Rotate, pointer) {
+            let hit = if pelvis_move {
+                guide.hit(Mode::Move, pointer).map(|hit| (hit.axis(), Vec2::ZERO))
+            } else {
+                match guide.hit(Mode::Rotate, pointer) {
+                    Some(Hit::Rotate(axis, tangent)) => Some((axis, tangent)),
+                    _ => None,
+                }
+            };
+            if let Some((axis, tangent)) = hit {
                 self.gizmo.fk_hover = Some(axis);
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                 if pressed && response.is_pointer_button_down_on() {
                     let item = &self.project.actors[overlay.actor];
+                    let translation = overlay.pelvis_basis.filter(|_| pelvis_move).map(|basis| PelvisTranslation {
+                        basis, camera: self.camera, view: self.free_view_config(),
+                    });
+                    let channel = if translation.is_some() { crate::rig::body_pose::Channel::Pelvis } else { channel };
                     let start = crate::rig::body_pose::sample(&item.body_pose_keys, channel, frame as f32);
                     self.gizmo.consumed_primary = true;
                     self.transport.pause();
                     self.gizmo.fk_drag = Some(FkDrag { actor: overlay.actor, asset: item.asset,
-                        frame, channel, axis, tangent, pointer, start, value: start, guide });
+                        frame, channel, axis, tangent, pointer, start, value: start, guide, translation });
                 }
             }
         }
@@ -799,6 +877,7 @@ impl Editor {
     pub(super) fn paint_fk_gizmo(&self, ui: &egui::Ui, rect: Rect) {
         let Some(overlay) = self.fk_pose_overlay(rect) else { return; };
         let painter = ui.painter().with_clip_rect(rect);
+        let pelvis_move = self.pelvis_move_mode(&overlay);
         for (a,b) in overlay.lines {
             painter.line_segment([a,b], Stroke::new(3_f32, C::from_black_alpha(190)));
             painter.line_segment([a,b], Stroke::new(1.4_f32, C::from_rgba_unmultiplied(117,214,225,180)));
@@ -807,12 +886,30 @@ impl Editor {
             let selected = self.animation_workspace.joint == Some((overlay.actor, m.node));
             let r = if m.small { 3. } else { 5. };
             painter.circle_filled(m.point,r+1.4,C::from_black_alpha(220));
-            painter.circle_filled(m.point,r,if selected { C::GOLD } else { C::from_rgb(95,210,227) });
+            let color = if selected { C::GOLD } else if m.channel == crate::rig::body_pose::Channel::HipsRotation {
+                C::from_rgb(250, 124, 92)
+            } else { C::from_rgb(95,210,227) };
+            painter.circle_filled(m.point, r, color);
         }
         if let Some((channel, _, live_guide)) = overlay.active {
             let drag = self.gizmo.fk_drag.as_ref();
-            let guide = drag.map_or(live_guide, |drag| drag.guide);
+            let moving = drag.map_or(pelvis_move, |drag| drag.translation.is_some());
+            let guide = if moving { live_guide } else { drag.map_or(live_guide, |drag| drag.guide) };
             let hot = drag.map(|d| d.axis).or(self.gizmo.fk_hover);
+            if moving {
+                for (i, label) in AXIS_LABELS.into_iter().enumerate() {
+                    let Some(end) = guide.axis(i) else { continue; };
+                    let color = if hot == Some(i) { C::GOLD } else { COLORS[i] };
+                    painter.line_segment([guide.origin, end], Stroke::new(6_f32, C::BLACK));
+                    painter.arrow(guide.origin, end - guide.origin, Stroke::new(3_f32, color));
+                    painter.text(end + (end - guide.origin).normalized() * 12., egui::Align2::CENTER_CENTER,
+                        label, egui::FontId::proportional(11.), color);
+                }
+                painter.circle_stroke(guide.origin, 7., Stroke::new(2_f32, if hot == Some(3) { C::GOLD } else { C::WHITE }));
+                painter.text(guide.origin + egui::vec2(10., -60.), egui::Align2::LEFT_BOTTOM,
+                    "Pelvis Move (W)  /  Rotate (E)", egui::FontId::proportional(13.), C::WHITE);
+                return;
+            }
             for i in 0..3 {
                 let color = if hot == Some(i) { C::GOLD } else { FK_COLORS[i] };
                 for (a,b) in guide.ring(i) {
@@ -828,144 +925,126 @@ impl Editor {
         }
     }
 
-    /// World positions of the selected rig's draggable IK widgets.
+    pub(super) fn has_ik_draft(&self, actor: usize, frame: u32) -> bool {
+        self.gizmo.ik_drag.as_ref().is_some_and(|d| d.actor == actor && d.frame == frame
+            && self.selected_actor == Some(actor) && !self.gizmo.ik_hidden
+            && self.project.actors.get(actor).is_some_and(|a| a.asset == d.asset))
+    }
+
+    pub(super) fn apply_ik_draft(&self, actor: usize, frame: u32, world: Mat4, sample: &mut crate::rig::Sample) {
+        if !self.has_ik_draft(actor, frame) { return; }
+        let drag = self.gizmo.ik_drag.as_ref().unwrap();
+        let i = drag.handle.slot();
+        let value = if drag.handle.hand() { drag.value } else { world.inverse().transform_point3(drag.value) };
+        if !crate::pose_ik::valid_target(value) { return; }
+        match drag.handle {
+            IkHandle::HandTarget(0) => sample.left_hand = Some(value),
+            IkHandle::HandTarget(_) => sample.right_hand = Some(value),
+            IkHandle::HandPole(0) => sample.left_hand_pole = Some(value),
+            IkHandle::HandPole(_) => sample.right_hand_pole = Some(value),
+            IkHandle::FootTarget(_) => {
+                let old = sample.foot_targets[i].unwrap_or(crate::pose_ik::FootContact {
+                    position: value, rotation: None, toe_local: None, weight: 1.,
+                });
+                sample.foot_targets[i] = Some(crate::pose_ik::FootContact { position: value, weight: 1., ..old });
+            }
+            IkHandle::FootPole(_) => sample.foot_poles[i] = Some(value),
+        }
+    }
+
+    /// Foot controls are world-space anchors. Hands follow the actor.
     fn ik_handles(&self) -> Vec<(IkHandle, Vec3)> {
-        if self.window_ui.hide_viewport_ui || self.chrome.gizmo_hidden {
+        if self.window_ui.hide_viewport_ui || self.chrome.gizmo_hidden || self.gizmo.ik_hidden {
             return Vec::new();
         }
-        let Some(i) = self.selected_actor else {
-            return Vec::new();
-        };
-        let Some(actor) = self.project.actors.get(i).filter(|a| a.visible) else {
-            return Vec::new();
-        };
-        let Some(rig) = self
-            .project
-            .assets
-            .get(actor.asset)
-            .and_then(|asset| asset.mesh.rig.as_ref())
-        else {
-            return Vec::new();
-        };
-        let world = self.actor_visual_transform(i, actor);
+        let Some(i) = self.selected_actor else { return Vec::new(); };
+        let Some(actor) = self.project.actors.get(i).filter(|a| a.visible) else { return Vec::new(); };
+        let Some(rig) = self.project.assets.get(actor.asset).and_then(|asset| asset.mesh.rig.as_ref()) else { return Vec::new(); };
+        let world = self.widget_ui.actor_transform(i, self.actor_visual_transform(i, actor));
         let frame = self.transport.frame();
-        let sample =
-            actor.evaluated_rig_sample(rig, frame as f32, self.project.sequence.fps, || world);
+        let mut sample = actor.evaluated_rig_sample(rig, frame as f32, self.project.sequence.fps, || world);
+        self.apply_ik_draft(i, frame, world, &mut sample);
+        if let Some((channel, value)) = self.fk_draft(i, frame) {
+            sample.body_offsets[channel as usize] = value;
+        }
+        let g = rig.posed_joint_matrices(sample);
+        let inferred_pole = |chain: [usize; 3], fallback: Vec3| -> Option<Vec3> {
+            let [a,b,c] = chain.map(|n| g[n].w_axis.truncate());
+            let axis = (c-a).try_normalize()?;
+            let offset = b-a-axis*(b-a).dot(axis);
+            let alternative = (fallback-axis*fallback.dot(axis)).try_normalize().unwrap_or(Vec3::Y);
+            Some(b + offset.try_normalize().filter(|_|offset.length_squared()>0.0001).unwrap_or(alternative)
+                * (b.distance(a) + c.distance(b)).clamp(0.2, 2.) * 0.55)
+        };
         let mut handles = Vec::new();
         for foot in crate::pose_ik::Foot::ALL {
-            if !rig.supports_foot(foot) {
-                continue;
-            }
-            let target = actor
-                .foot_target_keys
-                .get(&foot)
-                .and_then(|keys| crate::pose_ik::sample_hand(keys, frame as f32))
-                .or_else(|| {
-                    rig.foot_transform(sample, foot)
-                        .map(|matrix| matrix.w_axis.truncate())
-                });
-            if let Some(target) = target {
-                handles.push((IkHandle::FootTarget(foot.slot()), world.transform_point3(target)));
-            }
-            if let Some(pole) = actor
-                .foot_pole_keys
-                .get(&foot)
-                .and_then(|keys| crate::pose_ik::sample_hand(keys, frame as f32))
-            {
-                handles.push((IkHandle::FootPole(foot.slot()), world.transform_point3(pole)));
-            }
+            let slot=foot.slot();
+            let Some(chain)=rig.ik_chain(false, slot) else { continue; };
+            let target=actor.foot_target_keys.get(&foot)
+                .and_then(|keys| crate::pose_ik::sample_hand(keys,frame as f32))
+                .or_else(|| sample.foot_targets[slot].map(|c| world.transform_point3(c.position)))
+                .unwrap_or_else(|| world.transform_point3(g[chain[2]].w_axis.truncate()));
+            handles.push((IkHandle::FootTarget(slot),target));
+            let pole=actor.foot_pole_keys.get(&foot)
+                .and_then(|keys| crate::pose_ik::sample_hand(keys,frame as f32))
+                .or_else(|| inferred_pole(chain,Vec3::Z).map(|p| world.transform_point3(p)));
+            if let Some(pole)=pole { handles.push((IkHandle::FootPole(slot),pole)); }
         }
-        for right in [false, true] {
-            if !(if right { rig.supports_right_hand() } else { rig.supports_left_hand() }) {
-                continue;
-            }
-            let (target_keys, pole_keys) = if right {
-                (&actor.right_hand_keys, &actor.right_hand_pole_keys)
-            } else {
-                (&actor.left_hand_keys, &actor.left_hand_pole_keys)
-            };
-            let mut body = sample;
-            if right {
-                body.right_hand = None;
-            } else {
-                body.left_hand = None;
-            }
-            let original = if right {
-                rig.right_hand_position(body)
-            } else {
-                rig.left_hand_position(body)
-            };
-            let target =
-                crate::pose_ik::sample_hand(target_keys, frame as f32).or(original);
-            let slot = usize::from(right);
-            if let Some(target) = target {
-                handles.push((IkHandle::HandTarget(slot), world.transform_point3(target)));
-            }
-            if let Some(pole) = crate::pose_ik::sample_hand(pole_keys, frame as f32) {
-                handles.push((IkHandle::HandPole(slot), world.transform_point3(pole)));
+        for slot in 0..2 {
+            let Some(chain)=rig.ik_chain(true, slot) else { continue; };
+            let (target,pole) = if slot==0 { (sample.left_hand,sample.left_hand_pole) }
+                else { (sample.right_hand,sample.right_hand_pole) };
+            let target=target.unwrap_or_else(||g[chain[2]].w_axis.truncate());
+            handles.push((IkHandle::HandTarget(slot),world.transform_point3(target)));
+            if let Some(pole)=pole.or_else(||inferred_pole(chain,Vec3::new(if slot==0 {1.} else {-1.},-0.25,-1.))) {
+                handles.push((IkHandle::HandPole(slot),world.transform_point3(pole)));
             }
         }
         handles
     }
 
-    /// Screen-space pick and screen-plane drag for IK widgets. Returns true
-    /// while it owns the pointer gesture.
-    fn update_ik_gizmo(&mut self, ui: &egui::Ui, rect: Rect, res: &egui::Response) -> bool {
+    /// Keep the drag transient so an undo restores the preceding timeline key in one step.
+    fn update_ik_gizmo(&mut self, ui: &egui::Ui, rect: Rect, res: &egui::Response, drawer_rect: Option<Rect>) -> bool {
         use egui::PointerButton::Primary;
-        let (pointer, pressed, down) = ui.input(|i| {
-            (
-                i.pointer.interact_pos(),
-                i.pointer.button_pressed(Primary),
-                i.pointer.button_down(Primary),
-            )
-        });
+        let (pointer, pressed, down, cancel, blocked) = ui.input(|i| (
+            i.pointer.interact_pos(), i.pointer.button_pressed(Primary), i.pointer.button_down(Primary),
+            i.key_pressed(egui::Key::Escape), i.modifiers.alt || i.pointer.secondary_down()
+        ));
         if let Some(mut drag) = self.gizmo.ik_drag.take() {
             self.gizmo.consumed_primary = true;
+            let valid = !self.gizmo.ik_hidden && self.selected_actor == Some(drag.actor)
+                && self.transport.frame() == drag.frame
+                && self.project.actors.get(drag.actor).is_some_and(|a| a.asset == drag.asset);
+            if cancel || !valid { return true; }
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-            if down {
-                if let Some(pointer) = pointer {
-                    let (eye, ray) = Self::screen_ray(drag.camera, drag.view, drag.rect, pointer);
-                    let denominator = drag.normal.dot(ray);
-                    if denominator.abs() > 1e-6 {
-                        let distance = drag.normal.dot(drag.plane - eye) / denominator;
-                        if distance > 0. {
-                            drag.model = drag.inverse.transform_point3(eye + ray * distance);
-                        }
+            if let Some(pointer) = pointer {
+                let (eye, ray) = Self::screen_ray(drag.camera, drag.view, drag.rect, pointer);
+                let denominator = drag.normal.dot(ray);
+                if denominator.abs() > 1e-6 {
+                    let distance = drag.normal.dot(drag.plane-eye)/denominator;
+                    let p = drag.inverse.transform_point3(eye+ray*distance);
+                    if distance>0. && crate::pose_ik::valid_target(p) && p.distance_squared(drag.start)>1e-10 {
+                        drag.value=p;
+                    } else if distance>0. && p.distance_squared(drag.start)<=1e-10 {
+                        drag.value=drag.start;
                     }
                 }
-                self.gizmo.ik_drag = Some(drag);
-            } else if drag.model != drag.start {
-                let slot = drag.handle.slot().min(1);
+            }
+            if down { self.gizmo.ik_drag=Some(drag); }
+            else if drag.value != drag.start {
                 match drag.handle {
                     IkHandle::FootTarget(_) | IkHandle::FootPole(_) => {
-                        let foot = crate::pose_ik::Foot::ALL[slot];
-                        self.edit_foot_ik_target(
-                            drag.actor,
-                            foot,
-                            drag.frame,
-                            Some(drag.model),
-                            false,
-                            drag.handle.pole(),
-                        );
+                        self.edit_foot_ik_target(drag.actor,crate::pose_ik::Foot::ALL[drag.handle.slot()],
+                            drag.frame,Some(drag.value),false,drag.handle.pole());
                     }
-                    IkHandle::HandTarget(_) | IkHandle::HandPole(_) => {
-                        let right = slot == 1;
-                        if drag.handle.pole() {
-                            self.edit_hand_pole(drag.actor, drag.frame, Some(drag.model), right);
-                        } else {
-                            self.edit_hand_target(
-                                drag.actor,
-                                drag.frame,
-                                Some(drag.model),
-                                false,
-                                right,
-                            );
-                        }
-                    }
+                    IkHandle::HandPole(_) => { self.edit_hand_pole(drag.actor,drag.frame,Some(drag.value),drag.handle.slot()==1); }
+                    IkHandle::HandTarget(_) => { self.edit_hand_target(drag.actor,drag.frame,Some(drag.value),false,drag.handle.slot()==1); }
                 }
             }
             return true;
         }
+        if blocked || self.show_import || self.model_export.is_some() || self.preferences.is_some()
+            || self.exit_prompt || self.project_prompt.is_some() { return false; }
         let matrix = self.camera.matrix_for(rect.aspect_ratio(), self.free_view_config());
         let nearest = |handles: Vec<(IkHandle, Vec3)>, pointer: Pos2| {
             handles
@@ -978,7 +1057,7 @@ impl Editor {
                 .min_by(|a, b| a.0.total_cmp(&b.0))
         };
         self.gizmo.ik_hover = None;
-        let Some(pointer) = pointer.filter(|p| rect.contains(*p)) else {
+        let Some(pointer) = pointer.filter(|p| rect.contains(*p) && !drawer_rect.is_some_and(|r|r.contains(*p))) else {
             return false;
         };
         let Some((_, handle, world)) = nearest(self.ik_handles(), pointer) else {
@@ -997,17 +1076,20 @@ impl Editor {
         if normal.length_squared() < 1e-6 {
             return false;
         }
-        let inverse = self
-            .actor_visual_transform(index, &self.project.actors[index])
-            .inverse();
-        let model = inverse.transform_point3(world);
+        let item=&self.project.actors[index];
+        let actor_world=self.widget_ui.actor_transform(index,self.actor_visual_transform(index,item));
+        let inverse=if handle.hand() { actor_world.inverse() } else { Mat4::IDENTITY };
+        let value=inverse.transform_point3(world);
+        if !crate::pose_ik::valid_target(value) { return false; }
+        let asset=item.asset;
         self.gizmo.consumed_primary = true;
         self.transport.pause();
         self.gizmo.ik_drag = Some(IkDrag {
             actor: index,
             handle,
-            start: model,
-            model,
+            asset,
+            start: value,
+            value,
             plane: world,
             normal,
             inverse,
@@ -1020,14 +1102,13 @@ impl Editor {
     }
 
     pub(super) fn paint_ik_gizmo(&self, ui: &egui::Ui, rect: Rect) {
-        if self.gizmo.fk_enabled { return; }
+        if self.gizmo.ik_hidden { return; }
         let matrix = self.camera.matrix_for(rect.aspect_ratio(), self.free_view_config());
         let painter = ui.painter().with_clip_rect(rect);
         for (handle, world) in self.ik_handles() {
             let world = match &self.gizmo.ik_drag {
-                Some(drag) if drag.handle == handle => self
-                    .actor_visual_transform(drag.actor, &self.project.actors[drag.actor])
-                    .transform_point3(drag.model),
+                Some(drag) if drag.handle == handle && self.has_ik_draft(drag.actor,drag.frame) =>
+                    drag.inverse.inverse().transform_point3(drag.value),
                 _ => world,
             };
             let Some((pos, _)) = project(matrix, rect, world) else {
@@ -1342,6 +1423,109 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires native graphics and R3D_RIG_TEST_VRM"]
+    fn pelvis_drag_moves_skin_with_pinned_feet_without_moving_actor() -> anyhow::Result<()> {
+        use anyhow::Context;
+        use crate::pose_ik::{Foot, FootKey};
+        use crate::rig::body_pose::Channel;
+        let path = std::env::var_os("R3D_RIG_TEST_VRM").context("VRM fixture")?;
+        let dir = tempfile::tempdir()?;
+        let state = offscreen_gpu()?;
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let mut project = Project::open(dir.path())?;
+        let asset = project.import(std::path::Path::new(&path))?;
+        let actor = project.place(asset)?;
+        project.actors[actor].position = Vec3::new(0.7, 0.1, -0.42);
+        project.actors[actor].rotation.y = 23.;
+        let rig = project.assets[asset].mesh.rig.clone().context("rig")?;
+        let mut app = Editor::from_project(Viewport::new(&state), project)?;
+        app.selected_actor = Some(actor);
+        app.drawer_open = false;
+        app.gizmo.fk_enabled = true;
+        app.gizmo.mode = Mode::Move;
+        app.settings.translation_snap = false;
+        app.frame_selected();
+        let world = app.actor_visual_transform(actor, &app.project.actors[actor]);
+        let sample = app.project.actors[actor].evaluated_rig_sample(&rig, 0., app.project.sequence.fps, || world);
+        let mut anchors = [Mat4::IDENTITY; 2];
+        for foot in Foot::ALL {
+            let pose = world * rig.foot_transform(sample, foot).context("mapped foot")?;
+            anchors[foot.slot()] = pose;
+            let rotation = crate::rig::similarity_rotation(pose).context("foot orientation")?;
+            assert!(app.edit_foot_plant(actor, foot, 0, Some(FootKey::Oriented {
+                position: pose.w_axis.truncate(), rotation,
+            })));
+        }
+        let textures = std::cell::RefCell::new(egui::TexturesDelta::default());
+        let draw = |app: &mut Editor, events| {
+            let output = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1470., 900.))),
+                events, ..Default::default()
+            }, |ctx| app.draw(ctx));
+            textures.borrow_mut().append(output.textures_delta);
+            output.shapes
+        };
+        let btn = |pos, pressed| vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        }];
+        for _ in 0..3 { draw(&mut app, vec![]); }
+        let rect = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new("test-viewport-rect"))).context("viewport")?;
+        let overlay = app.fk_pose_overlay(rect).context("overlay")?;
+        let marker = overlay.markers.iter().find(|m| m.channel == Channel::HipsRotation).context("hips marker")?;
+        let (joint, origin) = (marker.node, marker.point);
+        let start_hip = (world * rig.posed_joint_matrices(sample)[joint]).w_axis.truncate();
+        draw(&mut app, btn(origin, true));
+        draw(&mut app, btn(origin, false));
+        assert_eq!(app.animation_workspace.joint, Some((actor, joint)));
+        let overlay = app.fk_pose_overlay(rect).context("overlay")?;
+        assert!(app.pelvis_move_mode(&overlay));
+        let (_, _, guide) = overlay.active.context("pelvis guide")?;
+        let end = guide.axis(1).context("vertical handle")?;
+        let handles = app.ik_handles();
+        let p = (65..=100).rev().map(|u| guide.origin.lerp(end, u as f32 / 100.))
+            .find(|&p| matches!(guide.hit(Mode::Move, p), Some(Hit::Move(1)))
+                && overlay.markers.iter().all(|m| m.point.distance(p) > 8.)
+                && handles.iter().all(|(_, w)| project_point_clear(guide, *w, p)))
+            .context("unobstructed vertical handle")?;
+        let target = p - (end - guide.origin).normalized() * 20.;
+        draw(&mut app, btn(p,true));
+        assert!(app.gizmo.fk_drag.as_ref().is_some_and(|d| d.channel == Channel::Pelvis && d.axis == 1));
+        let shapes = draw(&mut app, vec![egui::Event::PointerMoved(target)]);
+        if let Some(file) = std::env::var_os("R3D_PELVIS_CAPTURE") {
+            super::super::tests::snapshot(&state, &ctx, shapes, textures.take(), [1470, 900], file)?;
+        }
+        assert!(app.project.actors[actor].body_pose_keys.is_empty());
+        let live = app.posed_meshes.get(&actor).context("live skin")?.sample;
+        let moved_hip = (world * rig.posed_joint_matrices(live)[joint]).w_axis.truncate() - start_hip;
+        assert!(moved_hip.y < -0.02 && Vec3::new(moved_hip.x, 0., moved_hip.z).length() < 1e-4, "{moved_hip:?}");
+        for foot in Foot::ALL {
+            let pose = world * rig.foot_transform(live, foot).context("live foot")?;
+            let anchor = anchors[foot.slot()];
+            assert!(pose.w_axis.distance(anchor.w_axis) < 0.002, "{foot:?} slid");
+            let angle = crate::rig::similarity_rotation(pose).context("live foot rotation")?
+                .dot(crate::rig::similarity_rotation(anchor).unwrap()).abs();
+            assert!(angle > 0.999, "{foot:?} tilted");
+        }
+        draw(&mut app, btn(target,false));
+        let pelvis = app.project.actors[actor].body_pose_keys[&Channel::Pelvis][&0];
+        assert_eq!(pelvis, live.body_offsets[Channel::Pelvis as usize]);
+        assert_eq!(app.actor_visual_transform(actor, &app.project.actors[actor]), world);
+        assert!(app.save());
+        let reopened = Project::open_existing(dir.path())?;
+        assert_eq!(reopened.actors[actor].body_pose_keys[&Channel::Pelvis][&0], pelvis);
+        assert_eq!(reopened.actors[actor].foot_keys, app.project.actors[actor].foot_keys);
+        app.run_command(&ctx, super::super::commands::Action::Undo);
+        assert!(app.project.actors[actor].body_pose_keys.is_empty());
+        assert_eq!(app.project.actors[actor].foot_keys.len(), 2);
+        Ok(())
+    }
+
+    fn project_point_clear(guide: Guide, world: Vec3, pointer: Pos2) -> bool {
+        project(guide.matrix, guide.rect, world).is_none_or(|(pos, _)| pos.distance(pointer) > 11.)
+    }
+
+    #[test]
     #[ignore = "requires a wgpu adapter"]
     fn ik_handles_drag_foot_target_and_pole() -> anyhow::Result<()> {
         use crate::pose_ik::Foot;
@@ -1397,11 +1581,17 @@ mod tests {
         let handle_id = |pole: bool| egui::Id::new(("test-ik-handle", (0usize, pole, false)));
         let target = ctx.data(|d| d.get_temp::<Pos2>(handle_id(false))).expect("ankle handle");
         assert!(rect.contains(target));
+        assert!(app.ik_handles().iter().any(|(h,_)| *h==IkHandle::FootPole(0)));
         let camera = app.camera;
         let end = target + egui::vec2(36., -18.);
         frame(&mut app, button(target, true));
         assert!(app.gizmo_active());
         frame(&mut app, move_mouse(end));
+        assert!(app.project.actors[actor].foot_target_keys.is_empty(), "IK drag must not key until release");
+        let live = app.posed_meshes.get(&actor).expect("IK preview rendered before release");
+        let draft = app.gizmo.ik_drag.as_ref().expect("captured IK drag");
+        let world = app.actor_visual_transform(actor,&app.project.actors[actor]);
+        assert!(live.sample.foot_targets[0].unwrap().position.distance(world.inverse().transform_point3(draft.value)) < 1e-5);
         frame(&mut app, button(end, false));
         assert_eq!(app.camera, camera, "IK drag must not move the camera");
         let keys = app.project.actors[actor].foot_target_keys.get(&Foot::Left).expect("target key");
@@ -1413,8 +1603,8 @@ mod tests {
             .get(&Foot::Left)
             .is_none_or(|keys| !keys.contains_key(&0)));
 
-        // The pole handle only appears once a pole key exists.
-        assert!(ctx.data(|d| d.get_temp::<Pos2>(handle_id(true))).is_none());
+        // A default bend handle is visible without authoring any pole keys.
+        assert!(ctx.data(|d| d.get_temp::<Pos2>(handle_id(true))).is_some());
         assert!(app.edit_foot_ik_target(actor, Foot::Left, 0, Some(Vec3::new(0., 1., 1.)), false, true));
         frame(&mut app, vec![]);
         let pole = ctx.data(|d| d.get_temp::<Pos2>(handle_id(true))).expect("pole handle");
@@ -1433,9 +1623,19 @@ mod tests {
         }
         let hand_id = egui::Id::new(("test-ik-handle", (0usize, false, true)));
         let hand = ctx.data(|d| d.get_temp::<Pos2>(hand_id)).expect("hand handle");
-        let end = hand + egui::vec2(28., 16.);
+        let item = &app.project.actors[hand_actor];
+        let rig = app.project.assets[item.asset].mesh.rig.clone().unwrap();
+        let wrist = rig.ik_chain(true, 0).unwrap()[2];
+        let body = item.evaluated_rig_sample(&rig,0.,app.project.sequence.fps,||Mat4::IDENTITY);
+        let rest = rig.posed_joint_matrices(body)[wrist].w_axis.truncate();
+        let end = hand + egui::vec2(-16., 21.);
         frame(&mut app, button(hand, true));
         frame(&mut app, move_mouse(end));
+        assert!(app.project.actors[hand_actor].left_hand_keys.is_empty(), "hand drag has no committed key yet");
+        let posed = &app.posed_meshes[&hand_actor];
+        assert!(posed.sample.left_hand.is_some(), "live hand target reaches the rig");
+        let wrist_now = rig.posed_joint_matrices(posed.sample)[wrist].w_axis.truncate();
+        assert!(wrist_now.distance(rest) > 0.003, "wrist moves before release");
         frame(&mut app, button(end, false));
         assert!(app.project.actors[hand_actor].left_hand_keys.contains_key(&0));
         app.selected_actor = Some(actor);

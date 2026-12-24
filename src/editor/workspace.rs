@@ -593,7 +593,22 @@ impl Editor {
                     record(ui, "test-toolbar-rig-face", &rig);
                     if rig.clicked() { self.open_character_rig(ctx); }
                     ui.toggle_value(&mut self.gizmo.fk_enabled, "Rig Gizmos")
-                        .on_hover_text("Show FK bones for the selected avatar. Click a joint, then drag a local rotation ring. Turn off to use the normal transform and IK handles.");
+                        .on_hover_text("Show FK bones with the selected avatar's IK targets and poles. Shift-click a bone when it overlaps an IK handle.");
+                    if self.gizmo.fk_enabled {
+                        if let Some(index) = self.selected_actor.filter(|&i| self.project.actors.get(i)
+                            .and_then(|a| self.project.assets.get(a.asset))
+                            .is_some_and(|a| a.mesh.rig.as_ref().is_some_and(|r|
+                                crate::pose_ik::Foot::ALL.into_iter().any(|f| r.supports_foot(f))))) {
+                            ui.menu_button("Foot Pins", |ui| {
+                                ui.weak("Pin either foot before moving or rotating the pelvis.");
+                                self.foot_plants_menu(ui, index, self.transport.frame(), None);
+                            });
+                        }
+                        let mut show_ik = !self.gizmo.ik_hidden;
+                        if ui.toggle_value(&mut show_ik, "IK Handles").on_hover_text("Show hand and foot targets and elbow/knee poles alongside the bones").changed() {
+                            self.gizmo.ik_hidden = !show_ik;
+                        }
+                    }
                     if ui.button("Face").on_hover_text("Open expression sliders, blend shapes and eye behavior").clicked() {
                         self.open_character_face(ctx);
                     }

@@ -29,13 +29,17 @@ The Body & Finger Rig section supplies additive FK rotations for mapped humanoid
 ## Viewport posing and dedicated panels
 
 Select a visible humanoid in the Outliner, leave any piloted/locked shot view,
-and turn on **Rig Gizmos** in the toolbar. The mapped skeleton appears in the
-main viewport. Click a joint marker to select it, then drag one of its colored
+and turn on **Rig Gizmos** in the toolbar. The mapped skeleton and the avatar's
+IK targets and bend poles can be displayed together. Shift-click a bone if it
+overlaps a target. Click a joint marker to select it, then drag one of its colored
 local rotation rings. The viewport previews the drag; releasing writes one
 key at the playhead, and one Undo reverses the gesture. The Body picker and
 viewport use the same selected joint and additive timeline channel. Pinning or
 targeting a hand/foot via IK can override FK rotation on that chain. Turn off
-Rig Gizmos to use the existing transform and IK handles.
+Rig Gizmos to use the actor transform tools. Hand/foot targets and bend poles
+preview before release, then write one key. Hands follow the character's actor
+transform; foot targets and poles stay in world space. **IK Handles** can hide
+the IK controls while keeping the skeleton visible.
 
 Use the toolbar **Face** and **Hands** shortcuts, or the tabs in **Rig & Face**.
 Face separates expression presets, raw blend shapes, and eyes/jaw. Hands has
@@ -45,3 +49,16 @@ It stores controls, not the source motion clip or a flattened skin deformation.
 
 No skin weight painting, extra bone creation, or viewport mirror editing is
 added by these controls.
+
+
+### Pelvis move and foot pins
+
+With **Rig Gizmos** enabled in the free viewport, pick the coral hips marker. **W** shows
+world-axis arrows and a screen-plane center grip; **E** shows local rotation rings.
+These edit Pelvis Offset and Hips Rotation, not the actor transform. Other joints keep
+their local rotation controls. A drag previews before release and writes one undoable key.
+
+Open **Foot Pins** next to Rig Gizmos and use **Plant Current Foot** on either side to hold
+its current position and ankle angle while posing the hips. **Release** blends back over
+four frames. This uses the existing world-space foot plant tracks; it does not remove any
+existing IK target or blend track, change scene physics, or stretch an out-of-reach leg.

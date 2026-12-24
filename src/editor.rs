@@ -1278,7 +1278,7 @@ impl Editor {
             .filter_map(|i| {
                 let actor = self.project.actors.get(i)?;
                 let rig = animated_rig(&self.project, actor).or_else(|| {
-                    self.fk_draft(i, frame)?;
+                    if self.fk_draft(i, frame).is_none() && !self.has_ik_draft(i, frame) { return None; }
                     self.project.assets.get(actor.asset)?.mesh.rig.as_ref()
                 })?;
                 let base = self
@@ -1295,9 +1295,9 @@ impl Editor {
                 continue;
             }
             let actor = &self.project.actors[i];
-            let mut sample = actor.evaluated_rig_sample_for_eye(rig, frame as f32, fps, || {
-                self.widget_ui.actor_transform(i, self.actor_visual_transform(i, actor))
-            }, camera_eye);
+            let world = self.widget_ui.actor_transform(i, self.actor_visual_transform(i, actor));
+            let mut sample = actor.evaluated_rig_sample_for_eye(rig, frame as f32, fps, || world, camera_eye);
+            self.apply_ik_draft(i, frame, world, &mut sample);
             if let Some((channel, value)) = self.fk_draft(i, frame) {
                 sample.body_offsets[channel as usize] = value;
             }

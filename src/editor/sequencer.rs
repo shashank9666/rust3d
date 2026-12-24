@@ -1019,7 +1019,8 @@ impl Editor {
                 if map.remove(&frame).is_some() { self.record_edit(if right { "Edit Right Hand IK" } else { "Edit Left Hand IK" }, before); }
             }
         });
-        let pole_cur = crate::pose_ik::sample_hand(&pole_keys, frame as f32).unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+        let pole_cur = crate::pose_ik::sample_hand(&pole_keys, frame as f32)
+            .unwrap_or(Vec3::new(0.0, 0.0, 1.0));
         let pole_id = ui.id().with(("body-hand-pole", right, &self.project.root, actor, frame, pole_cur.to_array().map(f32::to_bits)));
         let mut pole = ui.ctx().data(|d| d.get_temp::<Vec3>(pole_id)).unwrap_or(pole_cur);
         ui.label("Pole Target (model-space)");
@@ -1117,7 +1118,8 @@ impl Editor {
         };
         let mut body = item.rig_sample(rig, frame as f32, self.project.sequence.fps);
         body.foot_targets[foot.slot()] = None;
-        let original = rig.foot_transform(body, foot).map(|m| m.w_axis.truncate());
+        let world = self.widget_ui.actor_transform(actor, self.actor_visual_transform(actor,item));
+        let original = rig.foot_transform(body, foot).map(|m| world.transform_point3(m.w_axis.truncate()));
         let target_keys = item.foot_target_keys.get(&foot).cloned().unwrap_or_default();
         let pole_keys = item.foot_pole_keys.get(&foot).cloned().unwrap_or_default();
         let blend_keys = item.foot_ik_blend.get(&foot).cloned().unwrap_or_default();
@@ -1131,7 +1133,7 @@ impl Editor {
         let keyed = target_keys.contains_key(&frame);
         let has_keys = !target_keys.is_empty() || !pole_keys.is_empty() || !blend_keys.is_empty();
         ui.strong(format!("{} Foot IK / {frame:04}", foot.label()));
-        ui.weak("Model-space ankle position. IK/FK blend: 0 = FK, 1 = IK.");
+        ui.weak("World-space ankle position. IK/FK blend: 0 = FK, 1 = IK.");
         ui.horizontal(|ui| {
             for i in 0..3 {
                 ui.add(egui::DragValue::new(&mut target[i]).speed(0.003)
@@ -1173,10 +1175,10 @@ impl Editor {
                 self.edit_foot_ik_blend(actor, foot, frame, None);
             }
         });
-        let pole_cur = crate::pose_ik::sample_hand(&pole_keys, frame as f32).unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+        let pole_cur = crate::pose_ik::sample_hand(&pole_keys, frame as f32).unwrap_or_else(|| world.transform_point3(Vec3::new(0.0, 0.0, 1.0)));
         let pole_id = ui.id().with(("body-foot-pole", foot.slot(), &self.project.root, actor, frame, pole_cur.to_array().map(f32::to_bits)));
         let mut pole = ui.ctx().data(|d| d.get_temp::<Vec3>(pole_id)).unwrap_or(pole_cur);
-        ui.label("Pole Target (model-space)");
+        ui.label("Pole Target (world-space)");
         ui.horizontal(|ui| {
             for i in 0..3 {
                 ui.add(egui::DragValue::new(&mut pole[i]).speed(0.003).range(-100_000.0..=100_000.0).max_decimals(4).prefix(format!("{} ", ["X", "Y", "Z"][i])));

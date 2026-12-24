@@ -1986,6 +1986,13 @@ impl Rig {
         global
     }
 
+    pub(crate) fn ik_chain(&self, hand: bool, slot: usize) -> Option<[usize;3]> {
+        match (hand,slot) {
+            (true,0) => self.left_arm, (true,1) => self.right_arm,
+            (false,0..=1) => self.legs[slot], _ => None,
+        }
+    }
+
     pub(crate) fn supports_left_hand(&self) -> bool {
         self.left_arm.is_some()
     }
@@ -2043,7 +2050,7 @@ impl Rig {
     fn apply_limb_with_pole(&self, [upper, lower, hand]: [usize; 3], local: &mut [Pose],
         global: &[Mat4], target: Vec3, pole: Option<Vec3>, ik_blend: f32) -> Option<()> {
         let point = |i: usize| global[i].w_axis.truncate();
-        if point(hand).distance_squared(target) <= 1e-12 {
+        if pole.is_none() && point(hand).distance_squared(target) <= 1e-12 {
             return None;
         }
         let upper_parent = similarity_rotation(
@@ -2081,27 +2088,35 @@ impl Rig {
         });
         self.face_bones.apply(&mut local, angles);
         let mut global = self.global_poses(&local);
-        if let Some(target) = sample
-            .left_hand
+        let left_pole = sample.left_hand_pole.filter(|p| crate::pose_ik::valid_target(*p));
+        if let Some(target) = sample.left_hand
+            .or_else(|| self.left_arm.filter(|_| left_pole.is_some()).map(|chain| global[chain[2]].w_axis.truncate()))
             .filter(|p| crate::pose_ik::valid_target(*p))
         {
-            let pole = sample.left_hand_pole.filter(|p| crate::pose_ik::valid_target(*p));
+            let pole = left_pole;
             if self.apply_left_hand(&mut local, &global, target, pole, sample.left_hand_ik_blend).is_some() {
                 global = self.global_poses(&local);
             }
         }
-        if let Some(target) = sample
-            .right_hand
+        let right_pole = sample.right_hand_pole.filter(|p| crate::pose_ik::valid_target(*p));
+        if let Some(target) = sample.right_hand
+            .or_else(|| self.right_arm.filter(|_| right_pole.is_some()).map(|chain| global[chain[2]].w_axis.truncate()))
             .filter(|p| crate::pose_ik::valid_target(*p))
         {
-            let pole = sample.right_hand_pole.filter(|p| crate::pose_ik::valid_target(*p));
+            let pole = right_pole;
             if self.apply_right_hand(&mut local, &global, target, pole, sample.right_hand_ik_blend).is_some() {
                 global = self.global_poses(&local);
             }
         }
         for (foot, (chain, contact)) in crate::pose_ik::Foot::ALL
             .into_iter().zip(self.legs.into_iter().zip(sample.foot_targets)) {
-            let (Some(chain), Some(contact)) = (chain, contact) else { continue; };
+            let Some(chain) = chain else { continue; };
+            let Some(contact) = contact.or_else(|| {
+                sample.foot_poles[foot.slot()].map(|_| crate::pose_ik::FootContact {
+                    position: global[chain[2]].w_axis.truncate(), rotation: None,
+                    toe_local: None, weight: 1.,
+                })
+            }) else { continue; };
             if !crate::pose_ik::valid_target(contact.position) || !contact.weight.is_finite() {
                 continue;
             }

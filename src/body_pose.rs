@@ -163,6 +163,13 @@ impl Controls {
         else { self.rotations[channel as usize].is_some() }
     }
 
+    /// Map a world-space pelvis displacement to the stored bind-space channel.
+    pub(crate) fn pelvis_drag_basis(&self, posed_parent: Mat4, world: Mat4) -> Option<Mat4> {
+        let (_, model_to_bind_parent) = self.pelvis?;
+        let basis = model_to_bind_parent.inverse() * (world * posed_parent).inverse();
+        basis.is_finite().then_some(basis)
+    }
+
     pub(super) fn apply(&self, pose: &mut [Pose], offsets: &Offsets) {
         let pelvis = offsets[Channel::Pelvis as usize];
         if pelvis != Vec3::ZERO && Channel::Pelvis.valid(pelvis) {

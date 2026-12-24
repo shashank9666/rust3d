@@ -105,19 +105,28 @@ impl Editor {
                     "Property Matrix",
                     "Media", "Outliner", "Viewports", "World Partition", "Color Grading", "Post Effects", "Layers", "Levels",
                     "Place Actors", "World Settings", "Asset Editors", "Asset Tools", "Hierarchical LOD Outliner", "Light Mixer", "Environment Light Mixer",
-                    "Console Variables", "Variant Manager", "Camera Shake Previewer", "Take Recorder", "Takes Browser",
+                    "Console Variables", "Variant Manager", "Camera Shake Previewer", "Take Recorder", "Takes Browser", "Composure",
                     "Media Plate", "Import Still Image"]);
                 if level_matches { menu_section(ui, "LEVEL EDITOR"); }
-                if m(&["Level Editor", "Cinematics", "Sequencer", "Animation Editor", "Animation Blueprint", "Sequence Validator", "Movie Render Queue", "Camera Shake Previewer", "Take Recorder", "Takes Browser"]) {
+                if m(&["Level Editor", "Cinematics", "Sequencer", "Animation Editor", "Animation Blueprint", "Sequence Validator", "Movie Render Queue", "Camera Shake Previewer", "Take Recorder", "Takes Browser", "Composure"]) {
                     ui.menu_button("Cinematics", |ui| {
-                        unavailable(ui, "Camera Shake Previewer");
+                        if button(ui, "Camera Shake Previewer", self.shake_previewer.open, "window-camera-shake") {
+                            self.shake_previewer.open = !self.shake_previewer.open;
+                        }
                         if button(ui, "Movie Render Queue", self.movie.is_open(), "window-movie") { self.open_movie_export(); }
                         if button(ui, "Sequence Validator", self.window_ui.sequence_validator, "window-validator") { self.window_ui.sequence_validator = true; }
                         if button(ui, "Sequencer", self.show_sequencer, "window-sequencer") { self.toggle_sequencer(); }
                         if button(ui, "Animation Editor", false, "window-animation") { self.open_animation_editor(); }
                         if button(ui, "Animation Blueprint", self.blueprint_ui.is_open(), "window-blueprint") { self.open_blueprints(); }
-                        unavailable(ui, "Take Recorder");
-                        unavailable(ui, "Takes Browser");
+                        if button(ui, "Take Recorder", self.takes.recorder_open, "window-take-recorder") {
+                            self.takes.recorder_open = !self.takes.recorder_open;
+                        }
+                        if button(ui, "Takes Browser", self.takes.browser_open, "window-takes-browser") {
+                            self.takes.browser_open = !self.takes.browser_open;
+                        }
+                        if button(ui, "Composure (Virtual Prod)", self.composure.open, "window-composure") {
+                            self.composure.open = !self.composure.open;
+                        }
                     });
                 }
                 if m(&["Level Editor", "Content Browser", "Content Drawer"]) {

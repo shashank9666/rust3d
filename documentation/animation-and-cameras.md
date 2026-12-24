@@ -6,7 +6,7 @@ Right-click an incoming skeletal animation clip and use **Transition from Previo
 
 **Sequencer → Face → Copy Expression Tracks From** copies supported expression channels to the selected character without replacing its existing channels. Target bindings come from VRM presets or recognized named morph targets in a rigged GLB.
 
-**Sequencer → Pose → Plant Current Foot** holds the ankle position and orientation. **Release** blends a newly planted foot back into its body animation over four frames. This is an authored contact, not automatic terrain detection or heel/toe roll.
+**Sequencer → Pose → Plant Current Foot** holds the ankle position and orientation. **Release** blends the planted foot back into its body animation over the chosen number of frames (default: four). This is an authored contact, not automatic terrain detection or heel/toe roll.
 
 
 ## Sequencer
@@ -62,7 +62,7 @@ The shared pose evaluator applies VRM 1.0 aim, roll and rotation constraints aft
 
 ## Foot plants
 
-On a compatible VRM or humanoid GLB, use **Sequencer → Pose → Plant Current Foot** under Left or Right Foot Plant. Move the character with the Transform track, then add **Release** at toe-off. Filled markers plant; hollow markers release. A plant holds the ankle position in world space until release or a new plant, subject to the leg's reach. New plants on compatible rigs also hold ankle orientation and blend out over four frames. Legacy position-only keys retain their old behavior. There is no automatic ground detection, heel/toe roll or hip compensation. Rigs need a mapped, consecutive thigh → shin → ankle chain without nonuniform joint scaling.
+On a compatible VRM or humanoid GLB, use **Sequencer → Pose → Plant Current Foot** under Left or Right Foot Plant. Move the character with the Transform track, then add **Release** at toe-off. Filled markers plant; hollow markers release. A plant holds the ankle position in world space until release or a new plant, subject to the leg's reach. New plants on compatible rigs also hold ankle orientation. Set the release duration (1-120 timeline frames) next to **Release**. To change a saved fade, seek to its release marker, adjust the duration and click **Update Release**. Existing four-frame and instant-release keys retain their previous behavior until edited. A new plant interrupts the fade. There is no automatic ground detection, heel/toe roll or hip compensation. Rigs need a mapped, consecutive thigh → shin → ankle chain without nonuniform joint scaling.
 
 ## Match an in-place walk to the path
 

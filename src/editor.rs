@@ -8,6 +8,7 @@ mod baked_lighting;
 mod room_lighting;
 mod blueprint_ui;
 mod camera_menu;
+mod cinematics_panels;
 pub(crate) mod commands;
 mod details_panel;
 mod environment_mixer;
@@ -208,6 +209,8 @@ fn physics_inputs<'a>(
         .collect()
 }
 
+pub(crate) use sequencer::run_headless_mrq;
+
 struct ModelExportDialog {
     asset: usize,
     output: String,
@@ -281,6 +284,9 @@ pub struct Editor {
     animation_workspace: animation_workspace::AnimationWorkspace,
     shot_edit: shot_edit::ShotEditUi,
     movie: sequencer::MovieUi,
+    takes: cinematics_panels::TakeRecorderUi,
+    shake_previewer: cinematics_panels::CameraShakePreviewerUi,
+    composure: cinematics_panels::ComposureUi,
     blueprint_ui: blueprint_ui::BlueprintUi,
     widget_ui: widget_ui::WidgetUi,
     follow_camera_cuts: bool,
@@ -925,6 +931,9 @@ impl Editor {
             animation_workspace: Default::default(),
             shot_edit: Default::default(),
             movie,
+            takes: Default::default(),
+            shake_previewer: Default::default(),
+            composure: Default::default(),
             blueprint_ui: Default::default(),
             widget_ui: Default::default(),
             follow_camera_cuts: false,
@@ -3275,7 +3284,8 @@ impl Editor {
                 let px = performance.scaled(px);
                 self.refresh_modeling_preview();
                 self.prepare_asset_modes(self.modes.active == modes::EditorMode::Fracture);
-                let (view_camera, config, camera_settings) = self.displayed_camera();
+                let (mut view_camera, config, camera_settings) = self.displayed_camera();
+                self.apply_live_shake_preview(ctx, &mut view_camera);
                 let fallback_ev = self.viewport_exposure_ev();
                 let animated_count = self.refresh_rig_poses(self.selected_actor);
                 let effects: Vec<_> = self
@@ -3878,6 +3888,7 @@ impl Editor {
                 self.transport
                     .tick(ctx.input(|i| i.stable_dt) * time_scale, self.project.sequence.fps);
                 self.tick_sequence_events();
+                self.tick_take_recorder();
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64(
                     1. / f64::from(self.project.sequence.fps),
                 ));
@@ -3929,6 +3940,7 @@ impl Editor {
         self.asset_tools_window(ctx);
         self.draw_phase2_world_panels(ctx);
         self.draw_large_world_windows(ctx);
+        self.draw_cinematics_windows(ctx);
         self.vrm_pose_panel(ctx);
         self.movie_export_ui(ctx);
         self.model_export_ui(ctx);

@@ -6,6 +6,7 @@ mod clip_retarget;
 mod editor;
 mod engine_integrations;
 mod environment_probe;
+mod exr;
 mod gltf_package;
 mod import;
 mod landscape;
@@ -38,12 +39,20 @@ mod weather;
 fn main() -> eframe::Result {
     let launch_time = std::time::Instant::now();
     let mut path = None;
+    let mut mrq_queue = None;
     let mut timing = false;
-    for arg in std::env::args_os().skip(1) {
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
         if arg == "--startup-timing" {
             timing = true;
+        } else if arg == "--mrq" {
+            let Some(q) = args.next() else {
+                eprintln!("Expected path to .mrq.json after --mrq.");
+                std::process::exit(2);
+            };
+            mrq_queue = Some(std::path::PathBuf::from(q));
         } else if arg == "--help" || arg == "-h" {
-            println!("Usage: rust3d [--startup-timing] [PROJECT_DIRECTORY_OR_SCENE_FILE]");
+            println!("Usage: rust3d [--startup-timing] [--mrq <queue.mrq.json>] [PROJECT_DIRECTORY_OR_SCENE_FILE]");
             return Ok(());
         } else if path.is_none() {
             path = Some(std::path::PathBuf::from(arg));
@@ -51,6 +60,13 @@ fn main() -> eframe::Result {
             eprintln!("Expected at most one project path. Use --help for usage.");
             std::process::exit(2);
         }
+    }
+    if let Some(queue_path) = mrq_queue {
+        if let Err(err) = editor::run_headless_mrq(&queue_path, path.as_deref()) {
+            eprintln!("MRQ batch render failed: {err:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
     }
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size(launcher::SPLASH_SIZE)

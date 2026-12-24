@@ -60,7 +60,8 @@ their local rotation controls. A drag previews before release and writes one und
 
 Open **Foot Pins** next to Rig Gizmos and use **Plant Current Foot** on either side to hold
 its current position and ankle angle while posing the hips. **Release** blends back over
-four frames. This uses the existing world-space foot plant tracks; it does not remove any
+the chosen number of frames (default: four). At a release key, use **Update Release**
+to change the saved duration. This uses the existing world-space foot plant tracks; it does not remove any
 existing IK target or blend track, change scene physics, or stretch an out-of-reach leg.
 
 ### What the visible rig controls mean

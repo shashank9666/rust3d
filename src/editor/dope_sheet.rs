@@ -26,7 +26,6 @@ pub(in crate::editor) struct DopeSheetUi {
     pub(in crate::editor) crane_ik_target: Option<usize>,
     pub(in crate::editor) crane_ik_standoff: f32,
     pub(in crate::editor) crane_ik_telescope: bool,
-    pub(in crate::editor) timecode_open: bool,
     pub(in crate::editor) last_event_frame: Option<u32>,
 }
 
@@ -47,7 +46,6 @@ impl Default for DopeSheetUi {
             crane_ik_target: None,
             crane_ik_standoff: 2.5,
             crane_ik_telescope: true,
-            timecode_open: false,
             last_event_frame: None,
         }
     }
@@ -138,10 +136,6 @@ pub(in crate::editor) fn retime_sequence_range(
 }
 
 impl Editor {
-    pub(in crate::editor) fn effective_sequence_sample_frame(&self, frame: u32) -> f32 {
-        self.project.sequence.dilated_frame(frame as f32)
-    }
-
     pub(in crate::editor) fn tick_sequence_events(&mut self) {
         if !self.show_sequencer || !self.transport.playing {
             self.dope_sheet.last_event_frame = None;

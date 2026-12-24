@@ -24,9 +24,25 @@ pub(crate) enum FootKey {
     Grounded { position: Vec3, rotation: Quat, toe_local: Quat },
     Release,
     BlendOut,
+    TimedBlendOut { frames: u32 },
 }
 
 impl FootKey {
+    pub(crate) const DEFAULT_BLEND_FRAMES: u32 = 4;
+    pub(crate) const MAX_BLEND_FRAMES: u32 = 120;
+
+    pub(crate) fn blended_release(frames: u32) -> Self {
+        if frames == Self::DEFAULT_BLEND_FRAMES { Self::BlendOut } else { Self::TimedBlendOut { frames } }
+    }
+
+    pub(crate) fn blend_frames(self) -> Option<u32> {
+        match self {
+            Self::BlendOut => Some(Self::DEFAULT_BLEND_FRAMES),
+            Self::TimedBlendOut { frames } if (1..=Self::MAX_BLEND_FRAMES).contains(&frames) => Some(frames),
+            _ => None,
+        }
+    }
+
     pub(crate) fn valid(self) -> bool {
         match self {
             Self::Plant(position) => valid_target(position),
@@ -34,6 +50,7 @@ impl FootKey {
             Self::Grounded { position, rotation, toe_local } => valid_target(position)
                 && rotation.is_normalized() && toe_local.is_normalized(),
             Self::Release | Self::BlendOut => true,
+            Self::TimedBlendOut { .. } => self.blend_frames().is_some(),
         }
     }
 
@@ -48,7 +65,7 @@ impl FootKey {
             Self::Grounded { position, rotation, toe_local } => Some(FootContact {
                 position, rotation: Some(rotation), toe_local: Some(toe_local), weight: 1.,
             }),
-            Self::Release | Self::BlendOut => None,
+            Self::Release | Self::BlendOut | Self::TimedBlendOut { .. } => None,
         }
     }
 }
@@ -69,15 +86,14 @@ pub(crate) fn foot_contact(keys: &FootKeys, foot: Foot, frame: f32) -> Option<Fo
     let track = keys.get(&foot)?;
     let mut prior = track.range(..=frame.floor() as u32).rev();
     let (&at, &key) = prior.next()?;
-    match key {
-        FootKey::BlendOut => {
-            // Four timeline frames, sampled continuously at movie shutter subframes.
-            let weight = smooth_fade((frame - at as f32) / 4.);
-            let mut contact = prior.next()?.1.contact()?;
-            contact.weight = weight;
-            (weight > 0.).then_some(contact)
-        }
-        _ => key.contact(),
+    if let Some(duration) = key.blend_frames() {
+        // Timeline frames, sampled continuously at movie shutter subframes.
+        let weight = smooth_fade((frame - at as f32) / duration as f32);
+        let mut contact = prior.next()?.1.contact()?;
+        contact.weight = weight;
+        (weight > 0.).then_some(contact)
+    } else {
+        key.contact()
     }
 }
 
@@ -111,6 +127,45 @@ fn oriented_contact_round_trips_and_blend_out_is_continuous() {
     assert_eq!(half.position, Vec3::X);
     assert!(sample(9.99).unwrap().weight < 0.001);
     assert_eq!(sample(10.), None);
+}
+
+#[test]
+fn custom_foot_release_duration_roundtrips_with_the_project() -> anyhow::Result<()> {
+    use crate::project::Project;
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("leg.vrm");
+    crate::rig::test_foot_avatar(&file)?;
+    let mut project = Project::create(dir.path(), "Foot Release Timing")?;
+    let asset = project.import(&file)?;
+    let actor = project.place(asset)?;
+    let replant = Vec3::Y;
+    let custom = FootKey::blended_release(8);
+    assert_eq!(FootKey::blended_release(4), FootKey::BlendOut);
+    assert!(!FootKey::blended_release(0).valid());
+    assert!(!FootKey::blended_release(121).valid());
+
+    project.actors[actor].foot_keys = FootKeys::from([(Foot::Left, [
+        (2, FootKey::Plant(Vec3::X)), (6, custom), (17, FootKey::Plant(replant)),
+        (20, custom), (24, FootKey::Plant(Vec3::ONE)), (30, FootKey::BlendOut),
+    ].into())]);
+    project.save()?;
+    let reopened = Project::open_existing(&project.root)?;
+    let keys = &reopened.actors[actor].foot_keys;
+    assert_eq!(keys, &project.actors[actor].foot_keys);
+    let left = |frame| foot_contact(keys, Foot::Left, frame);
+    assert_eq!(left(5.99), left(6.));
+    assert!((left(8.5).unwrap().weight - smooth_fade(2.5 / 8.)).abs() < 1e-6);
+    assert_eq!(left(10.).unwrap().weight, 0.5);
+    assert!(left(13.99).unwrap().weight < 0.001);
+    assert_eq!(left(14.), None);
+    assert_eq!(left(17.).unwrap().position, replant);
+    assert_eq!(left(23.).unwrap().position, replant);
+    assert_eq!(left(24.).unwrap().weight, 1.);
+    assert_eq!(left(24.).unwrap().position, Vec3::ONE);
+    assert_eq!(left(32.).unwrap().weight, 0.5);
+    assert_eq!(left(34.), None);
+    assert_eq!(foot_contact(keys, Foot::Right, 6.), None);
+    Ok(())
 }
 
 pub(crate) type HandKeys = std::collections::BTreeMap<u32, Vec3>;

@@ -22,10 +22,10 @@ fn retimed_shutter_clips_at_a_source_cut_inside_a_nested_shot() -> Result<()> {
     };
     let (before, n) = shutter.edit_times(map.at(1, &cuts).unwrap());
     assert_eq!(n, 8);
-    assert!(before.iter().all(|&time| (11.25..12.).contains(&time)));
+    assert!(before[..n].iter().all(|&time| (11.25..12.).contains(&time)));
     let (after, n) = shutter.edit_times(map.at(2, &cuts).unwrap());
     assert_eq!(n, 8);
-    assert!(after.iter().all(|&time| (12. ..12.25).contains(&time)));
+    assert!(after[..n].iter().all(|&time| (12. ..12.25).contains(&time)));
     Ok(())
 }
 

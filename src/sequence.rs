@@ -500,10 +500,6 @@ impl GenlockSource {
     }
 }
 
-fn default_genlock_hz() -> f32 {
-    24.
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TimecodeConfig {

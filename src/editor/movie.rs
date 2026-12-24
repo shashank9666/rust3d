@@ -28,7 +28,7 @@ mod widget_overlay;
 #[path = "movie_velocity_timing.rs"]
 mod velocity_timing;
 
-const SAMPLE_COUNTS: [u32; 4] = [1, 2, 4, 8];
+const SAMPLE_COUNTS: [u32; 5] = [1, 2, 4, 8, 16];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -128,15 +128,15 @@ impl Shutter {
         (close > open).then_some((open, close, open + (close - open) * 0.5))
     }
 
-    fn times(self, sequence: &Sequence, frame: u32) -> ([f32; 8], usize) {
+    fn times(self, sequence: &Sequence, frame: u32) -> ([f32; 16], usize) {
         self.times_in(sequence, frame, 0, sequence.last_frame())
     }
 
     /// The shutter angle is in edit time. Transform that interval into
     /// source time, then clip against the selected nested span and camera.
-    fn edit_times(self, shot: crate::sequence::ShotTime) -> ([f32; 8], usize) {
-        let mut times = [shot.source_sample(shot.subframe); 8];
-        let n = self.samples as usize;
+    fn edit_times(self, shot: crate::sequence::ShotTime) -> ([f32; 16], usize) {
+        let mut times = [shot.source_sample(shot.subframe); 16];
+        let n = (self.samples as usize).min(16);
         if self.angle == 0. || n == 1 {
             return (times, 1);
         }
@@ -157,9 +157,9 @@ impl Shutter {
         (times, n)
     }
 
-    fn times_in(self, sequence: &Sequence, frame: u32, first: u32, last: u32) -> ([f32; 8], usize) {
-        let mut times = [frame as f32; 8];
-        let n = self.samples as usize;
+    fn times_in(self, sequence: &Sequence, frame: u32, first: u32, last: u32) -> ([f32; 16], usize) {
+        let mut times = [frame as f32; 16];
+        let n = (self.samples as usize).min(16);
         if self.angle == 0. || n == 1 {
             return (times, 1);
         }
@@ -208,11 +208,11 @@ fn shutter_mode_round_trips_and_old_presets_stay_sampled() {
 // Do not repeat or extend the exposure at a cut, trim, or zero-degree
 // shutter. Reuse the exact source pose with distinct subpixel samples instead.
 fn preserve_export_coverage(
-    (times, count): ([f32; 8], usize),
+    (times, count): ([f32; 16], usize),
     requested: u32,
-) -> ([f32; 8], usize) {
+) -> ([f32; 16], usize) {
     if count == 1 && SAMPLE_COUNTS.contains(&requested) {
-        ([times[0]; 8], requested as usize)
+        ([times[0]; 16], (requested as usize).min(16))
     } else {
         (times, count)
     }
@@ -221,10 +221,11 @@ fn preserve_export_coverage(
 #[cfg(test)]
 #[test]
 fn export_keeps_spatial_samples_without_crossing_cut_or_trim() {
-    assert_eq!(preserve_export_coverage(([8.; 8], 1), 4), ([8.; 8], 4));
-    assert_eq!(preserve_export_coverage(([8.; 8], 1), 1), ([8.; 8], 1));
-    assert_eq!(preserve_export_coverage(([8.; 8], 1), 99), ([8.; 8], 1));
-    let motion = ([7.75, 8.25, 8., 8., 8., 8., 8., 8.], 2);
+    assert_eq!(preserve_export_coverage(([8.; 16], 1), 4), ([8.; 16], 4));
+    assert_eq!(preserve_export_coverage(([8.; 16], 1), 16), ([8.; 16], 16));
+    assert_eq!(preserve_export_coverage(([8.; 16], 1), 1), ([8.; 16], 1));
+    assert_eq!(preserve_export_coverage(([8.; 16], 1), 99), ([8.; 16], 1));
+    let motion = ([7.75, 8.25, 8., 8., 8., 8., 8., 8., 8., 8., 8., 8., 8., 8., 8., 8.], 2);
     assert_eq!(preserve_export_coverage(motion, 2), motion);
 }
 
@@ -308,24 +309,124 @@ impl RenderPresets {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum ExportFormat {
     #[default]
     Mp4,
     PngSequence,
+    ExrSequence,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct AovPasses {
+    beauty: bool,
+    depth: bool,
+    normals: bool,
+    object_id: bool,
+    motion_vectors: bool,
+    half_float: bool,
+}
+
+impl Default for AovPasses {
+    fn default() -> Self {
+        Self {
+            beauty: true,
+            depth: true,
+            normals: true,
+            object_id: false,
+            motion_vectors: true,
+            half_float: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MrqJobStatus {
+    #[default]
+    Pending,
+    Running,
+    Completed,
+    Failed,
+}
+
+impl MrqJobStatus {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "Pending",
+            Self::Running => "Running",
+            Self::Completed => "Done",
+            Self::Failed => "Failed",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct MrqQueueItem {
+    label: String,
+    output: String,
+    format: ExportFormat,
+    size: [u32; 2],
+    first: u32,
+    last: u32,
+    shutter: Shutter,
+    supersample: bool,
+    cinematic_shadows: bool,
+    widget_overlay: bool,
+    shot_edit: bool,
+    aov: AovPasses,
+    status: MrqJobStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+impl Default for MrqQueueItem {
+    fn default() -> Self {
+        Self {
+            label: "Shot_1".into(),
+            output: "Shot_1.mp4".into(),
+            format: ExportFormat::Mp4,
+            size: [1920, 1080],
+            first: 0,
+            last: DEFAULT_LAST_FRAME,
+            shutter: Shutter::default(),
+            supersample: false,
+            cinematic_shadows: false,
+            widget_overlay: false,
+            shot_edit: false,
+            aov: AovPasses::default(),
+            status: MrqJobStatus::Pending,
+            error: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct MrqQueueFile {
+    version: u32,
+    jobs: Vec<MrqQueueItem>,
 }
 
 pub(in crate::editor) struct MovieUi {
     open: bool,
     destination: String,
     frame_folder: String,
+    exr_folder: String,
     format: ExportFormat,
     size: usize,
     first: u32,
     last: u32,
     shutter: Shutter,
+    aov: AovPasses,
     error: Option<String>,
     job: Option<MovieJob>,
+    queue: MrqQueueFile,
+    active_queue_index: Option<usize>,
+    queue_notice: Option<(bool, String)>,
     presets: RenderPresets,
     preset_name: String,
     supersample: bool,
@@ -347,6 +448,7 @@ impl MovieUi {
             match self.format {
                 ExportFormat::Mp4 => &self.destination,
                 ExportFormat::PngSequence => &self.frame_folder,
+                ExportFormat::ExrSequence => &self.exr_folder,
             },
             SIZES[self.size].0,
             self.first,
@@ -358,7 +460,33 @@ impl MovieUi {
         opts.cinematic_shadows = self.cinematic_shadows;
         opts.widget_overlay = self.widget_overlay;
         opts.shot_edit = self.shot_edit;
+        opts.aov = self.aov;
         Ok(opts)
+    }
+
+    fn queue_item_from_current(&self) -> MrqQueueItem {
+        let output = match self.format {
+            ExportFormat::Mp4 => self.destination.clone(),
+            ExportFormat::PngSequence => self.frame_folder.clone(),
+            ExportFormat::ExrSequence => self.exr_folder.clone(),
+        };
+        let label = format!("Job #{} · {output}", self.queue.jobs.len() + 1);
+        MrqQueueItem {
+            label,
+            output,
+            format: self.format,
+            size: SIZES[self.size].0,
+            first: self.first,
+            last: self.last,
+            shutter: self.shutter,
+            supersample: self.supersample,
+            cinematic_shadows: self.cinematic_shadows,
+            widget_overlay: self.widget_overlay,
+            shot_edit: self.shot_edit,
+            aov: self.aov,
+            status: MrqJobStatus::Pending,
+            error: None,
+        }
     }
 
     fn apply_preset(&mut self, preset: RenderPreset) {
@@ -408,6 +536,7 @@ impl Default for MovieUi {
             open: false,
             destination: "Shot_1.mp4".into(),
             frame_folder: "Shot_1_frames".into(),
+            exr_folder: "Shot_1_exr".into(),
             format: ExportFormat::Mp4,
             size: 1,
             first: 0,
@@ -417,8 +546,12 @@ impl Default for MovieUi {
                 samples: 4,
                 timing: ShutterTiming::Center,
             },
+            aov: AovPasses::default(),
             error: None,
             job: None,
+            queue: MrqQueueFile { version: 1, jobs: Vec::new() },
+            active_queue_index: None,
+            queue_notice: None,
             presets: RenderPresets::default(),
             preset_name: String::new(),
             supersample: false,
@@ -510,6 +643,8 @@ struct Options {
     cinematic_shadows: bool,
     widget_overlay: bool,
     shot_edit: bool,
+    aov: AovPasses,
+    composure: Option<super::super::cinematics_panels::ComposureStack>,
 }
 
 fn capture_size(size: [u32; 2], supersample: bool) -> [u32; 2] {
@@ -532,7 +667,7 @@ impl Options {
                 output.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")),
                 "Enter a filename ending in .mp4"
             ),
-            ExportFormat::PngSequence => ensure!(
+            ExportFormat::PngSequence | ExportFormat::ExrSequence => ensure!(
                 output.file_name().is_some(),
                 "Enter the path for a new folder"
             ),
@@ -556,7 +691,21 @@ impl Options {
             cinematic_shadows: false,
             widget_overlay: false,
             shot_edit: false,
+            aov: AovPasses::default(),
+            composure: None,
         })
+    }
+
+    fn from_mrq_item(root: &Path, item: &MrqQueueItem) -> Result<Self> {
+        let mut opts = Self::for_format(root, &item.output, item.size, item.first, item.last, item.format)?;
+        opts.shutter = item.shutter;
+        opts.supersample = item.supersample;
+        opts.cinematic_shadows = item.cinematic_shadows;
+        opts.widget_overlay = item.widget_overlay;
+        opts.shot_edit = item.shot_edit;
+        opts.aov = item.aov;
+        opts.composure = None;
+        Ok(opts)
     }
 
     fn end_in(&self, sequence: &Sequence) -> Result<u32> {
@@ -585,7 +734,7 @@ impl Options {
             },
             frames: self.total(),
             duration_s: f64::from(self.total()) / f64::from(sequence.fps.max(1)),
-            omits_dialogue: self.format == ExportFormat::PngSequence && sequence.dialogue.is_some(),
+            omits_dialogue: self.format != ExportFormat::Mp4 && sequence.dialogue.is_some(),
         })
     }
 }
@@ -944,16 +1093,37 @@ impl Editor {
             };
             if let Some(result) = result {
                 self.movie.job = None;
-                self.status = match result {
+                let completed_idx = self.movie.active_queue_index.take();
+                match result {
                     Ok(path) => {
-                        self.movie.open = false;
+                        if let Some(qi) = completed_idx {
+                            if let Some(item) = self.movie.queue.jobs.get_mut(qi) {
+                                item.status = MrqJobStatus::Completed;
+                                item.error = None;
+                            }
+                        }
                         self.movie.error = None;
-                        (true, format!("Wrote {}", path.display()))
+                        self.status = (true, format!("Wrote {}", path.display()));
+                        if completed_idx.is_some() {
+                            if let Some(next_idx) = self.movie.queue.jobs.iter().position(|j| j.status == MrqJobStatus::Pending) {
+                                self.start_queue_job(next_idx, ctx);
+                            } else {
+                                self.movie.queue_notice = Some((true, "All MRQ batch jobs finished".into()));
+                            }
+                        } else {
+                            self.movie.open = false;
+                        }
                     }
                     Err(error) => {
                         let message = format!("{error:#}");
+                        if let Some(qi) = completed_idx {
+                            if let Some(item) = self.movie.queue.jobs.get_mut(qi) {
+                                item.status = MrqJobStatus::Failed;
+                                item.error = Some(message.clone());
+                            }
+                        }
                         self.movie.error = Some(message.clone());
-                        (false, message)
+                        self.status = (false, message);
                     }
                 };
             } else {
@@ -968,6 +1138,7 @@ impl Editor {
         let fps = self.project.sequence.fps;
         let locked = self.movie.job.is_some();
         let mut start = false;
+        let mut start_queue = false;
         let mut close = false;
         let mut preview_framing = false;
         #[cfg(target_os = "windows")]
@@ -976,13 +1147,21 @@ impl Editor {
         let res = egui::Modal::new(egui::Id::new("mp4_export"))
             .frame(egui::Frame::popup(&ctx.style()).inner_margin(egui::Margin::same(16)))
             .show(ctx, |ui| {
-            ui.set_width((screen.width() - 42.).clamp(260., 535.));
+            ui.set_width((screen.width() - 42.).clamp(260., 560.));
             ui.spacing_mut().item_spacing = egui::vec2(9., 7.);
             ui.spacing_mut().interact_size.y = 27.;
-            ui.heading(if self.movie.shot_edit { "Export Shot Edit" } else { "Export Sequencer" });
+            ui.heading(if self.movie.shot_edit { "Export Shot Edit" } else { "Movie Render Queue" });
             if locked {
-                let format = if self.movie.format == ExportFormat::Mp4 { "MP4" } else { "PNG Sequence" };
-                let path = if self.movie.format == ExportFormat::Mp4 { &self.movie.destination } else { &self.movie.frame_folder };
+                let format = match self.movie.format {
+                    ExportFormat::Mp4 => "MP4",
+                    ExportFormat::PngSequence => "PNG Sequence",
+                    ExportFormat::ExrSequence => "EXR Multi-Pass",
+                };
+                let path = match self.movie.format {
+                    ExportFormat::Mp4 => &self.movie.destination,
+                    ExportFormat::PngSequence => &self.movie.frame_folder,
+                    ExportFormat::ExrSequence => &self.movie.exr_folder,
+                };
                 ui.add(egui::Label::new(path).truncate()).on_hover_text(path);
                 ui.weak(format!("{format}  ·  {}  ·  {fps} fps  ·  Frames {}–{}",
                     SIZES[self.movie.size].1, self.movie.first, self.movie.last));
@@ -1005,21 +1184,38 @@ impl Editor {
                     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-export-png"), png.rect));
                     #[cfg(not(test))]
                     let _ = png;
+                    ui.selectable_value(&mut self.movie.format, ExportFormat::ExrSequence, "EXR (AOV)");
                 });
                 match self.movie.format {
                     ExportFormat::Mp4 => ui.weak("H.264 with optional dialogue. FFmpeg must be available."),
                     ExportFormat::PngSequence => ui.weak("Lossless PNG frames in a new folder. No audio or FFmpeg required."),
+                    ExportFormat::ExrSequence => ui.weak("Linear multi-pass OpenEXR (.exr) frames with AOV channels & SMPTE timecode."),
                 };
                 ui.horizontal_wrapped(|ui| {
-                    let png = self.movie.format == ExportFormat::PngSequence;
-                    export_field(ui, if png { "Frames folder" } else { "Output file" });
-                    let path = if png { &mut self.movie.frame_folder } else { &mut self.movie.destination };
+                    let is_folder = self.movie.format != ExportFormat::Mp4;
+                    export_field(ui, if is_folder { "Frames folder" } else { "Output file" });
+                    let path = match self.movie.format {
+                        ExportFormat::Mp4 => &mut self.movie.destination,
+                        ExportFormat::PngSequence => &mut self.movie.frame_folder,
+                        ExportFormat::ExrSequence => &mut self.movie.exr_folder,
+                    };
                     ui.add(egui::TextEdit::singleline(path).desired_width((ui.available_width() - 90.).clamp(100., 285.)));
                     #[cfg(target_os = "windows")]
-                    if !png {
+                    if !is_folder {
                         browse = ui.button("Browse.").clicked();
                     }
                 });
+                if self.movie.format == ExportFormat::ExrSequence {
+                    ui.horizontal_wrapped(|ui| {
+                        export_field(ui, "EXR AOV Passes");
+                        ui.checkbox(&mut self.movie.aov.beauty, "Beauty RGBA");
+                        ui.checkbox(&mut self.movie.aov.depth, "Depth (Z)");
+                        ui.checkbox(&mut self.movie.aov.normals, "Normals (N)");
+                        ui.checkbox(&mut self.movie.aov.object_id, "Object ID");
+                        ui.checkbox(&mut self.movie.aov.motion_vectors, "Motion Vectors");
+                        ui.checkbox(&mut self.movie.aov.half_float, "16-bit Half");
+                    });
+                }
                 ui.weak("Relative paths use the project folder.")
                     .on_hover_text(self.project.root.display().to_string());
                 ui.add_space(3.);
@@ -1188,8 +1384,59 @@ impl Editor {
                 if vector_mode {
                     ui.weak("Fast blur uses camera and rigid motion. Use Sampled shutter for skinned limbs, particles, and complex transparency.");
                 } else {
-                    ui.weak("Higher sample counts smooth edges but slow export. A zero-degree shutter adds no motion blur.");
+                    ui.weak("Higher sample counts smooth edges (up to 16x MSAA/temporal). A zero-degree shutter adds no motion blur.");
                 }
+                ui.add_space(3.);
+                ui.separator();
+                ui.collapsing("Batch Render Queue (MRQ)", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("+ Add Current to Queue").clicked() {
+                            self.movie.queue.jobs.push(self.movie.queue_item_from_current());
+                        }
+                        if ui.button("Save Queue JSON").clicked() {
+                            let qpath = self.project.root.join("render-queue.mrq.json");
+                            self.movie.queue_notice = Some(match serde_json::to_string_pretty(&self.movie.queue) {
+                                Ok(json) => match std::fs::write(&qpath, format!("{json}\n")) {
+                                    Ok(()) => (true, format!("Saved {}", qpath.display())),
+                                    Err(e) => (false, format!("Save failed: {e}")),
+                                },
+                                Err(e) => (false, format!("Serialize failed: {e}")),
+                            });
+                        }
+                        if ui.button("Load Queue JSON").clicked() {
+                            let qpath = self.project.root.join("render-queue.mrq.json");
+                            self.movie.queue_notice = Some(match std::fs::read_to_string(&qpath) {
+                                Ok(raw) => match serde_json::from_str::<MrqQueueFile>(&raw) {
+                                    Ok(q) => {
+                                        let n = q.jobs.len();
+                                        self.movie.queue = q;
+                                        (true, format!("Loaded {n} MRQ job(s)"))
+                                    }
+                                    Err(e) => (false, format!("Invalid MRQ JSON: {e}")),
+                                },
+                                Err(e) => (false, format!("Load failed: {e}")),
+                            });
+                        }
+                    });
+                    if let Some((ok, msg)) = &self.movie.queue_notice {
+                        if *ok { ui.weak(msg); } else { ui.colored_label(ERROR, msg); }
+                    }
+                    let mut remove_q = None;
+                    for (qi, item) in self.movie.queue.jobs.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.strong(format!("[{}]", item.status.label()));
+                            ui.label(&item.label);
+                            ui.weak(format!("F{}–{} ({}x{})", item.first, item.last, item.size[0], item.size[1]));
+                            if ui.small_button("×").clicked() {
+                                remove_q = Some(qi);
+                            }
+                        });
+                    }
+                    if let Some(qi) = remove_q {
+                        self.movie.queue.jobs.remove(qi);
+                    }
+                    ui.weak("Headless CLI: rust3d --mrq render-queue.mrq.json [project_dir]");
+                });
                 });
             }
             ui.add_space(4.);
@@ -1216,7 +1463,9 @@ impl Editor {
                 ui.strong("Render Check");
                 match &preflight {
                     Ok(check) => {
-                        ui.weak(format!("{} frames  |  {:.2} s", check.frames, check.duration_s));
+                        let tc_a = self.project.sequence.timecode.format_smpte(self.movie.first, fps);
+                        let tc_b = self.project.sequence.timecode.format_smpte(self.movie.last, fps);
+                        ui.weak(format!("{} frames  |  {:.2} s  |  TC {tc_a} → {tc_b}", check.frames, check.duration_s));
                         if let Some(camera) = check.first_camera.and_then(|id| self.project.actors.get(id)) {
                             let caption = format!("Opening camera: {}", camera.name);
                             ui.add(egui::Label::new(&caption).truncate()).on_hover_text(caption);
@@ -1224,11 +1473,12 @@ impl Editor {
                             ui.label("First frame uses the free viewport. Add a camera cut if unintended.");
                         }
                         if check.omits_dialogue {
-                            ui.label("PNG frames do not include the sequence audio. Choose MP4 for sound.");
+                            ui.label("Frame sequences (PNG/EXR) do not include sequence audio. Choose MP4 for sound.");
                         }
                     }
                     Err(error) => { ui.colored_label(ERROR, format!("{error:#}")); }
                 }
+                let has_pending_queue = self.movie.queue.jobs.iter().any(|j| j.status == MrqJobStatus::Pending);
                 ui.horizontal(|ui| {
                     let submit = ui.add_enabled(preflight.is_ok(), egui::Button::new("Start Export"));
                     #[cfg(test)]
@@ -1236,6 +1486,9 @@ impl Editor {
                         d.insert_temp(egui::Id::new("test-export-start"), submit.rect)
                     });
                     start = submit.clicked();
+                    if has_pending_queue {
+                        start_queue = ui.button("Render Queue").clicked();
+                    }
                     let preview = ui.add_enabled(!self.movie.shot_edit, egui::Button::new("Preview Framing"))
                         .on_hover_text("Open the Animation Editor with this output aspect at the current frame.");
                     #[cfg(test)]
@@ -1267,10 +1520,16 @@ impl Editor {
             self.open_animation_editor();
         }
         if start {
+            self.movie.active_queue_index = None;
             let result = self.movie.options(&self.project.root)
                 .and_then(|opts| self.start_movie(opts, ctx));
             if let Err(error) = result {
                 self.movie.error = Some(format!("{error:#}"));
+            }
+        }
+        if start_queue {
+            if let Some(idx) = self.movie.queue.jobs.iter().position(|j| j.status == MrqJobStatus::Pending) {
+                self.start_queue_job(idx, ctx);
             }
         }
     }
@@ -1351,8 +1610,11 @@ impl Editor {
         preview.texture_id().context("No Shot Edit display texture")
     }
 
-    fn start_movie(&mut self, opts: Options, ctx: &egui::Context) -> Result<()> {
+    fn start_movie(&mut self, mut opts: Options, ctx: &egui::Context) -> Result<()> {
         ensure!(self.movie.job.is_none(), "An export is already running");
+        if opts.composure.is_none() && self.composure.stack.enabled_in_export {
+            opts.composure = Some(self.composure.stack.clone());
+        }
         opts.preflight(&self.project.sequence)?;
         let scene = self.movie_snapshot(&opts)?;
         let state = self.gpu.render_state();
@@ -1378,6 +1640,31 @@ impl Editor {
         });
         self.status = (true, "Rendering Sequencer output…".into());
         Ok(())
+    }
+
+    fn start_queue_job(&mut self, index: usize, ctx: &egui::Context) {
+        let Some(item) = self.movie.queue.jobs.get(index).cloned() else {
+            return;
+        };
+        let res = Options::from_mrq_item(&self.project.root, &item)
+            .and_then(|opts| self.start_movie(opts, ctx));
+        match res {
+            Ok(()) => {
+                if let Some(job) = self.movie.queue.jobs.get_mut(index) {
+                    job.status = MrqJobStatus::Running;
+                    job.error = None;
+                }
+                self.movie.active_queue_index = Some(index);
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if let Some(job) = self.movie.queue.jobs.get_mut(index) {
+                    job.status = MrqJobStatus::Failed;
+                    job.error = Some(msg.clone());
+                }
+                self.movie.error = Some(msg);
+            }
+        }
     }
 }
 
@@ -1419,7 +1706,7 @@ fn render_frames(
     opts: &Options,
     progress: &Progress,
     size: [u32; 2],
-    mut output: impl FnMut(&Viewport, &mut Option<wgpu::Buffer>, u32) -> Result<()>,
+    mut output: impl FnMut(&mut Viewport, &mut Option<wgpu::Buffer>, u32) -> Result<()>,
 ) -> Result<()> {
     progress.set_phase(ExportPhase::Frames);
     viewport.set_baked_shadow(scene.baked_shadow.clone());
@@ -1516,6 +1803,10 @@ fn render_png_sequence(
             overlay.composite(&mut composited)?;
             composited.as_slice()
         } else { image };
+        let image = if let Some(stack) = &opts.composure {
+            composited = stack.composite_rgba(width, height, image);
+            composited.as_slice()
+        } else { image };
         let mut file = tempfile::NamedTempFile::new_in(pending.path())?;
         image::codecs::png::PngEncoder::new(file.as_file_mut()).write_image(
             image,
@@ -1538,6 +1829,282 @@ fn render_png_sequence(
             }
             let _ = std::fs::remove_dir(&opts.path);
             return Err(error).with_context(|| format!("Publish frame {}", path.display()));
+        }
+        written.push(path);
+    }
+    Ok(opts.path.clone())
+}
+
+#[inline]
+fn srgb_to_linear(c: u8) -> f32 {
+    let s = c as f32 / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn resample_rgba_nearest(src: &[u8], src_size: [u32; 2], dst_size: [u32; 2]) -> Vec<u8> {
+    if src_size == dst_size {
+        return src.to_vec();
+    }
+    let [sw, sh] = src_size;
+    let [dw, dh] = dst_size;
+    let mut out = vec![0u8; (dw as usize) * (dh as usize) * 4];
+    for y in 0..dh {
+        let sy = ((y as u64 * sh as u64) / dh.max(1) as u64).min(sh.saturating_sub(1) as u64) as usize;
+        for x in 0..dw {
+            let sx = ((x as u64 * sw as u64) / dw.max(1) as u64).min(sw.saturating_sub(1) as u64) as usize;
+            let si = (sy * sw as usize + sx) * 4;
+            let di = (y as usize * dw as usize + x as usize) * 4;
+            out[di..di + 4].copy_from_slice(&src[si..si + 4]);
+        }
+    }
+    out
+}
+
+fn camera_basis_axes(cam: OrbitCamera, aspect: f32, cfg: ViewConfig) -> (glam::Vec3, glam::Vec3, glam::Vec3, glam::Vec3) {
+    let (eye, fwd) = cam.ray_for(aspect, glam::Vec2::ZERO, cfg);
+    let (_, rx) = cam.ray_for(aspect, glam::Vec2::X, cfg);
+    let (_, uy) = cam.ray_for(aspect, glam::Vec2::Y, cfg);
+    let sx = rx / rx.dot(fwd).abs().max(1e-6) - fwd;
+    let sy = uy / uy.dot(fwd).abs().max(1e-6) - fwd;
+    let x_axis = sx / sx.length_squared().max(1e-8);
+    let y_axis = sy / sy.length_squared().max(1e-8);
+    (eye, fwd, x_axis, y_axis)
+}
+
+fn render_exr_sequence(
+    scene: &MovieScene,
+    viewport: &mut Viewport,
+    opts: &Options,
+    progress: &Progress,
+    size: [u32; 2],
+) -> Result<PathBuf> {
+    let parent = opts.path.parent().context("Missing output parent")?;
+    let pending = tempfile::Builder::new().prefix(".rust3d-exr-").tempdir_in(parent)?;
+    let mut frames = Vec::new();
+    let mut beauty_px = Vec::new();
+    let mut pass_px = Vec::new();
+    let mut composited = Vec::new();
+    let overlay = opts.widget_overlay.then(|| widget_overlay::Overlay::new(&scene.widget_blueprint, opts.size)).transpose()?.flatten();
+    let mut spatial = (size != opts.size).then(|| spatial_aa::Resolve::new(size, opts.size)).transpose()?;
+    let edit = opts.shot_edit.then(|| scene.sequence.shot_edit_map());
+    let [width, height] = opts.size;
+    let pixel_count = (width as usize) * (height as usize);
+    let ptype = if opts.aov.half_float {
+        crate::exr::PixelType::Half
+    } else {
+        crate::exr::PixelType::Float
+    };
+    let aspect = width as f32 / height.max(1) as f32;
+
+    render_frames(scene, viewport, opts, progress, size, |viewport, staging, frame| {
+        beauty_px.clear();
+        viewport.read_rgba(size, staging, &mut beauty_px)?;
+
+        let image = if let Some(resolve) = &mut spatial {
+            resolve.frame(&beauty_px)?
+        } else {
+            beauty_px.as_slice()
+        };
+        let image = if let Some(overlay) = &overlay {
+            composited.clear();
+            composited.extend_from_slice(image);
+            overlay.composite(&mut composited)?;
+            composited.as_slice()
+        } else {
+            image
+        };
+        let image = if let Some(stack) = &opts.composure {
+            composited = stack.composite_rgba(width, height, image);
+            composited.as_slice()
+        } else {
+            image
+        };
+
+        let mut ch_r = Vec::new();
+        let mut ch_g = Vec::new();
+        let mut ch_b = Vec::new();
+        let mut ch_a = Vec::new();
+        if opts.aov.beauty {
+            ch_r.resize(pixel_count, 0.0);
+            ch_g.resize(pixel_count, 0.0);
+            ch_b.resize(pixel_count, 0.0);
+            ch_a.resize(pixel_count, 0.0);
+            for i in 0..pixel_count {
+                let b = i * 4;
+                ch_r[i] = srgb_to_linear(image[b]);
+                ch_g[i] = srgb_to_linear(image[b + 1]);
+                ch_b[i] = srgb_to_linear(image[b + 2]);
+                ch_a[i] = image[b + 3] as f32 / 255.0;
+            }
+        }
+
+        let shot = edit.as_ref().and_then(|map| map.at(frame, scene.sequence.camera_cuts()));
+        let (source, sample_t, cam_idx) = shot.map_or(
+            (frame, frame as f32, scene.sequence.cut_at(frame)),
+            |s| (s.source, s.source_sample(s.subframe), s.camera),
+        );
+
+        let mut ch_z = Vec::new();
+        if opts.aov.depth || opts.aov.motion_vectors {
+            viewport.set_view_mode(crate::viewport::ViewMode::SceneDepth);
+            pass_px.clear();
+            scene.render_at_camera(viewport, size, source, sample_t, cam_idx, None)?;
+            viewport.read_rgba(size, staging, &mut pass_px)?;
+            let depth_rgba = resample_rgba_nearest(&pass_px, size, opts.size);
+            ch_z.resize(pixel_count, 0.0);
+            for i in 0..pixel_count {
+                let val = srgb_to_linear(depth_rgba[i * 4]);
+                ch_z[i] = (257.0_f32.powf((1.0 - val).clamp(0.0, 1.0)) - 1.0).max(0.0);
+            }
+        }
+
+        let mut ch_mvx = Vec::new();
+        let mut ch_mvy = Vec::new();
+        if opts.aov.motion_vectors {
+            ch_mvx.resize(pixel_count, 0.0);
+            ch_mvy.resize(pixel_count, 0.0);
+            let cur_tf = scene.transforms_at(sample_t);
+            let (cur_cam, cur_cfg) = scene.view_at_camera(cam_idx, sample_t, &cur_tf);
+            let prev_t = (sample_t - 1.0).max(0.0);
+            let prev_cam_idx = if frame > opts.first {
+                edit.as_ref()
+                    .and_then(|map| map.at(frame.saturating_sub(1), scene.sequence.camera_cuts()).map(|s| (s.camera, s.source_sample(s.subframe))))
+                    .unwrap_or_else(|| (scene.sequence.cut_at(frame.saturating_sub(1)), prev_t))
+            } else {
+                (cam_idx, sample_t)
+            };
+            let prev_tf = scene.transforms_at(prev_cam_idx.1);
+            let (prev_cam, prev_cfg) = scene.view_at_camera(prev_cam_idx.0, prev_cam_idx.1, &prev_tf);
+            let (_, cur_fwd) = cur_cam.ray_for(aspect, glam::Vec2::ZERO, cur_cfg);
+            let (prev_eye, prev_fwd, prev_x, prev_y) = camera_basis_axes(prev_cam, aspect, prev_cfg);
+            for y in 0..height {
+                let ndc_y = 1.0 - 2.0 * ((y as f32 + 0.5) / height as f32);
+                for x in 0..width {
+                    let i = (y as usize) * (width as usize) + (x as usize);
+                    let dist = ch_z[i].clamp(0.01, 255.0);
+                    let ndc_x = 2.0 * ((x as f32 + 0.5) / width as f32) - 1.0;
+                    let (orig, dir) = cur_cam.ray_for(aspect, glam::vec2(ndc_x, ndc_y), cur_cfg);
+                    let t = dist / dir.dot(cur_fwd).abs().max(1e-5);
+                    let world = orig + dir * t;
+                    let rel = world - prev_eye;
+                    let pz = rel.dot(prev_fwd);
+                    if pz > 1e-4 {
+                        let p_ndc_x = rel.dot(prev_x) / pz;
+                        let p_ndc_y = rel.dot(prev_y) / pz;
+                        let prev_px_x = (p_ndc_x * 0.5 + 0.5) * width as f32;
+                        let prev_px_y = (0.5 - p_ndc_y * 0.5) * height as f32;
+                        ch_mvx[i] = prev_px_x - (x as f32 + 0.5);
+                        ch_mvy[i] = prev_px_y - (y as f32 + 0.5);
+                    }
+                }
+            }
+        }
+
+        let mut ch_nx = Vec::new();
+        let mut ch_ny = Vec::new();
+        let mut ch_nz = Vec::new();
+        if opts.aov.normals {
+            viewport.set_view_mode(crate::viewport::ViewMode::WorldNormal);
+            pass_px.clear();
+            scene.render_at_camera(viewport, size, source, sample_t, cam_idx, None)?;
+            viewport.read_rgba(size, staging, &mut pass_px)?;
+            let norm_rgba = resample_rgba_nearest(&pass_px, size, opts.size);
+            ch_nx.resize(pixel_count, 0.0);
+            ch_ny.resize(pixel_count, 0.0);
+            ch_nz.resize(pixel_count, 0.0);
+            for i in 0..pixel_count {
+                let b = i * 4;
+                ch_nx[i] = srgb_to_linear(norm_rgba[b]) * 2.0 - 1.0;
+                ch_ny[i] = srgb_to_linear(norm_rgba[b + 1]) * 2.0 - 1.0;
+                ch_nz[i] = srgb_to_linear(norm_rgba[b + 2]) * 2.0 - 1.0;
+            }
+        }
+
+        let mut ch_idr = Vec::new();
+        let mut ch_idg = Vec::new();
+        let mut ch_idb = Vec::new();
+        if opts.aov.object_id {
+            viewport.set_view_mode(crate::viewport::ViewMode::ActorColors);
+            pass_px.clear();
+            scene.render_at_camera(viewport, size, source, sample_t, cam_idx, None)?;
+            viewport.read_rgba(size, staging, &mut pass_px)?;
+            let id_rgba = resample_rgba_nearest(&pass_px, size, opts.size);
+            ch_idr.resize(pixel_count, 0.0);
+            ch_idg.resize(pixel_count, 0.0);
+            ch_idb.resize(pixel_count, 0.0);
+            for i in 0..pixel_count {
+                let b = i * 4;
+                ch_idr[i] = srgb_to_linear(id_rgba[b]);
+                ch_idg[i] = srgb_to_linear(id_rgba[b + 1]);
+                ch_idb[i] = srgb_to_linear(id_rgba[b + 2]);
+            }
+        }
+
+        // Restore main shading mode for the next frame's beauty pass.
+        viewport.set_view_mode(if scene.unlit {
+            crate::viewport::ViewMode::Unlit
+        } else {
+            crate::viewport::ViewMode::Lit
+        });
+
+        let mut channels = Vec::new();
+        if opts.aov.beauty {
+            channels.push(crate::exr::ExrChannel { name: "R", pixel_type: ptype, data: &ch_r });
+            channels.push(crate::exr::ExrChannel { name: "G", pixel_type: ptype, data: &ch_g });
+            channels.push(crate::exr::ExrChannel { name: "B", pixel_type: ptype, data: &ch_b });
+            channels.push(crate::exr::ExrChannel { name: "A", pixel_type: ptype, data: &ch_a });
+        }
+        if opts.aov.depth {
+            channels.push(crate::exr::ExrChannel { name: "Z", pixel_type: crate::exr::PixelType::Float, data: &ch_z });
+        }
+        if opts.aov.normals {
+            channels.push(crate::exr::ExrChannel { name: "N.X", pixel_type: ptype, data: &ch_nx });
+            channels.push(crate::exr::ExrChannel { name: "N.Y", pixel_type: ptype, data: &ch_ny });
+            channels.push(crate::exr::ExrChannel { name: "N.Z", pixel_type: ptype, data: &ch_nz });
+        }
+        if opts.aov.object_id {
+            channels.push(crate::exr::ExrChannel { name: "ObjectID.R", pixel_type: ptype, data: &ch_idr });
+            channels.push(crate::exr::ExrChannel { name: "ObjectID.G", pixel_type: ptype, data: &ch_idg });
+            channels.push(crate::exr::ExrChannel { name: "ObjectID.B", pixel_type: ptype, data: &ch_idb });
+        }
+        if opts.aov.motion_vectors {
+            channels.push(crate::exr::ExrChannel { name: "Motion.X", pixel_type: ptype, data: &ch_mvx });
+            channels.push(crate::exr::ExrChannel { name: "Motion.Y", pixel_type: ptype, data: &ch_mvy });
+        }
+        ensure!(!channels.is_empty(), "Enable at least one AOV channel for EXR export");
+
+        let temp_path = tempfile::NamedTempFile::new_in(pending.path())?.into_temp_path();
+        crate::exr::write_exr(
+            &temp_path,
+            width,
+            height,
+            &channels,
+            Some((
+                (scene.sequence.timecode.start_frame_offset + i64::from(frame)).max(0) as u32,
+                scene.sequence.fps,
+                scene.sequence.timecode.drop_frame,
+            )),
+        )?;
+        frames.push((frame, temp_path));
+        Ok(())
+    })?;
+
+    check_cancel(progress)?;
+    progress.set_phase(ExportPhase::Finalizing);
+    std::fs::create_dir(&opts.path).with_context(|| format!("Create new folder {}", opts.path.display()))?;
+    let mut written = Vec::new();
+    for (frame, file) in frames {
+        let path = opts.path.join(format!("frame_{frame:04}.exr"));
+        if let Err(error) = file.persist_noclobber(&path) {
+            for path in written {
+                let _ = std::fs::remove_file(path);
+            }
+            let _ = std::fs::remove_dir(&opts.path);
+            return Err(error).with_context(|| format!("Publish EXR frame {}", path.display()));
         }
         written.push(path);
     }
@@ -1596,6 +2163,9 @@ fn export_movie_inner(
     };
     if opts.format == ExportFormat::PngSequence {
         return render_png_sequence(scene, &mut capture_viewport()?, opts, progress, render_size);
+    }
+    if opts.format == ExportFormat::ExrSequence {
+        return render_exr_sequence(scene, &mut capture_viewport()?, opts, progress, render_size);
     }
     progress.set_phase(ExportPhase::Encoder);
     let ffmpeg = std::env::var_os("RE5_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
@@ -1676,7 +2246,7 @@ fn export_movie_inner(
         // is reported immediately rather than looking like a frozen first frame.
         let mut viewport = capture_viewport()?;
         render_frames(scene, &mut viewport, opts, progress, render_size, |viewport, staging, _| {
-            if spatial.is_none() && overlay.is_none() {
+            if spatial.is_none() && overlay.is_none() && opts.composure.is_none() {
                 return viewport.read_rgba(render_size, staging, &mut input).context("send frame to FFmpeg");
             }
             pixels.clear();
@@ -1689,9 +2259,83 @@ fn export_movie_inner(
                 overlay.composite(&mut composited)?;
                 composited.as_slice()
             } else { image };
+            let image = if let Some(stack) = &opts.composure {
+                composited = stack.composite_rgba(width, height, image);
+                composited.as_slice()
+            } else { image };
             input.write_all(image).context("send resolved frame to FFmpeg")
         })
     })
+}
+
+pub(crate) fn run_headless_mrq(queue_path: &Path, project_override: Option<&Path>) -> Result<()> {
+    let raw = std::fs::read_to_string(queue_path)
+        .with_context(|| format!("Read MRQ queue file {}", queue_path.display()))?;
+    let mut queue: MrqQueueFile = serde_json::from_str(&raw)
+        .with_context(|| format!("Parse MRQ queue JSON {}", queue_path.display()))?;
+    let project_dir = project_override
+        .map(PathBuf::from)
+        .or_else(|| queue_path.parent().filter(|p| !p.as_os_str().is_empty()).map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let project = crate::project::Project::open_existing(&project_dir)?;
+
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .context("Request GPU adapter for headless MRQ")?;
+    let (device, queue_wgpu) = pollster::block_on(adapter.request_device(&Default::default(), None))?;
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let state = egui_wgpu::RenderState {
+        adapter,
+        available_adapters: vec![],
+        renderer: Arc::new(eframe::egui::mutex::RwLock::new(
+            egui_wgpu::Renderer::new(&device, format, None, 1, false),
+        )),
+        device,
+        queue: queue_wgpu,
+        target_format: format,
+    };
+
+    let mut editor = Editor::from_project(Viewport::new_capture(&state), project)?;
+    let root = editor.project.root.clone();
+    let total_pending = queue.jobs.iter().filter(|j| j.status == MrqJobStatus::Pending).count();
+    println!("Rust3D MRQ: running {total_pending} pending job(s) from {}", queue_path.display());
+    for (idx, item) in queue.jobs.iter_mut().enumerate() {
+        if item.status != MrqJobStatus::Pending {
+            continue;
+        }
+        item.status = MrqJobStatus::Running;
+        println!("[{}/{}] Rendering {}...", idx + 1, total_pending.max(1), item.label);
+        let outcome = Options::from_mrq_item(&root, item).and_then(|opts| {
+            opts.preflight(&editor.project.sequence)?;
+            let scene = editor.movie_snapshot(&opts)?;
+            let progress = Progress::default();
+            export_movie_inner(&scene, &state, &opts, &progress, None)
+        });
+        match outcome {
+            Ok(out_path) => {
+                item.status = MrqJobStatus::Completed;
+                item.error = None;
+                println!("  Completed -> {}", out_path.display());
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                item.status = MrqJobStatus::Failed;
+                item.error = Some(msg.clone());
+                eprintln!("  Failed: {msg}");
+                if let Ok(json) = serde_json::to_string_pretty(&queue) {
+                    let _ = std::fs::write(queue_path, format!("{json}\n"));
+                }
+                return Err(err);
+            }
+        }
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&queue) {
+        std::fs::write(queue_path, format!("{json}\n"))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3535,9 +4179,9 @@ mod tests {
             }
         }
         let closing = Shutter { mode: MotionBlurMode::Sampled, angle: 360., samples: 8, timing: ShutterTiming::Close };
-        assert_eq!(closing.times(seq, 8), ([8.; 8], 1));
+        assert_eq!(closing.times(seq, 8), ([8.; 16], 1));
         let opening = Shutter { timing: ShutterTiming::Open, ..closing };
-        assert_eq!(opening.times_in(seq, 7, 3, 7), ([7.; 8], 1));
+        assert_eq!(opening.times_in(seq, 7, 3, 7), ([7.; 16], 1));
         Ok(())
     }
 
@@ -3845,6 +4489,61 @@ mod tests {
             "Tracked, Blueprint-driven camera should move within the first shot"
         );
         assert_ne!(hashes[2], hashes[3], "cut should change the rendered image");
+        Ok(())
+    }
+
+    #[test]
+    fn mrq_queue_and_16_sample_shutter_round_trip() -> Result<()> {
+        assert!(SAMPLE_COUNTS.contains(&16));
+        let shutter = Shutter { mode: MotionBlurMode::Sampled, angle: 180., samples: 16, timing: ShutterTiming::Center };
+        let mut seq = Sequence::default();
+        let (times, n) = shutter.times_in(&seq, 5, 0, 10);
+        assert_eq!(n, 16);
+        assert!((times[0] - 4.765625).abs() < 1e-4);
+        assert!((times[15] - 5.234375).abs() < 1e-4);
+
+        let item = MrqQueueItem {
+            label: "EXR Hero Pass".into(),
+            output: "hero_exr".into(),
+            format: ExportFormat::ExrSequence,
+            size: [1920, 1080],
+            first: 0,
+            last: 12,
+            shutter,
+            aov: AovPasses { object_id: true, ..Default::default() },
+            ..Default::default()
+        };
+        let queue = MrqQueueFile { version: 1, jobs: vec![item] };
+        let json = serde_json::to_string_pretty(&queue)?;
+        let decoded: MrqQueueFile = serde_json::from_str(&json)?;
+        assert_eq!(decoded, queue);
+        seq.fps = 24;
+        let folder = tempfile::tempdir()?;
+        let opts = Options::from_mrq_item(folder.path(), &decoded.jobs[0])?;
+        assert_eq!(opts.format, ExportFormat::ExrSequence);
+        assert!(opts.aov.depth && opts.aov.normals && opts.aov.object_id && opts.aov.motion_vectors);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires adapter for EXR AOV export"]
+    fn exr_multipass_export_writes_beauty_depth_normals_id_and_motion() -> Result<()> {
+        let gpu = offscreen_gpu()?;
+        let folder = tempfile::tempdir()?;
+        let mut app = Editor::from_project(Viewport::new(&gpu), Project::open(folder.path())?)?;
+        app.execute_add_item(crate::editor::add_menu::AddItem::Cube, Some(Vec3::new(0., 1., 0.)));
+        let mut opts = Options::for_format(folder.path(), "aov_out", [64, 64], 0, 1, ExportFormat::ExrSequence)?;
+        opts.aov = AovPasses { beauty: true, depth: true, normals: true, object_id: true, motion_vectors: true, half_float: true };
+        let scene = app.movie_snapshot(&opts)?;
+        let out_dir = export_movie(&scene, &gpu, &opts, &Progress::default())?;
+        let exr0 = out_dir.join("frame_0000.exr");
+        let exr1 = out_dir.join("frame_0001.exr");
+        assert!(exr0.is_file() && exr1.is_file());
+        let bytes = std::fs::read(&exr0)?;
+        assert_eq!(&bytes[..4], &[0x76, 0x2f, 0x31, 0x01], "OpenEXR magic header expected");
+        assert!(bytes.windows(8).any(|w| w == b"Motion.X"));
+        assert!(bytes.windows(10).any(|w| w == b"ObjectID.R"));
+        assert!(bytes.windows(8).any(|w| w == b"timeCode"));
         Ok(())
     }
 }

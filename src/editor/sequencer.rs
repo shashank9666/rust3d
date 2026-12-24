@@ -3,6 +3,7 @@ use super::*;
 mod movie;
 use crate::sequence::{Interpolation, Pose, MAX_DURATION_FRAMES, RATES};
 pub(super) use movie::MovieUi;
+pub(crate) use movie::run_headless_mrq;
 
 fn compact_track_label(actor: &str, lane: &str) -> String {
     format!("{} / {lane}", truncate(actor, 10))
@@ -1258,6 +1259,17 @@ impl Editor {
                     Some(_) => "Holding position in world space",
                     None => "Following body animation",
                 });
+                let track = actor.foot_keys.get(&foot);
+                let current_key = track.and_then(|keys| keys.get(&frame)).copied();
+                let has_plant_before = track.and_then(|keys| keys.range(..frame).next_back())
+                    .is_some_and(|(_, key)| key.is_plant());
+                let can_release = has_plant_before && current_key.is_none_or(|key| !key.is_plant());
+                let draft_id = ui.id().with(("foot-release-frames", index));
+                let default_frames = current_key.and_then(FootKey::blend_frames)
+                    .unwrap_or(FootKey::DEFAULT_BLEND_FRAMES);
+                let mut frames = ui.ctx().data(|d| d.get_temp::<(u32, Option<FootKey>, u32)>(draft_id))
+                    .and_then(|(at, saved, value)| (at == frame && saved == current_key).then_some(value))
+                    .unwrap_or(default_frames);
                 ui.horizontal(|ui| {
                     if ui.button("Plant Current Foot").on_hover_text("Hold the current foot position and angle through body motion.").clicked() {
                         let sample = actor.evaluated_rig_sample(rig, frame as f32, self.project.sequence.fps, || world);
@@ -1269,16 +1281,22 @@ impl Editor {
                             edit = Some((foot, Some(key)));
                         }
                     }
-                    if ui.add_enabled(contact.is_some_and(|c| c.weight >= 1.), egui::Button::new("Release"))
-                        .on_hover_text("Blend back to the underlying animation over four frames.").clicked()
-                    {
-                        edit = Some((foot, Some(FootKey::BlendOut)));
-                    }
-                    let keyed = actor.foot_keys.get(&foot).is_some_and(|k| k.contains_key(&frame));
-                    if ui.add_enabled(keyed, egui::Button::new("Delete Key")).clicked() {
+                    if ui.add_enabled(current_key.is_some(), egui::Button::new("Delete Key")).clicked() {
                         edit = Some((foot, None));
                     }
                 });
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_enabled(can_release, egui::DragValue::new(&mut frames)
+                        .range(1..=FootKey::MAX_BLEND_FRAMES).suffix(" frames"))
+                        .on_hover_text("Release blend duration in timeline frames.");
+                    let label = if current_key.is_some_and(|key| !key.is_plant()) { "Update Release" } else { "Release" };
+                    if ui.add_enabled(can_release, egui::Button::new(label))
+                        .on_hover_text("Ease from the planted position back to the underlying animation.").clicked()
+                    {
+                        edit = Some((foot, Some(FootKey::blended_release(frames))));
+                    }
+                });
+                ui.ctx().data_mut(|d| d.insert_temp(draft_id, (frame, current_key, frames)));
                 if ui.add_enabled(self.project.terrain_actor().is_some(), egui::Button::new("Plant on Landscape"))
                     .on_hover_text("Align the sole to a nearby floor or slope. Needs mapped ankle and toe bones.").clicked()
                 {

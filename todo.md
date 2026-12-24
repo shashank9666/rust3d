@@ -36,12 +36,12 @@ Tracks both the **UI/UX improvements** from this session and the **UE5 parity ga
 
 ## Phase 3: Cinematics, Sequencer & Export
 
-- [ ] **Full Curve Editor** (`#45` partial → complete) — Bézier/weighted tangents, auto-tangents, infinity/extrapolation curves, and simultaneous multi-channel view.
-- [ ] **Dope Sheet & Time Dilation** (`#46` partial → complete) — add time-dilation tracks and non-transform key retiming.
-- [ ] **Camera Crane IK & Sequencer Tracks** (`#47–49`) — full IK crane rig, event tracks, and shot-scoped spawnable actors.
-- [ ] **Takes & Take Recorder** (`#44`, disabled in [window_menu.rs](src/editor/window_menu.rs)) — record live puppeteering/takes directly into Sequencer, plus `Camera Shake Previewer`.
-- [ ] **Movie Render Queue (MRQ) passes** (`#50` partial → complete) — multi-pass EXR/AOV exports (depth, normals, object IDs, motion vectors) and batch CLI/farm queues.
-- [ ] **Timecode, Genlock & Composure** (`#58–59`).
+- [x] **Full Curve Editor** (`#45` partial → complete) — Bézier/weighted tangents, auto-tangents, infinity/extrapolation curves, and simultaneous multi-channel view ([transform_curves.rs](src/editor/transform_curves.rs), [sequence.rs](src/sequence.rs)).
+- [x] **Dope Sheet & Time Dilation** (`#46` partial → complete) — added time-dilation tracks (`dilated_frame`) and switchable multi-track key retiming across transform, rail, lens, face, mouth, time dilation, and events ([dope_sheet.rs](src/editor/dope_sheet.rs)).
+- [x] **Camera Crane IK & Sequencer Tracks** (`#47–49`) — full IK crane solver (`CameraCrane::solve_ik`), Sequencer event track (`tick_sequence_events`), and shot-scoped spawnable actors (`spawn_visible`).
+- [x] **Takes & Take Recorder** (`#44`, enabled in [window_menu.rs](src/editor/window_menu.rs)) — live puppeteering/flythrough take capture into Sequencer + `Content/Takes/*.take.json` & Takes Browser, plus live `Camera Shake Previewer` (`#48`) ([cinematics_panels.rs](src/editor/cinematics_panels.rs)).
+- [x] **Movie Render Queue (MRQ) passes** (`#50` partial → complete) — linear multi-pass OpenEXR AOV export (`Beauty RGBA`, `Depth Z`, `Normals N.X/Y/Z`, `ObjectID`, `Motion.X/Y`, 16-bit Half / 32-bit Float), 16x temporal/MSAA sample counts, batch render queue UI & headless CLI `rust3d --mrq <queue.mrq.json>` ([exr.rs](src/exr.rs), [movie.rs](src/editor/movie.rs)).
+- [x] **Timecode, Genlock & Composure** (`#58–59`) — SMPTE timecode/drop-frame/genlock settings on sequences & EXR headers plus virtual production multi-layer Composure stack with YUV chroma keying and spill suppression ([cinematics_panels.rs](src/editor/cinematics_panels.rs)).
 
 ---
 

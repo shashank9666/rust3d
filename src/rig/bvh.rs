@@ -222,7 +222,7 @@ impl Rig {
                 rotation: Quat::IDENTITY, scale: Vec3::ONE }).collect(),
             order: (0..joints.len()).collect(), parents: joints.iter().map(|j| j.parent).collect(),
             skins: Vec::new(), embedded_count: 1,
-            clips: vec![Clip { name: label.into(), duration: *times.last().unwrap(), channels }],
+            clips: vec![Clip { name: label.into(), duration: *times.last().unwrap(), channels, raw_morphs: Vec::new() }],
             constraints: Default::default(), springs: Default::default(),
             humanoid: bindings, vrm_humanoid: false, bvh_source: true,
             spans: Vec::new(), source: Vec::new(), binary_morphs: [false; crate::mouth::MORPH_COUNT],

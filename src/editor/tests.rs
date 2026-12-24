@@ -2798,6 +2798,82 @@ fn foot_ik_target_pole_and_blend_edit_persist_and_reach_preview() -> Result<()> 
 }
 
 #[test]
+#[ignore = "requires native adapter for the foot blend command"]
+fn support_foot_hold_through_clip_blend_is_editable_and_preserves_keys() -> Result<()> {
+    use crate::{pose_ik::{Foot, FootKey, foot_contact}, rig::{Playback, Section}};
+    let gpu = offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let fixture = dir.path().join("leg.vrm");
+    crate::rig::test_foot_avatar(&fixture)?;
+    let mut project = Project::create(dir.path(), "Blend support foot")?;
+    let asset = project.import(&fixture)?;
+    let index = project.place(asset)?;
+    let clips = vec![
+        Section { playback: Playback::new(0), end: 20 },
+        Section { playback: Playback { start_frame: 10, phase_frames: 6, ..Playback::new(0) }, end: 40 },
+    ];
+    project.actors[index].animation_sections = clips.clone();
+    let mut pose = Pose::capture(&project.actors[index]);
+    project.sequence.key(index, 10, pose)?;
+    pose.position.x += 0.035;
+    pose.rotation.y += 9.;
+    project.sequence.key(index, 20, pose)?;
+    let authored = project.sequence.tracks[&index].clone();
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    app.show_sequencer = true;
+    app.transport.seek(9);
+    assert!(app.hold_foot_through_clip_blend(index, Foot::Left, 4).is_err());
+    app.transport.seek(12);
+    app.project.actors[index].foot_keys.entry(Foot::Left).or_default().insert(18, FootKey::Plant(Vec3::X));
+    assert!(app.hold_foot_through_clip_blend(index, Foot::Left, 4).is_err());
+    assert_eq!(app.project.actors[index].foot_keys[&Foot::Left].len(), 1);
+    app.project.actors[index].foot_keys.clear();
+
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 600.))),
+            events, ..Default::default()
+        }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| {
+            app.foot_plants_menu(ui, index, 12, Some(Foot::Left));
+        }); });
+    };
+    draw(&mut app, vec![]);
+    draw(&mut app, vec![]);
+    let button = egui::Id::new(("test-hold-through-blend", Foot::Left.slot()));
+    let pos = ctx.data(|d| d.get_temp::<Rect>(button)).context("missing hold button")?.center();
+    for pressed in [true, false] {
+        draw(&mut app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        }]);
+    }
+    let keys = &app.project.actors[index].foot_keys;
+    assert!(keys[&Foot::Left][&12].is_plant());
+    assert_eq!(keys[&Foot::Left][&20], FootKey::BlendOut);
+    let anchor = foot_contact(keys, Foot::Left, 12.).unwrap().position;
+    assert_eq!(foot_contact(keys, Foot::Left, 22.).unwrap().weight, 0.5);
+    assert!(foot_contact(keys, Foot::Left, 24.).is_none());
+    let rig = app.project.assets[asset].mesh.rig.as_ref().unwrap();
+    for frame in [12., 14.5, 18.75, 19.99] {
+        let item = &app.project.actors[index];
+        let world = item.authored_transform(app.project.sequence.sample_subframe(index, frame), None);
+        let sample = item.evaluated_rig_sample(rig, frame, app.project.sequence.fps, || world);
+        let ankle = world.transform_point3(rig.foot_position(sample, Foot::Left).unwrap());
+        assert!(ankle.distance(anchor) < 0.01, "{frame}: {ankle:?} != {anchor:?}");
+    }
+    assert_eq!(app.project.sequence.tracks[&index], authored);
+    assert_eq!(app.project.actors[index].animation_sections, clips);
+    app.run_command(&ctx, super::commands::Action::Undo);
+    assert!(app.project.actors[index].foot_keys.is_empty());
+    app.run_command(&ctx, super::commands::Action::Redo);
+    assert!(app.save());
+    let reopened = Project::open_existing(&app.project.root)?;
+    assert_eq!(reopened.actors[index].foot_keys[&Foot::Left][&20], FootKey::BlendOut);
+    Ok(())
+}
+
+#[test]
 #[ignore = "native actor control via Widget Blueprint Preview"]
 fn widget_blueprint_actor_action_changes_viewport_without_editing_scene() -> Result<()> {
     use crate::project::{SceneActorKind, Starter};

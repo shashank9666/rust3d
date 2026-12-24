@@ -528,6 +528,12 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
         rig.binary_morphs = mouth.binary;
         rig.blink_rules = mouth.blink_rules;
         rig.set_raw_names(mouth.raw_names());
+        match rig.read_embedded_raw_morphs(&asset, binary, &mouth) {
+            Ok(count) if count > 0 => out.warnings.push(format!(
+                "Skipped {count} morph animation channel(s) without an unambiguous raw shape binding")),
+            Err(error) => out.warnings.push(format!("Skipped embedded blend-shape animation: {error:#}")),
+            _ => {}
+        }
         rig.read_humanoid(&asset, &container.json);
         if asset
             .extensions_used()

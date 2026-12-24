@@ -1242,12 +1242,61 @@ impl Editor {
         changed
     }
 
+    fn foot_transition_end(sections: &[crate::rig::Section], frame: u32) -> Option<u32> {
+        sections.windows(2).find_map(|pair| {
+            let [outgoing, incoming] = [pair[0], pair[1]];
+            let end = outgoing.end.min(incoming.end);
+            (incoming.start() <= frame && outgoing.start() <= frame && frame < end).then_some(end)
+        })
+    }
+
+    pub(super) fn hold_foot_through_clip_blend(
+        &mut self, actor: usize, foot: crate::pose_ik::Foot, release_frames: u32,
+    ) -> anyhow::Result<u32> {
+        use crate::pose_ik::{FootKey, foot_contact};
+        use anyhow::{Context, ensure};
+        let frame = self.transport.frame();
+        let item = self.project.actors.get(actor).context("Select a character")?;
+        let release = Self::foot_transition_end(&item.animation_sections, frame)
+            .context("Place the playhead within two overlapping body clips")?;
+        let fade_end = release.checked_add(release_frames).context("Release frame overflow")?;
+        ensure!((1..=FootKey::MAX_BLEND_FRAMES).contains(&release_frames)
+            && fade_end <= self.project.sequence.last_frame(), "There is not enough room for this release fade");
+        ensure!(!item.physics.is_some_and(|physics| physics.enabled), "Disable actor simulation before planting");
+        ensure!(item.foot_target_keys.get(&foot).is_none_or(|track| track.is_empty())
+            && item.foot_ik_blend.get(&foot).is_none_or(|track| track.is_empty()),
+            "This foot already has manual IK targets or blend keys; leave those edits in control");
+        ensure!(foot_contact(&item.foot_keys, foot, frame as f32).is_none()
+            && item.foot_keys.get(&foot).is_none_or(|track| {
+                track.range(frame..=fade_end).next().is_none()
+            }), "There is already a foot contact or key in this range; nothing was replaced");
+        let rig = self.project.assets.get(item.asset).and_then(|asset| asset.mesh.rig.as_ref())
+            .filter(|rig| rig.supports_foot(foot)).context("This rig has no mapped leg for the chosen foot")?;
+        let world = self.widget_ui.actor_transform(actor, self.actor_visual_transform(actor, item));
+        let sample = item.evaluated_rig_sample(rig, frame as f32, self.project.sequence.fps, || world);
+        let pose = world * rig.foot_transform(sample, foot).context("Could not evaluate this foot")?;
+        let position = pose.w_axis.truncate();
+        let plant = crate::rig::similarity_rotation(pose).map_or(FootKey::Plant(position),
+            |rotation| FootKey::Oriented { position, rotation });
+        ensure!(plant.valid(), "Invalid foot pose");
+        let before = self.history_snapshot();
+        let track = self.project.actors[actor].foot_keys.entry(foot).or_default();
+        track.insert(frame, plant);
+        track.insert(release, FootKey::blended_release(release_frames));
+        self.transport.pause();
+        self.dirty = true;
+        self.record_edit("Hold Foot Through Clip Blend", before);
+        Ok(release)
+    }
+
     pub(super) fn foot_plants_menu(&mut self, ui: &mut egui::Ui, index: usize, frame: u32, only: Option<crate::pose_ik::Foot>) {
         use crate::pose_ik::{Foot, FootKey, foot_contact};
         let actor = &self.project.actors[index];
         let Some(rig) = self.project.assets[actor.asset].mesh.rig.as_ref() else { return; };
         let world = self.widget_ui.actor_transform(index, self.actor_visual_transform(index, actor));
         let mut edit = None;
+        let mut hold = None;
+        let overlap_end = Self::foot_transition_end(&actor.animation_sections, frame);
         let mut missing_surface = false;
         for foot in Foot::ALL.into_iter().filter(|&f| rig.supports_foot(f) && only.is_none_or(|wanted| f == wanted)) {
             ui.push_id(foot.slot(), |ui| {
@@ -1297,6 +1346,13 @@ impl Editor {
                     }
                 });
                 ui.ctx().data_mut(|d| d.insert_temp(draft_id, (frame, current_key, frames)));
+                if let Some(end) = overlap_end {
+                    let button = ui.button("Hold Through Clip Blend")
+                        .on_hover_text(format!("Plant this support foot here; begin a four-frame release at frame {end}. Existing keys are kept."));
+                    #[cfg(test)]
+                    ui.data_mut(|data| data.insert_temp(egui::Id::new(("test-hold-through-blend", foot.slot())), button.rect));
+                    if button.clicked() { hold = Some(foot); }
+                }
                 if ui.add_enabled(self.project.terrain_actor().is_some(), egui::Button::new("Plant on Landscape"))
                     .on_hover_text("Align the sole to a nearby floor or slope. Needs mapped ankle and toe bones.").clicked()
                 {
@@ -1316,6 +1372,12 @@ impl Editor {
             });
         }
         if let Some((foot, key)) = edit { self.edit_foot_plant(index, foot, frame, key); }
+        if let Some(foot) = hold {
+            self.status = match self.hold_foot_through_clip_blend(index, foot, FootKey::DEFAULT_BLEND_FRAMES) {
+                Ok(end) => (true, format!("{} held through frame {end}; four-frame release", foot.label())),
+                Err(error) => (false, error.to_string()),
+            };
+        }
         if missing_surface {
             self.status = (false, "Need a visible Landscape within reach and a rig with a mapped ankle and toe.".into());
         }

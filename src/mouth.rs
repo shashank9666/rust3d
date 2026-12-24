@@ -459,6 +459,11 @@ impl Bindings {
         }
     }
 
+    pub(crate) fn raw_slots_for_mesh(&self, mesh: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.raw.iter().enumerate().filter(move |(_, bind)| bind.mesh == mesh)
+            .map(|(slot, bind)| (slot, bind.index))
+    }
+
     pub(crate) fn raw_names(&self) -> Vec<String> {
         self.raw.iter().map(|raw| raw.name.clone()).collect()
     }
@@ -778,6 +783,88 @@ fn mouth_keys_blend_and_rest_is_silent() {
         let a = b.by_shape[0][0];
         assert_eq!((a.target, a.index, a.weight), (2, 5, 0.5));
     }
+}
+
+#[test]
+fn embedded_glb_raw_morph_curves_blend_and_survive_project_reopen() -> anyhow::Result<()> {
+    use serde_json::json;
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("lift.glb");
+    test_avatar(&input)?;
+    let original = std::fs::read(&input)?;
+    let mut glb = gltf::binary::Glb::from_slice(&original)?;
+    let mut root: Value = serde_json::from_slice(&glb.json)?;
+    root.as_object_mut().unwrap().remove("extensions");
+    root.as_object_mut().unwrap().remove("extensionsUsed");
+    let mesh = &mut root["meshes"][0];
+    let delta = mesh["primitives"][0]["targets"][0].clone();
+    mesh["primitives"][0]["targets"] = json!([delta.clone(), delta]);
+    mesh["extras"] = json!({"targetNames":["Cheek custom L", "Brow custom 02"]});
+    let data = glb.bin.as_mut().unwrap().to_mut();
+    let mut add = |values: &[f32], timestamp| {
+        let offset = data.len();
+        for v in values { data.extend(v.to_le_bytes()); }
+        let views = root["bufferViews"].as_array_mut().unwrap();
+        let view = views.len();
+        views.push(json!({"buffer":0,"byteOffset":offset,"byteLength":values.len()*4}));
+        let mut accessor = json!({"bufferView":view,"componentType":5126,"count":values.len(),"type":"SCALAR"});
+        if timestamp { accessor["min"] = json!([0]); accessor["max"] = json!([1]); }
+        let accessors = root["accessors"].as_array_mut().unwrap();
+        let index = accessors.len();
+        accessors.push(accessor);
+        index
+    };
+    let time = add(&[0.,1.], true);
+    let linear = add(&[0.,0.,1.,0.4], false);
+    let step = add(&[0.2,0.8,0.9,0.1], false);
+    let cubic = add(&[0.,0.,0.,0.,0.,0., 0.,0.,1.,0.4,0.,0.], false);
+    root["animations"] = json!([
+        {"name":"Lift", "samplers":[{"input":time,"output":linear,"interpolation":"LINEAR"}],
+            "channels":[{"sampler":0,"target":{"node":0,"path":"weights"}}]},
+        {"name":"Hold", "samplers":[{"input":time,"output":step,"interpolation":"STEP"}],
+            "channels":[{"sampler":0,"target":{"node":0,"path":"weights"}}]},
+        {"name":"Ease", "samplers":[{"input":time,"output":cubic,"interpolation":"CUBICSPLINE"}],
+            "channels":[{"sampler":0,"target":{"node":0,"path":"weights"}}]}
+    ]);
+    root["buffers"][0]["byteLength"] = json!(data.len());
+    glb.json = serde_json::to_vec(&root)?.into();
+    std::fs::write(&input, glb.to_vec()?)?;
+
+    let mut project = crate::project::Project::create(dir.path(), "Custom morph playback")?;
+    let asset = project.import(&input)?;
+    let actor = project.place(asset)?;
+    let take = |clip| crate::rig::Playback { repeat: false, ..crate::rig::Playback::new(clip) };
+    project.actors[actor].playback = Some(take(0));
+    let rig = project.assets[asset].mesh.rig.clone().unwrap();
+    assert_eq!(rig.raw_names, ["Cheek custom L", "Brow custom 02"]);
+    assert_eq!(rig.clips[0].duration, 1.);
+    let sample = |p: &crate::project::Project, frame| p.actors[actor].rig_sample(&rig, frame, 24);
+    let at_start = sample(&project, 0.);
+    let at_mid = sample(&project, 12.);
+    assert_eq!(&at_mid.raw[..2], &[0.5, 0.2]);
+    let base = rig.skin_sample(at_start).unwrap();
+    let moved = rig.skin_sample(at_mid).unwrap();
+    assert!(base.iter().zip(&moved).any(|(a,b)| b.position[0] - a.position[0] > 0.4));
+    let step_tick = rig.sample(Some(take(1)), &[], 23.5, 24);
+    assert_eq!(&step_tick.raw[..2], &[0.2,0.8]);
+    let cubic_tick = rig.sample(Some(take(2)), &[], 6., 24);
+    assert_eq!(&cubic_tick.raw[..2], &[0.15625,0.0625]);
+    use crate::rig::Section;
+    project.actors[actor].animation_sections = vec![
+        Section { playback: take(0), end: 24 },
+        Section { playback: crate::rig::Playback { start_frame:12, ..take(1) }, end:37 },
+    ];
+    let tick = sample(&project, 18.);
+    assert!((tick.raw[0] - 0.475).abs() < 1e-6);
+    assert!((tick.raw[1] - 0.55).abs() < 1e-6);
+    project.actors[actor].raw_morph_keys.insert(0, BTreeMap::from([(18, 0.)]));
+    project.save()?;
+    let reopened = crate::project::Project::open_existing(&project.root)?;
+    let rig = reopened.assets[asset].mesh.rig.as_ref().unwrap();
+    let authored = reopened.actors[actor].rig_sample(rig, 18., 24);
+    assert_eq!(authored.raw[0], 0.);
+    assert!((authored.raw[1] - 0.55).abs() < 1e-6);
+    Ok(())
 }
 
 #[test]

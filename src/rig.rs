@@ -952,6 +952,8 @@ pub struct Clip {
     pub name: String,
     pub duration: f32,
     channels: Vec<Channel>,
+    // Each scalar channel targets a raw blend-shape slot, not a joint.
+    raw_morphs: Vec<Channel>,
 }
 
 #[derive(Clone, Debug)]
@@ -1301,6 +1303,7 @@ impl Rig {
                 name: animation.name().unwrap_or("Embedded Animation").to_owned(),
                 duration,
                 channels,
+                raw_morphs: Vec::new(),
             });
         }
         Ok(Some(Self {
@@ -1327,6 +1330,74 @@ impl Rig {
             right_arm: None,
             legs: [None; 2],
         }))
+    }
+
+    pub(crate) fn read_embedded_raw_morphs(
+        &mut self, document: &gltf::Document, bytes: &[u8], bindings: &crate::mouth::Bindings,
+    ) -> Result<usize> {
+        let mut instances = vec![0_u32; document.meshes().len()];
+        for mesh in document.nodes().filter_map(|node| node.mesh()) {
+            instances[mesh.index()] += 1;
+        }
+        let mut rejected = 0;
+        let mut budget = MAX_KEYS;
+        let mut decoded = Vec::new();
+        for animation in document.animations() {
+            let mut curves = Vec::new();
+            let mut duration: f32 = 0.;
+            let mut mapped = [false; crate::mouth::RAW_MORPH_LIMIT];
+            for channel in animation.channels().filter(|c| c.target().property() == Property::MorphTargetWeights) {
+                let node = channel.target().node();
+                let Some(mesh) = node.mesh() else { rejected += 1; continue; };
+                // Raw render weights address the asset's mesh slot. Do not let one
+                // node's channel leak onto another instance of that mesh.
+                if instances[mesh.index()] != 1 || node.skin().is_none() {
+                    rejected += 1;
+                    continue;
+                }
+                let slots: Vec<_> = bindings.raw_slots_for_mesh(mesh.index()).collect();
+                let width = mesh.primitives().next().map_or(0, |p| p.morph_targets().len());
+                if slots.is_empty() || width == 0 || slots.iter().all(|&(_, i)| i >= width) {
+                    rejected += 1;
+                    continue;
+                }
+                let interpolation = channel.sampler().interpolation();
+                let stride = if interpolation == Interpolation::CubicSpline { 3 } else { 1 };
+                let reader = channel.reader(|_| Some(bytes));
+                let times = reader.read_inputs().context("Missing blend-shape timestamps")?;
+                let rows = times.len().checked_mul(stride).context("Too many blend-shape samples")?;
+                let values = rows.checked_mul(width).context("Too many blend-shape values")?;
+                ensure!(rows > 0 && values <= budget && values == channel.sampler().output().count(),
+                    "Invalid or oversized blend-shape weight data");
+                budget -= values;
+                let times: Vec<_> = times.collect();
+                ensure!(times.iter().all(|time| (0. ..=7200.).contains(time))
+                    && times.windows(2).all(|w| w[0] < w[1]), "Invalid blend-shape timestamps");
+                let Some(ReadOutputs::MorphTargetWeights(output)) = reader.read_outputs() else {
+                    anyhow::bail!("Missing blend-shape values");
+                };
+                let output: Vec<_> = output.into_f32().collect();
+                ensure!(output.len() == values && output.iter().all(|x| x.is_finite() && x.abs() < 1e8),
+                    "Invalid blend-shape weight values");
+                for (slot, index) in slots.into_iter().filter(|&(_, i)| i < width) {
+                    ensure!(!std::mem::replace(&mut mapped[slot], true), "Duplicate blend-shape channel");
+                    curves.push(Channel {
+                        node: slot,
+                        kind: Property::MorphTargetWeights,
+                        interpolation,
+                        times: times.clone(),
+                        values: output.iter().skip(index).step_by(width).map(|&x| Vec4::X * x).collect(),
+                    });
+                }
+                duration = duration.max(*times.last().unwrap());
+            }
+            decoded.push((duration, curves));
+        }
+        for (clip, (duration, curves)) in self.clips.iter_mut().zip(decoded) {
+            clip.duration = clip.duration.max(duration);
+            clip.raw_morphs = curves;
+        }
+        Ok(rejected)
     }
 
     pub(crate) fn read_humanoid(&mut self, document: &gltf::Document, json: &[u8]) {
@@ -1590,7 +1661,8 @@ impl Rig {
             "Source clip has no compatible animated humanoid channels");
         let tag = if hip_motion { " (Hip Motion)" } else { "" };
         let prefix = if source.bvh_source { "BVH" } else if source.animation_only() { "VRM Animation" } else { "Retargeted" };
-        Ok(Clip { name: format!("{prefix}: {}{tag}", clip.name), duration: clip.duration, channels })
+        Ok(Clip { name: format!("{prefix}: {}{tag}", clip.name), duration: clip.duration, channels,
+            raw_morphs: Vec::new() })
     }
 
     /// Minimal procedural in-place clips for unanimated VRM avatars.
@@ -1792,6 +1864,7 @@ impl Rig {
                     .into(),
                     duration,
                     channels,
+                    raw_morphs: Vec::new(),
                 });
             }
         }
@@ -1902,10 +1975,8 @@ impl Rig {
         fps: u32,
     ) -> Sample {
         if sections.is_empty() {
-            return Sample {
-                primary: playback.and_then(|p| self.moment(p, frame, fps)),
-                ..Sample::default()
-            };
+            let primary = playback.and_then(|p| self.moment(p, frame, fps));
+            return Sample { primary, raw: self.embedded_raw_sample(primary), ..Sample::default() };
         }
         let mut active = sections
             .iter()
@@ -1919,11 +1990,22 @@ impl Rig {
             let u = ((frame - b.start() as f32) / (a.end - b.start()) as f32).clamp(0., 1.);
             Some((next, u * u * (3. - 2. * u)))
         });
-        Sample {
-            primary,
-            blend,
-            ..Sample::default()
+        let mut raw = self.embedded_raw_sample(primary);
+        if let Some((next, amount)) = blend {
+            let incoming = self.embedded_raw_sample(Some(next));
+            for (w, next) in raw.iter_mut().zip(incoming) { *w += (next - *w) * amount; }
         }
+        Sample { primary, blend, raw, ..Sample::default() }
+    }
+
+    fn embedded_raw_sample(&self, moment: Option<Moment>) -> [f32; crate::mouth::RAW_MORPH_LIMIT] {
+        let mut raw = [0.; crate::mouth::RAW_MORPH_LIMIT];
+        if let Some(moment) = moment {
+            for channel in &self.clips[moment.clip].raw_morphs {
+                raw[channel.node] = channel.sample(moment.time).x.clamp(0., 1.);
+            }
+        }
+        raw
     }
 
     pub fn pose(&self, playback: Option<Playback>, frame: f32, fps: u32) -> Option<Vec<Vertex>> {

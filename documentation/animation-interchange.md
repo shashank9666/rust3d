@@ -2,10 +2,16 @@
 
 | Input | What Rust3D imports |
 | --- | --- |
-| **.gltf** | glTF 2.0 meshes, skins and supported embedded transform clips. Local buffer and PNG/JPEG sidecars are packed into a self-contained GLB in the project's Content folder. Accepted base64 data URIs are packed too. Remote URLs, paths outside the asset folder and unsupported compression are rejected. |
-| **.glb / .vrm** | Embedded glTF geometry, skinning and skeletal transform clips; compatible VRM avatars also expose their supported expression controls. Embedded glTF morph-weight animation is not imported. |
+| **.gltf** | glTF 2.0 meshes, skins and supported embedded transform and raw blend-shape clips. Local buffer and PNG/JPEG sidecars are packed into a self-contained GLB in the project's Content folder. Accepted base64 data URIs are packed too. Remote URLs, paths outside the asset folder and unsupported compression are rejected. |
+| **.glb / .vrm** | Embedded glTF geometry, skinning and skeletal transform clips; compatible VRM avatars also expose their supported expression controls. Supported raw morph-weight curves play with the original skinned mesh. |
 | **.vrma** | VRM Animation 1.0 humanoid rotation channels, plus optional hip travel. The file must contain real VRMC_vrm_animation metadata and an embedded binary buffer. Motion sources cannot be added to the scene as meshes. |
 | **.fbx** | Static geometry only. Rigged FBX animation, skinning, and FBX animation export are not supported by this importer. Use the optional [Blender conversion tool](fbx-conversion.md) for baked skeletal motion. |
+
+## Embedded blend-shape animation
+
+Select the original imported skinned actor and play its embedded clip using **Skeletal Animation**, or put that embedded clip on its Sequencer row. Custom blend shapes keep their imported names; morph curves blend with clip transitions and survive project reopen. LINEAR, STEP and CUBICSPLINE weight samplers are supported, including morph-only clips. Author a **Blend Shapes** track on that actor to override that entire raw channel, including an explicit zero.
+
+This path supports unambiguous raw blend shapes on skinned glTF meshes that have a single node instance, using Rust3D's 0–1 weight range. It does not transfer embedded weights across rigs, animate canonical VRM expression bindings from those mesh weights, apply mesh default weights, or import native FBX animation. Unsupported or malformed morph weight channels leave skeletal animation available; see import warnings. [Epic Morph Target Pipeline reference](https://dev.epicgames.com/documentation/unreal-engine/fbx-morph-target-pipeline-in-unreal-engine).
 
 ## Apply imported motion to a character
 

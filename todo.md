@@ -50,7 +50,9 @@ Tracks both the **UI/UX improvements** from this session and the **UE5 parity ga
 - [ ] **Skeleton & Sockets completion** (`#1–3, #61`) — shared mesh skin data, auto socket updates, bone reduction/LODs, and editable skeleton joint hierarchy.
   - [x] Live prop-to-socket links update in viewport and movie playback without baking or overwriting Transform keys. Profile-wide mesh skin sharing, bone LOD and hierarchy editing remain open.
 - [ ] **FBX & Blendshape parity** (`#5, #7–8`) — full yaw/root-lock extraction, arbitrary glTF/FBX morph names, and native FBX skeletal/morph/camera import without Blender bridge.
+  - [x] Embedded glTF raw morph-weight curves play on the original skinned actor, including named custom shapes, timeline blends, and editable overrides. Native FBX and cross-rig morph retargeting remain open.
 - [ ] **Control Rig & IK Retargeting** (`#22–26, #30–33, #62`) — node-based Control Rig graph, Full-Body IK, space switching, visual IK Rig & side-by-side Retargeter with contact preservation, and general viewport constraints.
+  - [x] Hold a chosen support foot through an overlapping clip blend with one editable plant/release pair. No automatic stance detection or full-body IK claim.
 - [ ] **Motion Trails & Onion Skinning polish** (`#56–57`) — editable joint motion paths and rigged character ghosting validation.
 - [ ] **Animation Blueprint (AnimBP) Runtime** (`#9–21, #60`) — Event/Anim graphs, State Machines, inertialization, 1D/2D Blend Spaces, Aim Offsets, Layered Blend Per Bone, Montages, Notifies, Sync Groups, and Motion Matching.
 - [ ] **Character Physics & Deformers** (`#34–38, #51–53`) — PhAT ragdoll editor, Physical Animation, Chaos Cloth, strand Groom, auto terrain foot placement with heel/toe roll, ML Deformer, Deformer Graph, and Alembic caches.

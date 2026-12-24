@@ -64,6 +64,12 @@ The shared pose evaluator applies VRM 1.0 aim, roll and rotation constraints aft
 
 On a compatible VRM or humanoid GLB, use **Sequencer → Pose → Plant Current Foot** under Left or Right Foot Plant. Move the character with the Transform track, then add **Release** at toe-off. Filled markers plant; hollow markers release. A plant holds the ankle position in world space until release or a new plant, subject to the leg's reach. New plants on compatible rigs also hold ankle orientation. Set the release duration (1-120 timeline frames) next to **Release**. To change a saved fade, seek to its release marker, adjust the duration and click **Update Release**. Existing four-frame and instant-release keys retain their previous behavior until edited. A new plant interrupts the fade. There is no automatic ground detection, heel/toe roll or hip compensation. Rigs need a mapped, consecutive thigh → shin → ankle chain without nonuniform joint scaling.
 
+### Keep a support foot planted across a clip blend
+
+Create an overlap between two body clips, scrub into it while the support foot is on the ground, and choose **Pose > Left/Right Foot Plant > Hold Through Clip Blend**. Rust3D keys the evaluated foot at the playhead and starts a four-frame release as the outgoing clip ends. Both editable markers are a single Undo step. Use **Update Release** to tune the fade afterwards. The command refuses to overwrite existing contact keys or manual target/blend tracks on that foot.
+
+Choose the support foot yourself and verify reach at the start and end. For a turn, plant only the foot that bears weight at this point. This does not detect stance, warp the character root, or retime the keys if you move the clips later. Compare the workflow with [Epic's foot-slide reference](https://dev.epicgames.com/documentation/unreal-engine/fix-foot-sliding-with-ik-retargeter-in-unreal-engine).
+
 ## Match an in-place walk to the path
 
 Key a straight, level actor path. Use an in-place walk clip; for retargeted animation, leave **Include Hip Motion** off. In Sequencer, right-click the skeletal section and choose **Fit Walk to Path**. Rust3D measures the retargeted stride, then saves a stride and cadence adjustment for that section. Choose **Clear Walk Fit** to restore the original motion.

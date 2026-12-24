@@ -267,6 +267,7 @@ mod tests {
             binary_morphs: [false; crate::mouth::MORPH_COUNT],
             raw_names: Vec::new(),
             raw_semantic_names: Vec::new(),
+            raw_rest: [0.; crate::mouth::RAW_MORPH_LIMIT],
             blink_rules: Default::default(),
             face_bones: Default::default(),
             body_pose: Default::default(),

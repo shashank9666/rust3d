@@ -71,7 +71,7 @@ pub(crate) fn read_cue_keys(
     ensure!((1..=240).contains(&file.cues.len()), "Provide 1 to 240 cues");
     dialogue.validate()?;
     ensure!(crate::sequence::RATES.contains(&fps), "Invalid sequence frame rate");
-    let duration = f64::from(dialogue.samples) / f64::from(dialogue.rate);
+    let duration = dialogue.duration();
     let frame = |seconds: f64| dialogue.start + (seconds * f64::from(fps)).round() as u32;
     let mut keys = Keys::from([(dialogue.start, Shape::Rest)]);
     let mut previous_time = 0.;
@@ -555,7 +555,7 @@ impl Bindings {
 }
 
 /// Keep imported JSON names printable and bounded for menus and saved keys.
-fn clean_raw_name(raw: &str) -> String {
+pub(crate) fn clean_raw_name(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })

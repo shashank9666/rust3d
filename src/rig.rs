@@ -1065,6 +1065,7 @@ pub struct Rig {
     pub binary_morphs: [bool; crate::mouth::MORPH_COUNT],
     pub(crate) raw_names: Vec<String>,
     raw_semantic_names: Vec<Option<String>>,
+    raw_rest: [f32; crate::mouth::RAW_MORPH_LIMIT],
     pub(crate) blink_rules: crate::mouth::BlinkRules,
     pub(crate) face_bones: face_bones::Controls,
     pub(crate) body_pose: body_pose::Controls,
@@ -1341,6 +1342,7 @@ impl Rig {
             binary_morphs: [false; crate::mouth::MORPH_COUNT],
             raw_names: Vec::new(),
             raw_semantic_names: Vec::new(),
+            raw_rest: [0.; crate::mouth::RAW_MORPH_LIMIT],
             blink_rules: Default::default(),
             face_bones: Default::default(),
             body_pose: Default::default(),
@@ -2060,7 +2062,7 @@ impl Rig {
             .iter()
             .filter(|s| frame >= s.start() as f32 && frame < s.end as f32);
         let Some(a) = active.next() else {
-            return Sample::default();
+            return self.compose_clip_pose(None, None);
         };
         let primary = self.moment(a.playback, frame, fps);
         let blend = active.next().and_then(|b| {
@@ -2113,7 +2115,7 @@ impl Rig {
     }
 
     fn embedded_raw_sample(&self, moment: Option<Moment>) -> [f32; crate::mouth::RAW_MORPH_LIMIT] {
-        let mut raw = [0.; crate::mouth::RAW_MORPH_LIMIT];
+        let mut raw = self.raw_rest;
         if let Some(moment) = moment {
             for channel in &self.clips[moment.clip].raw_morphs {
                 raw[channel.node] = channel.sample(moment.time).x.clamp(0., 1.);

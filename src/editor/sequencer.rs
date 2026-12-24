@@ -1534,7 +1534,46 @@ impl Editor {
         });
         ui.add(egui::Slider::new(&mut draft.gain, 0..=200).text("Gain").suffix("%"));
         let mute = ui.checkbox(&mut draft.muted, "Mute in preview and export");
-        let apply = ui.add_enabled(draft != current, egui::Button::new("Apply audio settings"));
+        let fps = self.project.sequence.fps;
+        let inside = (draft.start + 1..draft.end_frame(fps)).contains(&frame);
+        ui.horizontal_wrapped(|ui| {
+            let leading = ui.add_enabled(inside, egui::Button::new("Trim start to playhead"));
+            if leading.clicked() { draft.trim_at(frame, fps, true); }
+            let trailing = ui.add_enabled(inside, egui::Button::new("Trim end to playhead"));
+            if trailing.clicked() { draft.trim_at(frame, fps, false); }
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(egui::Id::new(("test-audio-trim-start", lane)), leading.rect);
+                d.insert_temp(egui::Id::new(("test-audio-trim-end", lane)), trailing.rect);
+            });
+        });
+        let rate = f64::from(draft.rate);
+        let max = f64::from(draft.samples) / rate;
+        let samples_control = |ui: &mut egui::Ui, value: &mut u32, title: &str| {
+            let mut seconds = f64::from(*value) / rate;
+            if ui.add(egui::DragValue::new(&mut seconds).range(0. ..=max)
+                .speed(0.01).min_decimals(3).max_decimals(3).suffix(" s").prefix(title)).changed() {
+                *value = (seconds * rate).round() as u32;
+            }
+        };
+        ui.horizontal_wrapped(|ui| {
+            samples_control(ui, &mut draft.edits.trim_in, "Source trim in ");
+            samples_control(ui, &mut draft.edits.trim_tail, "Trim from end ");
+        });
+        ui.horizontal_wrapped(|ui| {
+            samples_control(ui, &mut draft.edits.fade_in, "Fade in ");
+            samples_control(ui, &mut draft.edits.fade_out, "Fade out ");
+        });
+        if draft.edits != Default::default() && ui.small_button("Reset trims and fades").clicked() {
+            draft.edits = Default::default();
+        }
+        let valid = draft.validate().is_ok();
+        if valid {
+            ui.weak(format!("{:.3} s audible; ends before frame {}", draft.duration(), draft.end_frame(fps)));
+        } else {
+            ui.colored_label(ERROR, "Keep some audio and fit both fades inside the trimmed section.");
+        }
+        let apply = ui.add_enabled(valid && draft != current, egui::Button::new("Apply audio settings"));
         #[cfg(test)]
         ui.ctx().data_mut(|d| {
             d.insert_temp(egui::Id::new(("test-audio-mute", lane)), mute.rect);
@@ -3299,5 +3338,52 @@ fn toe_roll_authored_from_the_foot_plant_menu_and_undone() -> anyhow::Result<()>
     app.run_command(&ctx, super::commands::Action::Undo);
     assert_eq!(app.project.actors[id].foot_keys[&foot].len(), 1);
     assert_eq!(app.project.actors[id].foot_keys[&foot][&0], plant);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires native wgpu for the audio lane editor"]
+fn audio_trim_playhead_controls_undo_and_reload() -> anyhow::Result<()> {
+    let gpu = super::tests::offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let wav = dir.path().join("test-signal.wav");
+    let original = crate::audio::fixture_wave();
+    std::fs::write(&wav, &original)?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), crate::project::Project::open(dir.path())?)?;
+    app.import_audio_lane(&wav, 3, true);
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let draw = |app: &mut Editor, frame, events| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(880., 650.))),
+            events, ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.audio_clip_controls(ui, frame, 1));
+        });
+    };
+    let click = |app: &mut Editor, frame, target: &str| {
+        for _ in 0..2 { draw(app, frame, vec![]); }
+        let pos = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new((target, 1usize)))).unwrap().center();
+        for pressed in [true, false] {
+            draw(app, frame, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+    };
+    let old = app.project.sequence.audio_layers[0].clone();
+    click(&mut app, 4, "test-audio-trim-start");
+    click(&mut app, 5, "test-audio-trim-end");
+    assert_eq!(app.project.sequence.audio_layers[0], old, "draft does not change timeline yet");
+    click(&mut app, 5, "test-audio-apply");
+    let saved = app.project.sequence.audio_layers[0].clone();
+    assert_eq!((saved.start, saved.end_frame(24)), (4, 5));
+    assert_eq!((saved.edits.trim_in, saved.edits.trim_tail), (2000, 800));
+    assert_eq!(std::fs::read(saved.media_path(&app.project.root))?, original);
+    app.run_command(&ctx, super::commands::Action::Undo);
+    assert_eq!(app.project.sequence.audio_layers[0], old);
+    app.run_command(&ctx, super::commands::Action::Redo);
+    assert!(app.save());
+    let reopened = crate::project::Project::open_existing(&app.project.root)?;
+    assert_eq!(reopened.sequence.audio_layers, [saved]);
     Ok(())
 }

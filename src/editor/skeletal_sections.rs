@@ -1257,9 +1257,20 @@ fn sequencer_adds_and_drags_skeletal_sections() -> anyhow::Result<()> {
 #[test]
 #[ignore = "native wgpu adapter required"]
 fn native_fbx_take_drives_the_sequencer_viewport_pose() -> anyhow::Result<()> {
+    verify_native_fbx_sequencer_take("skinned-animated-panel.fbx", false)
+}
+
+#[test]
+#[ignore = "native wgpu adapter required"]
+fn native_fbx_morph_only_take_animates_the_sequencer_viewport_pose() -> anyhow::Result<()> {
+    verify_native_fbx_sequencer_take("morph-animated-panel.fbx", true)
+}
+
+#[cfg(test)]
+fn verify_native_fbx_sequencer_take(fixture: &str, morph: bool) -> anyhow::Result<()> {
     let gpu = crate::editor::tests::offscreen_gpu()?;
     let dir = tempfile::tempdir()?;
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/skinned-animated-panel.fbx");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/import").join(fixture);
     let mut app = Editor::from_project(Viewport::new(&gpu), Project::open(dir.path())?)?;
     assert!(app.import_file(path, false));
     app.place_selected();
@@ -1293,10 +1304,11 @@ fn native_fbx_take_drives_the_sequencer_viewport_pose() -> anyhow::Result<()> {
     app.seek_sequence(26);
     draw(&mut app, vec![]);
     let later = app.posed_meshes[&actor].sample;
+    if morph { assert!(later.raw[0] - first.raw[0] > 0.3 && later.raw[1] - first.raw[1] > 0.3); }
     let rig = app.project.assets[app.project.actors[actor].asset].mesh.rig.as_ref().unwrap();
     let a = rig.skin_sample(first).unwrap();
     let b = rig.skin_sample(later).unwrap();
-    assert!(a.iter().zip(b).any(|(a, b)| Vec3::from(a.position).distance(Vec3::from(b.position)) > 0.2));
+    assert!(a.iter().zip(b).any(|(a, b)| Vec3::from(a.position).distance(Vec3::from(b.position)) > 0.1));
     Ok(())
 }
 

@@ -2569,7 +2569,7 @@ mod tests {
     #[test]
     #[ignore = "native Vulkan for state-machine authoring and movie parity"]
     fn timed_state_machine_adds_clip_in_ui_and_renders_after_reopen() -> Result<()> {
-        use crate::blueprint::{NodeKind, state_machine::Transition};
+        use crate::blueprint::{NodeKind, state_machine::{Comparison, Guard, Transition}};
         let gpu = offscreen_gpu()?;
         let folder = tempfile::tempdir()?;
         let source = folder.path().join("state-clips.glb");
@@ -2611,8 +2611,19 @@ mod tests {
         assert_eq!(config.states[1].clip, 1, "new state picked an unused clip");
         config.states[1].name = "Settle".into();
         config.states[1].repeat = false;
-        config.states[0].transition = Some(Transition { to: 1, after: 0.75, fade: 0.5 });
-        app.project.blueprint.set_state_machine(node, Some(actor), config.clone(), app.project.actors.len())?;
+        config.states[0].transition = Some(Transition {
+            to: 1, after: 0.25, fade: 0.5,
+            guard: Some(Guard { comparison: Comparison::AtLeast, threshold: 0.5 }),
+        });
+        app.project.blueprint.set_state_machine(node, Some(actor), config, app.project.actors.len())?;
+        let fps = app.project.sequence.fps;
+        let before = app.project.blueprint.state_machines[&node].at_frame(f64::from(fps), fps).unwrap();
+        assert_eq!(before.current.index, 0, "timer alone cannot exit a gated state");
+        app.transport.seek(fps * 3 / 4);
+        click(&mut app, egui::Id::new("test-blueprint-parameter-panel"));
+        click(&mut app, egui::Id::new("test-blueprint-parameter-key-one"));
+        let config = app.project.blueprint.state_machines[&node].clone();
+        assert_eq!(config.parameters.get(&(fps * 3 / 4)), Some(&1.), "visible UI authored the key");
         assert!(app.save());
 
         let project = Project::open_existing(&app.project.root)?;

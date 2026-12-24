@@ -924,6 +924,118 @@ pub(crate) fn transformed_material_fixture() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn native_fbx_morph_takes_match_ufbx_and_reopen() -> anyhow::Result<()> {
+        use crate::rig::{Playback, Section};
+        let dir = tempfile::tempdir()?;
+        let mut project = crate::project::Project::create(dir.path(), "Native FBX morphs")?;
+        let mut cases = Vec::new();
+        for fixture in ["morph-animated-panel.fbx", "skinned-morph-animated-panel.fbx"] {
+            let input = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import").join(fixture);
+            let asset = project.import(&input)?;
+            let actor = project.place(asset)?;
+            let rig = project.assets[asset].mesh.rig.as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing morph rig: {:?}", project.assets[asset].mesh.warnings))?;
+            assert_eq!(rig.raw_names, ["Upper Sweep", "Lower Spread"]);
+            assert_eq!(rig.clips.len(), 1);
+            assert!(rig.supports_raw_morph(0) && rig.supports_raw_morph(1));
+            let fps = project.sequence.fps;
+            let playback = Playback { start_frame: 7, repeat: false, ..Playback::new(0) };
+            let duration = rig.clips[0].duration;
+            project.actors[actor].animation_sections = vec![Section {
+                playback, end: 8 + (duration * fps as f32).ceil() as u32,
+            }];
+            cases.push((input, asset, actor));
+        }
+        let target_path = dir.path().join("Reordered glTF targets.glb");
+        crate::mouth::test_named_morphs(&target_path, &["Lower Spread", "Upper Sweep"])?;
+        let target_asset = project.import(&target_path)?;
+        let source_asset = cases[0].1;
+        let source_actor = cases[0].2;
+        let transfer = project.install_retargeted_clip_with_named_morphs(target_asset, source_asset, 0, false, true)?;
+        let target_actor = project.place(target_asset)?;
+        project.actors[target_actor].playback = Some(Playback { repeat: false, ..Playback::new(transfer) });
+        project.save()?;
+        let mut reopened = crate::project::Project::open_existing(&project.root)?;
+        let fps = reopened.sequence.fps;
+        let source = reopened.assets[source_asset].mesh.rig.as_ref().unwrap();
+        let target = reopened.assets[target_asset].mesh.rig.as_ref().unwrap();
+        let midpoint = 0.5 * source.clips[0].duration * fps as f32;
+        let src = reopened.actors[source_actor].rig_sample(source, 7. + midpoint, fps);
+        let dst = reopened.actors[target_actor].rig_sample(target, midpoint, fps);
+        assert_eq!(&dst.raw[..2], &[src.raw[1], src.raw[0]]);
+        for (input, asset, actor) in cases {
+            let bytes = std::fs::read(&input)?;
+            let reference = super::load_ufbx(&bytes, ufbx::FileFormat::Fbx)?;
+            let stack = &reference.anim_stacks[0];
+            let rig = reopened.assets[asset].mesh.rig.clone().unwrap();
+            let duration = rig.clips[0].duration;
+            let fps = reopened.sequence.fps;
+            let mut samples = Vec::new();
+            let mut extrema = Vec::new();
+            for time in [0., duration * 0.5, duration] {
+                let source_time = stack.time_begin + f64::from(time);
+                let scene = ufbx::evaluate_scene(&reference, &stack.anim, source_time,
+                    ufbx::EvaluateOpts { evaluate_skinning: true, ..Default::default() })
+                    .map_err(|e| anyhow::anyhow!("ufbx evaluator: {e:?}"))?;
+                let mut expected = Vec::new();
+                let mut weights = Vec::new();
+                for node in &scene.nodes {
+                    let Some(mesh) = node.mesh.as_deref() else { continue; };
+                    for blend in &mesh.blend_deformers {
+                        weights.extend(blend.channels.iter().map(|shape| shape.weight as f32));
+                    }
+                    let mut scratch = Vec::new();
+                    super::ufbx_node_triangles(node, &mut scratch, |indices, _| {
+                        for i in indices {
+                            let v = mesh.skinned_position[i];
+                            let world = if mesh.skinned_is_local {
+                                ufbx::transform_position(&node.geometry_to_world, v)
+                            } else { v };
+                            expected.push(super::vec3(world));
+                        }
+                        Ok(())
+                    })?;
+                }
+                let sample = reopened.actors[actor].rig_sample(&rig, 7. + time * fps as f32, fps);
+                for (&actual, expected) in sample.raw.iter().zip(weights.iter()) {
+                    assert!((actual - expected).abs() < 1e-4, "{input:?} frame {time}: {actual} != {expected}");
+                }
+                let actual = rig.skin_sample(sample).unwrap();
+                assert_eq!(actual.len(), 6);
+                assert_eq!(expected.len(), actual.len());
+                for (vertex, expected) in actual.iter().zip(expected) {
+                    let p = glam::Vec3::from_array(vertex.position);
+                    assert!(p.distance(expected) < 0.002, "{input:?} frame {time}: Rust3D {p:?}, ufbx {expected:?}");
+                }
+                samples.push(sample.raw);
+                extrema.push(actual);
+            }
+            assert!(samples[2][0] - samples[0][0] > 0.6 && samples[2][1] - samples[0][1] > 0.4,
+                "{input:?}: fixture must include animated weights");
+            assert!(extrema[0].iter().zip(&extrema[2]).any(|(a, b)| {
+                glam::Vec3::from_array(a.position).distance(glam::Vec3::from_array(b.position)) > 0.2
+            }));
+            let item = &mut reopened.actors[actor];
+            let outside = item.rig_sample(&rig, 0., fps);
+            let expected_defaults: Vec<_> = reference.blend_channels.iter().map(|c| c.weight as f32).collect();
+            assert_eq!(&outside.raw[..2], expected_defaults.as_slice());
+            for (actual, rest) in rig.skin_sample(outside).unwrap().iter().zip(&reopened.assets[asset].mesh.vertices) {
+                assert_eq!(actual.position, rest.position);
+            }
+            item.raw_morph_keys.insert(0, [(7, 0.)].into());
+            assert_eq!(item.rig_sample(&rig, 7. + duration * fps as f32, fps).raw[0], 0.);
+        }
+        reopened.save()?;
+        let override_project = crate::project::Project::open_existing(&project.root)?;
+        let first = &override_project.actors[0];
+        let rig = override_project.assets[first.asset].mesh.rig.as_ref().unwrap();
+        let sample = first.rig_sample(rig, 31., override_project.sequence.fps);
+        assert_eq!(sample.raw[0], 0.);
+        assert!(sample.raw[1] > 0.4);
+        Ok(())
+    }
+
+    #[test]
     fn native_fbx_skin_matches_ufbx_evaluation_and_reopens() -> anyhow::Result<()> {
         use crate::rig::{Playback, Section};
         let dir = tempfile::tempdir()?;

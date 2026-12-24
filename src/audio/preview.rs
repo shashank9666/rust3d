@@ -229,6 +229,7 @@ mod tests {
         let dialogue = Dialogue::import(dir.path(), &wav, 1)?;
         let mut extra = Dialogue::import(dir.path(), &wav, 2)?;
         extra.gain = 50;
+        extra.edits = ClipEdits { trim_in: 200, trim_tail: 200, fade_in: 1200, fade_out: 1200 };
         seq.dialogue = Some(dialogue);
         seq.audio_layers.push(extra);
         let mut cache = AudioCache::new();

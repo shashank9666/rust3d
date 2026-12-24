@@ -31,7 +31,7 @@ impl Recognizer {
 pub(crate) fn timeline_span(clip: &Dialogue, fps: u32, last: u32) -> Result<std::ops::RangeInclusive<u32>> {
     clip.validate()?;
     ensure!(RATES.contains(&fps), "Invalid lip-sync frame rate");
-    let seconds = f64::from(clip.samples) / f64::from(clip.rate);
+    let seconds = clip.duration();
     ensure!(seconds <= MAX_CLIP_SECONDS, "Automatic lip sync is limited to {MAX_CLIP_SECONDS:.0} seconds per WAV");
     let end = clip.end_frame(fps);
     ensure!(end <= last, "Extend the sequence through frame {end} for the closing Rest key");
@@ -79,7 +79,7 @@ impl RhubarbShape {
 fn decode(bytes: &[u8], clip: &Dialogue, fps: u32, last: u32) -> Result<Keys> {
     let span = timeline_span(clip, fps, last)?;
     let timings: Timings = serde_json::from_slice(bytes).context("Invalid Rhubarb JSON")?;
-    let duration = f64::from(clip.samples) / f64::from(clip.rate);
+    let duration = clip.duration();
     let declared = timings.metadata.duration;
     ensure!(declared.is_finite() && (duration - declared).abs() <= 0.011,
         "Rhubarb analysis duration does not match the imported WAV");

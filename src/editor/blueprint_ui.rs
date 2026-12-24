@@ -1,7 +1,7 @@
 //! Native Blueprint graph window. Wiring and evaluation live in the Blueprint model.
 use super::{Editor, BG, BLUE, DIM, ERROR, LINE, PANEL, TEXT, TOOL};
 use crate::blueprint::{Blueprint, Channel, Node, NodeId, NodeKind, Wire, PLACE_LIMIT};
-use crate::blueprint::state_machine::{MAX_FADE, MAX_STATES, MAX_TIME, MIN_TIME, Transition};
+use crate::blueprint::state_machine::{Comparison, Guard, MAX_FADE, MAX_STATES, MAX_TIME, MIN_TIME, PARAMETER_LIMIT, Transition};
 use eframe::egui::{
     self, epaint::CubicBezierShape, Align2, Color32 as Color, FontId, Pos2, Rect, Sense, Stroke,
     StrokeKind, Vec2,
@@ -26,6 +26,7 @@ pub(super) struct BlueprintUi {
     context_spawn: [f32; 2],
     focus_context_search: bool,
     machine_state: Option<(NodeId, usize)>,
+    machine_parameter: Option<(NodeId, u32, f32)>,
 }
 
 impl BlueprintUi {
@@ -39,6 +40,7 @@ impl BlueprintUi {
         self.drag_source = None;
         self.message = None;
         self.machine_state = None;
+        self.machine_parameter = None;
         self.merge_pointer_edit = false;
     }
 }
@@ -458,7 +460,7 @@ fn machine_inspector(
     if clips.is_some_and(|list| machine.states.iter().any(|s| s.clip >= list.len())) {
         ui.weak("Inactive: choose valid clips for every state.");
     }
-    if let Some(pose) = machine.at(f64::from(frame) / f64::from(fps.max(1))) {
+    if let Some(pose) = machine.at_frame(f64::from(frame), fps) {
         let active = &machine.states[pose.current.index].name;
         let timing = match pose.blend_from {
             Some((source, weight)) => format!("{} → {active} ({:.0}%)", machine.states[source.index].name, 100. * weight),
@@ -466,6 +468,43 @@ fn machine_inspector(
         };
         ui.label(timing);
     }
+    ui.add_space(4.);
+    let parameter = egui::CollapsingHeader::new("State parameter")
+        .id_salt(("state-parameter", id))
+        .show(ui, |ui| {
+            let tracked = machine.parameter(frame);
+            ui.monospace(format!("Frame {frame:04}  Value {tracked:.3}"));
+            let mut value = edit.machine_parameter.filter(|&(node, at, _)| node == id && at == frame)
+                .map_or(tracked, |(_, _, value)| value);
+            ui.add(egui::DragValue::new(&mut value).speed(0.05)
+                .range(-PARAMETER_LIMIT..=PARAMETER_LIMIT).prefix("Value "));
+            let mut key = None;
+            let set = ui.button("Key value at playhead");
+            if set.clicked() { key = Some(value); }
+            ui.horizontal(|ui| {
+                if ui.small_button("Key 0").clicked() { key = Some(0.); }
+                let one = ui.small_button("Key 1");
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-blueprint-parameter-key-one"), one.rect));
+                if one.clicked() { key = Some(1.); }
+            });
+            if let Some(key) = key {
+                match machine.set_parameter(frame, key) {
+                    Ok(()) => { value = key; edit.message = None; }
+                    Err(error) => { edit.message = Some(error.to_string()); }
+                }
+            }
+            if ui.add_enabled(machine.parameters.contains_key(&frame), egui::Button::new("Remove key here")).clicked() {
+                machine.parameters.remove(&frame);
+                value = machine.parameter(frame);
+            }
+            edit.machine_parameter = Some((id, frame, value));
+            ui.weak(format!("{} keys; holds between keys.", machine.parameters.len()));
+        });
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-blueprint-parameter-panel"), parameter.header_response.rect));
+    #[cfg(not(test))]
+    let _ = parameter;
     if !machine.states.is_empty() {
         let labels = machine.states.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
         ui.label("Entry state");
@@ -513,13 +552,30 @@ fn machine_inspector(
                 }
             });
         state.transition = destination.map(|to| Transition {
-            to, ..state.transition.unwrap_or(Transition { to, after: 1., fade: 0.2 })
+            to, ..state.transition.unwrap_or(Transition { to, after: 1., fade: 0.2, guard: None })
         });
         if let Some(edge) = state.transition.as_mut() {
             ui.add(egui::DragValue::new(&mut edge.after).range(MIN_TIME..=MAX_TIME).speed(0.04)
                 .prefix("After ").suffix(" s"));
             ui.add(egui::DragValue::new(&mut edge.fade).range(0. ..=MAX_FADE).speed(0.03)
                 .prefix("Fade ").suffix(" s"));
+            let mut compare = edge.guard.map(|guard| guard.comparison);
+            egui::ComboBox::from_id_salt(("state-guard", id, slot)).width(156.)
+                .selected_text(compare.map_or("Timer only", Comparison::label))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut compare, None, "Timer only");
+                    for comparison in [Comparison::AtLeast, Comparison::Below] {
+                        ui.selectable_value(&mut compare, Some(comparison), comparison.label());
+                    }
+                });
+            edge.guard = compare.map(|comparison| Guard {
+                comparison, threshold: edge.guard.map_or(0.5, |old| old.threshold),
+            });
+            if let Some(guard) = &mut edge.guard {
+                ui.add(egui::DragValue::new(&mut guard.threshold).speed(0.05)
+                    .range(-PARAMETER_LIMIT..=PARAMETER_LIMIT).prefix("Threshold "));
+                ui.weak("After is the minimum time in this state.");
+            }
         }
         if ui.small_button("Remove state").clicked() {
             machine.remove_state(slot);

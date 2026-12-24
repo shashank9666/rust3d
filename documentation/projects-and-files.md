@@ -19,7 +19,7 @@ Use **File → New/Open Project** to switch projects, or **New/Open Level** to w
 | GLB / glTF 2.0 | Static meshes, supported materials and compatible skeletal clips. Text glTF packs local BIN and PNG/JPEG sidecars into one managed GLB so the project can reopen without the source folder. Network and parent-directory URIs are not read. |
 | VRM | Compatible humanoid rig and supported vowel expressions. Extensions and custom materials vary. |
 | VRMA | Motion-only VRM Animation 1.0 asset. Import, then retarget its supported body clips onto a compatible avatar in Sequencer. It is not a placeable model. |
-| FBX | Static geometry, [supported native linear skinning and embedded skeletal takes](animation-interchange.md#native-fbx-skeletal-animation). |
+| FBX | Static geometry, [native linear skinning and skeletal takes](animation-interchange.md#native-fbx-skeletal-animation), and [supported animated blend shapes](animation-interchange.md#native-fbx-blend-shape-animation). |
 | OBJ | Static geometry; external MTL material behavior is not guaranteed. |
 | WAV | Dialogue: 16-bit PCM, mono/stereo, 8–96 kHz, up to 16 MiB. |
 

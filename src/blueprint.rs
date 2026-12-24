@@ -474,7 +474,7 @@ impl Blueprint {
             .flatten().filter(|machine| machine.states.iter().all(|s| s.clip < rig.clips.len()));
         let mut sample = if let Some(machine) = machine {
             actor.rig_sample_from(rig, frame, fps, |at| {
-                machine.at(f64::from(at) / f64::from(fps.max(1))).and_then(|pose| {
+                machine.at_frame(f64::from(at), fps).and_then(|pose| {
                     let playback = |sample: state_machine::StateTime| {
                         let state = machine.states.get(sample.index)?;
                         Some((state.clip, state.repeat, sample.seconds))

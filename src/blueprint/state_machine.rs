@@ -1,17 +1,45 @@
-//! Deterministic, seekable timed clip states. No playback-side mutable history.
+//! Deterministic, seekable timed and parameter-gated clip states. No playback-side mutable history.
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, ops::Bound::{Excluded, Unbounded}};
 
 pub(crate) const MAX_STATES: usize = 12;
 pub(crate) const MIN_TIME: f32 = 0.02;
 pub(crate) const MAX_TIME: f32 = 3600.;
 pub(crate) const MAX_FADE: f32 = 60.;
+pub(crate) const MAX_PARAMETER_KEYS: usize = 256;
+pub(crate) const PARAMETER_LIMIT: f32 = 1000.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Comparison { AtLeast, Below }
+
+impl Comparison {
+    pub(crate) fn label(self) -> &'static str {
+        match self { Self::AtLeast => "Parameter at least", Self::Below => "Parameter below" }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Guard {
+    pub comparison: Comparison,
+    pub threshold: f32,
+}
+
+impl Guard {
+    fn passes(self, value: f32) -> bool {
+        match self.comparison { Comparison::AtLeast => value >= self.threshold, Comparison::Below => value < self.threshold }
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StateMachine {
     pub entry: usize,
     pub states: Vec<State>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parameters: BTreeMap<u32, f32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -30,6 +58,8 @@ pub(crate) struct Transition {
     pub to: usize,
     pub after: f32,
     pub fade: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<Guard>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,6 +81,9 @@ impl StateMachine {
             if self.states.is_empty() { self.entry == 0 } else { self.entry < self.states.len() },
             "Invalid entry state"
         );
+        ensure!(self.parameters.len() <= MAX_PARAMETER_KEYS && self.parameters.iter().all(|(&frame, &value)| {
+            frame <= crate::sequence::MAX_LAST_FRAME && (-PARAMETER_LIMIT..=PARAMETER_LIMIT).contains(&value)
+        }), "Invalid state parameter keys");
         let mut names = std::collections::HashSet::new();
         for (index, state) in self.states.iter().enumerate() {
             ensure!(!state.name.is_empty() && state.name.trim() == state.name
@@ -61,8 +94,23 @@ impl StateMachine {
                 ensure!(edge.to < self.states.len() && edge.to != index, "Invalid transition destination");
                 ensure!((MIN_TIME..=MAX_TIME).contains(&edge.after), "Invalid transition time");
                 ensure!((0. ..=MAX_FADE).contains(&edge.fade), "Invalid fade duration");
+                ensure!(edge.guard.is_none_or(|guard| (-PARAMETER_LIMIT..=PARAMETER_LIMIT).contains(&guard.threshold)),
+                    "Invalid transition threshold");
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn parameter(&self, frame: u32) -> f32 {
+        self.parameters.range(..=frame).next_back().map_or(0., |(_, &value)| value)
+    }
+
+    pub(crate) fn set_parameter(&mut self, frame: u32, value: f32) -> Result<()> {
+        ensure!(frame <= crate::sequence::MAX_LAST_FRAME && (-PARAMETER_LIMIT..=PARAMETER_LIMIT).contains(&value),
+            "Invalid state parameter value or frame");
+        ensure!(self.parameters.contains_key(&frame) || self.parameters.len() < MAX_PARAMETER_KEYS,
+            "The state parameter track is full");
+        self.parameters.insert(frame, value);
         Ok(())
     }
 
@@ -85,6 +133,76 @@ impl StateMachine {
                 to: edge.to - usize::from(edge.to > slot), ..edge
             });
         }
+    }
+
+    /// Evaluate from the saved timeline; a guard reads a held parameter value. If
+    /// it is false at eligibility, the next key that satisfies it is the first exit.
+    /// No hidden playback state or per-frame replay is used.
+    pub(crate) fn at_frame(&self, frame: f64, fps: u32) -> Option<PoseAt> {
+        let fps = f64::from(fps.max(1));
+        if self.states.iter().all(|s| s.transition.is_none_or(|t| t.guard.is_none())) {
+            return self.at(frame / fps);
+        }
+        if !frame.is_finite() || frame < 0. || self.states.len() > MAX_STATES { return None; }
+        let edge_time = |edge: Transition, entry: f64| -> Option<f64> {
+            let time = entry + f64::from(edge.after) * fps;
+            let exact = time.round();
+            let time = if (exact - time).abs() < 1e-6 { exact } else { time };
+            let Some(guard) = edge.guard else { return Some(time); };
+            let key = time.floor() as u32;
+            if guard.passes(self.parameter(key)) { return Some(time); }
+            self.parameters.range((Excluded(key), Unbounded))
+                .find(|(_, &value)| guard.passes(value)).map(|(&next, _)| f64::from(next))
+        };
+        let mut index = self.entry;
+        let mut entry: f64 = 0.;
+        let mut previous: Option<(usize, f64, f32)> = None;
+        let mut visited = [None; MAX_STATES];
+        let mut skipped = None;
+        // Within any held-parameter interval, repeated state topology has a
+        // fixed period. Skip entire cycles but never skip across a parameter key.
+        let limit = (MAX_STATES * 3 + 1) * (self.parameters.len() + 1);
+        for _ in 0..limit {
+            let state = self.states.get(index)?;
+            let key = entry.floor() as u32;
+            let segment = self.parameters.range(..=key).next_back().map(|(&frame, _)| frame);
+            if skipped != Some(segment) {
+                if let Some((old_segment, old_entry)) = visited[index] {
+                    if old_segment == segment {
+                        let period: f64 = entry - old_entry;
+                        if !(period > 0.) { return None; }
+                        let boundary = self.parameters.range((Excluded(key), Unbounded)).next()
+                            .map_or(f64::INFINITY, |(&key, _)| f64::from(key));
+                        let cycles = ((frame.min(boundary) - entry) / period).floor();
+                        let candidate = entry + cycles * period;
+                        // An exact key instant belongs to the new parameter value.
+                        entry = if candidate <= frame && candidate < boundary - 1e-9 { candidate }
+                            else { entry + (cycles - 1.).max(0.) * period };
+                        skipped = Some(segment);
+                    }
+                }
+                visited[index] = Some((segment, entry));
+            }
+            let exit = state.transition.and_then(|edge| Some((edge, edge_time(edge, entry)?)));
+            if let Some((edge, time)) = exit.filter(|(_, time)| *time <= frame) {
+                previous = Some((index, time - entry, edge.fade));
+                index = edge.to;
+                entry = time;
+            } else {
+                let local = frame - entry;
+                let current = StateTime { index, seconds: (local / fps) as f32 };
+                let blend_from = previous.and_then(|(slot, residence, fade)| {
+                    let fade = f64::from(fade) * fps;
+                    let duration = exit.map_or(fade, |(_, end)| fade.min(end - entry));
+                    if local >= duration { return None; }
+                    let t = (local / duration) as f32;
+                    Some((StateTime { index: slot, seconds: ((residence + local) / fps) as f32 },
+                        t * t * (3. - 2. * t)))
+                });
+                return Some(PoseAt { current, blend_from });
+            }
+        }
+        None
     }
 
     /// A timed edge enters the next state at its start. During its fade the source
@@ -134,12 +252,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn keyed_conditions_wait_for_hold_keys_and_preserve_subframe_fades() -> Result<()> {
+        let mut machine = StateMachine::default();
+        machine.push_state(0);
+        machine.push_state(1);
+        let above = Some(Guard { comparison: Comparison::AtLeast, threshold: 0.5 });
+        let below = Some(Guard { comparison: Comparison::Below, threshold: 0.5 });
+        machine.states[0].transition = Some(Transition { to: 1, after: 0.5, fade: 0.5, guard: above });
+        machine.states[1].transition = Some(Transition { to: 0, after: 0.25, fade: 0., guard: below });
+        machine.set_parameter(36, 1.)?;
+        machine.set_parameter(60, 0.)?;
+        machine.validate()?;
+        assert_eq!(machine.at_frame(35.999, 24).unwrap().current.index, 0);
+        assert_eq!(machine.at_frame(36., 24).unwrap(), PoseAt {
+            current: StateTime { index: 1, seconds: 0. },
+            blend_from: Some((StateTime { index: 0, seconds: 1.5 }, 0.)),
+        });
+        let during = machine.at_frame(42.5, 24).unwrap();
+        let alpha = during.blend_from.unwrap().1;
+        assert!(alpha > 0.5 && alpha < 0.6);
+        assert_eq!(machine.at_frame(60., 24).unwrap().current.index, 0);
+        assert_eq!(machine.at_frame(42.5, 24), Some(during), "reverse seeks must not mutate state");
+        assert_eq!(machine.parameter(59), 1.);
+        assert_eq!(machine.parameter(60), 0.);
+        assert!(machine.set_parameter(1, f32::NAN).is_err());
+
+        let old: StateMachine = serde_json::from_str(r#"{"entry":0,"states":[{"name":"Idle","clip":0,"repeat":true,"transition":{"to":1,"after":2.0,"fade":1.0}},{"name":"Run","clip":1,"repeat":true}]}"#)?;
+        old.validate()?;
+        assert!(old.parameters.is_empty() && old.states[0].transition.unwrap().guard.is_none());
+        assert_eq!(old.at_frame(48., 24), old.at(2.));
+        Ok(())
+    }
+
+    #[test]
+    fn a_long_cycle_cannot_skip_over_a_parameter_key() -> Result<()> {
+        let mut machine = StateMachine::default();
+        machine.push_state(0);
+        machine.push_state(1);
+        machine.states[0].transition = Some(Transition {
+            to: 1, after: 1., fade: 0., guard: Some(Guard { comparison: Comparison::AtLeast, threshold: 0. }),
+        });
+        machine.states[1].transition = Some(Transition { to: 0, after: 1., fade: 0., guard: None });
+        machine.set_parameter(7224, -1.)?;
+        machine.set_parameter(8001, 1.)?;
+        assert_eq!(machine.at_frame(7223.5, 24).unwrap().current.index, 0);
+        assert_eq!(machine.at_frame(7224., 24).unwrap().current.index, 0);
+        assert_eq!(machine.at_frame(8000., 24).unwrap().current.index, 0);
+        assert_eq!(machine.at_frame(8001., 24).unwrap().current, StateTime { index: 1, seconds: 0. });
+        assert_eq!(machine.at_frame(8049., 24).unwrap().current, StateTime { index: 1, seconds: 0. });
+        assert_eq!(machine.at_frame(24., 24).unwrap().current.index, 1);
+        Ok(())
+    }
+
+    #[test]
     fn transitions_keep_both_local_clocks_and_cycle_out_of_order() -> Result<()> {
         let mut m = StateMachine::default();
         for clip in 0..3 { assert_eq!(m.push_state(clip), Some(clip)); }
-        m.states[0].transition = Some(Transition { to: 1, after: 2., fade: 1. });
-        m.states[1].transition = Some(Transition { to: 2, after: 0.5, fade: 0. });
-        m.states[2].transition = Some(Transition { to: 1, after: 0.5, fade: 0. });
+        m.states[0].transition = Some(Transition { to: 1, after: 2., fade: 1., guard: None });
+        m.states[1].transition = Some(Transition { to: 2, after: 0.5, fade: 0., guard: None });
+        m.states[2].transition = Some(Transition { to: 1, after: 0.5, fade: 0., guard: None });
         m.validate()?;
         assert_eq!(m.at(2.), Some(PoseAt {
             current: StateTime { index: 1, seconds: 0. },
@@ -164,7 +335,7 @@ mod tests {
         assert_eq!(m.entry, 0);
         assert!(m.states[0].transition.is_none());
         assert_eq!(m.at(43.).unwrap().current.seconds, 43.);
-        m.states[0].transition = Some(Transition { to: 0, after: 0., fade: 0. });
+        m.states[0].transition = Some(Transition { to: 0, after: 0., fade: 0., guard: None });
         assert!(m.validate().is_err());
         Ok(())
     }

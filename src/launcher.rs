@@ -856,17 +856,32 @@ impl SplashPhase {
     }
 }
 
-fn splash_art(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-    let id = egui::Id::new("startup_splash_texture");
+fn splash_texture(ctx: &egui::Context, key: &'static str, bytes: &[u8]) -> Option<egui::TextureHandle> {
+    let id = egui::Id::new(key);
     if let Some(texture) = ctx.data(|d| d.get_temp(id)) {
         return Some(texture);
     }
-    let bytes = include_bytes!("assets/startup-splash.jpg");
     let art = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).ok()?.into_rgba8();
-    let texture = ctx.load_texture("Rust3D splash", egui::ColorImage::from_rgba_unmultiplied(
+    let texture = ctx.load_texture(key, egui::ColorImage::from_rgba_unmultiplied(
         [art.width() as usize, art.height() as usize], art.as_raw()), egui::TextureOptions::LINEAR);
     ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
     Some(texture)
+}
+
+fn splash_art(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    splash_texture(ctx, "Rust3D loading card", include_bytes!("assets/startup-splash.jpg"))
+}
+
+fn splash_backdrop(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    splash_texture(ctx, "Rust3D loading backdrop", include_bytes!("assets/startup-backdrop.jpg"))
+}
+
+/// Center-cover the window without distorting the art or letterboxing it.
+fn splash_cover_uv(image: egui::Vec2, viewport: egui::Vec2) -> egui::Rect {
+    let src = image.x / image.y.max(1.);
+    let dst = viewport.x.max(1.) / viewport.y.max(1.);
+    let span = if src > dst { egui::vec2(dst / src, 1.) } else { egui::vec2(1., src / dst) };
+    egui::Rect::from_center_size(egui::pos2(0.5, 0.5), span)
 }
 
 fn splash(ctx: &egui::Context, phase: SplashPhase, percent: u8, started: Instant) {
@@ -875,6 +890,12 @@ fn splash(ctx: &egui::Context, phase: SplashPhase, percent: u8, started: Instant
         .frame(egui::Frame::new().fill(BG))
         .show(ctx, |ui| {
             let available = ui.max_rect();
+            if let Some(backdrop) = splash_backdrop(ctx) {
+                let paint = ui.painter().with_clip_rect(available);
+                paint.image(backdrop.id(), available, splash_cover_uv(backdrop.size_vec2(), available.size()), C::WHITE);
+                // The artwork is pre-softened; darken it slightly without blurring any UI.
+                paint.rect_filled(available, 0., C::from_black_alpha(30));
+            }
             let scale = (available.width() / SPLASH_SIZE[0]).min(available.height() / SPLASH_SIZE[1]).min(1.);
             let card = Rect::from_center_size(available.center(), vec2(SPLASH_SIZE[0], SPLASH_SIZE[1]) * scale);
             let at = |x, y| card.min + vec2(x, y) * scale;
@@ -1360,6 +1381,19 @@ mod tests {
     }
 
     #[test]
+    fn splash_backdrop_crops_wide_and_tall_windows_without_stretching() {
+        let image = egui::vec2(1600., 900.);
+        let wide = splash_cover_uv(image, egui::vec2(2400., 900.));
+        let tall = splash_cover_uv(image, egui::vec2(720., 900.));
+        for crop in [wide, tall] {
+            assert_eq!(crop.center(), egui::pos2(0.5, 0.5));
+            assert!(crop.min.x >= 0. && crop.min.y >= 0. && crop.max.x <= 1. && crop.max.y <= 1.);
+        }
+        assert!((wide.width() * image.x / (wide.height() * image.y) - 2400. / 900.).abs() < 1e-5);
+        assert!((tall.width() * image.x / (tall.height() * image.y) - 720. / 900.).abs() < 1e-5);
+    }
+
+    #[test]
     #[ignore = "native wgpu adapter required; optionally capture splash and browser PNGs"]
     fn splash_create_save_and_reopen_through_browser() -> Result<()> {
         use crate::editor::tests::{offscreen_gpu, snapshot};
@@ -1435,6 +1469,9 @@ mod tests {
         let card = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("test-splash-card"))).unwrap();
         assert_eq!(card.center(), egui::pos2(width as f32 / 2., height as f32 / 2.));
         assert!(splash_art(&ctx).is_some());
+        let backdrop = splash_backdrop(&ctx).expect("embedded loading artwork");
+        assert!(backdrop.size()[0] > backdrop.size()[1]);
+        assert_eq!(splash_backdrop(&ctx).unwrap().id(), backdrop.id());
         assert_eq!(ctx.data(|d| d.get_temp::<SplashPhase>(egui::Id::new("test-splash-phase"))), Some(SplashPhase::Starting));
         if let Some(path) = std::env::var_os("RUST3D_SPLASH_CAPTURE") {
             // First frame must actually paint the art, not show a blank window.

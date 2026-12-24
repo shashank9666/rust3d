@@ -21,6 +21,7 @@ enum RigPage {
     Eyes,
     Library,
     Motion,
+    Clips,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -438,6 +439,7 @@ impl Editor {
         ui.horizontal_wrapped(|ui| {
             for (tab, label) in [
                 (RigPage::Motion, "Motion Library"),
+                (RigPage::Clips, "Sequence Clips"),
                 (RigPage::Body, "Bones"),
                 (RigPage::Face, "Expressions"),
                 (RigPage::Eyes, "Eyes & Gaze"),
@@ -465,6 +467,10 @@ impl Editor {
         let ctx = ui.ctx().clone();
         if page == RigPage::Motion {
             self.animation_motion_library(ui);
+            return;
+        }
+        if page == RigPage::Clips {
+            self.animation_sequence_clips(ui);
             return;
         }
         if page == RigPage::Body && docked {
@@ -854,8 +860,19 @@ mod tests {
         assert!(app.project.actors[other].body_pose_keys.is_empty());
         if let Some(file) = std::env::var_os("R3D_ANIMATION_QA_CAPTURE") {
             let shapes = draw(&mut app, vec![]);
-            crate::editor::tests::snapshot(&gpu, &ctx, shapes, textures.into_inner(), size, file)?;
+            crate::editor::tests::snapshot(&gpu, &ctx, shapes, textures.borrow().clone(), size, file)?;
         }
+        click(&mut app, egui::Id::new(("test-animation-page", "Sequence Clips")))?;
+        app.transport.seek(20);
+        click(&mut app, egui::Id::new(("test-sequence-clip-edit", "Trim left")))?;
+        assert_eq!(app.project.actors[actor].animation_sections[0].start(), 20);
+        assert!(app.project.actors[actor].animation_sections[0].playback.phase_frames > 0);
+        app.run_command(&ctx, crate::editor::commands::Action::Undo);
+        assert_eq!(app.project.actors[actor].animation_sections, [section]);
+        click(&mut app, egui::Id::new(("test-sequence-clip-edit", "Delete clip")))?;
+        assert!(app.project.actors[actor].animation_sections.is_empty());
+        app.run_command(&ctx, crate::editor::commands::Action::Undo);
+        assert_eq!(app.project.actors[actor].animation_sections, [section]);
         assert!(app.save());
         let reopened = Project::open_existing(dir.path())?;
         assert_eq!(reopened.actors[actor].animation_sections, [section]);

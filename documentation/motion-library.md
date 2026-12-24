@@ -3,6 +3,8 @@
 
 Switch to **Animation Mode → Motion Library** to browse **Installed Packs** or **Project Takes** directly in the resizable sidebar. Select a humanoid VRM or supported rigged GLB to insert a motion at the playhead. Opening a multi-take pack switches to its individual takes, ready to select. In the same sidebar, **Bones**, **Expressions**, **Eyes & Gaze**, **Hands**, and **Pose Library** edit the selected avatar. Edits use the main viewport and existing sequence; there is no second timeline to sync.
 
+Use **Sequence Clips** in Animation Mode to select, move the start or end, change speed or looping, split or trim at the playhead, or delete a body clip. These actions do not change Camera Cuts and are undoable. If a take loaded but could not be inserted at the current frame, clear the conflict or choose another frame and use **Add loaded clip at playhead**.
+
 The **+** on a Sequencer **Animation** track is also available:
 - **Project Motion Library** searches previously imported motions and shows each take and its duration.
 - **Local Motion Library** scans `Downloads/Rust3D Motion Library` and the existing Mixamo shelf. Set `RUST3D_MOTION_LIBRARY` to a different folder. Sort packs into subfolders and click **Refresh** after adding clips.

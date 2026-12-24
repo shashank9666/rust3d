@@ -142,7 +142,7 @@ impl Editor {
             end: frame.saturating_add(length).min(self.project.sequence.duration_frames()),
         };
         ensure!(self.set_skeletal_section(actor, None, Some(section), false),
-            "Motion is imported, but no section was added. Choose an available playhead frame.");
+            "Motion loaded, but the playhead conflicts with existing clips. Open Sequence Clips to trim or delete the old strip, or move the playhead and add the loaded clip.");
         self.status = (true, format!("Added {} at frame {frame}", name.to_string_lossy()));
         Ok(None)
     }
@@ -214,7 +214,7 @@ impl Editor {
                 self.status = match result {
                     Ok(section) if self.set_skeletal_section(*actor, None, Some(section), false) =>
                         (true, format!("Added motion at frame {}", section.start())),
-                    Ok(_) => (false, "Motion not added. Choose an available playhead frame.".into()),
+                    Ok(_) => (false, "Motion loaded. Open Sequence Clips to trim or delete the conflicting strip, or choose a free frame.".into()),
                     Err(err) => (false, format!("Retargeting failed: {err:#}")),
                 };
             }
@@ -235,6 +235,122 @@ impl Editor {
         ui.ctx().data_mut(|d| {
             d.insert_temp(tab, pack);
             d.insert_temp(project, in_project);
+        });
+    }
+
+    /// Body clips are separate from camera cuts and expression keys.
+    pub(super) fn animation_sequence_clips(&mut self, ui: &mut egui::Ui) {
+        use crate::editor::commands::Action;
+        let Some(actor) = self.selected_actor else { ui.weak("Select a rigged character."); return; };
+        let item = &self.project.actors[actor];
+        let Some(rig) = self.project.assets[item.asset].mesh.rig.clone() else {
+            ui.weak("Select a rigged VRM or GLB character.");
+            return;
+        };
+        let sections = item.animation_sections.clone();
+        let last = self.project.sequence.last_frame();
+        let mut frame = self.transport.frame().min(last);
+        ui.strong(&item.name);
+        ui.weak("Edit body clips here. Camera Cuts only switch cameras.");
+        if ui.add(egui::Slider::new(&mut frame, 0..=last).text("Playhead")).changed() {
+            self.transport.pause();
+            self.seek_sequence(frame);
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(if self.transport.playing { "Pause" } else { "Play" }).clicked() {
+                self.run_sequence_shortcut(Action::SeqToggle);
+            }
+            if ui.button("Start").clicked() {
+                self.transport.pause();
+                self.seek_sequence(0);
+            }
+        });
+        let mut add = None;
+        ui.menu_button("Add loaded clip at playhead", |ui| {
+            if rig.clips.is_empty() { ui.weak("First load a take from Motion Library."); }
+            for (clip, info) in rig.clips.iter().enumerate() {
+                if ui.button(&info.name).clicked() {
+                    let len = (info.duration * self.project.sequence.fps as f32).ceil().max(1.) as u32;
+                    add = Some(Section {
+                        playback: Playback { start_frame: frame, repeat: false, ..Playback::new(clip) },
+                        end: frame.saturating_add(len).min(last + 1),
+                    });
+                    ui.close_menu();
+                }
+            }
+        });
+        if let Some(section) = add {
+            self.set_skeletal_section(actor, None, Some(section), false);
+            return;
+        }
+        if sections.is_empty() {
+            ui.weak("No body clips on this actor yet.");
+            return;
+        }
+        let mut selected = self.selected_animation_section
+            .filter(|(a, _)| *a == actor)
+            .and_then(|(_, s)| sections.iter().position(|clip| *clip == s));
+        if selected.is_none() {
+            selected = sections.iter().rposition(|s| s.start() <= frame && frame < s.end).or(Some(0));
+        }
+        for (i, section) in sections.iter().enumerate() {
+            let info = &rig.clips[section.playback.clip];
+            let row = ui.selectable_label(selected == Some(i),
+                format!("{}   {}-{}", info.name, section.start(), section.end - 1));
+            if row.clicked() {
+                selected = Some(i);
+                self.selected_animation_section = Some((actor, *section));
+            }
+        }
+        let Some(i) = selected else { return; };
+        let section = sections[i];
+        ui.separator();
+        ui.strong("Selected clip");
+        if ui.button("Go to clip start").clicked() {
+            self.transport.pause();
+            self.seek_sequence(section.start());
+        }
+        let mut edited = section;
+        let mut start = section.start();
+        let mut last_frame = section.end - 1;
+        let start_change = ui.add(egui::DragValue::new(&mut start).range(0..=last_frame).prefix("Start "));
+        let end_change = ui.add(egui::DragValue::new(&mut last_frame).range(start..=last).prefix("Last "));
+        let rate = ui.add(egui::DragValue::new(&mut edited.playback.speed).range(0.05..=8.).speed(0.02).prefix("Speed "));
+        let repeat = ui.checkbox(&mut edited.playback.repeat, "Loop clip");
+        if start_change.changed() || end_change.changed() || rate.changed() || repeat.changed() {
+            edited.playback.phase_frames = if start >= section.start() {
+                edited.playback.phase_frames.saturating_add(start - section.start())
+            } else {
+                edited.playback.phase_frames.saturating_sub(section.start() - start)
+            };
+            edited.playback.start_frame = start;
+            edited.end = last_frame + 1;
+            let gesture = [&start_change,&end_change,&rate].into_iter().find_map(section_drag);
+            if self.set_skeletal_section(actor, Some(i), Some(edited), gesture.is_some_and(|(_, merge)| merge)) {
+                if let Some((id,_)) = gesture { ui.ctx().data_mut(|d| d.insert_temp(id, true)); }
+                self.selected_animation_section = Some((actor, edited));
+            }
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (label, action) in [
+                ("Split", Action::SeqSplit), ("Trim left", Action::SeqTrimLeft), ("Trim right", Action::SeqTrimRight)
+            ] {
+                let possible = edited_sections(&rig, &sections, i, frame, action).is_some();
+                let button = ui.add_enabled(possible, egui::Button::new(label)).on_hover_text("Edit at the playhead");
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("test-sequence-clip-edit", label)), button.rect));
+                if button.clicked() {
+                    self.selected_animation_section = Some((actor, section));
+                    self.edit_selected_animation_section(action);
+                }
+            }
+            let delete = ui.button("Delete clip").on_hover_text("Remove this strip, not its source. Ctrl+Z to undo.");
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("test-sequence-clip-edit", "Delete clip")), delete.rect));
+            if delete.clicked() {
+                self.set_skeletal_section(actor, Some(i), None, false);
+            }
         });
     }
 

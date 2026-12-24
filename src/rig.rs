@@ -800,6 +800,12 @@ impl Playback {
             && end - self.source_in >= MIN_SOURCE_WINDOW).then_some((self.source_in, end))
     }
 
+    fn elapsed_source_time(self, frame: f32, fps: u32) -> f32 {
+        let origin = i64::from(self.start_frame) - i64::from(self.phase_frames);
+        let speed = self.speed * self.walk.map_or(1., |fit| fit.cadence);
+        (frame - origin as f32) * speed / fps.max(1) as f32
+    }
+
     pub fn valid(self, rig: &Rig) -> bool {
         rig.clips.get(self.clip).is_some_and(|clip| self.source_range(clip.duration).is_some())
             && self.start_frame <= crate::sequence::MAX_LAST_FRAME
@@ -1818,9 +1824,7 @@ impl Rig {
         }
         let (source_in, source_out) = play.source_range(self.clips[play.clip].duration)?;
         let duration = source_out - source_in;
-        let origin = i64::from(play.start_frame) - i64::from(play.phase_frames);
-        let speed = play.speed * play.walk.map_or(1., |fit| fit.cadence);
-        let elapsed = (frame - origin as f32) * speed / fps.max(1) as f32;
+        let elapsed = play.elapsed_source_time(frame, fps);
         let time = if play.repeat && duration > 1e-6 {
             elapsed.rem_euclid(duration)
         } else {
@@ -1842,9 +1846,9 @@ impl Rig {
     /// Translate the mapped hip channel into mesh axes using its fixed parent basis.
     /// This is the same sampled translation stripped from the skin once baked.
     pub(crate) fn hip_motion_track(&self, play: Playback, last: u32, fps: u32) -> Result<Vec<Vec3>> {
-        ensure!(play.valid(self) && !play.repeat && !play.hips_in_place && play.walk.is_none()
+        ensure!(play.valid(self) && !play.hips_in_place && play.walk.is_none()
             && play.start_frame < last && last <= crate::sequence::MAX_LAST_FRAME,
-            "Select a non-looping hip-motion clip of at least two frames");
+            "Select a hip-motion clip of at least two frames");
         let hip = *self.humanoid.get("hips").context("This rig has no mapped hips")?;
         let clip = &self.clips[play.clip];
         let channel = clip.channels.iter().find(|c| c.node == hip && c.kind == Property::Translation)
@@ -1856,9 +1860,29 @@ impl Rig {
         }
         let globals = self.global_poses(&self.local);
         let basis = self.parents[hip].map_or(Mat4::IDENTITY, |i| globals[i]);
+        let (source_in, source_out) = play.source_range(clip.duration).expect("validated source range");
+        let duration = source_out - source_in;
+        let sample = |time| channel.sample(time).truncate();
+        let cycle = if play.repeat && duration > 1e-6 {
+            let cycle = sample(source_out) - sample(source_in);
+            ensure!(basis.transform_vector3(cycle).with_y(0.).length_squared() > 1e-6,
+                "This loop has no net horizontal hip travel per source cycle");
+            cycle
+        } else {
+            Vec3::ZERO
+        };
         let motion: Vec<Vec3> = (play.start_frame..=last).map(|frame| {
-            let moment = self.moment(play, frame as f32, fps).expect("validated playback");
-            basis.transform_vector3(channel.sample(moment.time).truncate())
+            let elapsed = play.elapsed_source_time(frame as f32, fps);
+            let hip_position = if play.repeat && duration > 1e-6 {
+                let phase = elapsed.rem_euclid(duration);
+                // Body playback wraps its local source time. The distance
+                // covered by every completed cycle belongs to actor travel.
+                let completed = ((elapsed - phase) / duration).round();
+                sample(source_in + phase) + cycle * completed
+            } else {
+                sample(source_in + elapsed.min(duration))
+            };
+            basis.transform_vector3(hip_position)
         }).collect();
         ensure!(motion.iter().all(|v| v.is_finite()), "Non-finite hip translation");
         ensure!(motion.iter().any(|v| v.with_y(0.).distance_squared(motion[0].with_y(0.)) > 1e-6),

@@ -16,6 +16,7 @@ Rust3D is an animation-first Rust/wgpu editor. Start at the Rust3D repository ro
 
 ## Author or render a shot
 
+- Before authoring or editing motion, read the [animation authoring rules](../../../documentation/animation-authoring-rules.md). Use them to check contact, natural timing, speech, and editable layers.
 - Use the editor's normal import, actor, camera, and Sequencer workflows. Preserve the original project when making an experiment or comparison. Check material assignments rather than judging a placeholder or a missing texture as a lighting problem.
 - Confirm camera cuts, FPS, and the intended frame range. Render a short test spanning a cut before starting a long export. Use PNGs when isolating renderer issues from FFmpeg; use MP4 for the requested final video and verify the decoded stream, frame count, and duration. Render-scale supersampling and export samples are separate from viewport AA. Start with blur off for edge diagnostics, then test shutter motion separately.
 - For before/after or UE5 comparisons, hold geometry, camera/lens, resolution, exposure, lights, HDRI, fog, and post-processing constant unless one is the variable under test. Name settings that cannot be matched. Distinguish software Vulkan results from results on the user's GPU; a single frame does not verify motion.

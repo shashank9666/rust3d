@@ -28,7 +28,7 @@ impl Project {
         let world = item.transform();
         let mut paths = Vec::with_capacity(sections.len());
         for section in sections {
-            if section.playback.repeat || section.playback.hips_in_place || section.end <= section.start() + 1 {
+            if section.playback.hips_in_place || section.end <= section.start() + 1 {
                 paths.push(None);
                 continue;
             }
@@ -51,7 +51,7 @@ impl Project {
             paths.push(samples);
         }
         let count = paths.iter().filter(|p| p.is_some()).count();
-        ensure!(count > 0, "No non-looping library strips with usable source travel were found");
+        ensure!(count > 0, "No library strips with usable source travel were found");
         let mut sequence = self.sequence.clone();
         let mut position = item.position;
         let mut travelled = 0.;
@@ -227,3 +227,80 @@ fn cropped_bvh_source_travel_recovers_the_existing_cyberpunk_sequence() -> Resul
     Ok(())
 }
 
+
+#[cfg(test)]
+#[test]
+fn recover_looping_source_travel_unwraps_trimmed_cycles_and_survives_reopen() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (source, target) = crate::rig::test_retarget_pair_with_motion(dir.path())?;
+    let mut project = Project::create(dir.path(), "Loop travel")?;
+    let source = project.import(&source)?;
+    let target = project.import(&target)?;
+    let clip = project.install_retargeted_clip(target, source, 0, false)?;
+    let actor = project.place(target)?;
+    let item = &mut project.actors[actor];
+    item.position = Vec3::new(2., 0.5, 1.);
+    item.rotation.y = 90.;
+    let initial = item.position;
+    let step = item.transform().transform_vector3(Vec3::X * (0.8 * 1.5 / 24.)).with_y(0.);
+    let section = Section {
+        playback: crate::rig::Playback {
+            start_frame: 10,
+            phase_frames: 5,
+            source_in: 0.25,
+            source_out: Some(0.75),
+            speed: 1.5,
+            ..crate::rig::Playback::new(clip)
+        },
+        end: 39,
+    };
+    item.animation_sections.push(section);
+    let (count, distance) = project.recover_source_travel(actor)?;
+    assert_eq!(count, 1);
+    assert!((distance - 28. * step.length()).abs() < 1e-4, "{distance}");
+    let verify = |p: &Project| {
+        assert_eq!(p.actors[actor].animation_sections, [section]);
+        for frame in 10..39 {
+            let position = p.sequence.sample(actor, frame).unwrap().position;
+            assert!(position.abs_diff_eq(initial + step * ((frame - 10) as f32), 1e-4),
+                "loop discontinuity at frame {frame}: {position:?}");
+        }
+        assert_eq!(p.sequence.sample(actor, 50), p.sequence.sample(actor, 38));
+    };
+    verify(&project);
+    assert!(project.recover_source_travel(actor).is_err(), "do not replace edited keys");
+    verify(&project);
+    project.save()?;
+    verify(&Project::open_existing(&project.root)?);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "uses the local 100STYLE forward walk and owner's Cyberpunk VRM"]
+fn native_loop_source_travel_crosses_real_bvh_wraps_on_vrm() -> Result<()> {
+    let target = std::env::var_os("R3D_WALK_TARGET").context("VRM target")?;
+    let source = std::env::var_os("R3D_LOOP_BVH").context("Moving BVH source")?;
+    let dir = tempfile::tempdir()?;
+    let mut project = Project::create(dir.path(), "Real loop travel")?;
+    let source = project.import(Path::new(&source))?;
+    let target = project.import(Path::new(&target))?;
+    let clip = project.install_retargeted_clip(target, source, 0, false)?;
+    let actor = project.place(target)?;
+    let section = Section {
+        playback: crate::rig::Playback { source_out: Some(1.), ..crate::rig::Playback::new(clip) },
+        end: 80,
+    };
+    project.actors[actor].animation_sections.push(section);
+    let (count, distance) = project.recover_source_travel(actor)?;
+    assert_eq!(count, 1);
+    assert!((0.5..15.).contains(&distance), "unexpected walk travel: {distance}");
+    let keys = &project.sequence.tracks[&actor];
+    let peak_step = (1..80).map(|i| keys[&i].position.distance(keys[&(i-1)].position))
+        .fold(0_f32, f32::max);
+    assert!(peak_step < distance * 0.06, "loop warp: peak {peak_step:.3} m over {distance:.3} m");
+    assert!(keys.values().all(|key| key.position.y == keys[&0].position.y));
+    assert_eq!(project.actors[actor].animation_sections, [section]);
+    eprintln!("Retargeted 100STYLE walk: {distance:.3} m over 79 intervals, largest step {peak_step:.3} m");
+    Ok(())
+}

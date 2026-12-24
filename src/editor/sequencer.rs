@@ -1,4 +1,4 @@
-﻿use super::*;
+use super::*;
 #[path = "movie.rs"]
 mod movie;
 use crate::sequence::{Interpolation, Pose, MAX_DURATION_FRAMES, RATES};

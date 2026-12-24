@@ -394,15 +394,14 @@ impl Editor {
             area.max - egui::vec2(10., 24.),
         );
         let last_frame = self.project.sequence.last_frame();
+        let edge_poses = [
+            self.project.sequence.sample_subframe(actor, 0.),
+            self.project.sequence.sample_subframe(actor, last_frame as f32),
+        ];
         let (lo, hi) = limits(visible_channels.iter().flat_map(|&ch| {
-            keys.values().map(move |pose| ch.value(*pose)).chain(
-                [0., last_frame as f32].into_iter().filter_map(move |f| {
-                    self.project
-                        .sequence
-                        .sample_subframe(actor, f)
-                        .map(|p| ch.value(p))
-                }),
-            )
+            keys.values()
+                .map(move |pose| ch.value(*pose))
+                .chain(edge_poses.into_iter().flatten().map(move |p| ch.value(p)))
         }));
         let point = |f: f32, v: f32| {
             egui::pos2(
@@ -719,6 +718,7 @@ impl Editor {
 mod tests {
     use super::*;
     use crate::sequence::Pose;
+    use std::collections::BTreeMap;
 
     #[test]
     fn curve_channel_edit_preserves_other_channels() {

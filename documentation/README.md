@@ -11,6 +11,7 @@
 | [Landscape and environment](landscape-environment-editor.md) | Landscape, weather, seasons and HDRI |
 | [Baked room lighting](room-lighting.md) | Local diffuse bounce and rough reflections |
 | [Animation and cameras](animation-and-cameras.md) | Timeline, rigged characters, dialogue, lenses and cuts |
+| [Animation authoring rules for AI editors](animation-authoring-rules.md) | Natural walking, contact, acting, dialogue, curves and QA |
 | [Shared skeletons and sockets](skeletons-and-sockets.md) | Skeleton files, joint search, virtual bones, prop attachments and hand IK |
 | [Motion and measurement](motion-and-measurement.md) | Transform retiming, onion skins, motion trails, Game View and measurement |
 | [Rendering and export](rendering-and-export.md) | Preview settings, image sequences, movies and troubleshooting |

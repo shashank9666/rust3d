@@ -730,7 +730,7 @@ mod tests {
     fn camera_crane_ik_reaches_target_within_boom_limits() {
         let crane = CameraCrane::default();
         let target_head = Vec3::new(3.0, 5.0, 4.0);
-        let solved = crane.solve_ik(Mat4::IDENTITY, target_head, Some(Vec3::ZERO), true);
+        let solved = crane.solve_ik(glam::Mat4::IDENTITY, target_head, Some(Vec3::ZERO), true);
         assert!(solved.valid());
         assert!(solved.boom_length_m > 3.5);
     }

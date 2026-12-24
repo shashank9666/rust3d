@@ -288,7 +288,7 @@ impl Editor {
             return;
         }
         if ui.button("Recover Source Travel")
-            .on_hover_text("Use the original root movement from already-added, non-looping library clips. Adds editable horizontal keys without replacing an existing Transform track.").clicked()
+            .on_hover_text("Use the original horizontal travel from already-added library clips, including moving loops. Adds editable keys without replacing an existing Transform track.").clicked()
         {
             let before = self.history_snapshot();
             match self.project.recover_source_travel(actor) {

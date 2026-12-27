@@ -110,6 +110,40 @@ fn static_aabb_bake_occludes_an_in_range_light_across_the_partition() -> Result<
     Ok(())
 }
 
+fn one_bounce(shell: &Mesh, bounds: &[Bounds; 2]) -> Result<ProbeSet> {
+    let (l, m) = key();
+    let light = Light::from_actor(SceneActor::PointLight(l), m).unwrap();
+    trace::bake_with_secondary_rays(
+        bounds,
+        &[MeshInput {
+            mesh: shell,
+            world: Mat4::IDENTITY,
+            tint: Vec3::ONE,
+        }],
+        &[light],
+        0,
+    )
+}
+
+#[test]
+fn secondary_bounce_adds_colored_energy_without_crossing_the_partition() -> Result<()> {
+    let (mesh, bounds) = shell();
+    let baseline = one_bounce(&mesh, &bounds)?;
+    let baked = bake_fixture(&mesh, &bounds)?;
+    let before = baseline.probes[0].sh[0];
+    let after = baked.probes[0].sh[0];
+    let red = after[0] - before[0];
+    let green = after[1] - before[1];
+    assert!(
+        red > 0.02 && green > 0. && red > green * 1.05,
+        "secondary bounce lost red color bleeding: before {before:?}, after {after:?}"
+    );
+    assert_eq!(baseline.probes[1].sh, baked.probes[1].sh);
+    assert_eq!(baseline.probes[1].mips, baked.probes[1].mips);
+    eprintln!("Probe DC before {before:?}, after {after:?}");
+    Ok(())
+}
+
 fn pad(centre: Vec3, metal: f32, roughness: f32) -> Result<Mesh> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/material-panels.glb");
     let mut m = crate::import::load(&path)?.materials.remove(0);
@@ -187,6 +221,7 @@ fn two_room_native_bounce_and_rough_reflection() -> Result<()> {
     eprintln!("Room lighting adapter: {:?}", gpu.adapter.get_info());
     let (shell, bounds) = shell();
     let set = Arc::new(bake_fixture(&shell, &bounds)?);
+    let one_bounce = Arc::new(one_bounce(&shell, &bounds)?);
     let root = std::env::var_os("RUST3D_ROOM_LIGHT_QA").map(std::path::PathBuf::from);
     if let Some(path) = &root {
         std::fs::create_dir(path)?;
@@ -249,8 +284,15 @@ fn two_room_native_bounce_and_rough_reflection() -> Result<()> {
         };
     let (off, _) = capture(&mut view, "01 matte no room bake", 0, &mat[0])?;
     let (closed_off, clear_pixels) = capture(&mut view, "04 closed no room bake", 1, &mat[1])?;
+    view.set_room_lighting(Some(one_bounce));
+    let (before, _) = capture(&mut view, "01b matte one bounce", 0, &mat[0])?;
     view.set_room_lighting(Some(set.clone()));
     let (lit, _) = capture(&mut view, "02 matte color bounce", 0, &mat[0])?;
+    eprintln!("Matte pad: one bounce {before:?}, two bounces {lit:?}");
+    assert!(
+        lit[0] > before[0] + 1. && lit[1] > before[1],
+        "second bounce did not add measurable energy to the matte pad"
+    );
     let (closed, boundary_pixels) = capture(&mut view, "05 closed room bake", 1, &mat[1])?;
     let (mirror, _) = capture(&mut view, "03a smooth local reflection", 0, &smooth)?;
     let (blurred, _) = capture(&mut view, "03b rough local reflection", 0, &rough)?;

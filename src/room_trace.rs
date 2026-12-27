@@ -294,10 +294,95 @@ impl<'a> Bvh<'a> {
     }
 }
 
+// Use the existing radiometric convention for direct hits. The secondary
+// gather cosine-samples the diffuse lobe, so cos(theta)/pi cancels its PDF.
+const SECONDARY_RAYS: u32 = 16;
+
+fn surface_hit(
+    bvh: &Bvh<'_>,
+    bounds: Bounds,
+    origin: Vec3,
+    ray: Vec3,
+) -> Option<(Vec3, Vec3, Vec3, Vec3)> {
+    // All probe rays start inside the padded bounds. Stop each ray at its
+    // own exit so a bounce beside a wall cannot see a neighboring room.
+    let exit = ((bounds.half - (origin - bounds.centre) * ray.signum())
+        / ray.abs().max(Vec3::splat(1e-7)))
+    .min_element()
+        + 0.01;
+    let (face, t, bary) = bvh.trace(origin, ray, exit, false)?;
+    let (color, glow) = face.optics(bary)?;
+    let normal = face.normal();
+    let n = if normal.dot(ray) > 0. { -normal } else { normal };
+    Some((origin + ray * t, n, color, glow))
+}
+
+fn direct(bvh: &Bvh<'_>, lights: &[Light], p: Vec3, n: Vec3) -> Vec3 {
+    lights
+        .iter()
+        .map(|l| {
+            let (direction, d, rgb) = l.at(p);
+            let cosine = direction.dot(n).max(0.);
+            if cosine == 0.
+                || rgb == Vec3::ZERO
+                || bvh
+                    .trace(p + n * BIAS, direction, (d - BIAS).max(0.), true)
+                    .is_some()
+            {
+                Vec3::ZERO
+            } else {
+                rgb * cosine
+            }
+        })
+        .sum()
+}
+
+fn secondary_gather(
+    bvh: &Bvh<'_>,
+    bounds: Bounds,
+    lights: &[Light],
+    p: Vec3,
+    n: Vec3,
+    sample_count: u32,
+) -> Vec3 {
+    if sample_count == 0 {
+        return Vec3::ZERO;
+    }
+    let reference = if n.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+    let tangent = reference.cross(n).normalize();
+    let bitangent = n.cross(tangent);
+    let origin = p + n * BIAS;
+    let mut incoming = Vec3::ZERO;
+    // Deterministic low-discrepancy samples: no frame-dependent noise or
+    // extra runtime GPU work. The finite ray count is an offline bake budget.
+    for i in 0..sample_count {
+        let r2 = (i as f32 + 0.5) / sample_count as f32;
+        let phi = std::f32::consts::TAU * (i.reverse_bits() as f64 / 4_294_967_296.) as f32;
+        let (sin, cos) = phi.sin_cos();
+        let ray = (tangent * cos + bitangent * sin) * r2.sqrt() + n * (1. - r2).sqrt();
+        if let Some((q, qn, color, glow)) = surface_hit(bvh, bounds, origin, ray) {
+            incoming += glow;
+            if color != Vec3::ZERO {
+                incoming += color * direct(bvh, lights, q, qn);
+            }
+        }
+    }
+    incoming / sample_count as f32
+}
+
 pub(crate) fn bake(
     bounds: &[Bounds],
     inputs: &[MeshInput<'_>],
     lights: &[Light],
+) -> Result<ProbeSet> {
+    bake_with_secondary_rays(bounds, inputs, lights, SECONDARY_RAYS)
+}
+
+pub(super) fn bake_with_secondary_rays(
+    bounds: &[Bounds],
+    inputs: &[MeshInput<'_>],
+    lights: &[Light],
+    secondary_rays: u32,
 ) -> Result<ProbeSet> {
     validate_bounds(bounds.iter())?;
     let mut faces = Vec::new();
@@ -362,41 +447,15 @@ pub(crate) fn bake(
         .iter()
         .map(|&bounds| {
             let cap = Cube::capture(EDGE, |ray| {
-                // Deliberately stop at the room box. Unenclosed rays do not bring
-                // skylight or lighting from an unrelated room into this local bake.
-                let axis = (bounds.half / ray.abs().max(Vec3::splat(1e-7))).min_element();
-                let limit = axis + 0.01; // include the wall surface on the boundary.
-                let Some((face, t, bary)) = bvh.trace(bounds.centre, ray, limit, false) else {
+                let Some((p, n, color, glow)) = surface_hit(&bvh, bounds, bounds.centre, ray) else {
                     return Vec3::ZERO;
                 };
-                let Some((color, glow)) = face.optics(bary) else {
-                    return Vec3::ZERO;
-                };
-                let p = bounds.centre + ray * t;
-                let normal = face.normal();
-                let n = if normal.dot(ray) > 0. {
-                    -normal
-                } else {
-                    normal
-                };
-                let irradiance = lights
-                    .iter()
-                    .map(|l| {
-                        let (direction, d, rgb) = l.at(p);
-                        let cosine = direction.dot(n).max(0.);
-                        if cosine == 0.
-                            || rgb == Vec3::ZERO
-                            || bvh
-                                .trace(p + n * BIAS, direction, (d - BIAS).max(0.), true)
-                                .is_some()
-                        {
-                            Vec3::ZERO
-                        } else {
-                            rgb * cosine
-                        }
-                    })
-                    .sum::<Vec3>();
-                glow + color * irradiance
+                if color == Vec3::ZERO {
+                    return glow;
+                }
+                let irradiance = direct(&bvh, lights, p, n);
+                let indirect = secondary_gather(&bvh, bounds, lights, p, n, secondary_rays);
+                glow + color * (irradiance + indirect)
             });
             Probe {
                 bounds,

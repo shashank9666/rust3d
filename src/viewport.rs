@@ -2002,6 +2002,8 @@ struct SceneEffects {
     // Leaf palette in linear RGB and enabled flag; ground tint and snow coverage.
     season_leaf: [f32; 4],
     season_ground: [f32; 4],
+    // Spotlight scattering gain, background mode (sky/default clear/black), reserved.
+    fog_lighting: [f32; 4],
 }
 
 #[derive(Clone)]
@@ -2131,6 +2133,7 @@ impl SceneEffects {
                     ];
                     fog_seen = true;
                     result.aerial[2] = 1.;
+                    result.fog_lighting[0] = fog.spotlight_scattering.clamp(0., 4.);
                     continue;
                 }
                 SceneActor::SkyAtmosphere(atmosphere) if !atmosphere_seen => {
@@ -4065,7 +4068,8 @@ impl Viewport {
             self.display_grade
         };
         self.scene_effects.display[0] = mode as u8 as f32;
-        let ao = self.screen_ambient_occlusion && !self.unlit && mode == ViewMode::Lit;
+        let ao = self.screen_ambient_occlusion && !self.unlit && mode == ViewMode::Lit
+            && grade.ao_intensity > 0.;
         self.scene_effects.display[3] = (((self.scene_effects.display[3] as u32) & 127) | (u32::from(ao) << 7)) as f32;
         self.scene_effects.weather_ground[2] = self.display_grade.ao_radius.max(0.01);
         self.scene_effects.weather_ground[3] = self.display_grade.ao_intensity.clamp(0.0, 4.0);
@@ -4283,6 +4287,23 @@ impl Viewport {
                 Mat4::from_translation(Vec3::new(2. * x / gate[2], 2. * y / gate[3], 0.))
                     * view_projection;
         }
+        let draw_sky = self.outdoor
+            || self.scene_effects.atmosphere[3] > 0.0
+            || self.scene_effects.cloud_motion[3] > 0.
+            || self.environment.show_background();
+        let draw_background_fog = mode == ViewMode::Lit
+            && self.scene_effects.fog[3] > 0.
+            && self.scene_effects.fog_lighting[0] > 0.
+            && self.scene_effects.lights.iter().any(|light| {
+                light.position_kind[3] == 3. && light.color_power[3] > 0.
+            });
+        self.scene_effects.fog_lighting[1] = if draw_sky || !draw_background_fog {
+            0.
+        } else if self.sensor_aspect.is_some() {
+            2.
+        } else {
+            1.
+        };
         let vp = view_projection.to_cols_array_2d();
         let values = [
             vp[0],
@@ -4475,10 +4496,7 @@ impl Viewport {
             // Shade only background pixels after opaque geometry has written depth.
             if !ortho
                 && !mode.diagnostic()
-                && (self.outdoor
-                    || self.scene_effects.atmosphere[3] > 0.0
-                    || self.scene_effects.cloud_motion[3] > 0.
-                    || self.environment.show_background())
+                && (draw_sky || draw_background_fog)
             {
                 pass.set_pipeline(msaa_scene.map_or(&self.sky, |s| &s.pipelines[6]));
                 pass.draw(0..3, 0..1);
@@ -6372,6 +6390,7 @@ mod tests {
         let cameras = [OrbitCamera::outdoor(), alternate];
         let dense = SceneActor::HeightFog(FogSettings {
             density: 0.04, color: [0.60, 0.65, 0.73], falloff: 0.02,
+            spotlight_scattering: 0.,
         });
         let size = [960, 540];
         let out = std::env::var_os("RUST3D_STARTER_QA").map(std::path::PathBuf::from);
@@ -8350,6 +8369,249 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a wgpu adapter and image readback"]
+    fn cone_clipped_fog_matches_dense_reference_without_more_samples() -> anyhow::Result<()> {
+        use crate::project::{FogSettings, LightSettings, SceneActor};
+        const SIZE: [u32; 2] = [192, 128];
+        let state = gpu_fixture();
+        eprintln!("Fog integration adapter: {:?}", state.adapter.get_info());
+        let shader = include_str!("shaders/viewport.wgsl");
+        // Recreate the previous range-sphere march; only sample placement and
+        // reference sample count change. The lighting and grading are shared.
+        let clip_start = shader.find("    let extent = chord / range;").unwrap();
+        let clip_end = clip_start + shader[clip_start..].find("    let step =").unwrap();
+        let mut baseline_shader = shader.to_owned();
+        baseline_shader.replace_range(clip_start..clip_end, concat!(
+            "    let lo = max(0.0, axial - chord);\n",
+            "    let hi = min(distance, axial + chord);\n",
+            "    if hi <= lo { return vec3<f32>(0.0); }\n\n",
+        ));
+        let reference_shader = baseline_shader
+            .replacen("let step = (hi - lo) / 24.0;", "let step = (hi - lo) / 384.0;", 1)
+            .replacen("index < 24u;", "index < 384u;", 1);
+        let mut variants = [
+            Viewport::capture_with_shader(&state, &baseline_shader),
+            Viewport::new_capture(&state),
+            Viewport::capture_with_shader(&state, &reference_shader),
+        ];
+        let fog = SceneActor::HeightFog(FogSettings {
+            density: 0.12, color: [0.03; 3], falloff: 0., spotlight_scattering: 3.,
+        });
+        let pose = Mat4::from_rotation_translation(
+            glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2), Vec3::new(2., 0., 0.),
+        );
+        let mut changed = [0u64; 2];
+        let mut error = [0u64; 2];
+        let mut staging = None;
+        for (case, (yaw, angle, range)) in [(0., 23., 5.), (0.22, 9., 15.), (1.52, 56., 7.)].into_iter().enumerate() {
+            let spot = SceneActor::SpotLight(LightSettings {
+                color: [1., 0.46, 0.13], intensity: 32., range, cone_deg: angle,
+                width: 1., height: 1., atmosphere_sun: false, live_shadows: Some(false),
+                shadow_source_size: None, contact_shadow_length: None, temperature_kelvin: None,
+                inverse_square_falloff: false,
+            });
+            let camera = OrbitCamera { target: Vec3::ZERO, distance: 5., yaw, pitch: 0., roll: 0. };
+            let mut frames = [Vec::new(), Vec::new(), Vec::new()];
+            for (v, pixels) in variants.iter_mut().zip(&mut frames) {
+                v.show_grid = false;
+                v.set_scene_effects([(&fog, Mat4::IDENTITY), (&spot, pose)]);
+                v.render(SIZE, &camera, &[]);
+                v.read_rgba(SIZE, &mut staging, pixels)?;
+            }
+            for i in 0..2 {
+                let mut frame_error = 0u64;
+                let mut frame_changed = 0u64;
+                for (render, reference) in frames[i].chunks_exact(4).zip(frames[2].chunks_exact(4)) {
+                    for channel in 0..3 {
+                        let diff = u64::from(render[channel].abs_diff(reference[channel]));
+                        frame_changed += u64::from(diff >= 2);
+                        frame_error += diff;
+                    }
+                }
+                eprintln!("case {case}, method {i}: absolute RGB error {frame_error}, channel values >=2 off {frame_changed}");
+                error[i] += frame_error;
+                changed[i] += frame_changed;
+            }
+            if let Some(dir) = std::env::var_os("RUST3D_FOG_INTEGRATION_PROOF") {
+                for (label, pixels) in ["before", "clipped", "reference"].into_iter().zip(&frames) {
+                    image::save_buffer(std::path::Path::new(&dir).join(format!("{case}-{label}.png")),
+                        pixels, SIZE[0], SIZE[1], image::ColorType::Rgba8)?;
+                }
+            }
+        }
+        assert!(error[0] > 0 && error[1] * 2 < error[0], "absolute error: {error:?}");
+        assert!(changed[0] > 0 && changed[1] * 2 < changed[0], "visible-sized channel changes: {changed:?}");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter and image readback"]
+    fn refined_fog_shadow_edges_match_dense_reference() -> anyhow::Result<()> {
+        use crate::project::{FogSettings, LightSettings, SceneActor};
+        const SIZE: [u32; 2] = [256, 192];
+        let state = gpu_fixture();
+        let shader = include_str!("shaders/viewport.wgsl");
+        let basic = shader.replace(
+            "const FOG_SHADOW_REFINE_INTERVALS: u32 = 4u;",
+            "const FOG_SHADOW_REFINE_INTERVALS: u32 = 0u;",
+        );
+        assert_ne!(basic, shader);
+        let reference = basic
+            .replacen("let step = (hi - lo) / 24.0;", "let step = (hi - lo) / 384.0;", 1)
+            .replacen("index < 24u;", "index < 384u;", 1);
+        let mut views = [
+            Viewport::capture_with_shader(&state, &basic),
+            Viewport::new_capture(&state),
+            Viewport::capture_with_shader(&state, &reference),
+        ];
+        let fog = SceneActor::HeightFog(FogSettings {
+            density: 0.12, color: [0.03; 3], falloff: 0., spotlight_scattering: 3.,
+        });
+        let spot = SceneActor::SpotLight(LightSettings {
+            color: [1., 0.46, 0.13], intensity: 32., range: 5., cone_deg: 23.,
+            width: 1., height: 1., atmosphere_sun: false, live_shadows: Some(true),
+            shadow_source_size: None, contact_shadow_length: None, temperature_kelvin: None,
+            inverse_square_falloff: false,
+        });
+        let light = Mat4::from_rotation_translation(
+            glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2), Vec3::new(2., 0., 0.),
+        );
+        let caster = views[0].upload(&Mesh {
+            vertices: [
+                [0., -0.24, -0.7], [0., -0.24, 0.7], [0., 0.24, 0.7],
+                [0., -0.24, -0.7], [0., 0.24, 0.7], [0., 0.24, -0.7],
+            ].into_iter().map(|position| Vertex {
+                position, normal: [1., 0., 0.], color: [0.25; 3],
+            }).collect(),
+            ..Default::default()
+        });
+        let mut error = [0u64; 2];
+        let mut staging = None;
+        for (i, (offset, yaw, tilt)) in [(0., 0., 0.), (0.16, 0.18, 0.45), (-0.12, -0.23, -0.35)].into_iter().enumerate() {
+            let camera = OrbitCamera { target: Vec3::ZERO, distance: 5., yaw, pitch: 0., roll: 0. };
+            let instance = [Instance {
+                mesh: &caster, selected: false,
+                transform: Mat4::from_rotation_translation(
+                    glam::Quat::from_rotation_x(tilt), Vec3::new(1.1, offset, 0.),
+                ),
+            }];
+            let mut frames = [Vec::new(), Vec::new(), Vec::new()];
+            for (view, pixels) in views.iter_mut().zip(&mut frames) {
+                view.show_grid = false;
+                view.set_scene_effects([(&fog, Mat4::IDENTITY), (&spot, light)]);
+                view.render(SIZE, &camera, &instance);
+                view.read_rgba(SIZE, &mut staging, pixels)?;
+            }
+            let errors = [0, 1].map(|mode| {
+                frames[mode].chunks_exact(4).zip(frames[2].chunks_exact(4)).map(|(a, b)| {
+                    (0..3).map(|ch| u64::from(a[ch].abs_diff(b[ch]))).sum::<u64>()
+                }).sum::<u64>()
+            });
+            eprintln!("Fog shadow case {i}, absolute RGB error before/refined: {errors:?}");
+            assert!(errors[1] < errors[0], "refinement must improve each caster pose");
+            for j in 0..2 { error[j] += errors[j]; }
+            if let Some(dir) = std::env::var_os("RUST3D_FOG_EDGE_PROOF") {
+                for (label, pixels) in ["before", "refined", "reference"].into_iter().zip(&frames) {
+                    image::save_buffer(std::path::Path::new(&dir).join(format!("{i}-{label}.png")),
+                        pixels, SIZE[0], SIZE[1], image::ColorType::Rgba8)?;
+                }
+            }
+        }
+        eprintln!("Aggregate RGB error before/refined: {error:?}");
+        assert!(error[1] * 4 < error[0] * 3, "target at least 25% less error");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter and image readback"]
+    fn spotlight_fog_is_occluded_in_preview_and_capture() -> anyhow::Result<()> {
+        use crate::project::{FogSettings, LightSettings, SceneActor};
+        let state = gpu_fixture();
+        eprintln!("Spotlight fog adapter: {:?}", state.adapter.get_info());
+        let mut preview = Viewport::new(&state);
+        let mut capture = Viewport::new_capture(&state);
+        preview.show_grid = false;
+        capture.show_grid = false;
+        let camera = OrbitCamera {
+            target: Vec3::ZERO, distance: 5., yaw: 0., pitch: 0., roll: 0.,
+        };
+        let light = LightSettings {
+            color: [1., 0.46, 0.13], intensity: 32., range: 5., cone_deg: 23.,
+            width: 1., height: 1., atmosphere_sun: false, live_shadows: Some(true),
+            shadow_source_size: None, contact_shadow_length: None, temperature_kelvin: None,
+            inverse_square_falloff: false,
+        };
+        let light_pose = Mat4::from_rotation_translation(
+            glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2), Vec3::new(2., 0., 0.),
+        );
+        let caster = preview.upload(&Mesh {
+            vertices: [
+                [0., -0.24, -0.7], [0., -0.24, 0.7], [0., 0.24, 0.7],
+                [0., -0.24, -0.7], [0., 0.24, 0.7], [0., 0.24, -0.7],
+            ].into_iter().map(|position| Vertex {
+                position, normal: [1., 0., 0.], color: [0.25; 3],
+            }).collect(),
+            ..Default::default()
+        });
+        let render = |v: &mut Viewport, strength, shadows, caster_y, foreground| -> anyhow::Result<Vec<u8>> {
+            let fog = SceneActor::HeightFog(FogSettings {
+                density: 0.12, color: [0.03; 3], falloff: 0., spotlight_scattering: strength,
+            });
+            let spot = SceneActor::SpotLight(LightSettings { live_shadows: Some(shadows), ..light });
+            v.set_scene_effects([(&fog, Mat4::IDENTITY), (&spot, light_pose)]);
+            let mut instances = vec![Instance {
+                mesh: &caster,
+                transform: Mat4::from_translation(Vec3::new(1.1, caster_y, 0.)),
+                selected: false,
+            }];
+            if foreground {
+                // Turn the same plane toward the camera well in front of the beam.
+                instances.push(Instance {
+                    mesh: &caster,
+                    transform: Mat4::from_rotation_translation(
+                        glam::Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2),
+                        Vec3::new(0., 0., 2.),
+                    ),
+                    selected: false,
+                });
+            }
+            v.render([256, 256], &camera, &instances);
+            let mut pixels = Vec::new();
+            v.read_rgba([256, 256], &mut None, &mut pixels)?;
+            Ok(pixels)
+        };
+        let flat = render(&mut preview, 0., true, 0., false)?;
+        let unshadowed = render(&mut preview, 3., false, 0., false)?;
+        let shadowed = render(&mut preview, 3., true, 0., false)?;
+        let moved = render(&mut preview, 3., true, 1.5, false)?;
+        let capture_shadow = render(&mut capture, 3., true, 0., false)?;
+        let capture_unshadowed = render(&mut capture, 3., false, 0., false)?;
+        let at = |pixels: &[u8], x: usize, y: usize| pixels[(y * 256 + x) * 4];
+        if let Some(dir) = std::env::var_os("RUST3D_FOG_PROOF") {
+            for (label, pixels) in [
+                ("height-only", &flat), ("unshadowed", &unshadowed),
+                ("shadowed", &shadowed), ("caster-moved", &moved),
+            ] {
+                image::save_buffer(std::path::Path::new(&dir).join(format!("{label}.png")),
+                    pixels, 256, 256, image::ColorType::Rgba8)?;
+            }
+        }
+        let center = |pixels: &[u8]| u16::from(at(pixels, 128, 128));
+        eprintln!("Center red (height/unshadowed/shadowed/moved) = {:?}",
+            [&flat, &unshadowed, &shadowed, &moved].map(|p| center(p)));
+        assert!(center(&unshadowed) > center(&flat) + 25);
+        assert!(center(&unshadowed) > center(&shadowed) + 25, "caster must block in-scattered light");
+        assert_eq!(center(&unshadowed), center(&moved), "moving the caster must reopen the beam");
+        let foreground_flat = render(&mut preview, 0., false, 0., true)?;
+        let foreground_fog = render(&mut preview, 3., false, 0., true)?;
+        assert_eq!(center(&foreground_flat), center(&foreground_fog),
+            "the beam must not show through a nearer opaque receiver");
+        assert_eq!(shadowed, capture_shadow);
+        assert_eq!(unshadowed, capture_unshadowed);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires a wgpu adapter"]
     fn live_spot_shadows_only_its_own_light_in_preview_and_export() {
         use crate::project::{LightSettings, SceneActor};
@@ -8836,6 +9098,7 @@ mod tests {
             density: 1.0,
             color: [0., 1., 0.],
             falloff: 0.1,
+            spotlight_scattering: 0.,
         });
         viewport.set_scene_effects([(&fog, Mat4::IDENTITY)]);
         let fogged = center(frame(&mut viewport));
@@ -8895,7 +9158,7 @@ mod tests {
         });
         let render = |v: &mut Viewport, distance, height, density, haze, falloff| {
             let camera = OrbitCamera { distance, target: Vec3::Y * height, ..camera };
-            let fog = SceneActor::HeightFog(FogSettings { density, color: [0., 0.8, 0.], falloff });
+            let fog = SceneActor::HeightFog(FogSettings { density, color: [0., 0.8, 0.], falloff, spotlight_scattering: 0. });
             let sky = SceneActor::SkyAtmosphere(AtmosphereSettings {
                 color: [0.15, 0.28, 0.85], strength: 1., aerial_haze: haze, aerial_start_m: 12.,
             });

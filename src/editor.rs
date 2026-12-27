@@ -3373,26 +3373,12 @@ impl Editor {
                 let bloom_taps = performance.bloom_taps();
                 let preview_dof = post_show.depth_of_field;
                 self.gpu.display_grade = if bloom_taps > 0 {
-                    let mut grade = camera_settings
-                        .map_or_else(|| self.display_grade(), |settings| settings.apply_post(self.display_grade()));
-                    // Post-process volumes (unbound or camera-inside/falloff), sorted by priority.
-                    let cam_pos = self.camera.target;
-                    let mut volumes: Vec<(f32, f32, crate::project::PostProcessSettings)> = Vec::new();
-                    for actor in &self.project.actors {
-                        let Some(crate::project::SceneActor::Volume(v)) = &actor.scene else { continue; };
-                        let Some(post) = v.post else { continue; };
-                        let actor_tf = glam::Mat4::from_scale_rotation_translation(
-                            glam::Vec3::splat(actor.scale),
-                            glam::Quat::from_euler(glam::EulerRot::YXZ, actor.rotation.y.to_radians(), actor.rotation.x.to_radians(), actor.rotation.z.to_radians()),
-                            actor.position,
-                        );
-                        let w = v.influence_at(cam_pos, actor_tf);
-                        if w > 0.0 { volumes.push((v.priority, w, post)); }
-                    }
-                    volumes.sort_by(|a,b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-                    for (_, weight, post) in volumes {
-                        post.blend_into(&mut grade, weight);
-                    }
+                    let grade = crate::project::resolve_post_grade(
+                        self.display_grade(),
+                        camera_settings,
+                        view_camera.ray_for(1., glam::Vec2::ZERO, config).0,
+                        effects.iter().map(|&(_, actor, world)| (actor, world)),
+                    );
                     crate::viewport::DisplayGrade { bloom_taps, ..post_show.apply(grade) }
                 } else {
                     Default::default()
@@ -3583,8 +3569,15 @@ impl Editor {
                         .on_hover_text("Scroll to zoom. Double-click to edit in this projection.");
                 }
                 if let Some((name, (camera, fov), lens_settings)) = inset.filter(|_| !clean_view) {
+                    let inset_view = lens_settings.view_config(config);
                     let mut inset_grade = if bloom_taps > 0 {
-                        let grade = post_show.apply(lens_settings.apply_post(self.display_grade()));
+                        let grade = crate::project::resolve_post_grade(
+                            self.display_grade(),
+                            Some(lens_settings),
+                            camera.ray_for(1., glam::Vec2::ZERO, inset_view).0,
+                            effects.iter().map(|&(_, actor, world)| (actor, world)),
+                        );
+                        let grade = post_show.apply(grade);
                         crate::viewport::DisplayGrade { bloom_taps, ..grade }
                     } else {
                         Default::default()
@@ -3597,10 +3590,12 @@ impl Editor {
                     let lens = lens_settings.lens.unwrap_or_default();
                     preview.outdoor = self.project.outdoor;
                     preview.fov_deg = fov;
-                    preview.near_clip = lens_settings.near_clip_m.or(config.near_clip);
-                    preview.far_clip = config.far_clip;
+                    preview.projection = inset_view.projection;
+                    preview.near_clip = inset_view.near_clip;
+                    preview.far_clip = inset_view.far_clip;
                     preview.exposure_ev = lens_settings.exposure_ev.unwrap_or(fallback_ev);
                     preview.display_grade = inset_grade;
+                    preview.screen_ambient_occlusion = post_show.ambient_occlusion;
                     preview.finish_frame = self.gpu.finish_frame;
                     preview.temporal_aa = performance.temporal_aa;
                     preview.msaa4 = performance.msaa4;

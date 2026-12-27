@@ -276,13 +276,8 @@ impl Editor {
         let room = self.active_room_lighting();
         let camera_settings = shot.and_then(|i| self.resolved_scene_camera_at(i).map(|(_, settings)| settings));
         let exposure = camera_settings.and_then(|settings| settings.exposure_ev).unwrap_or_else(|| self.viewport_exposure_ev());
-        let mut grade = self.display_grade();
-        if let Some(settings) = camera_settings {
-            grade = settings.apply_post(grade);
-        }
         let performance = self.chrome.performance;
-        grade.edge_aa = performance.edge_aa;
-        grade.fxaa = performance.fxaa;
+        let post_show = self.chrome.show.post;
         // Evaluate actor data once before borrowing the preview renderer.
         let transforms: Vec<_> = self
             .project
@@ -291,6 +286,19 @@ impl Editor {
             .enumerate()
             .map(|(i, actor)| self.actor_visual_transform(i, actor))
             .collect();
+        let eye = camera.ray_for(1., glam::Vec2::ZERO, config).0;
+        let bloom_taps = performance.bloom_taps();
+        let mut grade = if bloom_taps > 0 {
+            let grade = crate::project::resolve_post_grade(
+                self.display_grade(), camera_settings, eye,
+                self.project.actors.iter().zip(transforms.iter().copied()).filter(|(actor, _)| actor.visible),
+            );
+            crate::viewport::DisplayGrade { bloom_taps, ..post_show.apply(grade) }
+        } else {
+            crate::viewport::DisplayGrade::default()
+        };
+        grade.edge_aa = performance.edge_aa;
+        grade.fxaa = performance.fxaa;
         self.refresh_rig_poses_at_eye(None, camera.ray_for(1., glam::Vec2::ZERO, config).0, false);
         let cine_settings = shot
             .filter(|&i| matches!(self.project.actors[i].scene, Some(crate::project::SceneActor::CineCamera(_))))
@@ -345,6 +353,7 @@ impl Editor {
         preview.far_clip = config.far_clip;
         preview.exposure_ev = exposure;
         preview.display_grade = grade;
+        preview.screen_ambient_occlusion = post_show.ambient_occlusion;
         preview.finish_frame = self.transport.frame();
         preview.temporal_aa = performance.temporal_aa;
         preview.msaa4 = performance.msaa4;

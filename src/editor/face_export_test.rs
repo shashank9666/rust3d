@@ -27,6 +27,7 @@ fn pose_snapshot(app: &Editor) -> MovieScene {
         outdoor: false,
         unlit: false,
         cinematic_shadows: false,
+        ambient_occlusion: false,
         baked_shadow: None, room_lighting: None,
         environment: None,
         physics: Default::default(),

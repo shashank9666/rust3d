@@ -370,6 +370,9 @@ impl Editor {
             .vscroll(true)
             .show(ctx, |ui| {
                 self.main_post_overview(ui);
+                if self.chrome.performance.bloom_taps() == 0 {
+                    ui.weak("Post-processing grade is hidden by Low viewport scalability. Export settings are unchanged.");
+                }
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("+ Add Post Process Volume").on_hover_text("Create an Unbound Post Process Volume that applies across the whole level.").clicked() {
@@ -453,6 +456,15 @@ impl Editor {
                     }
                     Some(SceneActor::Volume(mut volume)) => {
                         let original = volume;
+                        let actor = &self.project.actors[i];
+                        let (view, config, _) = self.displayed_camera();
+                        let eye = view.ray_for(1., glam::Vec2::ZERO, config).0;
+                        let transform = self.widget_ui.actor_transform(i, self.actor_visual_transform(i, actor));
+                        if !self.widget_ui.actor_visible(i, actor.visible) {
+                            ui.weak("Hidden in the viewport. Show the volume in the Outliner to preview its grade.");
+                        } else if volume.influence_at(eye, transform) <= 0. {
+                            ui.weak("No influence at the current viewing camera. Check Blend Weight or enable Infinite Extent to preview.");
+                        }
                         egui::CollapsingHeader::new("Post Process Volume Settings")
                             .default_open(true)
                             .show(ui, |ui| {
@@ -1231,6 +1243,13 @@ impl Editor {
                 changed |= number(ui, "Fog Density", &mut fog.density, 0. ..=2., 0.005, defaults.density);
                 changed |= number(ui, "Height Falloff", &mut fog.falloff, 0. ..=4., 0.01, defaults.falloff);
                 changed |= color(ui, "Fog Color", &mut fog.color, defaults.color);
+                if ui.collapsing("Volumetric Spotlight", |ui| {
+                    let edited = number(ui, "Scattering", &mut fog.spotlight_scattering, 0. ..=4., 0.05, defaults.spotlight_scattering);
+                    ui.weak("Uses one spotlight. Turn on Live Shadows on that light to block fog behind objects. Zero keeps the original height fog.");
+                    edited
+                }).body_returned == Some(true) {
+                    changed = true;
+                }
             }
             (SceneActor::SkyAtmosphere(sky), SceneActor::SkyAtmosphere(defaults)) => {
                 changed |= number(ui, "Strength", &mut sky.strength, 0. ..=4., 0.03, defaults.strength);
@@ -1820,6 +1839,7 @@ fn post_process_fields(
         let mut header = egui::CollapsingHeader::new("Ambient Occlusion").default_open(false);
         if searching { header = header.open(Some(true)); }
         header.show(ui, |ui| {
+            ui.weak("Enable Ambient Occlusion under Viewport Show or in Render Export to see these settings.");
             if show("AO Intensity") { changed |= optional_number(ui, "AO Intensity", &mut post.ao_intensity, 0.65, 0. ..=4., 0.01); }
             if show("AO Radius") { changed |= optional_number(ui, "AO Radius", &mut post.ao_radius, 0.42, 0. ..=10., 0.01); }
         });

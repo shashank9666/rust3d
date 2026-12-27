@@ -51,7 +51,23 @@ This filter is preview-only and skips views using depth of field. It does not ro
 4. In **Anti-Aliasing & Motion Blur**, choose **Sampled shutter** for the existing multi-render method, or **Fast motion vectors** to shade once and blur from camera and rigid-object motion. The shutter timing is clipped to the current shot; neither mode samples the previous camera across a cut.
 5. Export H.264 MP4 with FFmpeg or choose lossless PNG frames without FFmpeg. PNG sequences carry no audio; video includes dialogue if it overlaps the range. Editor guides and overlays do not render.
 
+**Ambient Occlusion (Render)** enables the same camera-depth effect as the
+viewport. It darkens diffuse indirect light around visible contacts; it does
+not replace soft cast shadows, contact shadows or bounced lighting. Set **AO
+Intensity** and **AO Radius** in the camera or a Post Process Volume. Zero
+intensity disables the effect. Use named presets or the MRQ job field
+`"ambient_occlusion": true` to reproduce it independently of the viewport Show
+menu. Older queues and presets remain off. The effect can contribute to the
+beauty render, not EXR data passes such as normals or object IDs.
+
 Before starting, **Render Check** shows the inclusive output frame count, runtime, and opening camera for the selected range. If the first frame would use the free viewport, the check warns without preventing the export. PNG export warns when the sequence has audio that the image files cannot carry. An invalid range or destination blocks the job before starting the encoder or GPU work. Encoder and device failures can still be reported after the job starts.
+
+**Override Camera Shutter** makes the queue's shutter angle apply to camera
+cuts as well as the free viewport. Leave it off to use each camera's
+**Motion Blur (movie)** setting and shutter angle. In Sampled mode, a
+camera with blur disabled or a zero-degree shutter still uses the selected
+edge samples without changing the pose. **1 (no sampled blur)** is one
+color render, even if a camera normally uses motion blur.
 
 **Fast motion vectors** exports one shaded color image per frame plus a cheap
 motion/depth pass. It approximates camera and rigid-object blur with a bounded
@@ -105,3 +121,35 @@ it blends between the start and target. **Rain impacts on this plane** adds ring
 and small sprays where falling drops meet the receiver. This is not puddle accumulation
 or arbitrary mesh collision: sloped terrain, roofs and indoor rain exclusion are separate work.
 Weather does not use a location feed or change the authored fog shape or local lights.
+
+**Post Process Volumes:** Bounded volumes use the viewing camera's physical
+position, not its focus or orbit pivot. Blend Radius is measured in world
+metres even when the volume is scaled. The main viewport, camera inset,
+Animation Editor preview and Movie Render Queue all respect visible volumes
+and their evaluated transforms. A hidden volume does not apply; an unbound
+volume does not require the camera to enter its box. The Post Effects panel
+calls out when the selected volume has no influence in the viewport.
+
+### Shadowed spotlight fog
+
+In a perspective shot, select an **Exponential Height Fog** actor and open
+**Volumetric Spotlight** in its details. Raise **Scattering** above zero and
+give the fog some density. Place a Spot Light inside the effect and enable its
+**Live Shadows**. An opaque object or a cutout mesh with an alpha mask can
+then block the light in the fog, not just on surfaces.
+
+Rust3D uses the spotlight selected by the existing live spot shadow pass (the
+first eligible spot with Live Shadows enabled). If there is no live spotlight
+shadow map, the first active spotlight still lights the fog without shadows.
+Set Scattering back to zero for the original height fog. This is a bounded
+single-scattering effect, not a full volumetric lighting system: one spot,
+perspective views only, no point/sun volumetric shadows or multiple scattering.
+
+The fog renderer samples only the part of a camera ray inside the active
+light's cone, within range and in front of opaque geometry. This keeps the
+24-sample limit but avoids wasting those samples outside the beam. The light
+cone should appear smoother; fine shadow-map edges can still show steps.
+When adjacent shadow checks disagree strongly, the renderer refines that
+interval against the same shadow map. It performs at most 16 extra
+visibility checks per ray, without more lighting samples or temporal noise.
+Very thin occluders can still fall between the initial samples.

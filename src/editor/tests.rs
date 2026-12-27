@@ -2310,6 +2310,65 @@ fn viewport_show_bloom_is_independent_from_the_movie_grade_and_resets() -> Resul
 }
 
 #[test]
+#[ignore = "native wgpu adapter required"]
+fn post_volume_tracks_camera_eye_visibility_and_timeline_in_preview_and_export() -> Result<()> {
+    use crate::project::{PostProcessSettings, SceneActor};
+    use super::add_menu::AddItem;
+    let gpu = offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), Project::open(dir.path())?)?;
+    app.set_project_display(0., crate::viewport::DisplayGrade::default());
+    app.camera = OrbitCamera { target: Vec3::ZERO, distance: 8., yaw: 0., pitch: 0., roll: 0. };
+    let eye = app.camera.eye();
+    assert!(app.place_add_item(AddItem::PostProcessVolume, Some(eye)));
+    let volume = app.selected_actor.unwrap();
+    let SceneActor::Volume(mut settings) = app.project.actors[volume].scene.unwrap() else { unreachable!() };
+    settings.size = Vec3::ONE;
+    settings.unbound = false;
+    settings.post = Some(PostProcessSettings { saturation: Some(0.35), ..Default::default() });
+    app.project.actors[volume].scene = Some(SceneActor::Volume(settings));
+    let mut moved = app.project.actors[volume].clone();
+    app.project.sequence.key(volume, 0, Pose::capture(&moved))?;
+    moved.position = Vec3::ZERO;
+    app.project.sequence.key(volume, 24, Pose::capture(&moved))?;
+    app.show_sequencer = true;
+    assert!(app.place_add_item(AddItem::CineCameraActor, None));
+    let camera = app.selected_actor.unwrap();
+    app.project.actors[camera].rotation = Vec3::ZERO;
+    app.selected_actor = Some(camera);
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let input = || egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1500., 900.))),
+        ..Default::default()
+    };
+    let draw = |app: &mut Editor| {
+        let _ = ctx.run(input(), |ctx| app.draw(ctx));
+    };
+    let mut export = Viewport::new_capture(&gpu);
+    let close = |actual: f32, expected: f32, view: &str, frame| {
+        assert!((actual - expected).abs() < 1e-5, "{view}, frame {frame}: expected {expected}, got {actual}");
+    };
+    for (frame, visible, expected) in [(0, true, 0.35), (24, true, 1.), (0, false, 1.)] {
+        app.project.actors[volume].visible = visible;
+        app.transport.seek(frame);
+        draw(&mut app);
+        close(app.gpu.display_grade.saturation, expected, "main viewport", frame);
+        close(app.camera_inset.as_ref().context("camera inset was not rendered")?
+            .display_grade.saturation, expected, "inset", frame);
+
+        let _ = ctx.run(input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.animation_preview(ui));
+        });
+        close(app.animation_workspace.preview.as_ref().context("animation preview missing")?
+            .display_grade.saturation, expected, "animation preview", frame);
+        let exported = super::sequencer::test_capture_post_grade(&mut app, &mut export, camera, frame)?;
+        close(exported.saturation, expected, "movie capture", frame);
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires a native wgpu adapter and clicks the actual Details controls"]
 fn spotlight_details_live_shadow_setting_saves_and_reopens() -> Result<()> {
     use crate::project::{SceneActor, SceneActorKind};

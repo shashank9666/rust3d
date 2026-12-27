@@ -3,6 +3,8 @@ use super::*;
 mod movie;
 use crate::sequence::{Interpolation, Pose, MAX_DURATION_FRAMES, RATES};
 pub(super) use movie::MovieUi;
+#[cfg(test)]
+pub(in crate::editor) use movie::test_capture_post_grade;
 pub(crate) use movie::run_headless_mrq;
 
 fn compact_track_label(actor: &str, lane: &str) -> String {
@@ -14,6 +16,96 @@ fn track_matches(query: &str, labels: &[&str]) -> bool {
         labels.iter().any(|label| label.to_lowercase().contains(term))
     })
 }
+/// The toolbar and keyboard must agree on what counts as an edit point.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct EditNeighbors {
+    previous: Option<u32>,
+    next: Option<u32>,
+}
+
+impl EditNeighbors {
+    fn include(&mut self, at: u32, frame: u32, last: u32) {
+        if at > last {
+            return;
+        }
+        if at < frame && self.previous.is_none_or(|old| at > old) {
+            self.previous = Some(at);
+        }
+        if at > frame && self.next.is_none_or(|old| at < old) {
+            self.next = Some(at);
+        }
+    }
+
+    fn include_track<T>(
+        &mut self, keys: &std::collections::BTreeMap<u32, T>, frame: u32, last: u32,
+    ) {
+        use std::ops::Bound::{Excluded, Unbounded};
+        if let Some((&at, _)) = keys.range(..frame).next_back() {
+            self.include(at, frame, last);
+        }
+        if let Some((&at, _)) = keys.range((Excluded(frame), Unbounded)).next() {
+            self.include(at, frame, last);
+        }
+    }
+
+    fn for_sequence(sequence: &crate::sequence::Sequence, actors: &[crate::project::Actor], frame: u32) -> Self {
+        let last = sequence.last_frame();
+        let frame = frame.min(last);
+        let mut edits = Self::default();
+        let mut timing = |at| edits.include(at, frame, last);
+        for actor in actors {
+            for section in &actor.animation_sections {
+                timing(section.start());
+                timing(section.end.min(last));
+            }
+        }
+        for (_, clip) in sequence.audio_sections() {
+            timing(clip.start);
+            timing(clip.end_frame(sequence.fps).min(last));
+        }
+
+        edits.include_track(sequence.camera_cuts(), frame, last);
+        edits.include_track(&sequence.events, frame, last);
+        edits.include_track(&sequence.time_dilation, frame, last);
+        for keys in sequence.tracks.values() {
+            edits.include_track(keys, frame, last);
+        }
+        for keys in sequence.rail_tracks.values() {
+            edits.include_track(keys, frame, last);
+        }
+        for actor in actors {
+            edits.include_track(&actor.mouth_keys, frame, last);
+            for keys in actor.face_keys.values().chain(actor.raw_morph_keys.values()) {
+                edits.include_track(keys, frame, last);
+            }
+            for keys in actor.face_bone_keys.values() {
+                edits.include_track(keys, frame, last);
+            }
+            for keys in actor.body_pose_keys.values() {
+                edits.include_track(keys, frame, last);
+            }
+            for keys in [&actor.left_hand_keys, &actor.right_hand_keys, &actor.left_hand_pole_keys,
+                &actor.right_hand_pole_keys].into_iter().chain(actor.foot_target_keys.values())
+                    .chain(actor.foot_pole_keys.values())
+            {
+                edits.include_track(keys, frame, last);
+            }
+            for keys in [&actor.left_hand_ik_blend, &actor.right_hand_ik_blend]
+                .into_iter().chain(actor.foot_ik_blend.values())
+            {
+                edits.include_track(keys, frame, last);
+            }
+            for keys in actor.foot_keys.values() {
+                edits.include_track(keys, frame, last);
+            }
+            for (_, keys) in actor.lens_keys.tracks() {
+                edits.include_track(keys, frame, last);
+            }
+        }
+        edits
+    }
+}
+
 #[path = "hand_follow.rs"]
 mod hand_follow;
 #[path = "face_controls.rs"]
@@ -320,7 +412,7 @@ impl Editor {
             let hit = ui
                 .interact(clip, ui.id().with(("shot", start)), Sense::click())
                 .on_hover_text(format!(
-                    "{name} Â· frames {start:04}â€“{:04}\nRight-click for cut options",
+                    "{name} · frames {start:04}–{:04}\nRight-click for cut options",
                     end - 1
                 ));
             if hit.clicked() {
@@ -596,7 +688,7 @@ impl Editor {
         }
         let mut source = None;
         ui.separator();
-        ui.menu_button("Copy Expression Tracks Fromâ€¦", |ui| {
+        ui.menu_button("Copy Expression Tracks From...", |ui| {
             ui.weak("Keeps frame timing and existing target channels.");
             let mut available = false;
             for (index, other) in self.project.actors.iter().enumerate() {
@@ -641,7 +733,7 @@ impl Editor {
             ui.weak("This actor has no supported VRM mouth shapes");
             return;
         }
-        ui.strong(format!("Mouth key Â· {frame:04}"));
+        ui.strong(format!("Mouth key · {frame:04}"));
         for shape in std::iter::once(Shape::Rest).chain(Shape::VOWELS) {
             let supported = rig.supports_mouth(shape);
             let keyed = item.mouth_keys.get(&frame) == Some(&shape);
@@ -675,7 +767,7 @@ impl Editor {
             return;
         }
         #[cfg(target_os = "windows")]
-        if ui.button("Import Dialogue Mouth Cuesâ€¦").clicked() {
+        if ui.button("Import Dialogue Mouth Cues...").clicked() {
             if let Some(path) = rfd::FileDialog::new()
                 .set_title("Choose timed mouth-cue JSON")
                 .add_filter("Cue JSON", &["json"])
@@ -1704,36 +1796,10 @@ impl Editor {
                 self.transport.shuttle(if action == SeqShuttleBack { -1 } else { 1 });
             }
             SeqPrevEdit | SeqNextEdit => {
-                let forward = action == SeqNextEdit;
-                let mut candidate = None;
-                let mut check = |at| {
-                    if (forward && at > frame && candidate.is_none_or(|c| at < c))
-                        || (!forward && at < frame && candidate.is_none_or(|c| at > c))
-                    { candidate = Some(at); }
-                };
-                for &at in self.project.sequence.camera_cuts().keys() { check(at); }
-                for keys in self.project.sequence.tracks.values() {
-                    for &at in keys.keys() { check(at); }
+                let edits = EditNeighbors::for_sequence(&self.project.sequence, &self.project.actors, frame);
+                if let Some(at) = if action == SeqNextEdit { edits.next } else { edits.previous } {
+                    self.seek_sequence(at);
                 }
-                for actor in &self.project.actors {
-                    for &at in actor.mouth_keys.keys()
-                        .chain(actor.face_keys.values().flat_map(|keys| keys.keys()))
-                        .chain(actor.face_bone_keys.values().flat_map(|keys| keys.keys()))
-                        .chain(actor.body_pose_keys.values().flat_map(|keys| keys.keys()))
-                        .chain(actor.left_hand_keys.keys())
-                        .chain(actor.foot_keys.values().flat_map(|keys| keys.keys()))
-                        .chain(actor.lens_keys.tracks().into_iter().flat_map(|(_, keys)| keys.keys()))
-                    { check(at); }
-                    for section in &actor.animation_sections {
-                        check(section.start());
-                        check(section.end.min(last_frame));
-                    }
-                }
-                for (_, audio) in self.project.sequence.audio_sections() {
-                    check(audio.start);
-                    check(audio.end_frame(self.project.sequence.fps).min(last_frame));
-                }
-                if let Some(at) = candidate { self.seek_sequence(at); }
             }
             SeqSplit | SeqTrimLeft | SeqTrimRight => self.edit_selected_animation_section(action),
             SeqSearch => self.focus_track_search = true,
@@ -1933,7 +1999,7 @@ impl Editor {
                 self.track_search.clear();
             }
             let key = ui
-                .add_enabled(selected.is_some(), egui::Button::new("â—‡  Key Transform"))
+                .add_enabled(selected.is_some(), egui::Button::new("◇  Key Transform"))
                 .on_hover_text(format!("Set a transform key at the playhead ({})",
                     self.shortcut_display(super::commands::Action::SeqInsertKey)));
             if key.clicked() {
@@ -2093,7 +2159,7 @@ impl Editor {
                         }
                         let can_retime = self.project.sequence.tracks.get(&actor).is_some_and(|keys| keys.len() >= 3);
                         let fit = ui.add_enabled(can_retime, egui::Button::new("Retime Camera Rail by Distance"))
-                            .on_hover_text("Move intermediate Transform keys for a steadier move across knots. Keeps each moving runâ€™s endpoints, holds, cuts, and lens key times.");
+                            .on_hover_text("Move intermediate Transform keys for a steadier move across knots. Keeps each moving run's endpoints, holds, cuts, and lens key times.");
                         if fit.clicked() {
                             self.fit_camera_rail_speed(actor);
                             ui.close_menu();
@@ -2254,7 +2320,7 @@ impl Editor {
                     let hit = ui
                         .interact(section, ui.id().with(("audio-section", lane)), Sense::click())
                         .on_hover_text(format!(
-                            "{} Â· starts at frame {:04}",
+                            "{} · starts at frame {:04}",
                             clip.label, clip.start
                         ));
                     if hit.clicked() {
@@ -2301,7 +2367,7 @@ impl Editor {
                                 center,
                                 egui::Align2::CENTER_CENTER,
                                 if *shape == crate::mouth::Shape::Rest {
-                                    "Â·"
+                                    "·"
                                 } else {
                                     shape.label()
                                 },
@@ -2620,7 +2686,7 @@ impl Editor {
                         ui.painter().with_clip_rect(label.shrink(2.)).text(
                             label.left_center() + egui::vec2(2., 0.),
                             egui::Align2::LEFT_CENTER,
-                            format!("{}  Â·  Transform", truncate(name, 22)),
+                            format!("{}  ·  Transform", truncate(name, 22)),
                             egui::FontId::proportional(12.),
                             TEXT,
                         );
@@ -2718,7 +2784,7 @@ impl Editor {
                                     ui.close_menu();
                                 }
                                 ui.separator();
-                                ui.strong(format!("Outgoing interpolation Â· {at:04}"));
+                                ui.strong(format!("Outgoing interpolation · {at:04}"));
                                 for (mode, label) in [
                                     (Interpolation::Linear, "Linear"),
                                     (Interpolation::Hold, "Hold"),
@@ -2869,16 +2935,16 @@ impl Editor {
         footer.separator();
         footer.horizontal(|ui| {
             let frame = self.transport.frame();
-            let keys = selected.and_then(|i| self.project.sequence.tracks.get(&i));
-            let prev = keys.and_then(|k| k.range(..frame).next_back().map(|(&f, _)| f));
-            let next =
-                keys.and_then(|k| k.range(frame.saturating_add(1)..).next().map(|(&f, _)| f));
+            let edits = EditNeighbors::for_sequence(&self.project.sequence, &self.project.actors, frame);
             if transport_button(ui, "Go to start", true, -1., Marker::Bar).clicked() {
                 self.seek_sequence(0);
             }
-            if transport_button(ui, "Previous key", prev.is_some(), -1., Marker::Key).clicked() {
-                if let Some(f) = prev {
-                    self.seek_sequence(f);
+            let previous = transport_button(ui, "Previous key or section edge", edits.previous.is_some(), -1., Marker::Key);
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-seq-prev-edit"), previous.rect));
+            if previous.clicked() {
+                if let Some(at) = edits.previous {
+                    self.seek_sequence(at);
                 }
             }
             if transport_button(ui, "Previous frame", true, -1., Marker::Step).clicked() {
@@ -2897,9 +2963,12 @@ impl Editor {
             if transport_button(ui, "Next frame", true, 1., Marker::Step).clicked() {
                 self.seek_sequence(frame + 1);
             }
-            if transport_button(ui, "Next key", next.is_some(), 1., Marker::Key).clicked() {
-                if let Some(f) = next {
-                    self.seek_sequence(f);
+            let next = transport_button(ui, "Next key or section edge", edits.next.is_some(), 1., Marker::Key);
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-seq-next-edit"), next.rect));
+            if next.clicked() {
+                if let Some(at) = edits.next {
+                    self.seek_sequence(at);
                 }
             }
             if transport_button(ui, "Go to end", true, 1., Marker::Bar).clicked() {
@@ -3491,4 +3560,99 @@ fn audio_trim_playhead_controls_undo_and_reload() -> anyhow::Result<()> {
     let reopened = crate::project::Project::open_existing(&app.project.root)?;
     assert_eq!(reopened.sequence.audio_layers, [saved]);
     Ok(())
+}
+
+#[cfg(test)]
+mod edit_navigation_tests {
+    use super::*;
+
+    #[test]
+    fn edit_neighbors_include_face_right_hand_and_rail_without_transform_tracks() -> anyhow::Result<()> {
+        use crate::project::SceneActorKind;
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::open(dir.path())?;
+        let actor = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::ZERO)?;
+        project.sequence.set_cut(4, actor, &project.actors)?;
+        project.actors[actor].raw_morph_keys.entry(0).or_default().insert(12, 0.5);
+        project.actors[actor].right_hand_keys.insert(20, Vec3::X);
+        project.sequence.rail_tracks.entry(actor).or_default().insert(28, 0.5);
+        project.sequence.time_dilation.insert(36, 0.5);
+        let audio_path = dir.path().join("Navigation.wav");
+        std::fs::write(&audio_path, crate::audio::fixture_wave())?;
+        let audio = crate::audio::Dialogue::import(&project.root, &audio_path, 42)?;
+        let audio_end = audio.end_frame(project.sequence.fps);
+        project.sequence.dialogue = Some(audio);
+        let edits = |at| EditNeighbors::for_sequence(&project.sequence, &project.actors, at);
+        assert_eq!(edits(0), EditNeighbors { previous: None, next: Some(4) });
+        assert_eq!(edits(12), EditNeighbors { previous: Some(4), next: Some(20) });
+        assert_eq!(edits(20), EditNeighbors { previous: Some(12), next: Some(28) });
+        assert_eq!(edits(28), EditNeighbors { previous: Some(20), next: Some(36) });
+        assert_eq!(edits(36), EditNeighbors { previous: Some(28), next: Some(42) });
+        assert_eq!(edits(42), EditNeighbors { previous: Some(36), next: Some(audio_end) });
+        assert_eq!(edits(audio_end), EditNeighbors { previous: Some(42), next: None });
+        assert!(project.sequence.tracks.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn sequencer_footer_steps_between_camera_cuts_without_a_selected_actor() -> anyhow::Result<()> {
+        use super::super::tests::offscreen_gpu;
+        use crate::project::SceneActorKind;
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::open(dir.path())?;
+        let camera = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::ZERO)?;
+        project.sequence.set_cut(12, camera, &project.actors)?;
+        project.sequence.set_cut(28, camera, &project.actors)?;
+        let gpu = offscreen_gpu()?;
+        eprintln!("Sequencer navigation adapter: {:?}", gpu.adapter.get_info());
+        let mut editor = Editor::from_project(Viewport::new(&gpu), project)?;
+        editor.selected_actor = None;
+        let ctx = egui::Context::default();
+        let draw = |editor: &mut Editor, events| {
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200., 360.))),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| editor.sequencer_body(ui));
+            });
+        };
+        let click = |editor: &mut Editor, name| {
+            let pos = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(name))).unwrap().center();
+            for pressed in [true, false] {
+                draw(editor, vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+            draw(editor, vec![]);
+        };
+        draw(&mut editor, vec![]);
+        draw(&mut editor, vec![]);
+        click(&mut editor, "test-seq-next-edit");
+        assert_eq!(editor.transport.frame(), 12);
+        draw(&mut editor, vec![
+            egui::Event::PointerMoved(Pos2::new(500., 160.)),
+            egui::Event::Key {
+                key: egui::Key::Period,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        assert_eq!(editor.transport.frame(), 28);
+        draw(&mut editor, vec![]);
+        click(&mut editor, "test-seq-prev-edit");
+        assert_eq!(editor.transport.frame(), 12);
+        assert!(editor.project.sequence.tracks.is_empty());
+        assert!(editor.selected_actor.is_none());
+        Ok(())
+    }
 }

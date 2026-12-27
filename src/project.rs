@@ -132,6 +132,7 @@ impl SceneActorKind {
                 density: 0.004,
                 color: [0.53, 0.63, 0.71],
                 falloff: 0.1,
+                spotlight_scattering: 0.,
             }),
             K::SkyAtmosphere => SceneActor::SkyAtmosphere(AtmosphereSettings {
                 color: [0.41, 0.60, 0.83],
@@ -1140,6 +1141,24 @@ pub struct FogSettings {
     pub density: f32,
     pub color: [f32; 3],
     pub falloff: f32,
+    // Off for existing projects; the legacy height fog is unchanged.
+    #[serde(default, skip_serializing_if = "spotlight_scattering_is_off")]
+    pub spotlight_scattering: f32,
+}
+
+fn spotlight_scattering_is_off(value: &f32) -> bool { *value == 0. }
+
+#[cfg(test)]
+#[test]
+fn legacy_height_fog_loads_with_spotlight_scattering_off() -> Result<()> {
+    let mut fog: FogSettings = serde_json::from_str(
+        r#"{"density":0.04,"color":[0.5,0.6,0.7],"falloff":0.2}"#,
+    )?;
+    assert_eq!(fog.spotlight_scattering, 0.);
+    assert!(!serde_json::to_string(&fog)?.contains("spotlight_scattering"));
+    fog.spotlight_scattering = 1.5;
+    assert_eq!(serde_json::from_str::<FogSettings>(&serde_json::to_string(&fog)?)?, fog);
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -1197,14 +1216,57 @@ impl VolumeSettings {
         if w <= 0.0 { return 0.0; }
         if self.unbound { return w; }
         let local = actor_transform.inverse().transform_point3(world);
+        if !local.is_finite() { return 0.0; }
         let half = self.size * 0.5;
-        let d = local.abs() - half;
-        let outside = glam::Vec3::new(d.x.max(0.0), d.y.max(0.0), d.z.max(0.0)).length();
+        let nearest = local.clamp(-half, half);
+        // The box is authored in local units but Blend Radius is in metres.
+        let outside = actor_transform.transform_vector3(local - nearest).length();
         if outside <= 0.0 { return w; }
         if self.blend_radius <= 0.0 { return 0.0; }
         let t = (1.0 - (outside / self.blend_radius)).clamp(0.0, 1.0);
         w * t * t * (3.0 - 2.0 * t)
     }
+}
+
+/// Layer the authored camera and the visible volumes in the same order in
+/// every preview and the export. Callers pass their evaluated scene effects.
+pub(crate) fn resolve_post_grade<'a>(
+    project: crate::viewport::DisplayGrade,
+    shot: Option<CameraSettings>,
+    eye: Vec3,
+    actors: impl IntoIterator<Item = (&'a Actor, glam::Mat4)>,
+) -> crate::viewport::DisplayGrade {
+    let mut grade = shot.map_or(project, |settings| settings.apply_post(project));
+    let mut volumes: Vec<_> = actors.into_iter().filter_map(|(actor, world)| {
+        let Some(SceneActor::Volume(volume)) = actor.scene else { return None; };
+        let post = volume.post?;
+        let weight = volume.influence_at(eye, world);
+        (weight > 0.).then_some((volume.priority, weight, post))
+    }).collect();
+    // Stable sort preserves scene order when two volumes have equal priority.
+    volumes.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    for (_, weight, post) in volumes {
+        post.blend_into(&mut grade, weight);
+    }
+    grade
+}
+
+#[cfg(test)]
+#[test]
+fn volume_blend_radius_is_in_world_metres() -> anyhow::Result<()> {
+    let SceneActor::Volume(mut volume) = SceneActorKind::Volume.settings() else {
+        unreachable!();
+    };
+    volume.size = Vec3::splat(2.);
+    volume.blend_radius = 2.;
+    volume.unbound = false;
+    let scale = glam::Mat4::from_scale(Vec3::new(3., 2., 1.));
+    for (x, expected) in [(3., 1.), (4., 0.5), (5., 0.)] {
+        let actual = volume.influence_at(Vec3::new(x, 0., 0.), scale);
+        assert!((actual - expected).abs() < 1e-6, "x={x}: {actual} != {expected}");
+    }
+    assert_eq!(volume.influence_at(Vec3::ZERO, glam::Mat4::ZERO), 0.);
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

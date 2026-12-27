@@ -82,7 +82,11 @@ struct Shutter {
     samples: u32,
     #[serde(default, skip_serializing_if = "ShutterTiming::is_center")]
     timing: ShutterTiming,
+    #[serde(default, skip_serializing_if = "use_authored_shutter")]
+    override_camera: bool,
 }
+
+fn use_authored_shutter(override_camera: &bool) -> bool { !*override_camera }
 
 impl Default for Shutter {
     fn default() -> Self {
@@ -91,6 +95,7 @@ impl Default for Shutter {
             angle: 180.,
             samples: 1,
             timing: ShutterTiming::Center,
+            override_camera: false,
         }
     }
 }
@@ -98,6 +103,19 @@ impl Default for Shutter {
 impl Shutter {
     fn vector_mode(self) -> bool {
         self.mode == MotionBlurMode::Velocity
+    }
+
+    fn for_camera(mut self, settings: Option<crate::project::CameraSettings>) -> Self {
+        if !self.override_camera {
+            if let Some(camera) = settings {
+                self.angle = if camera.motion_blur {
+                    camera.shutter_angle_deg.clamp(0., 360.)
+                } else { 0. };
+            }
+        }
+        // Choosing where the shutter angle comes from must not change edge AA.
+        // At 0°, preserve_export_coverage jitters the same pose for every sample.
+        self
     }
 
     fn vector_exposure(
@@ -199,10 +217,32 @@ fn shutter_mode_round_trips_and_old_presets_stay_sampled() {
     let old: Shutter = serde_json::from_str(r#"{"angle":180,"samples":4}"#).unwrap();
     assert_eq!(old.mode, MotionBlurMode::Sampled);
     assert_eq!(old.samples, 4);
+    assert!(!old.override_camera);
     assert!(serde_json::to_value(old).unwrap().get("mode").is_none());
-    let fast = Shutter { mode: MotionBlurMode::Velocity, ..old };
+    assert!(serde_json::to_value(old).unwrap().get("override_camera").is_none());
+    let fast = Shutter { mode: MotionBlurMode::Velocity, override_camera: true, ..old };
     let saved = serde_json::to_string(&fast).unwrap();
     assert_eq!(serde_json::from_str::<Shutter>(&saved).unwrap(), fast);
+}
+
+#[cfg(test)]
+#[test]
+fn camera_shutter_cannot_cancel_edge_samples_or_promote_sampled_blur() {
+    use crate::project::SceneActorKind;
+    let SceneActor::CineCamera(camera) = SceneActorKind::CineCamera.settings() else { unreachable!() };
+    let shutter = Shutter { samples: 8, angle: 90., ..Shutter::default() };
+    assert!(!camera.motion_blur);
+    assert_eq!(shutter.for_camera(None), shutter);
+    let frozen = shutter.for_camera(Some(camera));
+    assert_eq!(frozen.angle, 0.);
+    assert_eq!(frozen.samples, 8);
+
+    let authored = crate::project::CameraSettings { motion_blur: true, shutter_angle_deg: 240., ..camera };
+    let single = Shutter { samples: 1, ..shutter }.for_camera(Some(authored));
+    assert_eq!(single.angle, 240.);
+    assert_eq!(single.samples, 1);
+    let override_shot = Shutter { override_camera: true, ..shutter };
+    assert_eq!(override_shot.for_camera(Some(authored)), override_shot);
 }
 
 // Do not repeat or extend the exposure at a cut, trim, or zero-degree
@@ -249,6 +289,8 @@ struct RenderPreset {
     supersample: bool,
     #[serde(default)]
     cinematic_shadows: bool,
+    #[serde(default)]
+    ambient_occlusion: bool,
     #[serde(default)]
     widget_overlay: bool,
 }
@@ -375,6 +417,7 @@ struct MrqQueueItem {
     shutter: Shutter,
     supersample: bool,
     cinematic_shadows: bool,
+    ambient_occlusion: bool,
     widget_overlay: bool,
     shot_edit: bool,
     aov: AovPasses,
@@ -395,6 +438,7 @@ impl Default for MrqQueueItem {
             shutter: Shutter::default(),
             supersample: false,
             cinematic_shadows: false,
+            ambient_occlusion: false,
             widget_overlay: false,
             shot_edit: false,
             aov: AovPasses::default(),
@@ -431,6 +475,7 @@ pub(in crate::editor) struct MovieUi {
     preset_name: String,
     supersample: bool,
     cinematic_shadows: bool,
+    ambient_occlusion: bool,
     widget_overlay: bool,
     preset_notice: Option<(bool, String)>,
     shot_edit: bool,
@@ -458,6 +503,7 @@ impl MovieUi {
         opts.shutter = self.shutter;
         opts.supersample = self.supersample;
         opts.cinematic_shadows = self.cinematic_shadows;
+        opts.ambient_occlusion = self.ambient_occlusion;
         opts.widget_overlay = self.widget_overlay;
         opts.shot_edit = self.shot_edit;
         opts.aov = self.aov;
@@ -481,6 +527,7 @@ impl MovieUi {
             shutter: self.shutter,
             supersample: self.supersample,
             cinematic_shadows: self.cinematic_shadows,
+            ambient_occlusion: self.ambient_occlusion,
             widget_overlay: self.widget_overlay,
             shot_edit: self.shot_edit,
             aov: self.aov,
@@ -495,6 +542,7 @@ impl MovieUi {
             self.shutter = preset.shutter;
             self.supersample = preset.supersample;
             self.cinematic_shadows = preset.cinematic_shadows;
+            self.ambient_occlusion = preset.ambient_occlusion;
             self.widget_overlay = preset.widget_overlay;
         }
     }
@@ -506,6 +554,7 @@ impl MovieUi {
             shutter: self.shutter,
             supersample: self.supersample,
             cinematic_shadows: self.cinematic_shadows,
+            ambient_occlusion: self.ambient_occlusion,
             widget_overlay: self.widget_overlay,
         };
         self.preset_notice = Some(match RenderPresets::store(root, name, preset, replace) {
@@ -541,7 +590,7 @@ impl Default for MovieUi {
             size: 1,
             first: 0,
             last: DEFAULT_LAST_FRAME,
-            shutter: Shutter { mode: MotionBlurMode::Sampled,
+            shutter: Shutter { mode: MotionBlurMode::Sampled, override_camera: false,
                 angle: 180.,
                 samples: 4,
                 timing: ShutterTiming::Center,
@@ -556,6 +605,7 @@ impl Default for MovieUi {
             preset_name: String::new(),
             supersample: false,
             cinematic_shadows: false,
+            ambient_occlusion: false,
             widget_overlay: false,
             preset_notice: None,
             shot_edit: false,
@@ -641,6 +691,7 @@ struct Options {
     shutter: Shutter,
     supersample: bool,
     cinematic_shadows: bool,
+    ambient_occlusion: bool,
     widget_overlay: bool,
     shot_edit: bool,
     aov: AovPasses,
@@ -689,6 +740,7 @@ impl Options {
             shutter: Shutter::default(),
             supersample: false,
             cinematic_shadows: false,
+            ambient_occlusion: false,
             widget_overlay: false,
             shot_edit: false,
             aov: AovPasses::default(),
@@ -701,6 +753,7 @@ impl Options {
         opts.shutter = item.shutter;
         opts.supersample = item.supersample;
         opts.cinematic_shadows = item.cinematic_shadows;
+        opts.ambient_occlusion = item.ambient_occlusion;
         opts.widget_overlay = item.widget_overlay;
         opts.shot_edit = item.shot_edit;
         opts.aov = item.aov;
@@ -725,6 +778,11 @@ impl Options {
         let end = self.end_in(sequence)?;
         ensure!(self.last <= end, "Export range goes past the sequence end (frame {end}).");
         validate_destination(&self.path)?;
+        if self.format == ExportFormat::ExrSequence {
+            ensure!(self.aov.beauty || self.aov.depth || self.aov.normals
+                    || self.aov.object_id || self.aov.motion_vectors,
+                "Enable at least one AOV channel for EXR export");
+        }
         Ok(RenderPreflight {
             first_camera: if self.shot_edit {
                 sequence.shot_edit_map().at(self.first, sequence.camera_cuts())
@@ -779,6 +837,7 @@ struct MovieScene {
     outdoor: bool,
     unlit: bool,
     cinematic_shadows: bool,
+    ambient_occlusion: bool,
     baked_shadow: Option<Arc<crate::light_bake::Shadow>>,
     room_lighting: Option<Arc<crate::room_light::ProbeSet>>,
     environment: Option<crate::environment_probe::Resolved>,
@@ -798,6 +857,15 @@ pub(super) fn test_export_joint_position(
     let world = scene.transforms_at(frame as f32)[actor];
     let sample = scene.rig_pose_at(actor, rig, frame as f32, world);
     Ok(world.transform_point3(rig.joint_position(sample, node).context("missing export joint")?))
+}
+
+#[cfg(test)]
+pub(in crate::editor) fn test_capture_post_grade(
+    app: &mut Editor, target: &mut Viewport, camera: usize, frame: u32,
+) -> Result<crate::viewport::DisplayGrade> {
+    let options = Options::new(&app.project.root, "post-volume-test.mp4", [128, 72], frame, frame)?;
+    app.movie_snapshot(&options)?.render_at_camera(target, [128, 72], frame, frame as f32, Some(camera), None)?;
+    Ok(target.display_grade)
 }
 
 impl MovieScene {
@@ -953,6 +1021,7 @@ impl MovieScene {
         viewport.far_clip = config.far_clip;
         viewport.show_grid = false;
         viewport.unlit = self.unlit;
+        viewport.screen_ambient_occlusion = self.ambient_occlusion;
         viewport.set_environment(self.environment.as_ref());
         viewport.set_room_lighting(self.room_lighting.clone());
         viewport.outdoor = self.outdoor;
@@ -960,25 +1029,16 @@ impl MovieScene {
             SceneActor::Camera(settings) | SceneActor::CineCamera(settings) => settings.exposure_ev,
             _ => None,
         }).unwrap_or(self.exposure_ev);
-        let mut grade = match shot {
-            Some((_, SceneActor::Camera(settings) | SceneActor::CineCamera(settings))) => {
-                settings.apply_post(self.display_grade)
-            }
-            _ => self.display_grade,
-        };
-        let cam_pos = camera.target;
-        let mut volumes: Vec<(f32, f32, crate::project::PostProcessSettings)> = Vec::new();
-        for (actor, transform) in self.actors.iter().zip(&transforms) {
-            let Some(crate::project::SceneActor::Volume(v)) = &actor.scene else { continue; };
-            let Some(post) = v.post else { continue; };
-            let w = v.influence_at(cam_pos, *transform);
-            if w > 0.0 { volumes.push((v.priority, w, post)); }
-        }
-        volumes.sort_by(|a,b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        for (_, weight, post) in volumes {
-            post.blend_into(&mut grade, weight);
-        }
-        viewport.display_grade = grade;
+        let camera_post = shot.and_then(|(_, scene)| match scene {
+            SceneActor::Camera(settings) | SceneActor::CineCamera(settings) => Some(settings),
+            _ => None,
+        });
+        viewport.display_grade = crate::project::resolve_post_grade(
+            self.display_grade,
+            camera_post,
+            camera.ray_for(1., glam::Vec2::ZERO, config).0,
+            self.actors.iter().zip(transforms.iter().copied()).filter(|(actor, _)| actor.visible),
+        );
         viewport.finish_frame = frame;
         viewport.focus_blur = shot.and_then(|(i, scene)| {
             let SceneActor::CineCamera(settings) = scene else { return None; };
@@ -1229,7 +1289,7 @@ impl Editor {
                 match self.movie.format {
                     ExportFormat::Mp4 => ui.weak("H.264 with optional dialogue. FFmpeg must be available."),
                     ExportFormat::PngSequence => ui.weak("Lossless PNG frames in a new folder. No audio or FFmpeg required."),
-                    ExportFormat::ExrSequence => ui.weak("Linear multi-pass OpenEXR (.exr) frames with AOV channels & SMPTE timecode."),
+                    ExportFormat::ExrSequence => ui.weak("OpenEXR frames with AOV channels and timecode. Beauty contains the display-graded image, not scene-linear HDR."),
                 };
                 ui.horizontal_wrapped(|ui| {
                     let is_folder = self.movie.format != ExportFormat::Mp4;
@@ -1248,11 +1308,13 @@ impl Editor {
                 if self.movie.format == ExportFormat::ExrSequence {
                     ui.horizontal_wrapped(|ui| {
                         export_field(ui, "EXR AOV Passes");
-                        ui.checkbox(&mut self.movie.aov.beauty, "Beauty RGBA");
+                        ui.checkbox(&mut self.movie.aov.beauty, "Beauty RGBA")
+                            .on_hover_text("Display-graded color converted from sRGB to linear channel values; highlights already clipped by the display grade cannot be recovered.");
                         ui.checkbox(&mut self.movie.aov.depth, "Depth (Z)");
                         ui.checkbox(&mut self.movie.aov.normals, "Normals (N)");
                         ui.checkbox(&mut self.movie.aov.object_id, "Object ID");
-                        ui.checkbox(&mut self.movie.aov.motion_vectors, "Motion Vectors");
+                        ui.checkbox(&mut self.movie.aov.motion_vectors, "Camera Motion Vectors")
+                            .on_hover_text("Camera reprojection from the depth pass. Does not capture independent actor motion.");
                         ui.checkbox(&mut self.movie.aov.half_float, "16-bit Half");
                     });
                 }
@@ -1340,6 +1402,8 @@ impl Editor {
                 ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-export-cinematic-shadows"), shadows.rect));
                 #[cfg(not(test))]
                 let _ = shadows;
+                ui.checkbox(&mut self.movie.ambient_occlusion, "Ambient Occlusion (Render)")
+                    .on_hover_text("Darken small contacts in indirect lighting using camera depth. Uses the shot's AO Intensity and Radius. Independent of the viewport Show menu.");
                 let widget_overlay = ui.checkbox(&mut self.movie.widget_overlay, "Render Widget Overlay")
                     .on_hover_text("Composite the authored Widget Blueprint after camera effects. Runs Preview Start once; interactive events are not played.");
                 #[cfg(test)]
@@ -1373,6 +1437,12 @@ impl Editor {
                         });
                 });
                 let vector_mode = self.movie.shutter.vector_mode();
+                let override_camera = ui.checkbox(&mut self.movie.shutter.override_camera, "Override Camera Shutter")
+                    .on_hover_text("Use the queue shutter angle even for camera cuts. Otherwise each camera's Motion Blur and Shutter Angle control its own shot.");
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-export-override-shutter"), override_camera.rect));
+                #[cfg(not(test))]
+                let _ = override_camera;
                 ui.horizontal_wrapped(|ui| {
                     export_field(ui, "Samples per frame");
                     if vector_mode {
@@ -1380,7 +1450,7 @@ impl Editor {
                     } else {
                         egui::ComboBox::from_id_salt("movie-temporal-samples")
                         .selected_text(if self.movie.shutter.samples == 1 {
-                            "Off".into()
+                            "1 (no sampled blur)".into()
                         } else {
                             self.movie.shutter.samples.to_string()
                         })
@@ -1390,7 +1460,7 @@ impl Editor {
                                     &mut self.movie.shutter.samples,
                                     samples,
                                     if samples == 1 {
-                                        "Off".into()
+                                        "1 (no sampled blur)".into()
                                     } else {
                                         samples.to_string()
                                     },
@@ -1402,12 +1472,13 @@ impl Editor {
                         vector_mode || self.movie.shutter.samples > 1,
                         egui::DragValue::new(&mut self.movie.shutter.angle)
                             .range(0.0..=360.0)
-                            .prefix("Shutter ")
+                            .prefix(if self.movie.shutter.override_camera { "Queue shutter " } else { "Free viewport shutter " })
                             .suffix("°")
                             .speed(1.),
                     );
                 });
-                ui.add_enabled_ui((vector_mode || self.movie.shutter.samples > 1) && self.movie.shutter.angle > 0.0, |ui| {
+                let timing_in_use = self.movie.shutter.angle > 0.0 || !self.movie.shutter.override_camera;
+                ui.add_enabled_ui((vector_mode || self.movie.shutter.samples > 1) && timing_in_use, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         export_field(ui, "Shutter timing");
                         egui::ComboBox::from_id_salt("movie-shutter-timing")
@@ -1424,7 +1495,7 @@ impl Editor {
                 if vector_mode {
                     ui.weak("Fast blur uses camera and rigid motion. Use Sampled shutter for skinned limbs, particles, and complex transparency.");
                 } else {
-                    ui.weak("Higher sample counts smooth edges (up to 16x MSAA/temporal). A zero-degree shutter adds no motion blur.");
+                    ui.weak("Higher sample counts smooth edges. Zero shutter angle or a camera with blur off still uses these samples at the same moment.");
                 }
                 ui.add_space(3.);
                 ui.separator();
@@ -1615,6 +1686,7 @@ impl Editor {
             outdoor: self.project.outdoor,
             unlit: self.gpu.unlit,
             cinematic_shadows: opts.cinematic_shadows,
+            ambient_occlusion: opts.ambient_occlusion,
             baked_shadow: self.active_baked_shadow(),
             room_lighting: self.active_room_lighting(),
             environment: if self.project.sequence.environment.is_some() {
@@ -1639,6 +1711,7 @@ impl Editor {
         )?;
         options.cinematic_shadows =
             self.chrome.performance.shadow_tier >= crate::viewport::CINEMATIC_SHADOW_TIER;
+        options.ambient_occlusion = self.chrome.show.post.ambient_occlusion;
         let scene = self.movie_snapshot(&options)?;
         let preview = monitor.get_or_insert_with(|| Viewport::new(&self.gpu.render_state()));
         preview.set_baked_shadow(scene.baked_shadow.clone());
@@ -1758,16 +1831,7 @@ fn render_frames(
             Some(crate::project::SceneActor::Camera(s)) | Some(crate::project::SceneActor::CineCamera(s)) => Some(*s),
             _ => None,
         });
-        let mut shutter = opts.shutter;
-        if let Some(s) = cam_settings {
-            if s.motion_blur {
-                shutter.angle = s.shutter_angle_deg.clamp(0.0, 360.0);
-                if shutter.samples < 2 && shutter.angle > 0.0 { shutter.samples = 2; }
-            } else {
-                shutter.angle = 0.0;
-                shutter.samples = 1;
-            }
-        }
+        let shutter = opts.shutter.for_camera(cam_settings);
         if shutter.vector_mode() {
             if frame == opts.first {
                 progress.samples.store(1, Relaxed);
@@ -3218,13 +3282,19 @@ mod tests {
         let ctx = egui::Context::default();
         let mut opts = Options::for_format(folder.path(), "frames", [180, 320], 4, 6, ExportFormat::PngSequence)?;
         opts.supersample = true;
+        opts.shutter.samples = 4;
         app.start_movie(opts.clone(), &ctx)?;
-        let deadline = std::time::Instant::now() + Duration::from_secs(45);
+        let counts = Arc::clone(&app.movie.job.as_ref().context("missing export worker")?.counts);
+        let deadline = std::time::Instant::now() + Duration::from_secs(180);
         while app.movie.job.is_some() && std::time::Instant::now() < deadline {
             let _ = ctx.run(egui::RawInput::default(), |ctx| app.draw(ctx));
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(app.movie.job.is_none() && app.status.0, "{}", app.status.1);
+        // The default camera has blur off; its first frame is also a cut.
+        // Both conditions prevent temporal smearing, not spatial edge AA.
+        assert_eq!(counts.samples.load(Relaxed), 4);
+        assert_eq!(counts.sample.load(Relaxed), 4);
         assert_eq!(std::fs::read_dir(&opts.path)?.count(), 3);
         let first = opts.path.join("frame_0004.png");
         for frame in 4..=6 {
@@ -3329,6 +3399,76 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "native wgpu adapter; checks PNG output and authored AO overrides"]
+    fn render_queue_ao_grounds_contacts_independently_of_preview() -> Result<()> {
+        use crate::mesh::{Mesh, Vertex};
+        use crate::editor::add_menu::AddItem;
+        let gpu = offscreen_gpu()?;
+        let root = tempfile::tempdir()?;
+        let project = Project::create(root.path(), "Render AO")?;
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        for actor in &mut app.project.actors { actor.visible = false; }
+        let cuts: Vec<_> = app.project.sequence.camera_cuts().keys().copied().collect();
+        for frame in cuts { app.project.sequence.remove_cut(frame); }
+        let receiver = app.project.actors.len();
+        assert!(app.place_add_item(AddItem::Cube, Some(Vec3::ZERO)));
+        let detail = app.project.actors.len();
+        assert!(app.place_add_item(AddItem::Cube, Some(Vec3::new(0.04, 0., 0.12))));
+        app.project.place_scene_actor(SceneActorKind::SkyLight, Vec3::ZERO)?;
+        let sun = app.project.actors.len();
+        app.project.place_scene_actor(SceneActorKind::DirectionalLight, Vec3::ZERO)?;
+        if let Some(SceneActor::DirectionalLight(light)) = &mut app.project.actors[sun].scene {
+            light.intensity = 0.35;
+            light.live_shadows = Some(true);
+            light.shadow_source_size = Some(3.);
+        }
+        let panel = |r: f32| Mesh {
+            vertices: [[-r,-r,0.],[r,-r,0.],[r,r,0.],[-r,-r,0.],[r,r,0.],[-r,r,0.]]
+                .into_iter().map(|position| Vertex { position, normal: [0.,0.,1.], color: [0.7; 3] })
+                .collect(),
+            ..Default::default()
+        };
+        let ground = app.gpu.upload(&panel(1.5));
+        let box_front = app.gpu.upload(&panel(0.12));
+        let render = |app: &mut Editor, name: &str, ao: bool, shutter_samples, strength, radius| -> Result<image::RgbaImage> {
+            app.chrome.show.post.ambient_occlusion = !ao;
+            let item = MrqQueueItem {
+                output: name.into(), format: ExportFormat::PngSequence,
+                size: [128, 128], last: 0, ambient_occlusion: ao, cinematic_shadows: true,
+                shutter: Shutter { samples: shutter_samples, angle: 180., ..Default::default() },
+                ..Default::default()
+            };
+            let item: MrqQueueItem = serde_json::from_slice(&serde_json::to_vec(&item)?)?;
+            let opts = Options::from_mrq_item(root.path(), &item)?;
+            let mut scene = app.movie_snapshot(&opts)?;
+            scene.camera = OrbitCamera { target: Vec3::ZERO, distance: 3., yaw: 0., pitch: 0., roll: 0. };
+            scene.view = ViewConfig::default();
+            scene.meshes[receiver] = Some(ground.clone());
+            scene.meshes[detail] = Some(box_front.clone());
+            scene.display_grade.ao_intensity = strength;
+            scene.display_grade.ao_radius = radius;
+            let out = export_movie(&scene, &gpu, &opts, &Progress::default())?;
+            Ok(image::open(out.join("frame_0000.png"))?.into_rgba8())
+        };
+        for samples in [1, 2] {
+            let baseline = render(&mut app, &format!("off-{samples}"), false, samples, 1., 0.42)?;
+            let ao = render(&mut app, &format!("ao-{samples}"), true, samples, 1., 0.42)?;
+            let zero = render(&mut app, &format!("zero-{samples}"), true, samples, 0., 0.42)?;
+            let darker = baseline.pixels().zip(ao.pixels())
+                .filter(|(a, b)| a[0] > b[0].saturating_add(2)).count();
+            eprintln!("{samples} shutter sample(s): {darker} pixels measurably darkened by AO");
+            assert!(darker > 10 && darker < 128 * 128 / 8);
+            assert_eq!(baseline.get_pixel(6, 6), ao.get_pixel(6, 6));
+            assert!(baseline == zero, "AO intensity zero must leave pixels unmodified");
+            if samples == 1 {
+                let tiny = render(&mut app, "tiny-radius", true, 1, 1., 0.01)?;
+                assert_eq!(baseline, tiny, "a 1 cm radius must not capture the 12 cm separation");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "native wgpu adapter and FFmpeg required"]
     fn widget_overlay_survives_png_and_mp4_output_resolve() -> Result<()> {
         use crate::widget_blueprint::{Op, WidgetKind, Wire};
@@ -3391,9 +3531,11 @@ mod tests {
         movie.size = 0;
         movie.supersample = true;
         assert!(!movie.cinematic_shadows);
+        assert!(!movie.ambient_occlusion);
         movie.cinematic_shadows = true;
+        movie.ambient_occlusion = true;
         movie.widget_overlay = true;
-        movie.shutter = Shutter { mode: MotionBlurMode::Sampled, angle: 90., samples: 2, timing: ShutterTiming::Open };
+        movie.shutter = Shutter { mode: MotionBlurMode::Sampled, override_camera: true, angle: 90., samples: 2, timing: ShutterTiming::Open };
         movie.save_preset(root, false);
         assert!(movie.preset_notice.as_ref().unwrap().0);
         movie.shutter.samples = 8;
@@ -3414,12 +3556,15 @@ mod tests {
         assert_eq!(reopened.size, 0);
         assert!(reopened.supersample);
         assert!(reopened.cinematic_shadows);
+        assert!(reopened.ambient_occlusion);
         assert!(reopened.widget_overlay);
         let old: RenderPreset = serde_json::from_str(r#"{"size":[1920,1080],"shutter":{"angle":180,"samples":4}}"#)?;
         assert!(!old.supersample);
         assert!(!old.widget_overlay);
         reopened.apply_preset(old);
         assert!(!reopened.cinematic_shadows, "legacy presets must clear the override");
+        assert!(!reopened.ambient_occlusion, "legacy presets default to AO off");
+        assert!(!reopened.shutter.override_camera, "legacy presets use camera shutter settings");
         assert_eq!(old.shutter.timing, ShutterTiming::Center);
         assert_eq!(capture_size([1280, 720], true), [1600, 900]);
         assert_eq!(capture_size([1920, 1080], true), [2400, 1350]);
@@ -3429,7 +3574,7 @@ mod tests {
         movie.save_preset(root, false);
         reopened.apply_preset(RenderPresets::load(root)?.0["Reel"]);
         assert_eq!(SIZES[reopened.size].0, [1080, 1920]);
-        assert_eq!(reopened.shutter, Shutter { mode: MotionBlurMode::Sampled, angle: 90., samples: 8, timing: ShutterTiming::Open });
+        assert_eq!(reopened.shutter, Shutter { mode: MotionBlurMode::Sampled, override_camera: true, angle: 90., samples: 8, timing: ShutterTiming::Open });
         assert_eq!((reopened.first, reopened.last), (12, 25));
         assert_eq!(reopened.destination, "Shot 7.mp4");
         std::fs::write(root.join(PRESET_FILE), "corrupt")?;
@@ -3516,6 +3661,7 @@ mod tests {
             view: app.free_view_config(), exposure_ev: app.viewport_exposure_ev(),
             display_grade: app.display_grade(), outdoor: app.project.outdoor, unlit: false,
             cinematic_shadows: false,
+            ambient_occlusion: false,
             baked_shadow: app.active_baked_shadow(),
             room_lighting: app.active_room_lighting(),
             environment: None,
@@ -3624,7 +3770,7 @@ mod tests {
             sequence: app.project.sequence.clone(), blueprint: Default::default(),
             widget_blueprint: Default::default(), camera: OrbitCamera::default(),
             view: ViewConfig::default(), exposure_ev: 0., display_grade: Default::default(),
-            outdoor: false, unlit: true, cinematic_shadows: false, baked_shadow: None, room_lighting: None, environment: None, physics: Default::default(), physics_ground: None, dialogue: None,
+            outdoor: false, unlit: true, cinematic_shadows: false, ambient_occlusion: false, baked_shadow: None, room_lighting: None, environment: None, physics: Default::default(), physics_ground: None, dialogue: None,
         };
         let camera_at = |time| {
             let matrices: Vec<_> = (0..scene.actors.len()).map(|i| scene.transform(i, time, None)).collect();
@@ -3775,7 +3921,7 @@ mod tests {
             camera: OrbitCamera::default(),
             view: ViewConfig::default(),
             exposure_ev: 0., display_grade: Default::default(), outdoor: false,
-            unlit: false, cinematic_shadows: false, baked_shadow: None, room_lighting: None, environment: None, physics: Default::default(), physics_ground: None, dialogue: None,
+            unlit: false, cinematic_shadows: false, ambient_occlusion: false, baked_shadow: None, room_lighting: None, environment: None, physics: Default::default(), physics_ground: None, dialogue: None,
         };
         let mut viewport = Viewport::new_capture(&gpu);
         scene.render(&mut viewport, [64, 64], 2, 2., None)?;
@@ -3824,6 +3970,7 @@ mod tests {
             outdoor: false,
             unlit: false,
             cinematic_shadows: false,
+            ambient_occlusion: false,
             baked_shadow: None, room_lighting: None, environment: None,
             physics: Default::default(),
             physics_ground: None,
@@ -4125,7 +4272,7 @@ mod tests {
             for f in [30,110,190] {
                 let mut opts=Options::for_format(&path,&format!("Preview {f}"),[1280,720],f,f,ExportFormat::PngSequence)?;
                 opts.supersample=true;
-                opts.shutter=Shutter { mode: MotionBlurMode::Sampled, angle: 0., samples: 1, timing: ShutterTiming::Center };
+                opts.shutter=Shutter { mode: MotionBlurMode::Sampled, override_camera: false, angle: 0., samples: 1, timing: ShutterTiming::Center };
                 render(opts)?;
             }
             return Ok(());
@@ -4133,12 +4280,12 @@ mod tests {
         for (label,ss) in [("AA Check Native",false),("AA Check Supersampled",true)] {
             let mut opts=Options::for_format(&path,label,[1920,1080],111,111,ExportFormat::PngSequence)?;
             opts.supersample=ss;
-            opts.shutter=Shutter { mode: MotionBlurMode::Sampled, angle: 0., samples: 1, timing: ShutterTiming::Center };
+            opts.shutter=Shutter { mode: MotionBlurMode::Sampled, override_camera: false, angle: 0., samples: 1, timing: ShutterTiming::Center };
             render(opts)?;
         }
         let mut opts=Options::new(&path,"Signal at Dusk.mp4",[1920,1080],0,239)?;
         opts.supersample=true;
-        opts.shutter=Shutter { mode: MotionBlurMode::Sampled, angle: 0., samples: 1, timing: ShutterTiming::Center };
+        opts.shutter=Shutter { mode: MotionBlurMode::Sampled, override_camera: false, angle: 0., samples: 1, timing: ShutterTiming::Center };
         assert_eq!(capture_size(opts.size,opts.supersample),[2400,1350]);
         render(opts)?;
         app.project.zip_saved(&path.join("Signal at Dusk Project.zip"))?;
@@ -4241,7 +4388,7 @@ mod tests {
         let ctx = egui::Context::default();
         theme(&ctx);
         let mut opts = Options::new(&path, "Ember Basin.mp4", [1280, 720], 0, end)?;
-        opts.shutter = Shutter { mode: MotionBlurMode::Sampled, angle: 180., samples: 2, timing: ShutterTiming::Center };
+        opts.shutter = Shutter { mode: MotionBlurMode::Sampled, override_camera: false, angle: 180., samples: 2, timing: ShutterTiming::Center };
         app.start_movie(opts.clone(), &ctx)?;
         let deadline = std::time::Instant::now() + Duration::from_secs(240);
         while app.movie.job.is_some() && std::time::Instant::now() < deadline {
@@ -4303,7 +4450,7 @@ mod tests {
             assert_eq!(reopened.actors[actor].animation_sections[0].playback.clip, clip);
             let mut app = Editor::from_project(Viewport::new(&gpu), reopened)?;
             let mut opts = Options::new(folder, name, dims, first, last)?;
-            opts.shutter = Shutter { mode: MotionBlurMode::Sampled, angle: 180., samples: 2, timing: ShutterTiming::Center };
+            opts.shutter = Shutter { mode: MotionBlurMode::Sampled, override_camera: false, angle: 180., samples: 2, timing: ShutterTiming::Center };
             progress(&mut app, opts.clone())?;
             let ffmpeg = std::env::var_os("RE5_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
             let decoded = Command::new(ffmpeg).args(["-v", "error", "-i"]).arg(&opts.path)
@@ -4517,6 +4664,7 @@ mod tests {
             outdoor: false,
             unlit: false,
             cinematic_shadows: false,
+            ambient_occlusion: false,
             baked_shadow: None, room_lighting: None, environment: None,
             physics: Default::default(),
             physics_ground: None,
@@ -4688,6 +4836,22 @@ mod tests {
     }
 
     #[test]
+    fn exr_render_check_rejects_all_passes_off_before_starting() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut opts = Options::for_format(root.path(), "frames", [64, 64], 0, 0, ExportFormat::ExrSequence)?;
+        opts.aov = AovPasses {
+            beauty: false, depth: false, normals: false, object_id: false,
+            motion_vectors: false, half_float: true,
+        };
+        let seq = Sequence::default();
+        assert!(opts.preflight(&seq).err().unwrap().to_string().contains("Enable at least one AOV channel"));
+        assert!(!opts.path.exists());
+        opts.aov.depth = true;
+        assert!(opts.preflight(&seq).is_ok());
+        Ok(())
+    }
+
+    #[test]
     fn shutter_timing_moves_exposure_without_crossing_trim_or_cut() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let mut project = Project::open(tmp.path())?;
@@ -4699,7 +4863,7 @@ mod tests {
             (ShutterTiming::Center, [4.875, 5.125]),
             (ShutterTiming::Close, [4.625, 4.875]),
         ] {
-            let shutter = Shutter { mode: MotionBlurMode::Sampled, angle: 180., samples: 2, timing };
+            let shutter = Shutter { mode: MotionBlurMode::Sampled, override_camera: false, angle: 180., samples: 2, timing };
             let (times, n) = shutter.times(seq, 5);
             assert_eq!(n, 2);
             assert_eq!(&times[..n], &expected);
@@ -4711,7 +4875,7 @@ mod tests {
                     seq.cut_at(t.floor() as u32) == cut));
             }
         }
-        let closing = Shutter { mode: MotionBlurMode::Sampled, angle: 360., samples: 8, timing: ShutterTiming::Close };
+        let closing = Shutter { mode: MotionBlurMode::Sampled, override_camera: false, angle: 360., samples: 8, timing: ShutterTiming::Close };
         assert_eq!(closing.times(seq, 8), ([8.; 16], 1));
         let opening = Shutter { timing: ShutterTiming::Open, ..closing };
         assert_eq!(opening.times_in(seq, 7, 3, 7), ([7.; 16], 1));
@@ -4725,7 +4889,7 @@ mod tests {
         let camera = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::ZERO)?;
         project.sequence.set_cut(3, camera, &project.actors)?;
         project.sequence.set_cut(4, camera, &project.actors)?;
-        let shutter = Shutter { mode: MotionBlurMode::Sampled,
+        let shutter = Shutter { mode: MotionBlurMode::Sampled, override_camera: false,
             angle: 360.,
             samples: 8,
             timing: ShutterTiming::Center,
@@ -4744,7 +4908,7 @@ mod tests {
             ));
         }
         assert_eq!(
-            Shutter { mode: MotionBlurMode::Sampled,
+            Shutter { mode: MotionBlurMode::Sampled, override_camera: false,
                 angle: 0.,
                 samples: 8,
                 timing: ShutterTiming::Center,
@@ -4837,7 +5001,7 @@ mod tests {
         app.movie.destination = output.to_string_lossy().into_owned();
         app.movie.last = 5;
         app.movie.size = 0;
-        app.movie.shutter = Shutter { mode: MotionBlurMode::Sampled,
+        app.movie.shutter = Shutter { mode: MotionBlurMode::Sampled, override_camera: false,
             angle: 180.,
             samples: 4,
             timing: ShutterTiming::Open,
@@ -5028,7 +5192,7 @@ mod tests {
     #[test]
     fn mrq_queue_and_16_sample_shutter_round_trip() -> Result<()> {
         assert!(SAMPLE_COUNTS.contains(&16));
-        let shutter = Shutter { mode: MotionBlurMode::Sampled, angle: 180., samples: 16, timing: ShutterTiming::Center };
+        let shutter = Shutter { mode: MotionBlurMode::Sampled, override_camera: false, angle: 180., samples: 16, timing: ShutterTiming::Center };
         let mut seq = Sequence::default();
         let (times, n) = shutter.times_in(&seq, 5, 0, 10);
         assert_eq!(n, 16);
@@ -5044,6 +5208,7 @@ mod tests {
             last: 12,
             shutter,
             aov: AovPasses { object_id: true, ..Default::default() },
+            ambient_occlusion: true,
             ..Default::default()
         };
         let queue = MrqQueueFile { version: 1, jobs: vec![item] };
@@ -5054,6 +5219,7 @@ mod tests {
         let folder = tempfile::tempdir()?;
         let opts = Options::from_mrq_item(folder.path(), &decoded.jobs[0])?;
         assert_eq!(opts.format, ExportFormat::ExrSequence);
+        assert!(opts.ambient_occlusion);
         assert!(opts.aov.depth && opts.aov.normals && opts.aov.object_id && opts.aov.motion_vectors);
         Ok(())
     }

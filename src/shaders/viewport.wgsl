@@ -34,6 +34,7 @@ struct SceneEffects {
     weather_ground: vec4<f32>,
     season_leaf: vec4<f32>,
     season_ground: vec4<f32>,
+    fog_lighting: vec4<f32>,
 };
 @group(0) @binding(1) var<uniform> scene: SceneEffects;
 struct BakedShadow { world_to_atlas: mat4x4<f32>, params: vec4<f32> };
@@ -666,11 +667,14 @@ fn screen_ambient_visibility(world: vec3<f32>, normal: vec3<f32>) -> f32 {
             let delta = surface - world;
             let distance = length(delta);
             let elevation = (dot(delta, normal) - 0.012) / max(distance, 0.001);
-            horizon = max(horizon, smoothstep(0.0, 0.65, elevation) * (1.0 - smoothstep(0.06, radius, distance)));
+            // The editor allows radii smaller than six centimetres. Keep
+            // smoothstep's edges ordered even at those small settings.
+            let fade_start = min(0.06, radius * 0.5);
+            horizon = max(horizon, smoothstep(0.0, 0.65, elevation) * (1.0 - smoothstep(fade_start, radius, distance)));
         }
         total += horizon;
     }
-    return 1.0 - ao_strength * total / 8.0;
+    return clamp(1.0 - ao_strength * total / 8.0, 0.0, 1.0);
 }
 
 // Artistic thin water film, limited to upward-facing ground within 22 cm
@@ -849,6 +853,213 @@ fn height_fog_mean_density(y0: f32, y1: f32, falloff: f32) -> f32 {
     return (1.0 - above_fraction) + above_fraction * exp(-above_lo * falloff) * average;
 }
 
+// Filter comparison results, not stored depths. A fog sample has no normal,
+// so unlike a surface receiver it only needs a small bias toward the light.
+fn fog_spot_visibility(world: vec3<f32>, toward: vec3<f32>) -> f32 {
+    let clip = spot_shadow.world_to_atlas * vec4<f32>(world + toward * 0.003, 1.0);
+    if clip.w <= 0.0 { return 1.0; }
+    let p = clip.xyz / clip.w;
+    if max(abs(p.x), abs(p.y)) >= 1.0 || p.z <= 0.0 || p.z >= 1.0 { return 1.0; }
+    let dims = vec2<i32>(textureDimensions(spot_shadow_map));
+    let uv = p.xy * vec2<f32>(0.5, -0.5) + 0.5;
+    let texel = uv * vec2<f32>(dims) - 0.5;
+    let origin = vec2<i32>(floor(texel));
+    let blend = fract(texel);
+    var visible = 0.0;
+    for (var y = 0; y < 2; y++) {
+        for (var x = 0; x < 2; x++) {
+            let pos = clamp(origin + vec2<i32>(x, y), vec2<i32>(0), dims - 1);
+            let weight = select(1.0 - blend.x, blend.x, x != 0)
+                       * select(1.0 - blend.y, blend.y, y != 0);
+            visible += select(0.0, weight, p.z <= textureLoad(spot_shadow_map, pos, 0));
+        }
+    }
+    return visible;
+}
+
+// Clip a ray to the forward nappe of the light cone before integrating.
+// Local t is centered at the ray's closest point to the light and measured
+// in range units, so the polynomial is well-conditioned within [-1, 1].
+fn spotlight_cone_interval(
+    interval: vec2<f32>, offset: vec3<f32>, ray: vec3<f32>, axis: vec3<f32>, cosine: f32,
+) -> vec2<f32> {
+    let empty = vec2<f32>(1.0, -1.0);
+    var lo = interval.x;
+    var hi = interval.y;
+    let axial_origin = dot(offset, axis);
+    let axial_ray = dot(ray, axis);
+    // The squared cone equation also describes a backward cone. Reject it.
+    if axial_ray > 0.0 {
+        lo = max(lo, -axial_origin / axial_ray);
+    } else if axial_ray < 0.0 {
+        hi = min(hi, -axial_origin / axial_ray);
+    } else if axial_origin < 0.0 {
+        return empty;
+    }
+    if hi <= lo { return empty; }
+
+    let cos2 = cosine * cosine;
+    // offset is perpendicular to ray, so there is no cross term in |p|².
+    let a = axial_ray * axial_ray - cos2;
+    let b = axial_origin * axial_ray;
+    let c = axial_origin * axial_origin - dot(offset, offset) * cos2;
+    if abs(a) <= 1e-6 {
+        if b > 1e-7 {
+            lo = max(lo, -c / (2.0 * b));
+        } else if b < -1e-7 {
+            hi = min(hi, -c / (2.0 * b));
+        } else if c < 0.0 {
+            return empty;
+        }
+        return vec2<f32>(lo, hi);
+    }
+
+    let discriminant = b * b - a * c;
+    if discriminant <= 0.0 {
+        // Entirely outside for a downward-opening parabola. For an upward
+        // one, a tangent (or rounding near the apex) needs no further clip.
+        if a < 0.0 { return empty; }
+        return vec2<f32>(lo, hi);
+    }
+    let q = -b - select(-1.0, 1.0, b >= 0.0) * sqrt(discriminant);
+    let r0 = q / a;
+    let r1 = c / q;
+    let entry = min(r0, r1);
+    let exit = max(r0, r1);
+    if a < 0.0 {
+        lo = max(lo, entry);
+        hi = min(hi, exit);
+    } else if axial_ray > 0.0 {
+        // Along-cone rays have one root on each nappe.
+        lo = max(lo, exit);
+    } else {
+        hi = min(hi, entry);
+    }
+    return vec2<f32>(lo, hi);
+}
+
+// Keep the 24 lighting samples. Refine only intervals with strong changes
+// in visibility, using the existing map and no extra scattering evaluations.
+const FOG_SHADOW_REFINE_STEPS: u32 = 4u;
+const FOG_SHADOW_REFINE_INTERVALS: u32 = 4u;
+
+fn fog_shadow_interval_average(
+    eye: vec3<f32>, ray: vec3<f32>, light: vec3<f32>,
+    t0: f32, t1: f32, visibility0: f32, visibility1: f32,
+) -> f32 {
+    var a = t0;
+    var b = t1;
+    var va = visibility0;
+    var vb = visibility1;
+    var width = 1.0;
+    var average = 0.5 * (va + vb);
+    for (var i = 0u; i < FOG_SHADOW_REFINE_STEPS; i++) {
+        let mid = 0.5 * (a + b);
+        let p = eye + ray * mid;
+        let to_light = light - p;
+        let toward = to_light * inverseSqrt(max(dot(to_light, to_light), 1e-8));
+        let vm = fog_spot_visibility(p, toward);
+        // Replace the selected interval's trapezoid with two half-width ones.
+        average += width * 0.5 * (vm - 0.5 * (va + vb));
+        width *= 0.5;
+        // The half with the larger visibility change contains the edge.
+        if abs(vm - va) > abs(vb - vm) {
+            b = mid;
+            vb = vm;
+        } else {
+            a = mid;
+            va = vm;
+        }
+    }
+    return clamp(average, 0.0, 1.0);
+}
+
+// A capped single-scattering integral from the camera to the visible surface.
+// Reuse the existing live shadow map; there's no extra render pass or volume
+// allocation. Sky rays end at the light's finite influence boundary.
+fn spotlight_fog(ray: vec3<f32>, distance: f32) -> vec3<f32> {
+    let density = scene.fog.w;
+    let gain = scene.fog_lighting.x;
+    if density <= 0.0 || gain <= 0.0 || scene.display.x != 0.0 || camera.view_settings.x > 0.5 {
+        return vec3<f32>(0.0);
+    }
+
+    let shadow_slot = u32(spot_shadow.params.x);
+    var slot = shadow_slot;
+    if slot == 0u {
+        for (var i = 0u; i < u32(scene.control.x); i++) {
+            if scene.lights[i].position_kind.w == 3.0 && scene.lights[i].color_power.w > 0.0 {
+                slot = i + 1u;
+                break;
+            }
+        }
+    }
+    if slot == 0u { return vec3<f32>(0.0); }
+
+    let light = scene.lights[slot - 1u];
+    let origin = light.position_kind.xyz;
+    let eye = camera.eye.xyz;
+    let delta = origin - eye;
+    let axial = dot(ray, delta);
+    let perpendicular = delta - axial * ray;
+    let range = light.direction_range.w;
+    let remaining = range * range - dot(perpendicular, perpendicular);
+    if remaining <= 0.0 { return vec3<f32>(0.0); }
+    let chord = sqrt(remaining);
+    let extent = chord / range;
+    let start = max(-extent, -axial / range);
+    let end = min(extent, (distance - axial) / range);
+    if end <= start { return vec3<f32>(0.0); }
+    let cone = spotlight_cone_interval(
+        vec2<f32>(start, end), -perpendicular / range, ray, light.direction_range.xyz, light.shape.x,
+    );
+    if cone.y <= cone.x { return vec3<f32>(0.0); }
+    let lo = max(0.0, axial + cone.x * range);
+    let hi = min(distance, axial + cone.y * range);
+    if hi <= lo { return vec3<f32>(0.0); }
+
+    let step = (hi - lo) / 24.0;
+    let base = scene.control.z;
+    let falloff = scene.control.w;
+    var sum = vec3<f32>(0.0);
+    var previous_visibility = 1.0;
+    var previous_weight = vec3<f32>(0.0);
+    var refined_intervals = 0u;
+    for (var index = 0u; index < 24u; index++) {
+        let t = lo + (f32(index) + 0.5) * step;
+        let p = eye + ray * t;
+        let sample = sample_light(light, p);
+        var visibility = 1.0;
+        if shadow_slot != 0u {
+            visibility = fog_spot_visibility(p, sample.toward);
+        }
+        let y = p.y - base;
+        let medium = density * exp(-max(y, 0.0) * falloff);
+        let view_depth = t * density * height_fog_mean_density(eye.y - base, y, falloff);
+        let light_depth = length(origin - p) * density
+            * height_fog_mean_density(origin.y - base, y, falloff);
+        // Isotropic scattering (1/4pi), scaled by the authored artistic gain.
+        let weight = sample.radiance * (medium * step * exp(-view_depth - light_depth));
+        sum += weight * visibility;
+        if shadow_slot != 0u && index > 0u && refined_intervals < FOG_SHADOW_REFINE_INTERVALS {
+            let change = abs(previous_visibility - visibility);
+            if change > 0.25 {
+                let edge_average = fog_shadow_interval_average(
+                    eye, ray, origin, t - step, t, previous_visibility, visibility,
+                );
+                let delta_visibility = edge_average - (previous_visibility + visibility) * 0.5;
+                // Only reweight the interval bracketed by these two samples;
+                // keep the original end half-bins and the same lighting work.
+                sum += (previous_weight + weight) * (0.5 * delta_visibility * smoothstep(0.25, 0.55, change));
+                refined_intervals += 1u;
+            }
+        }
+        previous_visibility = visibility;
+        previous_weight = weight;
+    }
+    return max(sum, vec3<f32>(0.0)) * (gain * 0.07957747);
+}
+
 fn authored_fog(color: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
     let aerial_strength = scene.atmosphere.w * scene.aerial.x;
     if scene.fog.w <= 0.0 && aerial_strength <= 0.0 { return color; }
@@ -865,7 +1076,7 @@ fn authored_fog(color: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
     let total_depth = height_depth + aerial_depth;
     if total_depth <= 0.0 { return color; }
     let fog_color = mix(scene.fog.rgb, atmosphere_color(view_dir), aerial_depth / total_depth);
-    return mix(fog_color, color, exp(-total_depth));
+    return mix(fog_color, color, exp(-total_depth)) + spotlight_fog(view_dir, d);
 }
 
 fn viewport_mode() -> u32 { return u32(scene.display.x); }
@@ -1518,6 +1729,11 @@ fn sky_radiance(d: vec3<f32>) -> vec3<f32> {
 @fragment
 fn sky_fs(in: SkyVarying) -> @location(0) vec4<f32> {
     let ray = normalize(in.ray);
+    let scatter = spotlight_fog(ray, 1e20);
+    if scene.fog_lighting.y > 0.5 {
+        let clear = select(vec3<f32>(0.017, 0.023, 0.034), vec3<f32>(0.0), scene.fog_lighting.y > 1.5);
+        return vec4<f32>(clear + exposed(scatter).xyz, 1.0);
+    }
     let flash_glow = vec3<f32>(0.33, 0.42, 0.65) * scene.aerial.w * (0.5 + 0.5 * max(ray.y, 0.));
-    return exposed(sky_radiance(ray) + flash_glow);
+    return exposed(sky_radiance(ray) + flash_glow + scatter);
 }

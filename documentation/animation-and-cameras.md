@@ -13,6 +13,8 @@ Right-click an incoming skeletal animation clip and use **Transition from Previo
 
 The timeline defaults to frames **0–239** at **24, 25, 30 or 60 fps**. Set a Transform key, change the actor at another frame, and set a second key. Use Linear, Hold, or Ease In/Out on a segment. **Curves** displays transform channels, which share their key times. Open **Window → Cinematics → Animation Editor** for the separate shot preview and timeline.
 
+The transport's **Previous / Next Key or Section Edge** buttons navigate the same timeline edit points as the corresponding keyboard shortcuts, even with no actor selected. They include transform, lens, face, body and IK keys, camera cuts, and the start and end of skeletal and audio sections.
+
 Use **Camera** at the playhead to create and bind a camera from the current view, or use the **Camera Cuts** track to bind an existing camera. Move cuts to change shot timing. Cuts are hard switches; **Lock** only changes how the main viewport previews them.
 
 ## Camera spline rail

@@ -36,6 +36,9 @@ Use **Shadow Source Angle (degrees)** for a directional light or **Shadow Source
 Radius (m)** for a spot light. At zero the existing fixed filters are unchanged.
 A positive value estimates blocker distance before choosing the filter width.
 This affects shadow visibility only, not the direct light's highlight or falloff.
+The Cinematic tier interpolates spotlight visibility between depth texels to
+reduce stair-stepping in soft edges. Other tiers retain the lower-cost filter.
+Point and Rect lights do not cast live shadow maps in this renderer.
 
 **Contact Shadow Length (m)** is a separate, short camera-depth trace for
 directional and spot lights in the Lit view, on or off independently of their

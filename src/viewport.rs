@@ -8881,6 +8881,7 @@ mod tests {
             ..Mesh::default()
         };
         let mut viewport = Viewport::new_capture(&state);
+        viewport.apply_shadow_tier(CINEMATIC_SHADOW_TIER);
         viewport.show_grid = false;
         let ground = viewport.upload(&plane(2.));
         let caster = viewport.upload(&plane(0.28));

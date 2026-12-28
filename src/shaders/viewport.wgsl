@@ -262,6 +262,27 @@ fn receiver_shadow_slope(plane: vec3<f32>) -> vec2<f32> {
         * dot(rz, rz) / denom;
 }
 
+// Interpolate visibility, not depth, so a silhouette never creates a
+// fictitious blocker between adjacent texels.
+fn local_depth_pass(map: texture_depth_2d, q: vec2<i32>, size: vec2<i32>,
+                   receiver: vec2<f32>, depth: f32, slope: vec2<f32>) -> f32 {
+    let tc = clamp(q, vec2<i32>(0), size - 1);
+    let dz = clamp(dot(slope, vec2<f32>(tc) + 0.5 - receiver), -0.014, 0.014);
+    return select(0.0, 1.0, depth + dz <= textureLoad(map, tc, 0));
+}
+
+fn fractional_local_compare(map: texture_depth_2d, texel: vec2<f32>, depth: f32,
+                            size: vec2<i32>, receiver: vec2<f32>, slope: vec2<f32>) -> f32 {
+    let grid = texel - 0.5;
+    let base = vec2<i32>(floor(grid));
+    let f = fract(grid);
+    let a = local_depth_pass(map, base, size, receiver, depth, slope);
+    let b = local_depth_pass(map, base + vec2<i32>(1, 0), size, receiver, depth, slope);
+    let c = local_depth_pass(map, base + vec2<i32>(0, 1), size, receiver, depth, slope);
+    let d = local_depth_pass(map, base + vec2<i32>(1, 1), size, receiver, depth, slope);
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
 fn depth_in_metres(depth: f32, near: f32, far: f32) -> f32 {
     return near * far / max(far - depth * (far - near), 0.000001);
 }
@@ -274,6 +295,7 @@ fn soft_visibility(map: texture_depth_2d, texel: vec2<f32>, depth: f32,
                    source: f32, near_far: vec2<f32>) -> f32 {
     let size = vec2<i32>(textureDimensions(map));
     let perspective = near_far.x > 0.0;
+    let fractional_spot = perspective && ((u32(scene.display.w) >> 3u) & 7u) >= 5u;
     let span = near_far.y;
     let receiver = select(depth * span, depth_in_metres(depth, near_far.x, span), perspective);
     let search = clamp(source * pixels_per_metre, 2.0, 8.0);
@@ -301,6 +323,11 @@ fn soft_visibility(map: texture_depth_2d, texel: vec2<f32>, depth: f32,
     for (var y = -2; y <= 2; y++) {
         for (var x = -2; x <= 2; x++) {
             let delta = vec2<f32>(f32(x), f32(y)) * (radius * 0.5);
+            // Fractional tap positions reduce steps in broad penumbrae.
+            if fractional_spot {
+                visible += fractional_local_compare(map, texel + delta, depth - bias, size, texel, slope);
+                continue;
+            }
             let q = clamp(vec2<i32>(texel + delta), vec2<i32>(0), size - 1);
             let dz = clamp(dot(slope, vec2<f32>(q) + 0.5 - texel), -0.014, 0.014);
             visible += select(0.0, 1.0, depth + dz - bias <= textureLoad(map, q, 0));
@@ -397,29 +424,47 @@ fn legacy_sun() -> bool {
 
 // Perspective local map: bias the receiver in metres toward the light
 // before projection instead of applying the directional map's NDC bias.
-fn spot_visibility(world: vec3<f32>, normal: vec3<f32>, cosine: f32, light: PreviewLight) -> f32 {
+fn spot_visibility(world: vec3<f32>, normal: vec3<f32>, cosine: f32,
+                   receiver_plane: vec3<f32>, light: PreviewLight) -> f32 {
     let toward = normalize(light.position_kind.xyz - world);
-    let receiver = world + normal * mix(0.018, 0.004, cosine) + toward * 0.003;
-    let clip = spot_shadow.world_to_atlas * vec4<f32>(receiver, 1.0);
+    let plane_length = length(receiver_plane);
+    let plane = receiver_plane / max(plane_length, 1e-12);
+    let facing = select(-plane, plane, dot(plane, normal) >= 0.0);
+    let offset_normal = select(normal, facing, plane_length > 1e-12);
+    let receiver = world + offset_normal * mix(0.018, 0.004, cosine) + toward * 0.003;
+    let m = spot_shadow.world_to_atlas;
+    let clip = m * vec4<f32>(receiver, 1.0);
     if clip.w <= 0.0 { return 1.0; }
     let p = clip.xyz / clip.w;
     if max(abs(p.x), abs(p.y)) >= 1.0 || p.z < 0.0 || p.z >= 1.0 { return 1.0; }
     let size = vec2<i32>(textureDimensions(spot_shadow_map));
-    let uv = p.xy * vec2<f32>(0.5, -0.5) + 0.5;
+    let texel = (p.xy * vec2<f32>(0.5, -0.5) + 0.5) * vec2<f32>(size);
+    let far = light.direction_range.w;
+    let near = min(clamp(far * 0.01, 0.005, 0.05), far * 0.5);
+    // A receiver plane has affine projected depth in NDC. Reproject the
+    // tap depth along that plane instead of comparing every tap at centre Z.
+    let offset = receiver - light.position_kind.xyz;
+    let denom = dot(facing, offset);
+    var slope = vec2<f32>(0.0);
+    if plane_length > 1e-12 && abs(denom) > length(offset) * 0.04 {
+        let row_x = vec3<f32>(m[0].x, m[1].x, m[2].x);
+        let row_y = vec3<f32>(m[0].y, m[1].y, m[2].y);
+        slope = (-near * far / ((far - near) * denom))
+            * vec2<f32>(dot(facing, row_x) / dot(row_x, row_x),
+                        dot(facing, row_y) / dot(row_y, row_y))
+            * vec2<f32>(2.0, -2.0) / vec2<f32>(size);
+    }
     if light.shadow_optics.x > 0.0 {
-        let far = light.direction_range.w;
-        let near = min(clamp(far * 0.01, 0.005, 0.05), far * 0.5);
         let c = light.shape.x;
         let px_per_m = c * inverseSqrt(max(1.0 - c * c, 0.00001)) * f32(size.x) * 0.5 / clip.w;
-        return soft_visibility(spot_shadow_map, uv * vec2<f32>(size), p.z, 0.0,
-                               vec2<f32>(0.0), px_per_m, light.shadow_optics.x, vec2<f32>(near, far));
+        return soft_visibility(spot_shadow_map, texel, p.z, 0.0,
+                               slope, px_per_m, light.shadow_optics.x, vec2<f32>(near, far));
     }
-    let pixel = vec2<i32>(uv * vec2<f32>(size));
+    let pixel = vec2<i32>(texel);
     var sum = 0.0;
     for (var y = -1; y <= 1; y += 1) {
         for (var x = -1; x <= 1; x += 1) {
-            let q = clamp(pixel + vec2<i32>(x, y), vec2<i32>(0), size - 1);
-            sum += select(0.0, 1.0, p.z <= textureLoad(spot_shadow_map, q, 0));
+            sum += local_depth_pass(spot_shadow_map, pixel + vec2<i32>(x, y), size, texel, p.z, slope);
         }
     }
     return sum / 9.0;
@@ -501,7 +546,7 @@ fn light_visibility(i: u32, world: vec3<f32>, normal: vec3<f32>, cosine: f32, re
     let light = scene.lights[i];
     var visibility = 1.0;
     if u32(spot_shadow.params.x) == i + 1u {
-        visibility = spot_visibility(world, normal, cosine, light);
+        visibility = spot_visibility(world, normal, cosine, receiver_plane, light);
     } else if u32(live_shadow.params.x) == i + 1u {
         visibility = live_visibility(world, normal, cosine, receiver_plane, light.shadow_optics.x);
     } else if u32(shadow.params.x) == i + 1u {

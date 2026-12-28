@@ -63,6 +63,26 @@ impl Inputs<'_> {
     }
 }
 
+/// Bake only the existing saved level's room cache. Viewport and MRQ use the
+/// same cache validation, including the copied assets' metadata.
+pub(crate) fn run_headless_room_bake(project_path: &std::path::Path) -> Result<()> {
+    let root = crate::project::Project::workspace_path(project_path).canonicalize()?;
+    let project = crate::project::Project::open_existing(&root)?;
+    let state = super::headless_graphics("headless room bake")?;
+    let editor = Editor::from_project(Viewport::new_capture(&state), project)?;
+    let inputs = editor.room_lighting_inputs()?.context("Enable Room Lighting on a Bounds Volume first")?;
+    let cache_key = inputs.cache_key(&editor.project.root, &editor.project.assets);
+    let geometry = inputs.meshes.into_iter().map(|(_, mesh)| mesh).collect::<Vec<_>>();
+    let start = std::time::Instant::now();
+    let probes = room_light::bake(&inputs.bounds, &geometry, &inputs.lights)?;
+    let path = editor.project.level_cache_path("room-lighting.re5cache");
+    probes.save(&path, cache_key)?;
+    let adapter = state.adapter.get_info();
+    println!("Baked {} room probe(s) in {:.2}s using editor adapter {} ({:?}) -> {}",
+        probes.probes.len(), start.elapsed().as_secs_f64(), adapter.name, adapter.backend, path.display());
+    Ok(())
+}
+
 impl Editor {
     fn room_lighting_inputs(&self) -> Result<Option<Inputs<'_>>> {
         let animated = |i| {

@@ -134,7 +134,7 @@ deformation, particles, alpha-blended glass, or changing shadows need to blur
 through the shutter. The 24 fps output cadence and slow-motion edits are
 unchanged by the motion-blur choice.
 
-**Quality > Cinematic Sun Shadows** is an optional MP4 and PNG export setting saved in named presets. With an active live directional shadow caster, it requests the same 2048 x 2048 shadow map and filter as the Cinematic viewport tier on supported GPUs. Existing presets and new exports default to 1024 x 1024. Camera insets and the Animation Editor follow viewport Shadows, not the export override. Render scale, baked shadows, spot lights and ambient occlusion are separate.
+**Quality > Cinematic Shadows** is an optional MP4 and PNG export setting saved in named presets. With an active live directional shadow caster, it requests the same 2048 x 2048 shadow map and filter as the Cinematic viewport tier on supported GPUs. Existing presets and new exports default to 1024 x 1024. Camera insets and the Animation Editor follow viewport Shadows, not the export override. This also enables smoother soft-spotlight filtering, without changing the spotlight map resolution. Render scale, baked shadows and ambient occlusion are separate.
 
 **Cancel Export** stops FFmpeg even if it has stopped reading frames. Wait for cancellation to finish, then choose **Start Export** to retry the same unused path. Rust3D discards the partial MP4 and never overwrites an existing movie. If the GPU is still compiling shaders or reading back a frame, the editor must wait for that operation to return.
 
@@ -289,3 +289,14 @@ This applies to the saved main level in headless mode. No resume for MP4 or
 unsaved editor state. Existing non-checkpoint folders are never adopted. Keep
 the project files stable while loading; the fingerprint check is not a project
 file lock. The original non-resumable export still publishes as a batch.
+
+### Headless room lighting
+
+On a saved project, enable **Room Lighting** on a visible static **Bounds Volume**. Build the same disposable room cache used by **Bake Room Lighting** in the editor, without opening a window:
+
+```powershell
+rust3d --bake-room "E:\Projects\Classroom"
+rust3d --mrq "E:\Projects\Classroom\render.mrq.json" --resume-frames "E:\Projects\Classroom"
+```
+
+The bake uses the saved level, existing static-light rules, and a graphics adapter to construct the same editor scene and cache fingerprint. It writes only the derived room-lighting cache, not the scene manifest. A missing room or invalid volume returns an error instead of silently delivering an unbaked scene. Rerun after changing the geometry, lights, or room volumes. For an A/B comparison, use distinct output destinations so frames from different lighting states are not combined.

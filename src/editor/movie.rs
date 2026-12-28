@@ -1753,8 +1753,8 @@ impl Editor {
                     let [w, h] = capture_size(self.movie.output_size(), true);
                     ui.weak(format!("Capture {w} × {h}; output resolution stays unchanged."));
                 }
-                let shadows = ui.checkbox(&mut self.movie.cinematic_shadows, "Cinematic Sun Shadows")
-                    .on_hover_text("Use the Cinematic 2048 x 2048 live directional shadow map on supported GPUs. Default: 1024 x 1024. Does not enable disabled lights or change baked or spot shadows.");
+                let shadows = ui.checkbox(&mut self.movie.cinematic_shadows, "Cinematic Shadows")
+                    .on_hover_text("Use the 2048 x 2048 live directional map and smoother soft-spotlight filtering. Does not enable disabled lights or change baked shadows.");
                 #[cfg(test)]
                 ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-export-cinematic-shadows"), shadows.rect));
                 #[cfg(not(test))]
@@ -2973,25 +2973,7 @@ pub(crate) fn run_headless_mrq(queue_path: &Path, project_override: Option<&Path
     let binary = check_inputs.then(checkpoint::executable_key).transpose()?;
     let project = crate::project::Project::open_existing(&root)?;
 
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        ..Default::default()
-    }))
-    .context("Request GPU adapter for headless MRQ")?;
-    let (device, queue_wgpu) = pollster::block_on(adapter.request_device(&Default::default(), None))?;
-    let format = wgpu::TextureFormat::Rgba8Unorm;
-    let state = egui_wgpu::RenderState {
-        adapter,
-        available_adapters: vec![],
-        renderer: Arc::new(eframe::egui::mutex::RwLock::new(
-            egui_wgpu::Renderer::new(&device, format, None, 1, false),
-        )),
-        device,
-        queue: queue_wgpu,
-        target_format: format,
-    };
-
+    let state = crate::editor::headless_graphics("headless MRQ")?;
     let mut editor = Editor::from_project(Viewport::new_capture(&state), project)?;
     let total_pending = queue.jobs.iter().filter(|j| eligible(j)).count();
     println!("Rust3D MRQ: running {total_pending} pending job(s) from {}", queue_path.display());

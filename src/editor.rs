@@ -211,7 +211,29 @@ fn physics_inputs<'a>(
         .collect()
 }
 
+pub(crate) use room_lighting::run_headless_room_bake;
 pub(crate) use sequencer::run_headless_mrq;
+
+fn headless_graphics(purpose: &str) -> anyhow::Result<egui_wgpu::RenderState> {
+    use anyhow::Context as _;
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    })).with_context(|| format!("Request GPU adapter for {purpose}"))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default(), None))?;
+    let target_format = wgpu::TextureFormat::Rgba8Unorm;
+    Ok(egui_wgpu::RenderState {
+        adapter,
+        available_adapters: vec![],
+        renderer: std::sync::Arc::new(eframe::egui::mutex::RwLock::new(
+            egui_wgpu::Renderer::new(&device, target_format, None, 1, false),
+        )),
+        device,
+        queue,
+        target_format,
+    })
+}
 
 struct ModelExportDialog {
     asset: usize,

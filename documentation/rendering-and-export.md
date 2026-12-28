@@ -95,6 +95,20 @@ or symbolic link is never replaced by an export.
 
 **Cancel Export** pauses the batch before publishing; completed jobs and pending jobs are kept. Use **Requeue** on a canceled, failed, interrupted, or partial job, then **Render Queue**. Retry starts from the first requested frame and will not overwrite a destination: edit the job to use a new destination if any output already exists. Cancellation is disabled once completed output is being published. A saved job left in Running is displayed as Interrupted when reopened, not silently rerun.
 
+**Preview Export Frame** in Movie Render Queue renders a still using the
+current export settings without writing a file. **Proof Frame** on a queued
+job uses that job’s saved settings instead. Both use the playhead clamped to
+the job’s range. For a Shot Edit export, use the root edit playhead; if it is
+not available, the preview uses the first output frame. A proof is a snapshot:
+refresh after changing the camera, sequence, or job settings.
+
+The proof uses the actual export camera cuts, exposure, post volumes, AO,
+resolution and shutter sampling. The preview image is scaled for the dialog
+only after it is rendered. The interactive viewport and **Preview Framing**
+remain separate and may use cheaper settings. The proof shows the color
+image before encoding, not MP4 compression, selectable subtitles, or sound.
+It does not display scene-linear EXR or diagnostic AOVs.
+
 **Ambient Occlusion (Render)** enables the same camera-depth effect as the
 viewport. It darkens diffuse indirect light around visible contacts; it does
 not replace soft cast shadows, contact shadows or bounced lighting. Set **AO

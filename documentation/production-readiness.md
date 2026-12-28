@@ -33,7 +33,7 @@ References for workflow decisions: [Epic Sequencer workflow](https://dev.epicgam
 - [x] EX-08 Resume frame-sequence jobs only when scene and render settings match the completed frames.
 - [x] EX-09 Verify frame numbering, first/last frame timing, captions, and audio sync at 24/25/30/60 fps.
 - [x] EX-10 Verify HDR/EXR transfer, SDR encodes, color metadata, and transparent frame exports.
-- [ ] EX-11 Use the same effective exposure, camera overrides, AO, and motion sampling in preview and export.
+- [x] EX-11 Use the same effective exposure, camera overrides, AO, and motion sampling in the export-frame preview and export.
 - [ ] EX-12 Report output path, frame count, backend, timing, warnings, and failure details per job.
 - [ ] EX-13 Produce a deterministic 30-second 1080p reference sequence with cuts, mocap, and subtitles.
 
@@ -201,3 +201,11 @@ Verified: 350 standard Linux tests passed, including cancellation of a stalled e
 - **Repeated static meshes.** Enable the optional GPU Instancing switch from Viewport Performance, or save it as a project default. The viewport groups matching geometry and material revisions, writes compact per-instance transform records, and issues one draw per visible material section. Individual actors and editing remain unchanged. Special views, shadow and movie passes, selected objects, skinned meshes, meshes with blended sections, and chunked terrain are not batched.
 - **Scope and reference:** this targets the draw submission bottleneck addressed by [Unreal's Instanced Static Mesh component](https://dev.epicgames.com/documentation/unreal-engine/instanced-static-mesh-component-in-unreal-engine). Rust3D uses a native, opt-in viewport path without converting actors to that authoring model. Draw count is not a frame-time claim: the P1000 benchmark and the broader PF items remain open.
 - **Verification:** 364 standard tests passed. In software Vulkan with 100 visible objects (including a mesh with two material sections), main-pass draws fell from 180 to 3 with identical images and triangle counts, with and without 4× MSAA. A shifted camera culled some objects and gave 150 → 3 draws with the same pixels. Actor-ID output was unchanged. Windows/P1000 frame time and hardware rendering are not covered.
+
+
+### Pass 09 implementation
+
+- **EX-11 · Export-frame proof.** Movie Render Queue now offers **Preview Export Frame** for the current settings and **Proof Frame** for saved jobs. It renders only the selected frame without producing output files. It shares the movie capture, shutter policy, display readback, supersampling and compositing. The proof scales for the dialog after capture; the live viewport and framing monitor still use interactive settings. Scene-linear EXR, diagnostic AOVs, audio and soft subtitles are not shown in the proof.
+- **EX-11 · Evaluation parity.** Volume spawn windows apply to the main viewport and movie grading. Fast motion vectors now resolve animated cameras on the same dilated time as actor transforms.
+- **Verification:** 366 standard Linux tests passed. In software Vulkan, the preview worker and PNG export matched all 24,576 RGBA bytes on each frame 7–9 across a cut, with AO enabled in the job but off in the interactive viewport. The fixture also verifies that the outgoing camera's sampled shutter changes the image and that a blur-disabled incoming camera matches an explicit zero shutter. The separate AO fixture measured 428/482 darkened pixels (one/two shutter samples). Windows/P1000 and live-viewport pixel equivalence are not claimed.
+- Reference: [Epic Movie Render Queue image-quality settings](https://dev.epicgames.com/documentation/unreal-engine/cinematic-rendering-image-quality-settings-in-unreal-engine), particularly the separation of interactive previews, spatial sampling, and temporal sampling.

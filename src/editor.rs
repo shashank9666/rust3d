@@ -3312,7 +3312,10 @@ impl Editor {
                                     Some(crate::project::SceneActor::ParticleEmitter(_))
                                 ))
                     })
-                    .filter(|(_, actor)| actor.scene.is_some())
+                    .filter(|(_, actor)| actor.scene.is_some_and(|scene| {
+                        !matches!(scene, crate::project::SceneActor::Volume(_))
+                            || actor.spawn_visible(self.transport.frame())
+                    }))
                     .map(|(i, a)| (i, a, self.widget_ui.actor_transform(i, self.actor_visual_transform(i, a))))
                     .collect();
                 self.gpu.particle_time =

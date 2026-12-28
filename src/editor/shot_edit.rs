@@ -21,6 +21,11 @@ struct ShotDraft {
 }
 
 impl ShotEditUi {
+    pub(super) fn export_playhead(&self) -> Option<u32> {
+        // The assembled export runs in root edit time, not inside a nested shot.
+        (self.open && self.path.is_empty()).then(|| self.cursor.floor() as u32)
+    }
+
     pub(super) fn audio_context<'a>(&self, sequence: &'a crate::sequence::Sequence)
         -> Option<(f64, bool, &'a [Shot])> {
         self.open.then(|| (self.cursor, self.playing,

@@ -33,6 +33,8 @@ mod storage;
 mod widget_overlay;
 #[path = "movie_velocity_timing.rs"]
 mod velocity_timing;
+#[path = "movie_proof.rs"]
+mod proof;
 
 const SAMPLE_COUNTS: [u32; 5] = [1, 2, 4, 8, 16];
 
@@ -605,6 +607,9 @@ pub(in crate::editor) struct MovieUi {
     aov: AovPasses,
     error: Option<String>,
     job: Option<MovieJob>,
+    proof_job: Option<proof::Job>,
+    proof_image: Option<proof::Image>,
+    proof_error: Option<String>,
     queue: MrqQueueFile,
     active_queue_index: Option<usize>,
     queue_edit: Option<(usize, MrqQueueItem)>,
@@ -768,6 +773,9 @@ impl Default for MovieUi {
             aov: AovPasses::default(),
             error: None,
             job: None,
+            proof_job: None,
+            proof_image: None,
+            proof_error: None,
             queue: MrqQueueFile { version: 1, jobs: Vec::new() },
             active_queue_index: None,
             queue_edit: None,
@@ -983,7 +991,7 @@ impl Options {
             && self.aov.beauty_mode != ExrBeauty::DisplayGraded
     }
 
-    fn preflight(&self, sequence: &Sequence) -> Result<RenderPreflight> {
+    fn validate_picture(&self, sequence: &Sequence) -> Result<()> {
         ensure!(self.first <= self.last && self.last <= MAX_LAST_FRAME,
             "Enter a frame range between 0 and {MAX_LAST_FRAME}");
         ensure!(valid_output_size(self.size),
@@ -994,11 +1002,6 @@ impl Options {
             "Invalid shutter angle or temporal sample count");
         let end = self.end_in(sequence)?;
         ensure!(self.last <= end, "Export range goes past the sequence end (frame {end}).");
-        if self.resume_key.is_none() {
-            storage::validate(&self.path)?;
-        } else {
-            ensure!(self.format != ExportFormat::Mp4, "Only PNG/EXR exports can resume");
-        }
         if self.format == ExportFormat::ExrSequence {
             ensure!(self.aov.beauty || self.aov.depth || self.aov.normals
                     || self.aov.object_id || self.aov.motion_vectors,
@@ -1008,6 +1011,16 @@ impl Options {
             ensure!(!self.shutter.vector_mode(), "Scene-linear EXR requires Sampled shutter, not Fast motion vectors.");
             ensure!(!self.widget_overlay && self.composure.is_none(),
                 "Turn off the widget overlay and Composure for scene-linear EXR.");
+        }
+        Ok(())
+    }
+
+    fn preflight(&self, sequence: &Sequence) -> Result<RenderPreflight> {
+        self.validate_picture(sequence)?;
+        if self.resume_key.is_none() {
+            storage::validate(&self.path)?;
+        } else {
+            ensure!(self.format != ExportFormat::Mp4, "Only PNG/EXR exports can resume");
         }
         Ok(RenderPreflight {
             first_camera: if self.shot_edit {
@@ -1144,7 +1157,9 @@ impl MovieScene {
         let Some(index) = index else {
             return (self.camera, self.view);
         };
-        let actor = &self.actors[index];
+        let Some(actor) = self.actors.get(index) else {
+            return (self.camera, self.view);
+        };
         let Some(SceneActor::Camera(settings) | SceneActor::CineCamera(settings)) =
             actor.scene_at(subframe)
         else {
@@ -1265,7 +1280,7 @@ impl MovieScene {
             self.display_grade,
             camera_post,
             camera.ray_for(1., glam::Vec2::ZERO, config).0,
-            self.actors.iter().zip(transforms.iter().copied()).filter(|(actor, _)| actor.visible),
+            self.actors.iter().zip(transforms.iter().copied()).filter(|(actor, _)| actor.visible && actor.spawn_visible(frame)),
         );
         viewport.finish_frame = frame;
         viewport.focus_blur = shot.and_then(|(i, scene)| {
@@ -1331,8 +1346,8 @@ impl MovieScene {
             let a = self.transforms_at(open);
             let b = self.transforms_at(close);
             let motion = crate::viewport::VelocityMotion {
-                open: self.view_at_camera(camera_index, open, &a),
-                close: self.view_at_camera(camera_index, close, &b),
+                open: self.view_at_camera(camera_index, self.sequence.dilated_frame(open), &a),
+                close: self.view_at_camera(camera_index, self.sequence.dilated_frame(close), &b),
                 rigid: self.meshes.iter().enumerate().filter_map(|(i, m)| {
                     m.as_ref()?;
                     Some(self.rigs[i].is_none().then_some((a[i], b[i])))
@@ -1411,6 +1426,7 @@ impl Editor {
     }
 
     pub(in crate::editor) fn movie_export_ui(&mut self, ctx: &egui::Context) {
+        self.poll_movie_proof(ctx);
         if let Some(job) = &self.movie.job {
             let result = match job.finished.try_recv() {
                 Ok(result) => Some(result),
@@ -1466,6 +1482,8 @@ impl Editor {
 
         let fps = self.project.sequence.fps;
         let locked = self.movie.job.is_some();
+        let proof_busy = self.movie.proof_job.is_some();
+        let mut request_proof = None;
         let mut start = false;
         let mut start_queue = false;
         let mut close = false;
@@ -1509,10 +1527,26 @@ impl Editor {
                 } else {
                     "Uses camera cuts when present, and the free viewport before the first cut."
                 });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(!proof_busy, egui::Button::new("Preview Export Frame"))
+                        .on_hover_text("Render the playhead at full export settings, without writing files.").clicked()
+                    {
+                        request_proof = Some(self.movie.queue_item_from_current());
+                    }
+                    if proof_busy {
+                        ui.spinner();
+                        ui.weak("Rendering one frame…");
+                        if ui.small_button("Cancel Preview").clicked() {
+                            if let Some(job) = &self.movie.proof_job { job.cancel(); }
+                        }
+                    }
+                });
                 ui.add_space(5.);
                 egui::ScrollArea::vertical().id_salt("export-settings-scroll")
-                    .max_height((screen.height() - 180.).max(130.))
+                    .max_height((screen.height() - 215.).max(130.))
                     .show(ui, |ui| {
+                if let Some(error) = &self.movie.proof_error { ui.colored_label(ERROR, error); }
+                if let Some(image) = &self.movie.proof_image { image.show(ui); }
                 ui.strong("Output");
                 ui.horizontal_wrapped(|ui| {
                     export_field(ui, "Format");
@@ -1809,6 +1843,11 @@ impl Editor {
                             ui.label(&item.output).on_hover_text(&item.label);
                             ui.weak(format!("F{}–{} ({}×{})", item.first, item.last, item.size[0], item.size[1]));
                             let can_change = !editing && item.status != MrqJobStatus::Running;
+                            if ui.add_enabled(!proof_busy && !editing, egui::Button::new("Proof Frame").small())
+                                .on_hover_text("Render the playhead within this job’s range using its saved settings.").clicked()
+                            {
+                                request_proof = Some(item.clone());
+                            }
                             if ui.add_enabled(can_change, egui::Button::new("Edit").small()).clicked() {
                                 edit_q = Some((qi, item.clone()));
                             }
@@ -1932,14 +1971,14 @@ impl Editor {
                 }
                 let has_pending_queue = self.movie.queue.jobs.iter().any(|j| j.status == MrqJobStatus::Pending);
                 ui.horizontal(|ui| {
-                    let submit = ui.add_enabled(preflight.is_ok(), egui::Button::new("Start Export"));
+                    let submit = ui.add_enabled(preflight.is_ok() && !proof_busy, egui::Button::new("Start Export"));
                     #[cfg(test)]
                     ui.ctx().data_mut(|d| {
                         d.insert_temp(egui::Id::new("test-export-start"), submit.rect)
                     });
                     start = submit.clicked();
                     if has_pending_queue {
-                        start_queue = ui.add_enabled(self.movie.queue_edit.is_none(), egui::Button::new("Render Queue")).clicked();
+                        start_queue = ui.add_enabled(self.movie.queue_edit.is_none() && !proof_busy, egui::Button::new("Render Queue")).clicked();
                     }
                     let preview = ui.add_enabled(!self.movie.shot_edit, egui::Button::new("Preview Framing"))
                         .on_hover_text("Open the Animation Editor in portrait or landscape. Use a short frame export to verify exact custom framing.");
@@ -1970,6 +2009,10 @@ impl Editor {
             let [width, height] = self.movie.output_size();
             self.animation_workspace.portrait = width < height;
             self.open_animation_editor();
+        }
+        if let Some(item) = request_proof {
+            self.movie.proof_image = None;
+            self.movie.proof_error = self.start_movie_proof(item, ctx).err().map(|error| format!("{error:#}"));
         }
         if start {
             self.movie.active_queue_index = None;
@@ -2065,11 +2108,16 @@ impl Editor {
         preview.texture_id().context("No Shot Edit display texture")
     }
 
-    fn start_movie(&mut self, mut opts: Options, ctx: &egui::Context) -> Result<()> {
-        ensure!(self.movie.job.is_none(), "An export is already running");
+    fn apply_movie_composure(&self, opts: &mut Options) {
         if opts.composure.is_none() && self.composure.stack.enabled_in_export {
             opts.composure = Some(self.composure.stack.clone());
         }
+    }
+
+    fn start_movie(&mut self, mut opts: Options, ctx: &egui::Context) -> Result<()> {
+        ensure!(self.movie.job.is_none(), "An export is already running");
+        ensure!(self.movie.proof_job.is_none(), "Wait for the export frame preview or cancel it");
+        self.apply_movie_composure(&mut opts);
         check_export_msaa(opts.hardware_msaa, self.gpu.hardware_msaa_supported())?;
         opts.preflight(&self.project.sequence)?;
         let scene = self.movie_snapshot(&opts)?;
@@ -2181,10 +2229,13 @@ fn render_frames(
             map.at(frame, scene.sequence.camera_cuts()).context("Missing shot at export frame")
         }).transpose()?;
         let camera_index = shot.map_or_else(|| scene.sequence.cut_at(frame), |record| record.camera);
-        let cam_settings = camera_index.and_then(|idx| scene.actors.get(idx)).and_then(|a| match &a.scene {
-            Some(crate::project::SceneActor::Camera(s)) | Some(crate::project::SceneActor::CineCamera(s)) => Some(*s),
-            _ => None,
-        });
+        let reference = shot.map_or(frame as f32, |time| time.source_sample(time.subframe));
+        let cam_settings = camera_index.and_then(|idx| scene.actors.get(idx))
+            .and_then(|actor| actor.scene_at(scene.sequence.dilated_frame(reference)))
+            .and_then(|scene| match scene {
+                SceneActor::Camera(settings) | SceneActor::CineCamera(settings) => Some(settings),
+                _ => None,
+            });
         let shutter = opts.shutter.for_camera(cam_settings);
         if shutter.vector_mode() {
             if frame == begin {
@@ -2310,6 +2361,53 @@ fn render_png_sequence(
     render_png_into(scene, viewport, opts, progress, size, sink)
 }
 
+/// Resolve display pixels exactly once, before any file codec or preview scaling.
+struct DisplayReadback {
+    pixels: Vec<u8>,
+    widget_pixels: Vec<u8>,
+    final_composite: Vec<u8>,
+    spatial: Option<spatial_aa::Resolve>,
+    overlay: Option<widget_overlay::Overlay>,
+}
+
+impl DisplayReadback {
+    fn new(scene: &MovieScene, opts: &Options, size: [u32; 2]) -> Result<Self> {
+        Ok(Self {
+            pixels: Vec::new(),
+            widget_pixels: Vec::new(),
+            final_composite: Vec::new(),
+            spatial: (size != opts.size).then(|| spatial_aa::Resolve::new(size, opts.size)).transpose()?,
+            overlay: opts.widget_overlay.then(|| widget_overlay::Overlay::new(&scene.widget_blueprint, opts.size))
+                .transpose()?.flatten(),
+        })
+    }
+
+    fn read(&mut self, viewport: &mut Viewport, staging: &mut Option<wgpu::Buffer>,
+        size: [u32; 2], opts: &Options, progress: &Progress,
+    ) -> Result<&[u8]> {
+        self.pixels.clear();
+        viewport.read_rgba(size, staging, &mut self.pixels)?;
+        check_cancel(progress)?;
+        let image = if let Some(resolve) = &mut self.spatial {
+            resolve.frame(&self.pixels)?
+        } else {
+            self.pixels.as_slice()
+        };
+        let image = if let Some(overlay) = &self.overlay {
+            self.widget_pixels.clear();
+            self.widget_pixels.extend_from_slice(image);
+            overlay.composite(&mut self.widget_pixels)?;
+            self.widget_pixels.as_slice()
+        } else { image };
+        if let Some(stack) = &opts.composure {
+            self.final_composite = stack.composite_rgba(opts.size[0], opts.size[1], image);
+            Ok(self.final_composite.as_slice())
+        } else {
+            Ok(image)
+        }
+    }
+}
+
 fn render_png_into(
     scene: &MovieScene,
     viewport: &mut Viewport,
@@ -2320,29 +2418,10 @@ fn render_png_into(
 ) -> Result<PathBuf> {
     use image::{ExtendedColorType, ImageEncoder};
     let begin = sink.first_unfinished(opts, progress);
-    let mut pixels = Vec::new();
-    let mut composited = Vec::new();
-    let overlay = opts.widget_overlay.then(|| widget_overlay::Overlay::new(&scene.widget_blueprint, opts.size)).transpose()?.flatten();
-    let mut spatial = (size != opts.size).then(|| spatial_aa::Resolve::new(size, opts.size)).transpose()?;
+    let mut display = DisplayReadback::new(scene, opts, size)?;
     render_frames(scene, viewport, opts, progress, size, begin, |viewport, staging, frame| {
-        pixels.clear();
-        viewport.read_rgba(size, staging, &mut pixels)?;
         let [width, height] = opts.size;
-        let image = if let Some(resolve) = &mut spatial {
-            resolve.frame(&pixels)?
-        } else {
-            pixels.as_slice()
-        };
-        let image = if let Some(overlay) = &overlay {
-            composited.clear();
-            composited.extend_from_slice(image);
-            overlay.composite(&mut composited)?;
-            composited.as_slice()
-        } else { image };
-        let image = if let Some(stack) = &opts.composure {
-            composited = stack.composite_rgba(width, height, image);
-            composited.as_slice()
-        } else { image };
+        let image = display.read(viewport, staging, size, opts, progress)?;
         let mut file = sink.stage()?;
         image::codecs::png::PngEncoder::new(file.as_file_mut()).write_image(
             image,
@@ -2408,9 +2487,8 @@ fn render_exr_sequence(
     let mut linear_staging = None;
     let mut beauty_px = Vec::new();
     let mut pass_px = Vec::new();
-    let mut composited = Vec::new();
-    let overlay = opts.widget_overlay.then(|| widget_overlay::Overlay::new(&scene.widget_blueprint, opts.size)).transpose()?.flatten();
-    let mut spatial = (!linear && size != opts.size).then(|| spatial_aa::Resolve::new(size, opts.size)).transpose()?;
+    let mut display = (!linear && opts.aov.beauty)
+        .then(|| DisplayReadback::new(scene, opts, size)).transpose()?;
     let edit = opts.shot_edit.then(|| scene.sequence.shot_edit_map());
     let [width, height] = opts.size;
     let pixel_count = (width as usize) * (height as usize);
@@ -2427,29 +2505,8 @@ fn render_exr_sequence(
             beauty_px.clear();
             viewport.read_linear_rgba(size, &mut linear_staging, &mut beauty_px)?;
             beauty = spatial_aa::linear_exr_channels(size, opts.size, &beauty_px)?;
-        } else if opts.aov.beauty {
-            beauty_px.clear();
-            viewport.read_rgba(size, staging, &mut beauty_px)?;
-
-            let image = if let Some(resolve) = &mut spatial {
-                resolve.frame(&beauty_px)?
-            } else {
-                beauty_px.as_slice()
-            };
-            let image = if let Some(overlay) = &overlay {
-                composited.clear();
-                composited.extend_from_slice(image);
-                overlay.composite(&mut composited)?;
-                composited.as_slice()
-            } else {
-                image
-            };
-            let image = if let Some(stack) = &opts.composure {
-                composited = stack.composite_rgba(width, height, image);
-                composited.as_slice()
-            } else {
-                image
-            };
+        } else if let Some(display) = &mut display {
+            let image = display.read(viewport, staging, size, opts, progress)?;
 
             beauty = [Vec::with_capacity(pixel_count), Vec::with_capacity(pixel_count),
                 Vec::with_capacity(pixel_count), Vec::with_capacity(pixel_count)];
@@ -2626,6 +2683,37 @@ fn export_movie(
     export_movie_inner(scene, state, opts, progress, None)
 }
 
+fn validate_capture_scene(scene: &MovieScene, state: &egui_wgpu::RenderState) -> Result<()> {
+    ensure!(
+        crate::water::supported(state.adapter.get_info().backend)
+            || !scene.actors.iter().any(|a| a.visible && matches!(a.scene,Some(crate::project::SceneActor::WaterLake(_)))),
+        "The scene contains water, but this graphics backend cannot render it. On Windows, restart with DirectX 12."
+    );
+    Ok(())
+}
+
+fn new_movie_capture(
+    state: &egui_wgpu::RenderState, seed: Option<&crate::viewport::CapturePipelineSeed>,
+    opts: &Options, size: [u32; 2], progress: &Progress,
+) -> Result<Viewport> {
+    let max_axis = state.device.limits().max_texture_dimension_2d;
+    ensure!(size.into_iter().all(|axis| axis <= max_axis),
+        "Capture resolution exceeds this GPU's texture limit; lower the output dimensions or turn off 125% Render Scale.");
+    progress.set_phase(ExportPhase::Pipelines);
+    check_cancel(progress)?;
+    let mut viewport = match seed {
+        Some(seed) => Viewport::new_capture_with_seed(state, seed)
+            .context("The render device changed. Start the export again.")?,
+        None => Viewport::new_capture(state),
+    };
+    check_cancel(progress)?;
+    ensure!(viewport.drawable_size(size) == size,
+        "Capture resolution exceeds this GPU's texture limit; lower the output dimensions or turn off 125% Render Scale.");
+    check_export_msaa(opts.hardware_msaa, viewport.hardware_msaa_supported())?;
+    viewport.msaa4 = opts.hardware_msaa;
+    Ok(viewport)
+}
+
 fn export_movie_inner(
     scene: &MovieScene,
     state: &egui_wgpu::RenderState,
@@ -2639,36 +2727,13 @@ fn export_movie_inner(
     if opts.resume_key.is_none() {
         storage::check(&opts.path, opts.minimum_storage_bytes(opts.total()))?;
     }
-    ensure!(
-        crate::water::supported(state.adapter.get_info().backend)
-            || !scene.actors.iter().any(|a| a.visible && matches!(a.scene,Some(crate::project::SceneActor::WaterLake(_)))),
-        "The scene contains water, but this graphics backend cannot render it. On Windows, restart with DirectX 12."
-    );
+    validate_capture_scene(scene, state)?;
     if opts.linear_beauty() && opts.aov.beauty_mode == ExrBeauty::SceneLinearAlpha {
         ensure!(!scene.actors.iter().any(|a| a.visible && matches!(a.scene, Some(SceneActor::WaterLake(_)))),
             "Transparent EXR does not yet support Water Lake. Hide the lake or choose an opaque export.");
     }
     let render_size = capture_size(opts.size, opts.supersample);
-    let max_axis = state.device.limits().max_texture_dimension_2d;
-    ensure!(render_size.into_iter().all(|axis| axis <= max_axis),
-        "Capture resolution exceeds this GPU's texture limit; lower the output dimensions or turn off 125% Render Scale.");
-    let capture_viewport = || -> Result<Viewport> {
-        progress.set_phase(ExportPhase::Pipelines);
-        check_cancel(progress)?;
-        let mut viewport = match seed {
-            Some(seed) => Viewport::new_capture_with_seed(state, seed)
-                .context("The render device changed. Start the export again.")?,
-            None => Viewport::new_capture(state),
-        };
-        check_cancel(progress)?;
-        ensure!(
-            viewport.drawable_size(render_size) == render_size,
-            "Capture resolution exceeds this GPU's texture limit; lower the output dimensions or turn off 125% Render Scale."
-        );
-        check_export_msaa(opts.hardware_msaa, viewport.hardware_msaa_supported())?;
-        viewport.msaa4 = opts.hardware_msaa;
-        Ok(viewport)
-    };
+    let capture_viewport = || new_movie_capture(state, seed, opts, render_size, progress);
     if opts.format == ExportFormat::PngSequence {
         let sink = FrameSink::new(opts, "png")?;
         if sink.first_unfinished(opts, progress) > opts.last {
@@ -2689,11 +2754,7 @@ fn export_movie_inner(
     // Tag the converted frames, not just the muxer options: scale may leave
     // the encoder with unspecified RGB primaries and transfer metadata.
     let scale_filter = "scale=in_range=full:out_range=limited:out_color_matrix=bt709,format=yuv420p,setparams=range=limited:color_primaries=bt709:color_trc=iec61966-2-1:colorspace=bt709";
-    let mut spatial = (render_size != opts.size)
-        .then(|| spatial_aa::Resolve::new(render_size, opts.size)).transpose()?;
-    let mut pixels = Vec::new();
-    let mut composited = Vec::new();
-    let overlay = opts.widget_overlay.then(|| widget_overlay::Overlay::new(&scene.widget_blueprint, opts.size)).transpose()?.flatten();
+    let mut display = DisplayReadback::new(scene, opts, render_size)?;
     let mut command = Command::new(ffmpeg);
     #[cfg(target_os = "windows")]
     {
@@ -2781,23 +2842,10 @@ fn export_movie_inner(
         // is reported immediately rather than looking like a frozen first frame.
         let mut viewport = capture_viewport()?;
         render_frames(scene, &mut viewport, opts, progress, render_size, opts.first, |viewport, staging, _| {
-            if spatial.is_none() && overlay.is_none() && opts.composure.is_none() {
+            if display.spatial.is_none() && display.overlay.is_none() && opts.composure.is_none() {
                 return viewport.read_rgba(render_size, staging, &mut input).context("send frame to FFmpeg");
             }
-            pixels.clear();
-            viewport.read_rgba(render_size, staging, &mut pixels)?;
-            check_cancel(progress)?;
-            let image = if let Some(resolve) = &mut spatial { resolve.frame(&pixels)? } else { pixels.as_slice() };
-            let image = if let Some(overlay) = &overlay {
-                composited.clear();
-                composited.extend_from_slice(image);
-                overlay.composite(&mut composited)?;
-                composited.as_slice()
-            } else { image };
-            let image = if let Some(stack) = &opts.composure {
-                composited = stack.composite_rgba(width, height, image);
-                composited.as_slice()
-            } else { image };
+            let image = display.read(viewport, staging, render_size, opts, progress)?;
             input.write_all(image).context("send resolved frame to FFmpeg")
         })
     })

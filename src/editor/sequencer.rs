@@ -3464,7 +3464,7 @@ fn dialogue_audio_ui_play_pause_seek_hide_and_switch() -> anyhow::Result<()> {
     app.toggle_sequencer();
     app.run_sequence_shortcut(super::commands::Action::SeqPlay); app.sync_dialogue_preview();
     assert!(app.dialogue_preview.output_is_open());
-    app.finish_project_switch();
+    app.finish_project_switch(None);
     assert!(!app.dialogue_preview.output_is_open());
     Ok(())
 }

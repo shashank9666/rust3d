@@ -116,6 +116,7 @@ References for workflow decisions: [Epic Sequencer workflow](https://dev.epicgam
 - [ ] SH-02 Install and launch on a clean Windows profile without a development toolchain.
 - [ ] SH-03 Verify upgrade and rollback preserve project files, preferences, and external libraries.
 - [ ] SH-04 Run lint, unit, scene fixture, and packaging checks in CI with useful logs.
+  - Windows/Linux editor and MCP test jobs are defined; first hosted run, lint, and packaging checks remain open.
 - [ ] SH-05 Add crash-report opt-in and redact local paths/asset names from shareable diagnostics.
 - [ ] SH-06 Document limits, hardware tiers, first project, import, sequencer, render, and recovery.
 - [ ] SH-07 Ship curated free reference scenes with legal attribution and expected results.
@@ -263,3 +264,10 @@ Verified: 350 standard Linux tests passed, including cancellation of a stalled e
   defined, and two CC0 source props have been staged with their maps and
   credits. The 30-second sequence has not been assembled or rendered.
 - Workflow reference: [Epic Movie Render Pipeline](https://dev.epicgames.com/documentation/en-us/unreal-engine/movie-render-pipeline-in-unreal-engine).
+
+### SH-04 follow-up: Windows regression coverage
+
+- Fixed a Windows-only dialogue test that did not compile after project-switch recovery gained an argument.
+- Local Windows GNU: 368 standard editor tests and 2 MCP tests passed. The opt-in dialogue UI test also passed, including playback, pause, seek, hiding the Sequencer, and project-switch cleanup.
+- Two opt-in Movie Render Queue checks passed on Quadro P1000/Vulkan. A blocked job preserved its existing output. A resumed PNG job refused an edited camera, then reused one frame and regenerated the other byte-for-byte once the original scene was restored.
+- The Windows/Linux regression workflow is defined but has not run on GitHub. These fixtures are not a performance benchmark and do not close EX-13.

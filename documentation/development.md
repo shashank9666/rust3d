@@ -11,7 +11,9 @@
 | `src/modeling.rs`, `src/landscape/`, `src/particles.rs`, `src/physics.rs` | Scene tools and deterministic effects |
 | `fixtures/` | Small original import and project fixtures |
 
-Use `cargo test --locked` for the root crate. Some ignored tests require a GPU adapter, FFmpeg, or external fixtures; run targeted ignored tests only after reading their requirements. The experimental crate has its own manifest and test suite.
+Use `cargo test --locked` for the root crate. Some ignored tests require a GPU adapter, FFmpeg, or external fixtures; run targeted ignored tests only after reading their requirements. Run `cargo test --locked --manifest-path tools/rust3d-mcp/Cargo.toml` for the separate MCP crate.
+
+The [Regression tests workflow](../.github/workflows/regression.yml) runs both suites on Windows and Linux for pull requests to and pushes on `main`. Compiling the Windows editor test binary also checks Windows-only opt-in tests, but does not run them. GPU rendering, audio-device checks, lint, and package install checks are separate release evidence.
 
 For code changes, exercise the user-facing entry point and test save/reopen. If a change affects rendering, capture the same shot before and after and record GPU adapter, backend, output size and settings. Keep CPU, GPU and memory results separate. Avoid adding release binaries, private models, or unlicensed materials to source commits.
 

@@ -52,6 +52,12 @@ Use **Cine Camera > Details > Exposure > Override Viewport Exposure** to set a f
 5. **Freeze Pose as Static Mesh** saves a separate GLB of the current pose. It does not export timeline animation.
 6. The animation node editor connects time and math to actor transform offsets for procedural motion.
 
+### Edit several body clips together
+
+Open **Animation → Clips** on one actor and **Shift-click** rows to add or remove clips from the selection. Enter a signed frame offset and choose **Move Selected**, or choose **Delete Selected** to remove the selected strips without deleting source takes. A move keeps each strip's duration, source trim, and relative spacing. If any strip would move beyond the timeline or create an invalid overlap, the entire edit is refused.
+
+One Undo or Redo restores the edit and the clip selection. A speed drag is one undo step, as are the single-clip trim, split, move, and delete commands. If the scene is too large for Rust3D's undo history, clip edits are refused rather than applied without a way back. The gestures are based on the [Sequencer section editing workflow](https://dev.epicgames.com/documentation/unreal-engine/sequencer-hotkeys-in-unreal-engine).
+
 ## Retargeting a humanoid clip
 
 See [Animation interchange](animation-interchange.md) for glTF sidecars, VRM Animation, and current FBX limits.

@@ -1,6 +1,7 @@
 # Rust3D Roadmap & TODO
 
 Tracks both the **UI/UX improvements** from this session and the **UE5 parity gaps** compiled from [ue5_gap_analysis_checklist.md](documentation/ue5_gap_analysis_checklist.md), [ue5-gap-progress.md](documentation/ue5-gap-progress.md), and [window_menu.rs](src/editor/window_menu.rs).
+For the Windows cinematic release gates and prioritized iteration queue, see [Production readiness](documentation/production-readiness.md).
 
 ---
 

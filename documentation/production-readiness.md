@@ -1,0 +1,203 @@
+# Rust3D production readiness
+
+**Release target:** a Windows-first cinematic editor that can reliably import assets, animate characters, light and edit a sequence, recover interrupted work, and deliver repeatable final frames on a Quadro P1000-class 4 GB GPU. Unreal is a workflow reference, not the release scope. No RTX requirement.
+
+This is a backlog of **acceptance checks**, not a claim that every capability is absent. Track each item as open until the specified check passes. In each pass, pick the highest-priority unblocked item, reproduce it, make the smallest useful change, run focused and regression tests, and record commit, fixture, backend, and what remains unverified. Keep features marked experimental until their production gates pass. Use an existing checkout, don't create a branch per item, and don't push until requested.
+
+References for workflow decisions: [Epic Sequencer workflow](https://dev.epicgames.com/documentation/unreal-engine/cinematic-workflow-tips-for-sequencer-in-unreal-engine) and [Epic Movie Render Queue output and presets](https://dev.epicgames.com/documentation/unreal-engine/cinematic-render-settings-and-formats-in-unreal-engine). These are references, not Rust3D specifications.
+
+## P0 · Protect edits and deliver frames
+
+### Timeline and project integrity
+- [x] TL-01 Reject retime collisions with untouched keys without changing data, selection, or undo history.
+- [x] TL-02 Reject retime collisions between moved keys after rounding, snapping, or boundary clamps.
+- [x] TL-03 Retime all keyed post-processing lanes alongside camera and actor keys; verify synchronization on export.
+- [x] TL-04 Name exact retime scope in the UI; handle or explicitly exclude cuts, clips, rig, and audio spans.
+- [x] TL-05 Verify undo/redo of trim, split, move, speed, delete, and multiselection as single transactions.
+- [x] TL-06 Validate clip overlap, missing references, and inverted ranges at load without silent repair.
+- [x] TL-07 Preview and export the same scene at cut boundaries and nonzero start frames.
+- [x] TL-08 Preserve edits after a crash during Save; test interrupted writes and recovery selection.
+- [x] TL-09 Validate migrations using older scene manifests and project defaults; never overwrite an unreadable original.
+- [x] TL-10 Relink moved asset roots and restore undoable references without renaming original assets.
+- [x] TL-11 Exercise autosave retention, restore to copy, and read-only or full-disk failures.
+- [x] TL-12 Compare content hashes after save, close, reopen, and redo of representative sequences.
+
+### Movie export and render queue
+- [x] EX-01 Add explicit Movie Export hardware AA selector and report the effective sample count or fallback.
+- [x] EX-02 Decide and test viewport project-default persistence for MSAA separately from export.
+- [x] EX-03 Add custom width × height to direct and queued renders with backend-derived validation and preset round-trip.
+- [x] EX-04 Edit existing queue jobs without deleting and recreating them; preserve order and identity.
+- [x] EX-05 Ensure queue reload restores overrides, paths, frame ranges, and explicit AA.
+- [x] EX-06 Preflight codec dimensions, frame ranges, writable outputs, disk space, and overwrite conflicts.
+- [x] EX-07 Make cancel and retry predictable; distinguish completed, partial, and failed outputs.
+- [x] EX-08 Resume frame-sequence jobs only when scene and render settings match the completed frames.
+- [x] EX-09 Verify frame numbering, first/last frame timing, captions, and audio sync at 24/25/30/60 fps.
+- [x] EX-10 Verify HDR/EXR transfer, SDR encodes, color metadata, and transparent frame exports.
+- [ ] EX-11 Use the same effective exposure, camera overrides, AO, and motion sampling in preview and export.
+- [ ] EX-12 Report output path, frame count, backend, timing, warnings, and failure details per job.
+- [ ] EX-13 Produce a deterministic 30-second 1080p reference sequence with cuts, mocap, and subtitles.
+
+## P1 · Make the cinematic workflow dependable
+
+### Editor, inspection, and accessibility
+- [x] UI-01 Add editable alpha mode/cutoff, emissive color, baked AO strength, and clearcoat for supported materials.
+- [x] UI-02 Add project defaults for SSR, auto-exposure EV bounds, lens dirt, and outlines; show camera/volume precedence.
+- [ ] UI-03 Display declared, inherited, overridden, disabled, and unsupported render settings distinctly.
+- [ ] UI-04 Audit menu items, hotkeys, panel buttons, and tooltips against their actual commands.
+- [ ] UI-05 Persist dock layout and panel size; recover safely after monitor and DPI changes.
+- [ ] UI-06 Ensure Escape exits camera pilot and restores familiar viewport controls.
+- [ ] UI-07 Test picking, outlines, gizmo hit targets, and drag updates with panels docked or floating.
+- [ ] UI-08 Add keyboard focus navigation, accessible labels, and visible focus to primary editing flows.
+- [ ] UI-09 Check light/dark contrast, 125–200% scaling, long filenames, and narrow windows.
+- [ ] UI-10 Unify status, progress, cancellation, errors, and actionable logs across import/bake/export.
+- [ ] UI-11 Provide searchable shortcuts, conflict checks, and resettable user keymaps.
+- [ ] UI-12 Add fast outliner/content search, filters, and robust multiselect under city-scale loads.
+
+### Character, sequencer, sound
+- [ ] AN-01 Retarget VRM 0/1, BVH, FBX, and GLB through measured skeleton compatibility fixtures.
+- [ ] AN-02 Preview source and target rest pose, root axes, units, and unmapped bones before import.
+- [ ] AN-03 Validate translational root motion through blend, speed change, cycle wrap, and reversal.
+- [ ] AN-04 Test planted feet across curbs, slopes, stairs, and clip transitions; report drift in millimeters.
+- [ ] AN-05 Verify hand grip constraints through prop motion and release with FK/IK matching and no wrist snap.
+- [ ] AN-06 Test independent expression, blink, gaze, jaw, and viseme layers during scrub, play, and export.
+- [ ] AN-07 Validate per-finger controls, mirrored poses, and pose library remaps across two distinct skeletons.
+- [ ] AN-08 Add usable tangent and curve editing with selection, zoom, and interpolation undo.
+- [ ] AN-09 Check shot edits and animation timing with non-integer playback rates and exact frame jumps.
+- [ ] AN-10 Verify simulation starts, resets, world colliders, and cached playback at arbitrary seek times.
+- [ ] AN-11 Make licensed motion packs searchable and importable while preserving pack attribution.
+- [ ] AN-12 Verify waveform seek accuracy, trims, gain/fades, and mixed audio/video timing.
+- [ ] AN-13 Produce contact-checked idle-to-mount, turn, hop, and dismount reference shots; document what is baked.
+
+### Lighting, materials, and render quality
+- [ ] RN-01 Validate white furnace energy conservation across roughness, tint, and IBL modes.
+- [ ] RN-02 Compare Cornell Box and Classroom indirect bounce against matched offline renders and perceptual error maps.
+- [ ] RN-03 Show room-probe coverage, invalidation, rebake status, and sealed-room leak checks.
+- [ ] RN-04 Stabilize contact and soft shadows under moving cameras and animated actors.
+- [ ] RN-05 Measure temporal stability on foliage, thin wires, moving silhouettes, and glossy detail.
+- [ ] RN-06 Verify alpha cutout silhouettes, mip coverage, shadow casting, and transparent ordering.
+- [ ] RN-07 Validate SDR filmic rolloff, white balance, exposure adaptation, and HDR output.
+- [ ] RN-08 Match normal, roughness, metallic, AO and emissive maps with known GLTF fixtures.
+- [ ] RN-09 Distinguish geometric edges, specular shimmer, shadow aliasing, and texture aliasing in QA.
+- [ ] RN-10 Expand and verify volumetric shadows for sun/points; label unsupported light types.
+- [ ] RN-11 Validate reflections with off-screen occluders and compare SSR fallback behavior.
+- [ ] RN-12 Stress DOF, bloom, motion blur, and fog in motion; publish effective settings in reference captures.
+- [ ] RN-13 Keep lighting and post-processing believable on a continuous day-to-night sequence.
+- [ ] RN-14 Quantify z-fighting and depth precision in large scenes with near camera movement.
+
+### Asset interchange and large scenes
+- [ ] AS-01 Preserve PBR material semantics, tangents, unit conversion and hierarchy across import/export.
+- [ ] AS-02 Provide Blender graph-to-PBR bake instructions and validate two materials before batch conversion.
+- [ ] AS-03 Report unsupported extensions and exact lost capabilities without rejecting otherwise usable GLB assets.
+- [ ] AS-04 Handle embedded lights predictably with explicit import or ignore choices.
+- [ ] AS-05 Import a full Bistro-class scene through bounded chunking; report per-chunk triangles and memory.
+- [ ] AS-06 Preserve actor/material assignments and edited overrides across asset reimport.
+- [ ] AS-07 Detect missing late-loaded textures, broken asset paths, and stale derived caches.
+- [ ] AS-08 Package a relocatable project with dependency manifest, credits, and checksum report.
+- [ ] AS-09 Validate asynchronous import/cancel and corrupted asset recovery without UI lockups.
+- [ ] AS-10 Track original source, license, author credit, and modifications for demo assets.
+
+## P2 · Performance, validation, and shipping
+
+### Hardware and regression gates
+- [ ] PF-01 Record P1000 Vulkan and DX12 baseline: p50/p95 frame time, peak VRAM, load, and export throughput.
+- [ ] PF-02 Verify adapter selection, no silent iGPU fallback, and visible capability downgrades.
+- [ ] PF-03 Record CPU render checks separately; never report them as a hardware FPS benchmark.
+- [ ] PF-04 Stress 4 GB VRAM pressure and device loss; confirm the project remains recoverable.
+- [ ] PF-05 Measure moving-camera frustum/occlusion culling with stable pixels and draw counts.
+- [ ] PF-06 Measure geometry and rig LOD transitions with distance hysteresis and no visible popping.
+- [ ] PF-07 Set texture streaming and upload budgets from measured peaks on target hardware.
+- [ ] PF-08 Profile city import, timeline scrub latency, shader compilation, and UI responsiveness.
+- [ ] PF-09 Add fixed-camera pixel fixtures; use realistic tolerances across backends and document differences.
+- [ ] PF-10 Run long mixed-scene playback/export soak tests for memory growth and resource reinitialization.
+- [ ] PF-11 Establish supported driver/backend matrix and explicit fallback instructions.
+
+### Distribution and support
+- [ ] SH-01 Build reproducible release artifacts with version, commit, and dependency manifest.
+- [ ] SH-02 Install and launch on a clean Windows profile without a development toolchain.
+- [ ] SH-03 Verify upgrade and rollback preserve project files, preferences, and external libraries.
+- [ ] SH-04 Run lint, unit, scene fixture, and packaging checks in CI with useful logs.
+- [ ] SH-05 Add crash-report opt-in and redact local paths/asset names from shareable diagnostics.
+- [ ] SH-06 Document limits, hardware tiers, first project, import, sequencer, render, and recovery.
+- [ ] SH-07 Ship curated free reference scenes with legal attribution and expected results.
+- [ ] SH-08 Review dependencies and notices, importer bounds, script trust, and external path handling.
+- [ ] SH-09 Track regressions by reproduction scene, version, severity, and release-blocking status.
+- [ ] SH-10 Run clean-room artist acceptance: project → import → pose → sequence → render → reopen/revise.
+- [ ] SH-11 Require no known silent data loss, verified backup recovery, and a published hardware test report before calling a build production-ready.
+
+## Iteration order and release evidence
+
+1. **Protect edits and expose existing controls.** TL-01 through TL-04, EX-01 through EX-04, UI-01 and UI-02. This batch does not imply Windows or Quadro acceptance.
+2. **Lock down recovery and delivery.** TL-05 through TL-12 and EX-05 through EX-13, with interrupted saves, queue failures, nonzero in/out, and camera-cut fixtures.
+3. **Prove the filmmaker workflow.** Run one licensed 30-second scene with contact-checked character motion, dialogue, cuts, matched light and materials, and repeatable export. Track individual AN, RN, and AS issues rather than declaring parity from a reel.
+4. **Scale on the target device, then ship.** Run the Windows Vulkan/DX12 hardware matrix, set frame-time/VRAM budgets from those measurements, then require a clean install and artist acceptance run.
+
+For each checked item record **test or fixture → exact scope → result → remaining limits**. A checkbox is not a benchmark. A feature that passes on software Vulkan still needs the relevant Windows/P1000 check. Use the numbered entries above for commits and follow-ups.
+
+### Pass 01 implementation
+
+- TL-01–TL-04: all touched lanes preflight before any mutation. Camera post keys follow camera/actor retimes, and the editor lists which lanes are excluded. No ripple edit.
+- EX-01–EX-04: separate saved viewport and export MSAA settings, custom dimensions, and in-place job edits. An adapter that cannot run requested export MSAA rejects that job; no silent fallback. Exact custom framing is checked with a frame export.
+- UI-01–UI-02: advanced imported material overrides and project-wide post defaults. Existing imported asset bytes stay unchanged; project defaults yield to explicit camera/volume overrides. Undo for material edits is a separate production gap.
+
+The first pass is based on `866570b`. The Linux regression suite passed 342 tests (229 opt-in tests excluded from that count). No toolchain or dependency changes are part of the patch. Follow up on protected project saves and recovery first, then run the Windows/P1000 acceptance checks and a matched cut-spanning export with retimed post effects.
+
+Three opt-in software Vulkan checks passed: Dope Sheet collision visibility plus undo/redo/reopen; Material Editor preview and save without rewriting source GLB; custom 122 × 82 PNG export with 4× MSAA enabled and disabled (149 pixels changed on the rotated cube fixture). TL-03 remained open at the end of that pass. Windows and Quadro P1000 verification remain open.
+
+### Pass 02 implementation
+
+- TL-08: One File Per Actor now publishes a complete actor snapshot via the staged scene manifest rather than mutating files the previous save still references. Injected partial-write/storage-full and permission errors retained the last saved level and its actor files; legacy fixed-directory OFPA still opens. Old generations are not pruned automatically.
+- TL-11: the project and level open paths offer **Recover as New Level**, **Open Last Save**, and **Cancel**. The copy can be saved repeatedly without replacing the original level or the source autosave. Corrupt recovery input leaves both untouched. Content is shared, and the existing 8 MiB autosave limit remains.
+- Saved-project ZIPs include the external actor generations referenced by their pinned saved manifests, not superseded actor files.
+
+- TL-03: a software Vulkan PNG export was pixel-identical on frame 3, before the cut. Retiming the second camera’s bloom changed 2,560 pixels on frame 4 and 2,564 on frame 5, without moving the cut.
+
+Verification scope: Linux cloud regression suite, 347 passed. Physical disk failure or power-loss durability and Windows filesystem/Quadro P1000 validation are not covered by these tests.
+
+Software Vulkan also passed the focused launcher recovery dialog, autosave cadence, and cut-spanning retime checks. The broader outdoor startup smoke test timed out during an unrelated reopen on the initial run; it was not counted as passing.
+
+### Pass 03 implementation
+
+- **TL-05 · Clip transactions.** A speed drag, trim, split, move, or delete is one animation history transaction. History restores the clip selection. In Animation → Clips, Shift-click rows to move or delete a set of clips on one actor as a single edit. Validate the entire group against the timeline and rig before committing. A clip edit without a valid undo snapshot is refused rather than applied silently.
+- **TL-06 · Clip validation.** Loading a scene reports invalid clip references, inverted bounds, and unsupported overlaps instead of silently repairing the saved data. Two-way ordered crossfades remain supported.
+- **TL-07 · Cut parity.** The test compares the Shot Edit monitor with decoded export frames in a nonzero-start range across a camera cut, including the first frame on the new camera.
+- **EX-07 · Queue recovery.** Canceled jobs pause the batch, and completed/pending neighbors stay unchanged. A queue file reopened with a Running job marks it Interrupted. Requeue validates the destination, preserves settings, and restarts from the first requested frame; it does not overwrite old outputs. PNG and EXR publication use the same cleanup path and report Partial if written frames cannot be removed.
+
+Verified: 350 standard Linux tests passed, including cancellation of a stalled encoder process. Four additional software Vulkan/editor checks passed: the actual clip panel and timeline gestures with history, the Shot Edit monitor against a nonzero-start export, and cancel/retry through the render worker. This did not test Windows/P1000 or resumable partial export.
+
+### Pass 04 implementation
+
+- **TL-09 · Compatibility and safe writes.** Legacy cameras with no focus-distance field open with a 10 m default. Older project defaults retain their existing values and default newer fields. Opening is non-destructive; Save refuses to replace a malformed or unsupported manual scene/settings file. A manual scene change detected during staging is preserved.
+- **TL-10 · Relink moved project Content.** The project and level open flows can validate a level against missing managed mesh, avatar, and motion files from the project's original Content folder, then restore those exact names without clobbering existing files. Original scene bytes, source asset bytes, actor IDs, and timeline links stay unchanged, so no reference edit needs to be undone. This does not guess renamed files or recover separate WAV, LUT, or HDRI dependencies.
+- **TL-12 · Round-trip evidence.** The fixture checks byte-for-byte manifest and owned GLB equality after timeline authoring, Save, Undo, Redo, close, reopen, and Save again, with transform, skeletal, camera cut, and keyed bloom data.
+- **Verification:** 354 standard Linux regression tests and two targeted software Vulkan checks (launcher relink and timeline save/undo/reopen) passed. Windows/P1000 are not covered.
+
+### Pass 05 implementation
+
+- **EX-05 · Saved render jobs.** Queue round trips preserve every serialized override, the output path, the inclusive first/last frames, and job order. Unversioned legacy jobs still load; newer unsupported versions are rejected without replacing the current queue. While rendering, the dialog displays the active queued job's format, destination, dimensions, frame range and MSAA. The editor's live Composure stack is not a saved per-job override.
+- **EX-06 · Render preflight.** Direct exports and queue jobs share validation for dimensions, sequence bounds, frame rate, shutter samples and EXR passes. The render worker rejects existing destinations (including dangling links) and probes actual writes against the output directory. It checks disk space against uncompressed EXR channel data or a minimum staging allowance for compressed PNG/MP4; compressed size is not guaranteed. GPU limits account for 125% render scale. These checks do not reserve disk space or resume incomplete sequences.
+- Reference workflow: [Epic Movie Render Queue](https://dev.epicgames.com/documentation/unreal-engine/movie-render-pipeline-in-unreal-engine); Windows storage check uses [GetDiskFreeSpaceExW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getdiskfreespaceexw) for space available to the current user.
+- **Verification:** 357 standard Linux tests passed. The editor queue worker rendered a reloaded job with 4× MSAA enabled into exactly three 80×126 PNGs, numbered 0004–0006. Software Vulkan also passed multipass EXR and queue cancel/retry regression checks. The synthetic click harness did not verify the Save/Load buttons themselves; the save/load file path and editor worker were exercised directly. Windows/P1000 remain unverified.
+
+### Pass 06 implementation
+
+- **EX-08 · Safe frame resume.** Opt-in `--mrq QUEUE --resume-frames` publishes complete PNG/EXR images without overwriting while recording frame digests. It verifies the contiguous completed prefix and renders only the missing tail. The signature covers the saved main scene, Content (including external actors), terrain definitions, project/editor settings, LUT, baked caches, render overrides, executable and graphics adapter. Changed inputs, incomplete or altered frames, and pre-existing folders without matching checkpoints cannot be reused.
+- **Verification:** 359 standard tests passed. Two additional software Vulkan checks passed: a canceled animated-object sequence resumed after its first frame and matched all three uninterrupted PNG and EXR frames byte-for-byte; a saved queue refused an edited camera and then rendered just the missing frame after the original scene was restored, leaving the first frame untouched. This is a headless saved-project workflow, not a UI or MP4 resume feature. Windows/P1000 and physical power-loss durability were not tested.
+
+### Pass 07 implementation
+
+- **EX-09 · Export timing and captions.** MP4 exports and saved queue jobs accept an optional project-relative UTF-8 SRT. Cues are authored against frame zero of the selected Sequencer or Shot Edit timeline, clipped to the export range, and rebased to start at movie time zero. The movie carries selectable captions, not burned-in text. PNG/EXR still contain no audio or captions.
+- **Verification:** 361 standard Linux tests and the full software Vulkan/FFmpeg matrix passed. At 24, 25, 30 and 60 fps, the fixture exported exactly 12 frames numbered 7–18 to PNG/EXR, verified every decoded MP4 video timestamp and duration, detected the frame-11 camera cut, and extracted two correctly timed caption cues, including Telugu text. At each rate, decoded AAC crossed the signal threshold 6 samples (0.125 ms at 48 kHz) after the authored start in this fixture. This is not a general hardware latency benchmark. Windows/P1000 were not tested.
+- Reference: [Epic's Subtitles and Closed Captions](https://dev.epicgames.com/documentation/unreal-engine/subtitles-and-closed-captions-plugin-in-unreal-engine). Rust3D's SRT cues are likewise independent of audio, but it does not yet provide a native caption track editor.
+
+### Pass 08 implementation
+
+- **EX-10 · HDR and compositing plates.** EXR can now read the linear half-float render target before display grading, with optional transparent sky and premultiplied coverage. The old display-graded option remains the default. Linear EXR carries Rec.709/sRGB chromaticities and supports 4× MSAA, 125% Render Scale and sampled shutter accumulation. Transparent plates retain scene lighting but omit sky and fog, and reject Water Lake. Linear modes reject fast vector blur and display composites; PNG and MP4 remain opaque.
+- **EX-10 · SDR metadata.** MP4 explicitly converts full-range RGB to limited-range BT.709 YCbCr, retains the renderer's sRGB transfer, and records these properties in the coded stream and MP4 color box. Encoder settings alone were not sufficient to preserve primaries and transfer on the Linux FFmpeg build.
+- Reference: [Epic Movie Render Queue formats and color output](https://dev.epicgames.com/documentation/unreal-engine/cinematic-render-settings-and-formats-in-unreal-engine) and [FFmpeg filters](https://ffmpeg.org/ffmpeg-filters.html).
+- **Verification:** 363 standard Linux tests passed. The software Vulkan/FFmpeg fixture independently decoded EXRs and MP4: peak linear value 4.000 in both frames; background alpha 0, solid alpha 1, and premultiplied edge alpha 0.135 with red 0.540 at 4× MSAA plus 125% scale and four shutter samples. The opaque Half EXR retained its sky and HDR values, the legacy EXR stayed bounded to SDR, and the MP4 recorded limited-range BT.709 plus sRGB transfer. Decoded MP4 mean error against the matching PNG was 3.002/255 per RGB channel (lossy encode, one fixture). P1000/Windows were not exercised.
+
+### GPU instancing follow-up
+
+- **Repeated static meshes.** Enable the optional GPU Instancing switch from Viewport Performance, or save it as a project default. The viewport groups matching geometry and material revisions, writes compact per-instance transform records, and issues one draw per visible material section. Individual actors and editing remain unchanged. Special views, shadow and movie passes, selected objects, skinned meshes, meshes with blended sections, and chunked terrain are not batched.
+- **Scope and reference:** this targets the draw submission bottleneck addressed by [Unreal's Instanced Static Mesh component](https://dev.epicgames.com/documentation/unreal-engine/instanced-static-mesh-component-in-unreal-engine). Rust3D uses a native, opt-in viewport path without converting actors to that authoring model. Draw count is not a frame-time claim: the P1000 benchmark and the broader PF items remain open.
+- **Verification:** 364 standard tests passed. In software Vulkan with 100 visible objects (including a mesh with two material sections), main-pass draws fell from 180 to 3 with identical images and triangle counts, with and without 4× MSAA. A shifted camera culled some objects and gave 150 → 3 draws with the same pixels. Actor-ID output was unchanged. Windows/P1000 frame time and hardware rendering are not covered.

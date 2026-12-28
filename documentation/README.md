@@ -21,6 +21,7 @@
 | [Animation Blueprints](animation-blueprints.md) | 1D clip blending from a timeline signal |
 | [Widget Blueprint Studio](widget-blueprints.md) | Widget layout, visual scripting and interactive preview |
 | [UE5 gap checklist progress](ue5-gap-progress.md) | Original checklist, verified items, remaining work |
+| [Production readiness](production-readiness.md) | Prioritized cinematic release gates and acceptance checks |
 | [Architecture and testing](development.md) | Source map, build checks and contributions |
 | [Licensing and assets](licensing.md) | License scope and third-party notices |
 

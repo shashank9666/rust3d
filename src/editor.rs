@@ -278,6 +278,7 @@ pub struct Editor {
     gizmo: gizmo::Gizmo,
     show_sequencer: bool,
     selected_animation_section: Option<(usize, crate::rig::Section)>,
+    selected_animation_group: Option<(usize, Vec<crate::rig::Section>)>,
     game_view: bool,
     show_transform_curves: bool,
     dope_sheet: sequencer::DopeSheetUi,
@@ -926,6 +927,7 @@ impl Editor {
             gizmo: Default::default(),
             show_sequencer: false,
             selected_animation_section: None,
+            selected_animation_group: None,
             game_view: false,
             show_transform_curves: false,
             dope_sheet: Default::default(),
@@ -3283,6 +3285,7 @@ impl Editor {
                 self.gpu.temporal_aa = performance.temporal_aa;
                 self.gpu.msaa4 = performance.msaa4;
                 self.gpu.occlusion_enabled = performance.occlusion_enabled;
+                self.gpu.set_gpu_instancing(performance.gpu_instancing);
                 self.gpu.draw_distance = performance.draw_distance;
                 if performance.realtime {
                     ctx.request_repaint_after(std::time::Duration::from_secs_f64(
@@ -3967,9 +3970,10 @@ impl Editor {
         }
     }
 
-    pub(crate) fn finish_project_switch(&mut self) {
+    pub(crate) fn finish_project_switch(&mut self, recovery_source: Option<(&std::path::Path, &crate::project::Level)>) {
         self.dialogue_preview.stop();
-        self.finish_autosave(false);
+        let preserve = recovery_source.is_some_and(|(root, level)| self.project.root == root && &self.project.level == level);
+        if !preserve { self.finish_autosave(false); }
     }
 
     pub(crate) fn project_request(&mut self) -> Option<Page> {

@@ -72,7 +72,7 @@ impl SceneActorKind {
         let camera = CameraSettings {
             fov_deg: 45.,
             aperture: 2.8,
-            focus_distance: 10.,
+            focus_distance: default_camera_focus_distance(),
             lens: None,
             depth_of_field: false,
             focus_blur_scale: 1.,
@@ -200,12 +200,15 @@ fn orbit_view_from_basis(
     })
 }
 
+fn default_camera_focus_distance() -> f32 { 10. }
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CameraSettings {
     /// Vertical field of view in degrees.
     pub fov_deg: f32,
     pub aperture: f32,
+    #[serde(default = "default_camera_focus_distance")]
     pub focus_distance: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lens: Option<CineLens>,
@@ -1861,6 +1864,8 @@ struct Manifest {
     actors: Vec<Actor>,
     #[serde(default, skip_serializing_if = "is_false")]
     external_actors: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_actor_snapshot: Option<ExternalActorSnapshot>,
     #[serde(default, skip_serializing_if = "WorldMetadata::is_empty")]
     world: WorldMetadata,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1895,6 +1900,90 @@ struct AssetRef {
     builtin: Option<Builtin>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     material_overrides: std::collections::BTreeMap<usize, crate::mesh::MaterialParams>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MissingContentAsset {
+    root: PathBuf,
+    manifest: PathBuf,
+    pub(crate) file: String,
+}
+impl std::fmt::Display for MissingContentAsset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Missing project asset Content/{}", self.file)
+    }
+}
+impl std::error::Error for MissingContentAsset {}
+
+fn asset_leaf(name: &str) -> Result<&Path> {
+    let leaf = Path::new(name);
+    ensure!(leaf.file_name() == Some(leaf.as_os_str()) && !name.contains([':', '\\', '/'])
+        && !name.starts_with('.') && name.len() <= 255 && !name.chars().any(char::is_control),
+        "invalid project asset path");
+    Ok(leaf)
+}
+
+impl MissingContentAsset {
+    /// Restore owned asset files from the project's original moved Content
+    /// folder. No scene bytes, asset indices or source files are changed.
+    pub(crate) fn restore_from(&self, donor: &Path) -> Result<usize> {
+        const MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+        let donor = donor.canonicalize().context("Choose the project's original Content folder")?;
+        ensure!(donor.is_dir(), "Choose a folder, not a file");
+        let content = self.root.join("Content");
+        ensure!(donor != content, "Choose the moved Content folder, not this project's Content");
+        let manifest_path = self.root.join(&self.manifest);
+        let parent = manifest_path.parent().context("Missing scene manifest directory")?;
+        ensure!(self.root.canonicalize()? == self.root && parent.canonicalize()? == parent,
+            "Project path changed; reopen the project before restoring files");
+        let (manifest, original) = Project::read_manifest(&manifest_path)?;
+        let mut missing = std::collections::BTreeSet::new();
+        for item in manifest.assets.iter().filter(|item| item.builtin.is_none()) {
+            let leaf = asset_leaf(&item.file)?;
+            match content.join(leaf).symlink_metadata() {
+                Ok(_) => {},
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => { missing.insert(leaf.to_owned()); },
+                Err(err) => return Err(err).context("Check existing project assets"),
+            }
+        }
+        ensure!(!missing.is_empty(), "The missing assets are back on disk. Open the project again.");
+        let staged = tempfile::Builder::new().prefix(".relink-").tempdir_in(&self.root)?;
+        let mut total = 0;
+        for leaf in &missing {
+            let source = donor.join(leaf);
+            ensure!(source.symlink_metadata().is_ok_and(|m| m.is_file()),
+                "Selected folder does not contain the original {}", leaf.display());
+            let reader = fs::File::open(source)?;
+            let mut copy = fs::OpenOptions::new().write(true).create_new(true)
+                .open(staged.path().join(leaf))?;
+            total += std::io::copy(&mut reader.take(MAX_BYTES - total + 1), &mut copy)?;
+            ensure!(total <= MAX_BYTES, "Relinking exceeds the 2 GiB staging limit");
+            copy.sync_all()?;
+        }
+        // Validate the full saved level (including actor and retarget references)
+        // with the staged files before touching the live Content directory.
+        let _ = Project::open_manifest_with_assets(&self.root, &self.manifest, false, Some(staged.path()))
+            .context("The supplied files do not reopen the saved level")?;
+        ensure!(Project::read_manifest(&manifest_path)?.1 == original,
+            "Saved level changed during relinking; no files were published");
+        match fs::create_dir(&content) {
+            Ok(()) => {},
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {},
+            Err(err) => return Err(err).context("Restore project Content directory"),
+        }
+        ensure!(content.symlink_metadata()?.is_dir() && content.canonicalize()? == content,
+            "Project Content must be a real directory inside the project");
+        let mut restored = 0;
+        for leaf in &missing {
+            // Atomic, same-volume, no-clobber publication. Previously restored
+            // files remain usable if a later filesystem operation fails.
+            tempfile::TempPath::try_from_path(staged.path().join(leaf))?
+                .persist_noclobber(content.join(leaf))
+                .with_context(|| format!("Could not restore {} ({restored} files restored; no existing files replaced)", leaf.display()))?;
+            restored += 1;
+        }
+        Ok(restored)
+    }
 }
 
 pub(crate) const OUTDOOR_ACTORS: [(SceneActorKind, &str); 5] = [
@@ -2163,15 +2252,49 @@ impl Project {
         Self::open_manifest(root, Self::MANIFEST, true)
     }
 
+    fn read_manifest(path: &Path) -> Result<(Manifest, Vec<u8>)> {
+        let metadata = path.symlink_metadata()?;
+        ensure!(metadata.is_file() && metadata.len() <= Self::MAX_MANIFEST,
+            "scene manifest is not a regular file or is too large");
+        let mut bytes = Vec::new();
+        fs::File::open(path)?.take(Self::MAX_MANIFEST + 1).read_to_end(&mut bytes)
+            .context("read scene manifest bytes")?;
+        ensure!(bytes.len() as u64 <= Self::MAX_MANIFEST, "scene manifest is too large");
+        let json = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+        let manifest: Manifest = serde_json::from_slice(json).context("read scene manifest")?;
+        ensure!(manifest.version == 1, "Unsupported scene manifest version {}", manifest.version);
+        ensure!(manifest.assets.len() <= 256 && manifest.actors.len() <= 1024, "unsupported scene size");
+        Ok((manifest, bytes))
+    }
+
     fn open_manifest(root: &Path, name: impl AsRef<Path>, allow_missing: bool) -> Result<Self> {
+        Self::open_manifest_with_assets(root, name.as_ref(), allow_missing, None)
+    }
+
+    fn open_manifest_with_assets(
+        root: &Path, name: &Path, allow_missing: bool, staged_assets: Option<&Path>,
+    ) -> Result<Self> {
         if allow_missing {
             fs::create_dir_all(root).context("create project directory")?;
         }
         let root = root.canonicalize()?;
-        fs::create_dir_all(root.join("Content"))?;
-        let content = root.join("Content").canonicalize()?;
-        if content.parent() != Some(root.as_path()) {
-            bail!("project Content must be a directory inside the project");
+        let manifest = match Self::read_manifest(&root.join(name)) {
+            Ok((manifest, _)) => Some(manifest),
+            Err(err) if allow_missing && err.downcast_ref::<std::io::Error>()
+                .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) => None,
+            Err(err) => return Err(err),
+        };
+        let content = root.join("Content");
+        if allow_missing && manifest.is_none() {
+            fs::create_dir(&content).or_else(|err| {
+                if err.kind() == std::io::ErrorKind::AlreadyExists { Ok(()) } else { Err(err) }
+            })?;
+        }
+        match content.symlink_metadata() {
+            Ok(meta) => ensure!(meta.is_dir() && content.canonicalize()? == content,
+                "project Content must be a real directory inside the project"),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {},
+            Err(err) => return Err(err).context("read Content directory"),
         }
         let mut project = Self {
             root,
@@ -2190,32 +2313,12 @@ impl Project {
             terrain: None,
             world: WorldMetadata::default(),
         };
-        let manifest = match fs::File::open(project.root.join(name.as_ref())) {
-            Ok(file) => file,
-            Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(project)
-            }
-            Err(err) => return Err(err).context("open scene manifest"),
-        };
-        let metadata = manifest.metadata()?;
-        ensure!(
-            metadata.is_file() && metadata.len() <= Self::MAX_MANIFEST,
-            "scene manifest is not a regular file or is too large"
-        );
-        let mut data = Vec::new();
-        manifest.take(Self::MAX_MANIFEST + 1).read_to_end(&mut data)
-            .context("read scene manifest bytes")?;
-        ensure!(data.len() as u64 <= Self::MAX_MANIFEST, "scene manifest is too large");
-        // Windows tools can prepend a UTF-8 BOM. Strip only that marker;
-        // malformed JSON still reports the original parse error.
-        let json = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&data);
-        let manifest: Manifest = serde_json::from_slice(json).context("read scene manifest")?;
-        if manifest.version != 1 || manifest.assets.len() > 256 || manifest.actors.len() > 1024 {
-            bail!("unsupported manifest version or scene size");
-        }
+        let Some(manifest) = manifest else { return Ok(project); };
+        ensure!(manifest.external_actor_snapshot.is_none() || (manifest.external_actors && manifest.actors.is_empty()),
+            "Invalid external actor snapshot manifest");
         let manifest_actors = if manifest.external_actors && manifest.actors.is_empty() {
-            let lvl = Level::from_manifest_path(name.as_ref());
-            load_external_actors(&project.root, &lvl)?
+            let lvl = Level::from_manifest_path(name);
+            load_external_actors(&project.root, &lvl, manifest.external_actor_snapshot.as_ref())?
         } else {
             manifest.actors
         };
@@ -2273,20 +2376,23 @@ impl Project {
                     .push(builtin.asset(item.name, project.terrain.as_ref()));
                 continue;
             }
-            let leaf = Path::new(&item.file);
-            if item.name.trim().is_empty()
-                || leaf.file_name() != Some(leaf.as_os_str())
-                || item.file.contains([':', '\\', '/'])
-            {
-                bail!("invalid project asset entry");
-            }
-            let full = content
-                .join(leaf)
-                .canonicalize()
-                .with_context(|| format!("locate {}", item.name))?;
-            if full.parent() != Some(content.as_path()) {
-                bail!("asset points outside project Content");
-            }
+            let leaf = asset_leaf(&item.file)?;
+            ensure!(!item.name.trim().is_empty(), "invalid project asset name");
+            let requested = content.join(leaf);
+            let full = match requested.symlink_metadata() {
+                Ok(_) => {
+                    let full = requested.canonicalize().with_context(|| format!("locate {}", item.name))?;
+                    ensure!(full.parent() == Some(content.as_path()), "asset points outside project Content");
+                    full
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => match staged_assets {
+                    Some(staged) => staged.join(leaf),
+                    None => return Err(MissingContentAsset {
+                        root: project.root.clone(), manifest: name.to_path_buf(), file: item.file,
+                    }.into()),
+                },
+                Err(err) => return Err(err).with_context(|| format!("locate {}", item.name)),
+            };
             let mut mesh = import::load(&full).with_context(|| format!("load {}", item.name))?;
             if item.file.ends_with(".bvh") { set_bvh_name(&mut mesh, &item.name); }
             for (&slot, &edits) in &item.material_overrides {
@@ -2342,9 +2448,9 @@ impl Project {
         &mut self,
         asset: usize,
         slot: usize,
-        edits: crate::mesh::MaterialParams,
+        mut edits: crate::mesh::MaterialParams,
     ) -> Result<()> {
-        ensure!(edits.valid(), "invalid material values");
+        let previous = self.material_overrides.get(&asset).and_then(|slots| slots.get(&slot)).copied();
         let asset_ref = self
             .assets
             .get_mut(asset)
@@ -2358,6 +2464,21 @@ impl Project {
             .materials
             .get_mut(slot)
             .context("select a material slot")?;
+        // Only persist newly authored advanced fields. Changing roughness
+        // must not turn every imported PBR factor into a permanent override.
+        let current = crate::mesh::MaterialParams::from_material(material);
+        macro_rules! retain_override {
+            ($field:ident) => {
+                if edits.$field.is_none() || edits.$field == current.$field {
+                    edits.$field = previous.and_then(|saved| saved.$field);
+                }
+            };
+        }
+        retain_override!(alpha);
+        retain_override!(emissive);
+        retain_override!(occlusion_strength);
+        retain_override!(clearcoat);
+        ensure!(edits.valid(), "invalid material values");
         edits.apply(material);
         self.material_overrides
             .entry(asset)
@@ -2611,8 +2732,14 @@ impl Project {
         if !import::EXTENSIONS.contains(&ext.as_str()) {
             bail!("choose a .glb, .gltf, .vrm, .vrma, .bvh, .fbx, or .obj file");
         }
-        let content = self.root.join("Content").canonicalize()?;
-        if content.parent() != Some(self.root.as_path()) {
+        let content_folder = self.root.join("Content");
+        match fs::create_dir(&content_folder) {
+            Ok(()) => {},
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {},
+            Err(err) => return Err(err).context("Create project Content directory"),
+        }
+        let content = content_folder.canonicalize()?;
+        if content != content_folder {
             bail!("invalid project Content directory");
         }
         let saved_ext = if ext == "gltf" { "glb" } else { &ext };
@@ -2693,6 +2820,17 @@ impl Project {
             .assets
             .get(actor.asset)
             .context("invalid actor asset index")?;
+        if !actor.animation_sections.is_empty() {
+            let root = self.assets.get(actor.asset).and_then(|a| a.mesh.rig.as_ref())
+                .with_context(|| format!("Actor {:?} has animation clips but no rig", actor.name))?;
+            let clips = &actor.animation_sections;
+            ensure!(clips.iter().all(|s| s.playback.clip < root.clips.len()),
+                "Actor {:?} has a missing animation clip reference", actor.name);
+            ensure!(clips.iter().all(|s| s.start() < s.end && s.end <= crate::sequence::MAX_LAST_FRAME + 1),
+                "Actor {:?} has an empty, inverted, or out-of-bounds animation clip range", actor.name);
+            ensure!(root.valid_sections(clips),
+                "Actor {:?} has invalid clip timing or an unsupported overlap", actor.name);
+        }
         ensure!(
             !asset.animation_only() && !actor.name.trim().is_empty()
                 && actor.position.is_finite()
@@ -2720,12 +2858,6 @@ impl Project {
                     .rig
                     .as_ref()
                     .is_some_and(|r| p.valid(r)))
-                && (actor.animation_sections.is_empty()
-                    || asset
-                        .mesh
-                        .rig
-                        .as_ref()
-                        .is_some_and(|r| r.valid_sections(&actor.animation_sections)))
                 && actor.foot_keys.iter().all(|(&foot, keys)| {
                     !keys.is_empty() && asset.mesh.rig.as_ref().is_some_and(|r| r.supports_foot(foot))
                         && keys.iter().all(|(&frame, &key)| {
@@ -3218,10 +3350,32 @@ impl Project {
     }
 
     fn write_manifest(&self, name: &Path, skip_unchanged: bool, new_only: bool) -> Result<bool> {
+        self.write_manifest_with(name, skip_unchanged, new_only, |file, data| {
+            file.write_all(data)?;
+            Ok(())
+        })
+    }
+
+    fn write_manifest_with(
+        &self, name: &Path, skip_unchanged: bool, new_only: bool,
+        write: impl FnOnce(&mut fs::File, &[u8]) -> Result<()>,
+    ) -> Result<bool> {
         Self::validate_viewport_bookmarks(&self.viewport_bookmarks)?;
         if name.components().count() > 1 {
             self.level_directory(true)?;
         }
+        let path = self.root.join(name);
+        let protected = !new_only && !skip_unchanged;
+        let original = if protected {
+            match path.symlink_metadata() {
+                Ok(_) => Some(Self::read_manifest(&path)
+                    .context("Refusing to overwrite an unreadable or unsupported save; use Save Current Level As")?.1),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => return Err(err).context("Check existing scene before saving"),
+            }
+        } else {
+            None
+        };
         Self::validate_simulation_budget(&self.actors)?;
         for actor in &self.actors {
             self.validate_actor(actor)?;
@@ -3231,14 +3385,14 @@ impl Project {
         self.widget_blueprint.validate()?;
         self.widget_blueprint.validate_actors(self.actors.len())?;
         ensure!(self.world.partition.valid(), "invalid world partition configuration");
-        let is_recovery = name.to_string_lossy().contains("autosave");
+        let level = Level::from_manifest_path(name);
+        let is_recovery = name == level.manifest(true);
         let mut world_copy = self.world.clone();
         let mut actors_copy = self.actors.clone();
-        let use_ofpa = !is_recovery && world_copy.ofpa_enabled;
-        if use_ofpa {
-            let level = Level::from_manifest_path(name);
-            save_external_actors(&self.root, &level, &mut actors_copy, &mut world_copy)?;
-        }
+        let use_ofpa = !is_recovery && world_copy.ofpa_enabled && !actors_copy.is_empty();
+        let staged = use_ofpa.then(|| {
+            stage_external_actors(&self.root, &level, &mut actors_copy, &mut world_copy)
+        }).transpose()?;
         let manifest = Manifest {
             version: 1,
             assets: self
@@ -3258,6 +3412,7 @@ impl Project {
                 .collect(),
             actors: if use_ofpa { Vec::new() } else { actors_copy },
             external_actors: use_ofpa,
+            external_actor_snapshot: staged.as_ref().map(|stage| stage.snapshot.clone()),
             world: world_copy,
             retargeted: self.retargeted.clone(),
             outliner_folders: self.outliner_folders.clone(),
@@ -3275,7 +3430,6 @@ impl Project {
             data.len() as u64 <= Self::MAX_MANIFEST,
             "scene manifest exceeds 8 MiB; remove unused animation tracks or assets before saving"
         );
-        let path = self.root.join(name);
         if skip_unchanged {
             if let Ok(metadata) = path.symlink_metadata() {
                 if metadata.is_file() && metadata.len() == data.len() as u64 {
@@ -3294,13 +3448,18 @@ impl Project {
             }
         }
         let mut file = tempfile::NamedTempFile::new_in(path.parent().context("scene directory")?)?;
-        file.write_all(&data)?;
+        write(file.as_file_mut(), &data).context("write staged scene manifest")?;
         file.as_file().sync_all()?;
-        if new_only {
+        if new_only || (protected && original.is_none()) {
             file.persist_noclobber(path).context("create level without overwriting")?;
         } else {
+            if let Some(original) = original {
+                let current = Self::read_manifest(&path).context("Saved scene changed during Save")?.1;
+                ensure!(current == original, "Saved scene changed during Save; kept the current file");
+            }
             file.persist(path).context("save scene manifest")?;
         }
+        if let Some(stage) = staged { stage.published(); }
         Ok(true)
     }
 }
@@ -3308,6 +3467,216 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_focus_distance_defaults_and_named_saves_protect_unreadable_originals() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let mut project = Project::create(folder.path(), "Legacy Camera")?;
+        let cam = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::ZERO)?;
+        project.save()?;
+        let file = project.root.join(Project::MANIFEST);
+        let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
+        let camera = legacy["actors"][cam]["scene"]["settings"].as_object_mut()
+            .context("expected legacy camera record")?;
+        assert!(camera.remove("focus_distance").is_some());
+        let legacy = serde_json::to_vec(&legacy)?;
+        fs::write(&file, &legacy)?;
+        let open = Project::open_existing(&project.root)?;
+        let Some(SceneActor::CineCamera(settings)) = open.actors[cam].scene else { bail!("missing camera") };
+        assert_eq!(settings.focus_distance, default_camera_focus_distance());
+        assert_eq!(fs::read(&file)?, legacy, "opening older files must not migrate them on disk");
+        open.save()?;
+        assert!(String::from_utf8(fs::read(&file)?)?.contains("focus_distance"));
+        let named = Level::named("Alternate")?;
+        open.write_new_level(&named, false)?;
+        let alt_path = open.root.join(named.manifest(false));
+        let alternate = open.open_level(&named, false)?;
+        let mut future: serde_json::Value = serde_json::from_slice(&fs::read(&alt_path)?)?;
+        future["version"] = 987.into();
+        let unsupported = serde_json::to_vec(&future)?;
+        fs::write(&alt_path, &unsupported)?;
+        for (path, bytes, opened) in [
+            (&file, b"{unreadable".as_slice(), &open), (&alt_path, unsupported.as_slice(), &alternate)
+        ] {
+            fs::write(path, bytes)?;
+            let error = opened.save().expect_err("save must not overwrite unreadable or future manifests");
+            assert!(format!("{error:#}").contains("Refusing to overwrite"));
+            assert_eq!(fs::read(path)?, bytes);
+        }
+        alternate.write_new_level(&Level::named("Safe Alternate Copy")?, false)?;
+        assert_eq!(fs::read(&alt_path)?, unsupported);
+        Ok(())
+    }
+
+    #[test]
+    fn relink_restores_moved_content_without_rewriting_any_level_or_asset_reference() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::create(dir.path(), "Moved Assets")?;
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/two-joint-arm.glb");
+        let asset = project.import(&src)?;
+        let actor = project.place(asset)?;
+        project.actors[actor].animation_sections.push(crate::rig::Section {
+            playback: crate::rig::Playback::new(0), end: 15,
+        });
+        project.save()?;
+        let alt = Level::named("Alternate")?;
+        project.write_new_level(&alt, false)?;
+        let main_path = project.root.join(Project::MANIFEST);
+        let alt_path = project.root.join(alt.manifest(false));
+        let original_main = fs::read(&main_path)?;
+        let original_alt = fs::read(&alt_path)?;
+        let leaf = &project.assets[asset].file;
+        let content = project.root.join("Content");
+        let bytes = fs::read(content.join(leaf))?;
+        let donor = dir.path().join("Moved Content");
+        fs::rename(&content, &donor)?;
+        let missing = project.open_level(&alt, false).err().context("expected broken link")?
+            .downcast::<MissingContentAsset>()?;
+        assert_eq!(&missing.file, leaf);
+        assert!(!content.exists(), "opening a missing project must not create an empty asset folder");
+        let wrong = dir.path().join("Wrong donor");
+        fs::create_dir(&wrong)?;
+        fs::write(wrong.join(leaf), b"not an authentic glb")?;
+        assert!(missing.restore_from(&wrong).is_err());
+        assert!(!content.exists());
+        assert_eq!(missing.restore_from(&donor)?, 1);
+        assert_eq!(fs::read(content.join(leaf))?, bytes);
+        assert_eq!(fs::read(donor.join(leaf))?, bytes);
+        assert_eq!(fs::read(main_path)?, original_main);
+        assert_eq!(fs::read(alt_path)?, original_alt);
+        assert!(missing.restore_from(&donor).is_err(), "repeat must not overwrite");
+        for reopened in [Project::open_existing(&project.root)?, project.open_level(&alt, false)?] {
+            assert_eq!(&reopened.assets[asset].file, leaf);
+            assert_eq!(reopened.actors[actor].asset, asset);
+            assert_eq!(reopened.actors[actor].animation_sections, project.actors[actor].animation_sections);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn saving_refuses_an_on_disk_edit_between_staging_and_commit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::create(dir.path(), "Concurrent Edit")?;
+        let path = project.root.join(Project::MANIFEST);
+        let mut updated: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        updated["sequence"]["fps"] = 30.into();
+        let updated = serde_json::to_vec(&updated)?;
+        project.place_scene_actor(SceneActorKind::Empty, Vec3::ZERO)?;
+        let error = project.write_manifest_with(Path::new(Project::MANIFEST), false, false, |f, bytes| {
+            f.write_all(bytes)?;
+            fs::write(&path, &updated)?;
+            Ok(())
+        }).unwrap_err();
+        assert!(format!("{error:#}").contains("Saved scene changed during Save"), "{error:#}");
+        assert_eq!(fs::read(&path)?, updated);
+        assert_eq!(Project::open_existing(&project.root)?.sequence.fps, 30);
+        Ok(())
+    }
+
+    #[test]
+    fn project_refuses_bad_clip_ranges_references_and_triple_overlap_without_repair() -> Result<()> {
+        use crate::rig::{Playback, Section};
+        let folder = tempfile::tempdir()?;
+        let mut project = Project::create(folder.path(), "Clip validation")?;
+        let asset = project.import(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/two-joint-arm.glb"))?;
+        let actor = project.place(asset)?;
+        let section = |start_frame, end, clip| Section {
+            playback: Playback { start_frame, ..Playback::new(clip) }, end,
+        };
+        project.actors[actor].animation_sections = vec![section(0, 24, 0)];
+        project.save()?;
+        let path = project.root.join(Project::MANIFEST);
+        let valid: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let cases = [
+            (vec![section(10, 5, 0)], "inverted"),
+            (vec![section(0, 24, usize::MAX)], "missing animation clip"),
+            (vec![section(0, 24, 0), section(4, 30, 0), section(8, 36, 0)], "overlap"),
+        ];
+        for (clips, message) in cases {
+            let mut data = valid.clone();
+            data["actors"][actor]["animation_sections"] = serde_json::to_value(clips)?;
+            let corrupt = serde_json::to_vec(&data)?;
+            fs::write(&path, &corrupt)?;
+            let result = Project::open_existing(&project.root);
+            assert!(result.is_err_and(|e| format!("{e:#}").contains(message)), "expected {message}");
+            assert_eq!(fs::read(&path)?, corrupt, "open must not silently repair a source file");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_scene_save_keeps_manifest_and_its_external_actor_generation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for ofpa in [false, true] {
+            let mut project = Project::create(dir.path(), if ofpa { "OFPA" } else { "Inline" })?;
+            project.world.ofpa_enabled = ofpa;
+            let kept = project.place_scene_actor(SceneActorKind::Empty, Vec3::ZERO)?;
+            project.actors[kept].name = "Original".into();
+            project.place_scene_actor(SceneActorKind::PointLight, Vec3::X)?;
+            project.save()?;
+            let path = project.root.join(Project::MANIFEST);
+            let old = fs::read(&path)?;
+            project.actors[kept].name = "Edit".into();
+            project.actors.pop();
+            project.save_recovery()?;
+            for failure in [std::io::ErrorKind::StorageFull, std::io::ErrorKind::PermissionDenied] {
+                let error = project.write_manifest_with(Path::new(Project::MANIFEST), false, false,
+                    |file, data| {
+                        if failure == std::io::ErrorKind::StorageFull {
+                            file.write_all(&data[..data.len()/2])?;
+                        }
+                        Err(std::io::Error::from(failure).into())
+                    }).unwrap_err();
+                assert!(format!("{error:#}").contains("write staged scene manifest"));
+                assert_eq!(fs::read(&path)?, old);
+            }
+            let reopen = Project::open_existing(&project.root)?;
+            assert_eq!(reopen.actors.len(), 2, "old actor deletion was not published");
+            assert_eq!(reopen.actors[kept].name, "Original");
+            assert_eq!(Project::open_recovery(&project.root)?.actors[kept].name, "Edit");
+            if ofpa {
+                assert_eq!(fs::read_dir(external_actors_dir(&project.root, &Level::Main))?.count(), 1);
+            }
+            project.save()?;
+            let newer = Project::open_existing(&project.root)?;
+            assert_eq!(newer.actors.len(), 1);
+            assert_eq!(newer.actors[kept].name, "Edit");
+            if ofpa {
+                // Backups that still reference the old generation remain readable.
+                let snapshot: Manifest = serde_json::from_slice(&old)?;
+                let actors = load_external_actors(&project.root, &Level::Main, snapshot.external_actor_snapshot.as_ref())?;
+                assert_eq!(actors.len(), 2);
+                assert_eq!(actors[kept].name, "Original");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_external_actors_open_and_migrate_without_rewriting_old_files() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let mut project = Project::create(folder.path(), "Legacy OFPA")?;
+        project.world.ofpa_enabled = true;
+        project.place_scene_actor(SceneActorKind::Empty, Vec3::ZERO)?;
+        project.save()?;
+        let manifest = project.root.join(Project::MANIFEST);
+        let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+        let snapshot = legacy.as_object_mut().unwrap().remove("external_actor_snapshot").unwrap();
+        let base = external_actors_dir(&project.root, &Level::Main);
+        let generation = base.join(snapshot["directory"].as_str().unwrap());
+        let actor = fs::read_dir(generation)?.next().unwrap()?;
+        let fixed = base.join(actor.file_name());
+        fs::copy(actor.path(), &fixed)?;
+        let original = fs::read(&fixed)?;
+        fs::write(&manifest, serde_json::to_vec_pretty(&legacy)?)?;
+        let mut opened = Project::open_existing(&project.root)?;
+        assert_eq!(opened.actors.len(), 1);
+        opened.actors[0].name = "Migrated".into();
+        opened.save()?;
+        assert_eq!(fs::read(fixed)?, original);
+        assert_eq!(Project::open_existing(&project.root)?.actors[0].name, "Migrated");
+        Ok(())
+    }
+
     #[test]
     fn viewport_bookmarks_round_trip_without_changing_legacy_manifests() -> Result<()> {
         use crate::viewport::{OrbitCamera, Projection, ViewConfig, ViewportBookmark};

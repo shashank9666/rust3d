@@ -708,6 +708,8 @@ impl Editor {
     // OFPA & Git Source Control (#75)
     // -------------------------------------------------------------------------
     pub(super) fn set_ofpa_enabled(&mut self, enabled: bool) -> Result<usize> {
+        let previous_world = self.project.world.clone();
+        let previous_uids: Vec<_> = self.project.actors.iter().map(|actor| actor.world.uid).collect();
         self.project.world.ofpa_enabled = enabled;
         if enabled {
             for actor in &mut self.project.actors {
@@ -716,7 +718,13 @@ impl Editor {
                 }
             }
         }
-        self.project.save()?;
+        if let Err(error) = self.project.save() {
+            self.project.world = previous_world;
+            for (actor, uid) in self.project.actors.iter_mut().zip(previous_uids) {
+                actor.world.uid = uid;
+            }
+            return Err(error);
+        }
         let count = if enabled {
             self.project.actors.len()
         } else {
@@ -1067,7 +1075,9 @@ mod tests {
         project.world.ofpa_enabled = true;
         project.save()?;
         let ext = external_actors_dir(&project.root, &Level::Main);
-        let count = std::fs::read_dir(&ext)?
+        let generations: Vec<_> = std::fs::read_dir(&ext)?.collect::<std::io::Result<_>>()?;
+        assert_eq!(generations.len(), 1);
+        let count = std::fs::read_dir(generations[0].path())?
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().ends_with(".actor.json"))
             .count();

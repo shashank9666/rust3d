@@ -40,11 +40,14 @@ fn main() -> eframe::Result {
     let launch_time = std::time::Instant::now();
     let mut path = None;
     let mut mrq_queue = None;
+    let mut resume_frames = false;
     let mut timing = false;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--startup-timing" {
             timing = true;
+        } else if arg == "--resume-frames" {
+            resume_frames = true;
         } else if arg == "--mrq" {
             let Some(q) = args.next() else {
                 eprintln!("Expected path to .mrq.json after --mrq.");
@@ -52,7 +55,7 @@ fn main() -> eframe::Result {
             };
             mrq_queue = Some(std::path::PathBuf::from(q));
         } else if arg == "--help" || arg == "-h" {
-            println!("Usage: rust3d [--startup-timing] [--mrq <queue.mrq.json>] [PROJECT_DIRECTORY_OR_SCENE_FILE]");
+            println!("Usage: rust3d [--startup-timing] [--mrq <queue.mrq.json> [--resume-frames]] [PROJECT_DIRECTORY_OR_SCENE_FILE]");
             return Ok(());
         } else if path.is_none() {
             path = Some(std::path::PathBuf::from(arg));
@@ -61,8 +64,12 @@ fn main() -> eframe::Result {
             std::process::exit(2);
         }
     }
+    if resume_frames && mrq_queue.is_none() {
+        eprintln!("--resume-frames requires --mrq.");
+        std::process::exit(2);
+    }
     if let Some(queue_path) = mrq_queue {
-        if let Err(err) = editor::run_headless_mrq(&queue_path, path.as_deref()) {
+        if let Err(err) = editor::run_headless_mrq(&queue_path, path.as_deref(), resume_frames) {
             eprintln!("MRQ batch render failed: {err:#}");
             std::process::exit(1);
         }

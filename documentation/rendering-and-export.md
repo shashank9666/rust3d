@@ -43,13 +43,57 @@ Open **Visibility & Anti-Aliasing** in the viewport performance menu and enable 
 
 This filter is preview-only and skips views using depth of field. It does not round mesh corners, fix faceted normals, or stabilize all textures during motion. Use geometry bevels or corrected normals for shape and shading problems; use **125% Render Scale** for spatial supersampling on export.
 
+Choose **4× Hardware MSAA** under **Default Viewport** to save it as the project's viewport default. It is exclusive with stationary temporal AA and the spatial edge filters in the viewport. On an unsupported adapter the saved preference is retained but the viewport uses single-sample rendering. The **Movie Export** MSAA setting is separate.
+
+Under **Rendering → Default Postprocessing**, project defaults also cover auto-exposure strength and EV bounds, screen-space reflections and maximum roughness, lens dirt, and outline intensity. Cameras and bounded Post Process Volumes can override these defaults. Lens dirt requires bloom; SSR only reflects visible screen data.
+
+### GPU instancing in the viewport
+
+Open **Viewport Performance → Visibility & Anti-Aliasing → GPU Instancing
+(static meshes)**. To keep it on when opening this project, use **Edit → Project
+Settings → Rendering → Default Viewport**. It defaults off in older projects.
+
+In Lit and Unlit views, visible copies of the same mesh revision share an
+instanced draw per opaque or alpha-masked material section. The same mesh can
+batch even if its actors are not adjacent in the Outliner. Actors keep their
+own transforms and selection; this does not merge meshes or reduce triangle
+counts. Frustum, distance and available occlusion culling still apply.
+
+Selected objects, meshes with blended sections, skinned meshes, chunked
+terrain, diagnostic views, shadow passes and movie export keep their existing
+draw paths. Leave the option off for coincident surfaces that depend on draw
+order. This is CPU-built batching with GPU instance draws, not GPU-driven
+culling, indirect draws or automatic LOD generation.
+
+
 ## Export
 
 1. Verify timeline fps and the first camera cut in the export range. Before the first cut, output can use the free camera captured at export start.
 2. Open **Export MP4** in Sequencer, or **Window → Cinematics → Movie Render Queue**. Set the inclusive frame range and a new destination.
-3. Use 1920×1080 for Full HD or 1080×1920 for vertical output. The root spatial AA option captures at 125% and resolves back to the chosen size. Both MP4 and PNG average pixel coverage in linear light before writing sRGB, which avoids a darker-than-intended blend on bright/dark edges. It does not turn on viewport temporal AA.
+3. Use 1920×1080 for Full HD, 1080×1920 for vertical, or **Custom Width × Height** for even output dimensions from 2 to 2048 on each axis. Capture can still be limited by the GPU, especially at 125% render scale. The root spatial AA option captures at 125% and resolves back to the chosen size. Both MP4 and PNG average pixel coverage in linear light before writing sRGB, which avoids a darker-than-intended blend on bright/dark edges. It does not turn on viewport temporal AA.
 4. In **Anti-Aliasing & Motion Blur**, choose **Sampled shutter** for the existing multi-render method, or **Fast motion vectors** to shade once and blur from camera and rigid-object motion. The shutter timing is clipped to the current shot; neither mode samples the previous camera across a cut.
 5. Export H.264 MP4 with FFmpeg or choose lossless PNG frames without FFmpeg. PNG sequences carry no audio; video includes dialogue if it overlaps the range. Editor guides and overlays do not render.
+
+Enable **4× MSAA (Hardware)** in **Anti-Aliasing & Motion Blur** to smooth geometry edges in the exported beauty pass, independently of viewport AA, render scale, and shutter sampling. EXR diagnostic passes such as depth and object IDs remain single-sample. An unsupported adapter blocks the requested MSAA job instead of quietly reducing quality. Presets and queued jobs remember the setting; older ones default to off.
+
+In **Batch Render Queue**, choose **Edit** on an existing job to update its destination, resolution, or inclusive frame range without changing its order or other render settings. Applying a changed job returns it to Pending; save the queue JSON to keep the edit across sessions.
+
+**Save Queue JSON** and **Load Queue JSON** keep job order, output destinations,
+inclusive frame ranges, and render overrides such as shutter samples, explicit
+MSAA, and EXR passes. While the batch runs, the export dialog shows the active
+job’s settings, not the settings left in the direct-export form. A newer
+unsupported queue version is reported rather than loaded with partial defaults.
+The live editor's Composure stack is not a saved per-job override.
+
+Render startup checks the frame range, output dimensions, shutter settings, and
+destination before capturing frames. It verifies the output directory with a
+temporary write and checks available space: EXR is uncompressed, so the engine
+can check a lower bound based on the selected channels and frame count. For
+compressed PNG and MP4, this is only a staging-space check, not a file-size
+prediction. Free space can change while rendering. An existing file, folder,
+or symbolic link is never replaced by an export.
+
+**Cancel Export** pauses the batch before publishing; completed jobs and pending jobs are kept. Use **Requeue** on a canceled, failed, interrupted, or partial job, then **Render Queue**. Retry starts from the first requested frame and will not overwrite a destination: edit the job to use a new destination if any output already exists. Cancellation is disabled once completed output is being published. A saved job left in Running is displayed as Interrupted when reopened, not silently rerun.
 
 **Ambient Occlusion (Render)** enables the same camera-depth effect as the
 viewport. It darkens diffuse indirect light around visible contacts; it does
@@ -79,6 +123,32 @@ unchanged by the motion-blur choice.
 **Quality > Cinematic Sun Shadows** is an optional MP4 and PNG export setting saved in named presets. With an active live directional shadow caster, it requests the same 2048 x 2048 shadow map and filter as the Cinematic viewport tier on supported GPUs. Existing presets and new exports default to 1024 x 1024. Camera insets and the Animation Editor follow viewport Shadows, not the export override. Render scale, baked shadows, spot lights and ambient occlusion are separate.
 
 **Cancel Export** stops FFmpeg even if it has stopped reading frames. Wait for cancellation to finish, then choose **Start Export** to retry the same unused path. Rust3D discards the partial MP4 and never overwrites an existing movie. If the GPU is still compiling shaders or reading back a frame, the editor must wait for that operation to return.
+
+### EXR color and transparency
+
+In **Movie Render Queue → Output → EXR (AOV) → EXR Beauty**, choose:
+- **Display-graded (legacy):** the existing 8-bit display image decoded back
+  to linear numbers. It keeps the finished look but cannot recover highlights
+  lost before export. It remains the default for old queue files.
+- **Scene-linear HDR:** pre-display RGBA in linear sRGB/Rec.709 primaries, with
+  D65 chromaticities in the EXR header. It retains rendered light and manual
+  camera exposure, including values above 1.0. Auto exposure, tone mapping,
+  grading/LUT, lens and display effects (including bloom, DOF and screen-space
+  reflections), widgets and Composure are not baked into this plate.
+- **Scene-linear HDR + transparent background:** the same HDR output with
+  premultiplied alpha. Sky, background/scene fog and aerial perspective are
+  omitted; environment lighting and reflections remain. The silhouette and
+  letterbox can be composited over another background. This option is not
+  available with visible Water Lake actors.
+
+Linear EXR supports Sampled shutter, 125% Render Scale, and 4× hardware MSAA.
+Fast motion vectors and display composites are rejected rather than silently
+substituted. Depth, normals, IDs and camera motion vectors are separate
+diagnostic channels with their existing meaning. Half and Float files
+currently come from the same half-float GPU capture. The beauty mode is saved
+in MRQ jobs (also editable per job), not in quality presets. PNG and MP4
+exports are opaque. H.264 MP4 uses SDR sRGB transfer, BT.709 primaries and
+YCbCr matrix, limited range and explicit metadata. This is not HDR video.
 
 ## Troubleshooting
 
@@ -153,3 +223,40 @@ When adjacent shadow checks disagree strongly, the renderer refines that
 interval against the same shadow map. It performs at most 16 extra
 visibility checks per ray, without more lighting samples or temporal noise.
 Very thin occluders can still fall between the initial samples.
+
+### Selectable MP4 captions
+
+In **Movie Render Queue → Output**, enter a project-relative **SRT captions** path
+such as `Content/captions.srt` when exporting MP4. Use UTF-8 SubRip with ordered,
+non-overlapping cues. The source file is read without changes; the movie gets a
+selectable text track rather than burned-in text. Player support and subtitle
+appearance depend on the player.
+
+Author cue times against frame zero of the timeline you are exporting: the source
+sequence for Sequencer output, or the **assembled edit** for Shot Edit output.
+Rust3D clips the cues to the inclusive export range, rebases them to movie time
+zero, and rounds inward to whole milliseconds. It does not remap source cues
+when you reorder shots. Each queue job saves its caption path; render-quality
+presets do not change it. PNG and EXR do not carry captions or audio.
+
+### Resume headless PNG or EXR sequences
+
+Save the main level and the render queue, then run:
+
+```powershell
+rust3d --mrq render-queue.mrq.json --resume-frames
+```
+
+Start with a fresh output folder under an existing parent. In this opt-in mode,
+Rust3D publishes each complete image without overwriting and keeps its receipt
+in a hidden `.rust3d-resume` folder. If interrupted while rendering, rerun the
+same command. It verifies the contiguous saved frames and starts at the first
+missing one. It fingerprints the saved scene plus Content, settings, LUT and
+light caches, jobs' render overrides, the executable, and the graphics adapter.
+If any of those change, or an existing frame fails verification, choose a new
+output folder. Keep the receipt folder as long as you may need to resume.
+
+This applies to the saved main level in headless mode. No resume for MP4 or
+unsaved editor state. Existing non-checkpoint folders are never adopted. Keep
+the project files stable while loading; the fingerprint check is not a project
+file lock. The original non-resumable export still publishes as a batch.

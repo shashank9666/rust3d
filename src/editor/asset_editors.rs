@@ -1,6 +1,6 @@
 //! Isolated static mesh and material-slot editors.
 use super::*;
-use crate::mesh::{Material, MaterialParams, Mesh, Primitive, TexCoords, Vertex};
+use crate::mesh::{MaterialAlpha, Material, MaterialParams, Mesh, Primitive, TexCoords, Vertex};
 use glam::Mat4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -560,13 +560,6 @@ fn material_inspector(ui: &mut egui::Ui, material: &Material, state: &mut AssetE
     ui.strong("Material Details");
     ui.separator();
     ui.label(&material.name);
-    ui.small(if material.alpha_blend {
-        "Blend Mode: Translucent"
-    } else if material.alpha_cutoff.is_some() {
-        "Blend Mode: Masked"
-    } else {
-        "Blend Mode: Opaque"
-    });
     if let Some(draft) = state.draft.as_mut() {
         let before = draft.value;
         ui.horizontal(|ui| {
@@ -595,6 +588,45 @@ fn material_inspector(ui: &mut egui::Ui, material: &Material, state: &mut AssetE
                     );
                 }
             });
+        });
+        ui.collapsing("Advanced PBR", |ui| {
+            let label = |mode| match mode {
+                MaterialAlpha::Opaque => "Opaque",
+                MaterialAlpha::Masked(_) => "Masked",
+                MaterialAlpha::Translucent => "Translucent",
+            };
+            if let Some(mode) = &mut draft.value.alpha {
+                egui::ComboBox::from_id_salt("material-alpha")
+                    .selected_text(label(*mode))
+                    .show_ui(ui, |ui| {
+                        for candidate in [MaterialAlpha::Opaque, MaterialAlpha::Masked(0.5), MaterialAlpha::Translucent] {
+                            if ui.selectable_label(label(*mode) == label(candidate), label(candidate)).clicked()
+                                && label(*mode) != label(candidate) {
+                                *mode = candidate;
+                            }
+                        }
+                    });
+                if let MaterialAlpha::Masked(cutoff) = mode {
+                    ui.add(egui::Slider::new(cutoff, 0. ..=1.).text("Alpha Cutoff"));
+                }
+            }
+            if let Some(emissive) = &mut draft.value.emissive {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Emissive RGB (linear)");
+                    for component in emissive {
+                        ui.add(egui::DragValue::new(component).range(0. ..=64.).speed(0.01));
+                    }
+                });
+            }
+            if let Some(strength) = &mut draft.value.occlusion_strength {
+                ui.add_enabled(material.occlusion_texture.is_some(),
+                    egui::Slider::new(strength, 0. ..=1.).text("Baked AO Strength"))
+                    .on_disabled_hover_text("Requires an imported ambient occlusion texture.");
+            }
+            if let Some([factor, roughness]) = &mut draft.value.clearcoat {
+                ui.add(egui::Slider::new(factor, 0. ..=1.).text("Clearcoat"));
+                ui.add(egui::Slider::new(roughness, 0. ..=1.).text("Clearcoat Roughness"));
+            }
         });
         let r = ui.checkbox(&mut draft.value.unlit, "Unlit Shading");
         test_rect(ui, "test-material-unlit", &r);
@@ -762,6 +794,40 @@ mod tests {
     use crate::editor::tests::{offscreen_gpu, snapshot};
 
     #[test]
+    fn advanced_material_edits_preserve_source_and_older_overrides() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let mut project = Project::create(folder.path(), "Material settings")?;
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/material-panels.glb");
+        let asset = project.import(&source)?;
+        let imported = &project.assets[asset].mesh.materials[0];
+        let mut draft = MaterialParams::from_material(imported);
+        let original = draft;
+        let legacy: MaterialParams = serde_json::from_str(
+            r#"{"base_rgb":[1,1,1],"metallic":0,"roughness":0.5,"normal_scale":1,"unlit":false}"#,
+        )?;
+        assert!(legacy.alpha.is_none() && legacy.emissive.is_none() && legacy.clearcoat.is_none());
+        let mut old = imported.clone();
+        legacy.apply(&mut old);
+        assert_eq!(MaterialAlpha::from_material(&old), original.alpha.unwrap());
+        assert_eq!(old.emissive, original.emissive.unwrap());
+        draft.alpha = Some(MaterialAlpha::Masked(0.27));
+        draft.emissive = Some([1.5, 0.5, 0.25]);
+        draft.occlusion_strength = Some(0.45);
+        draft.clearcoat = Some([0.6, 0.25]);
+        let project_source = project.root.join("Content").join(&project.assets[asset].file);
+        let original_bytes = std::fs::read(&project_source)?;
+        project.edit_material(asset, 0, draft)?;
+        let mut ordinary = draft;
+        ordinary.roughness = 0.3;
+        project.edit_material(asset, 0, ordinary)?;
+        project.save()?;
+        let reopened = Project::open_existing(&project.root)?;
+        assert_eq!(MaterialParams::from_material(&reopened.assets[asset].mesh.materials[0]), ordinary);
+        assert_eq!(std::fs::read(project_source)?, original_bytes);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "native wgpu adapter required; RE5_MESH_EDITOR_CAPTURE and RE5_MATERIAL_EDITOR_CAPTURE optionally save PNGs"]
     fn dedicated_editors_preview_and_keep_material_changes() -> anyhow::Result<()> {
         let state = offscreen_gpu()?;
@@ -902,7 +968,11 @@ mod tests {
         assert_ne!(app.asset_editors.generated.as_ref().unwrap().revision(), sphere);
         assert_eq!(app.project.assets[0].mesh.materials[0].unlit, original.unlit);
         click(&mut app, egui::Id::new("test-material-unlit"));
-        app.asset_editors.draft.as_mut().unwrap().value.uv_tiling = [3., 2.];
+        let draft = &mut app.asset_editors.draft.as_mut().unwrap().value;
+        draft.uv_tiling = [3., 2.];
+        draft.alpha = Some(MaterialAlpha::Masked(0.31));
+        draft.emissive = Some([0.4, 0.1, 0.2]);
+        draft.clearcoat = Some([0.7, 0.3]);
         ready(&mut app);
         assert_eq!(app.project.assets[0].mesh.materials[0].uv_tiling, [1., 1.]);
         assert_eq!(
@@ -920,7 +990,11 @@ mod tests {
         assert!(!app.dirty, "{}", app.status.1);
         let reopen = Project::open(&app.project.root)?;
         assert_ne!(reopen.assets[0].mesh.materials[0].unlit, original.unlit);
-        assert_eq!(reopen.assets[0].mesh.materials[0].uv_tiling, [3., 2.]);
+        let edited = &reopen.assets[0].mesh.materials[0];
+        assert_eq!(edited.uv_tiling, [3., 2.]);
+        assert_eq!(edited.alpha_cutoff, Some(0.31));
+        assert_eq!(edited.emissive, [0.4, 0.1, 0.2]);
+        assert_eq!(edited.clearcoat, [0.7, 0.3]);
         assert_eq!(std::fs::read(&source)?, source_bytes);
         assert_eq!(reopen.actors.len(), 1);
         Ok(())

@@ -498,6 +498,7 @@ impl Editor {
         self.show_sequencer = !self.show_sequencer;
         if !self.show_sequencer {
             self.selected_animation_section = None;
+            self.selected_animation_group = None;
             self.animation_workspace.detached = false;
             self.show_transform_curves = false;
         }

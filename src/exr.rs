@@ -35,18 +35,34 @@ pub fn f32_to_f16(val: f32) -> u16 {
     if unbiased >= 31 {
         return sign | 0x7c00;
     }
+    let round_even = |value: u32, shift: u32| {
+        let high = value >> shift;
+        let remainder = value & ((1 << shift) - 1);
+        let halfway = 1 << (shift - 1);
+        high + u32::from(remainder > halfway || remainder == halfway && high & 1 != 0)
+    };
     if unbiased <= 0 {
         if unbiased < -10 {
             return sign;
         }
-        let m = (mant | 0x0080_0000) >> (1 - unbiased + 13);
-        return sign | (m as u16);
+        return sign | round_even(mant | 0x0080_0000, (14 - unbiased) as u32) as u16;
     }
-    let half_mant = (mant + 0x0000_1000) >> 13;
-    if half_mant >= 0x0400 {
-        return sign | (((unbiased + 1) as u16) << 10);
+    sign | (((unbiased as u16) << 10) + round_even(mant, 13) as u16)
+}
+
+/// Decode a GPU binary16 channel without quantizing it through an SDR buffer.
+pub(crate) fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exponent = u32::from((bits >> 10) & 31);
+    let fraction = u32::from(bits & 1023);
+    match exponent {
+        0 => {
+            let magnitude = fraction as f32 * (1. / 16_777_216.);
+            magnitude.copysign(f32::from_bits(sign))
+        }
+        31 => f32::from_bits(sign | 0x7f80_0000 | (fraction << 13)),
+        e => f32::from_bits(sign | ((e + 112) << 23) | (fraction << 13)),
     }
-    sign | ((unbiased as u16) << 10) | (half_mant as u16)
 }
 
 fn write_cstr(w: &mut Vec<u8>, s: &str) {
@@ -91,6 +107,7 @@ pub fn write_exr(
     height: u32,
     channels: &[ExrChannel<'_>],
     timecode: Option<(u32, u32, bool)>,
+    linear_beauty: bool,
 ) -> Result<()> {
     ensure!(width > 0 && height > 0 && !channels.is_empty(), "Invalid EXR image dimensions or channels");
     let pixel_count = (width as usize) * (height as usize);
@@ -135,6 +152,12 @@ pub fn write_exr(
             "timecode",
             &pack_smpte_timecode_bcd(frame, fps, df),
         );
+    }
+    if linear_beauty {
+        // Linear sRGB/Rec.709 primaries, D65 white, as used by scene shading.
+        let xy: [f32; 8] = [0.64, 0.33, 0.30, 0.60, 0.15, 0.06, 0.3127, 0.3290];
+        let payload: Vec<_> = xy.into_iter().flat_map(f32::to_le_bytes).collect();
+        write_attr(&mut out, "chromaticities", "chromaticities", &payload);
     }
     out.push(0); // end of header
 
@@ -193,6 +216,10 @@ mod tests {
         assert_eq!(f32_to_f16(1.0), 0x3c00);
         assert_eq!(f32_to_f16(-2.0), 0xc000);
         assert_eq!(f32_to_f16(f32::INFINITY), 0x7c00);
+        assert_eq!(f32_to_f16(1. + 1. / 2048.), 0x3c00); // Halfway; lower mantissa even.
+        assert_eq!(f32_to_f16(1. + 3. / 2048.), 0x3c02); // Halfway; upper mantissa even.
+        assert_eq!(f32_to_f16(1. / 33_554_432.), 0);
+        assert_eq!(f32_to_f16(3. / 33_554_432.), 2);
     }
 
     #[test]
@@ -214,11 +241,13 @@ mod tests {
                 ExrChannel { name: "Z", pixel_type: PixelType::Float, data: &z },
             ],
             Some((25, 24, false)),
+            true,
         )?;
         let bytes = std::fs::read(&path)?;
         assert_eq!(&bytes[..4], &[0x76, 0x2f, 0x31, 0x01]);
         assert!(bytes.windows(8).any(|w| w == b"timeCode"));
         assert!(bytes.windows(8).any(|w| w == b"channels"));
+        assert!(bytes.windows(14).any(|w| w == b"chromaticities"));
         Ok(())
     }
 }

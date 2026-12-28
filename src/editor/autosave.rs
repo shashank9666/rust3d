@@ -11,12 +11,10 @@ pub(super) struct Autosave {
 }
 
 impl Editor {
-    pub(crate) fn resume_recovery(&mut self) {
-        self.dirty = true;
-        self.autosave.owns_copy = true;
+    pub(crate) fn note_recovered_copy(&mut self) {
         self.status = (
             true,
-            "Recovered autosave. Save Project to keep these changes.".into(),
+            format!("Opened {} from autosave; original level unchanged.", self.project.level_name()),
         );
     }
 

@@ -999,6 +999,8 @@ pub(crate) struct FocusBlur {
 mod viewport_bloom;
 #[path = "viewport_msaa.rs"]
 mod viewport_msaa;
+#[path = "viewport_instancing.rs"]
+mod viewport_instancing;
 #[path = "viewport_velocity_blur.rs"]
 mod viewport_velocity_blur;
 pub(crate) use viewport_velocity_blur::Motion as VelocityMotion;
@@ -1532,6 +1534,7 @@ fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
 @fragment
 fn accumulate(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(p.xy);
+    if display.highlights.w > 0.5 { return textureLoad(scene, pixel, 0) * display.grade.w; }
     // Bloom extraction includes a threshold, so filtering the resolved exposure
     // would erase a highlight that crosses the threshold for only part of the shutter.
     let rgb = with_depth_outline(pixel, scene_with_focus(pixel)) + bloom_light(pixel) + lens_ghosts(pixel);
@@ -1753,6 +1756,7 @@ impl Occlusion {
 }
 
 struct TemporalTarget {
+    texture: wgpu::Texture,
     size: [u32; 2],
     view: wgpu::TextureView,
     group: wgpu::BindGroup,
@@ -1766,23 +1770,22 @@ impl TemporalTarget {
         grade: &wgpu::Buffer,
     ) -> Self {
         let [width, height] = target.size;
-        let view = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("linear shutter accumulation"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: HDR_FORMAT,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("linear shutter accumulation"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: HDR_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shutter resolve source"),
             layout,
@@ -1802,6 +1805,7 @@ impl TemporalTarget {
             ],
         });
         Self {
+            texture,
             size: target.size,
             view,
             group,
@@ -1849,7 +1853,7 @@ impl Target {
             format: HDR_FORMAT,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_DST
-                | if cfg!(test) { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
+                | wgpu::TextureUsages::COPY_SRC,
             ..desc
         });
         let hdr_view = hdr.create_view(&Default::default());
@@ -2533,8 +2537,12 @@ pub(crate) struct ViewportWork {
 
 impl ViewportWork {
     fn mesh_draw(&mut self, vertices: u32) {
+        self.mesh_draw_instanced(vertices, 1);
+    }
+
+    fn mesh_draw_instanced(&mut self, vertices: u32, instances: u32) {
         self.mesh_draws += 1;
-        self.triangles += u64::from(vertices / 3);
+        self.triangles += u64::from(vertices / 3) * u64::from(instances);
     }
 }
 
@@ -2660,6 +2668,7 @@ pub struct Viewport {
     multisampled_scene: Option<viewport_msaa::Scene>,
     multisampled_target: Option<viewport_msaa::Target>,
     pub(crate) occlusion_enabled: bool,
+    gpu_instancing: bool,
     occlusion: Option<Occlusion>,
     taa_samples: usize,
     previous_taa: bool,
@@ -2677,6 +2686,9 @@ pub struct Viewport {
     accumulation_pipeline: wgpu::RenderPipeline,
     resolve_motion_pipeline: wgpu::RenderPipeline,
     temporal_target: Option<TemporalTarget>,
+    pub(crate) linear_capture: bool,
+    pub(crate) transparent_capture: bool,
+    last_linear_accumulated: bool,
     velocity_blur: Option<viewport_velocity_blur::VelocityBlur>,
     last_used_velocity_blur: bool,
     last_grade: Option<DisplayGrade>,
@@ -3349,6 +3361,7 @@ impl Viewport {
             multisampled_scene: None,
             multisampled_target: None,
             occlusion_enabled: false,
+            gpu_instancing: false,
             occlusion: None,
             taa_samples: 0,
             previous_taa: false,
@@ -3364,6 +3377,9 @@ impl Viewport {
             accumulation_pipeline,
             resolve_motion_pipeline,
             temporal_target: None,
+            linear_capture: false,
+            transparent_capture: false,
+            last_linear_accumulated: false,
             velocity_blur: None,
             last_used_velocity_blur: false,
             last_grade: None,
@@ -3959,6 +3975,13 @@ impl Viewport {
         }
     }
 
+    pub(crate) fn set_gpu_instancing(&mut self, enabled: bool) {
+        if self.gpu_instancing != enabled {
+            self.gpu_instancing = enabled;
+            self.last_view = None;
+        }
+    }
+
     pub fn set_view_mode(&mut self, mode: ViewMode) {
         self.unlit = mode == ViewMode::Unlit;
         self.view_mode = if self.unlit { ViewMode::Lit } else { mode };
@@ -4067,6 +4090,15 @@ impl Viewport {
         } else {
             self.display_grade
         };
+        let linear_capture = movie_jitter && self.linear_capture && !mode.diagnostic();
+        let transparent_capture = linear_capture && self.transparent_capture;
+        if transparent_capture {
+            // Preserve lighting/probes, but exclude the world backdrop and fog
+            // so this foreground plate can be composited over another background.
+            self.scene_effects.fog[3] = 0.;
+            self.scene_effects.aerial[0] = 0.;
+            self.scene_effects.fog_lighting[0] = 0.;
+        }
         self.scene_effects.display[0] = mode as u8 as f32;
         let ao = self.screen_ambient_occlusion && !self.unlit && mode == ViewMode::Lit
             && grade.ao_intensity > 0.;
@@ -4200,7 +4232,7 @@ impl Viewport {
             return;
         }
         let mut work = ViewportWork {
-            bloom_taps: if grade.bloom > 0. { grade.bloom_taps } else { 0 },
+            bloom_taps: if !linear_capture && grade.bloom > 0. { grade.bloom_taps } else { 0 },
             ..ViewportWork::default()
         };
         self.previous_taa = taa;
@@ -4236,6 +4268,7 @@ impl Viewport {
             self.target = target;
             self.temporal_target = None;
         }
+        self.last_linear_accumulated = linear_capture && temporal.is_some();
         if temporal.is_some() && self.temporal_target.as_ref().is_none_or(|t| t.size != size) {
             self.temporal_target = Some(TemporalTarget::new(
                 device,
@@ -4245,7 +4278,7 @@ impl Viewport {
             ));
         }
 
-        let payload: Vec<_> = std::iter::once(InstanceData::new(Mat4::IDENTITY, false))
+        let mut payload: Vec<_> = std::iter::once(InstanceData::new(Mat4::IDENTITY, false))
             .chain(instances.iter().map(|item| {
                 let mut data = InstanceData::new(item.transform, item.selected);
                 data.selection[1] = item.mesh.surface;
@@ -4253,11 +4286,6 @@ impl Viewport {
                 data
             }))
             .collect();
-        if payload.len() > self.instances_allocated {
-            self.instances_allocated = payload.len().next_power_of_two();
-            self.instance_buffer = make_instance_buffer(device, self.instances_allocated);
-        }
-        queue.write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&payload));
         let [width, height] = size.map(|n| n as f32);
         let mut gate = [0., 0., width, height];
         if let Some(aspect) = self.sensor_aspect.filter(|a| a.is_finite() && *a > 0.) {
@@ -4287,6 +4315,20 @@ impl Viewport {
                 Mat4::from_translation(Vec3::new(2. * x / gate[2], 2. * y / gate[3], 0.))
                     * view_projection;
         }
+        // Only the main beauty pass batches. Diagnostic actor IDs, shadows,
+        // motion and selection continue to address the original instance rows.
+        let instance_plan = if self.gpu_instancing && matches!(mode, ViewMode::Lit | ViewMode::Unlit) {
+            let distance = self.draw_distance.map(|limit| basis.back.extend(limit - basis.back.dot(basis.eye)));
+            let occlusion = self.occlusion.as_ref().and_then(|o| o.grid.as_ref());
+            viewport_instancing::Plan::build(instances, &mut payload, view_projection, distance, occlusion)
+        } else {
+            viewport_instancing::Plan::default()
+        };
+        if payload.len() > self.instances_allocated {
+            self.instances_allocated = payload.len().next_power_of_two();
+            self.instance_buffer = make_instance_buffer(device, self.instances_allocated);
+        }
+        queue.write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&payload));
         let draw_sky = self.outdoor
             || self.scene_effects.atmosphere[3] > 0.0
             || self.scene_effects.cloud_motion[3] > 0.
@@ -4393,7 +4435,9 @@ impl Viewport {
                     view: msaa_target.map_or(&self.target.hdr_view, |t| &t.color),
                     resolve_target: msaa_target.map(|_| &self.target.hdr_view),
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(if self.sensor_aspect.is_some() {
+                        load: wgpu::LoadOp::Clear(if transparent_capture {
+                            wgpu::Color::TRANSPARENT
+                        } else if self.sensor_aspect.is_some() {
                             wgpu::Color::BLACK
                         } else {
                             wgpu::Color {
@@ -4422,8 +4466,30 @@ impl Viewport {
             pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
             let mut transparent = Vec::new();
 
+            for batch in &instance_plan.groups {
+                pass.set_vertex_buffer(0, batch.mesh.vertices.slice(..));
+                if let (Some(mesh), Some(material)) = (&batch.mesh.textured, batch.material) {
+                    pass.set_pipeline(if self.unlit {
+                        msaa_scene.map_or(&self.textured_unlit, |s| &s.pipelines[3])
+                    } else {
+                        msaa_scene.map_or(&self.textured_meshes, |s| &s.pipelines[2])
+                    });
+                    pass.set_vertex_buffer(2, mesh.uv.slice(..));
+                    pass.set_bind_group(1, &mesh.materials[material], &[]);
+                } else {
+                    pass.set_pipeline(if self.unlit {
+                        msaa_scene.map_or(&self.unlit_meshes, |s| &s.pipelines[1])
+                    } else {
+                        msaa_scene.map_or(&self.meshes, |s| &s.pipelines[0])
+                    });
+                }
+                work.mesh_draw_instanced(batch.vertices.end - batch.vertices.start,
+                    batch.instances.end - batch.instances.start);
+                pass.draw(batch.vertices.clone(), batch.instances.clone());
+            }
+
             for (index, item) in instances.iter().enumerate() {
-                if item.mesh.count == 0 {
+                if item.mesh.count == 0 || instance_plan.handles(index) {
                     continue;
                 }
 
@@ -4496,7 +4562,7 @@ impl Viewport {
             // Shade only background pixels after opaque geometry has written depth.
             if !ortho
                 && !mode.diagnostic()
-                && (draw_sky || draw_background_fog)
+                && !transparent_capture && (draw_sky || draw_background_fog)
             {
                 pass.set_pipeline(msaa_scene.map_or(&self.sky, |s| &s.pipelines[6]));
                 pass.draw(0..3, 0..1);
@@ -4605,7 +4671,7 @@ impl Viewport {
             [grade.film_toe, grade.film_shoulder, grade.film_black_clip, grade.film_white_clip],
             [grade.shadows[0], grade.shadows[1], grade.shadows[2], self.custom_lut.map_or(0.0, |size| size as f32)],
             [grade.midtones[0], grade.midtones[1], grade.midtones[2], f32::from(ortho)],
-            [grade.highlights[0], grade.highlights[1], grade.highlights[2], 0.0],
+            [grade.highlights[0], grade.highlights[1], grade.highlights[2], f32::from(linear_capture)],
             [grade.gi, grade.gi_radius, grade.exposure_min_ev, grade.exposure_max_ev],
             [grade.chromatic_aberration_start, grade.lens_dirt, grade.pixelation, grade.outline],
         ];
@@ -4640,7 +4706,7 @@ impl Viewport {
             pass.set_bind_group(1, &self.aces_lut_group, &[]);
             pass.draw(0..3, 0..1);
         }
-        if taa || temporal.is_none_or(|(i, count)| i + 1 == count) {
+        if !linear_capture && (taa || temporal.is_none_or(|(i, count)| i + 1 == count)) {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("HDR to display"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -4715,6 +4781,32 @@ impl Viewport {
         &self,
         expected_size: [u32; 2],
         staging: &mut Option<wgpu::Buffer>,
+        output: impl std::io::Write,
+    ) -> anyhow::Result<()> {
+        self.read_capture(expected_size, &self.target._color, 4, staging, output)
+    }
+
+    /// Read the pre-display render target as packed little-endian RGBA16F.
+    pub(crate) fn read_linear_rgba(
+        &self,
+        size: [u32; 2],
+        staging: &mut Option<wgpu::Buffer>,
+        output: impl std::io::Write,
+    ) -> anyhow::Result<()> {
+        let source = if self.last_linear_accumulated {
+            &self.temporal_target.as_ref().expect("linear shutter target").texture
+        } else {
+            &self.target._hdr
+        };
+        self.read_capture(size, source, 8, staging, output)
+    }
+
+    fn read_capture(
+        &self,
+        expected_size: [u32; 2],
+        source: &wgpu::Texture,
+        pixel_bytes: u32,
+        staging: &mut Option<wgpu::Buffer>,
         mut output: impl std::io::Write,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -4722,7 +4814,7 @@ impl Viewport {
             "Export resolution exceeds this GPU's texture limit"
         );
         let [width, height] = self.target.size;
-        let row = width * 4;
+        let row = width * pixel_bytes;
         let padded =
             row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let bytes = u64::from(padded) * u64::from(height);
@@ -4741,7 +4833,7 @@ impl Viewport {
         });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &self.target._color,
+                texture: source,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,

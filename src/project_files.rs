@@ -130,6 +130,34 @@ impl Project {
             && matches!((copy.modified(), saved.modified()), (Ok(a), Ok(b)) if a >= b)
     }
 
+    /// Restore a saved autosave to an independent named level. Assets stay in
+    /// the shared project Content; all level-local edits save to the new file.
+    pub(crate) fn recover_as_new_level(root: &Path, source: &Level) -> Result<Self> {
+        ensure!(source.valid(), "Invalid recovery level");
+        let root = root.canonicalize()?;
+        let path = source.manifest(true);
+        if *source != Level::Main {
+            let levels = root.join(LEVELS);
+            ensure!(levels.symlink_metadata()?.is_dir() && levels.canonicalize()? == levels,
+                "Levels must be a real directory inside this project");
+        }
+        ensure!(root.join(&path).symlink_metadata()?.is_file(), "Recovery must be a regular file");
+        let mut recovered = Self::open_manifest(&root, &path, false)?;
+        // Leave room for the suffix at a valid UTF-8 boundary.
+        let label = source.label();
+        let end = (0..=label.len().min(60)).rev().find(|&i| label.is_char_boundary(i)).unwrap_or(0);
+        let label = label[..end].trim_end();
+        let levels = recovered.levels()?;
+        let next = (1..=999).filter_map(|n| {
+            let name = if n == 1 { format!("{label} Recovered") } else { format!("{label} Recovered {n}") };
+            Level::named(&name).ok()
+        }).find(|next| !levels.iter().any(|old| old.label().to_lowercase() == next.label().to_lowercase()))
+            .context("No available name for a recovered level")?;
+        recovered.write_new_level(&next, false)?;
+        recovered.level = next;
+        Ok(recovered)
+    }
+
     pub(crate) fn write_new_level(&self, level: &Level, blank: bool) -> Result<()> {
         ensure!(matches!(level, Level::Named(_)) && level.valid(), "Choose a new level name");
         ensure!(!self.levels()?.iter().any(|l| l.label().to_lowercase() == level.label().to_lowercase()),
@@ -235,7 +263,9 @@ impl Project {
                 if name.to_string_lossy().starts_with('.') { continue; }
                 let kind = e.file_type()?;
                 if kind.is_symlink() { continue; }
-                if kind.is_dir() { content_files(root, &e.path(), out, depth + 1)?; }
+                if kind.is_dir() && e.path() != root.join("Content").join("__ExternalActors__") {
+                    content_files(root, &e.path(), out, depth + 1)?;
+                }
                 else if kind.is_file() { out.push(e.path()); }
                 ensure!(out.len() < 4096, "Too many files to archive");
             }
@@ -243,7 +273,32 @@ impl Project {
         }
         ensure!(!output.exists(), "Archive already exists");
         let mut files = Vec::new();
-        for l in self.levels()? { files.push(self.root.join(l.manifest(false))); }
+        let mut manifests = std::collections::BTreeMap::new();
+        let mut manifest_bytes = 0usize;
+        for level in self.levels()? {
+            let path = self.root.join(level.manifest(false));
+            ensure!(path.symlink_metadata()?.is_file(), "Archive input must be a regular level");
+            let mut bytes = Vec::new();
+            fs::File::open(&path)?.take(Self::MAX_MANIFEST + 1).read_to_end(&mut bytes)?;
+            ensure!(bytes.len() as u64 <= Self::MAX_MANIFEST, "Archive level exceeds the manifest size limit");
+            manifest_bytes += bytes.len();
+            ensure!(manifest_bytes <= 128 * 1024 * 1024, "Combined level data exceeds the archive manifest limit");
+            let manifest: Manifest = serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))?;
+            if manifest.external_actors && manifest.actors.is_empty() {
+                let snapshot = manifest.external_actor_snapshot.as_ref();
+                load_external_actors(&self.root, &level, snapshot)?;
+                for actor in fs::read_dir(actor_snapshot_dir(&self.root, &level, snapshot)?)? {
+                    let actor = actor?;
+                    if actor.file_type()?.is_file() && actor.file_name().to_string_lossy().ends_with(".actor.json") {
+                        files.push(actor.path());
+                        ensure!(files.len() < 4096, "Too many files to archive");
+                    }
+                }
+            }
+            // Pin exactly the manifest whose external generation we selected.
+            files.push(path.clone());
+            manifests.insert(path, bytes);
+        }
         for n in ["editor-preferences.json", "project-settings.re5.json"] {
             let p = self.root.join(n);
             if p.symlink_metadata().is_ok_and(|m| m.is_file()) { files.push(p); }
@@ -254,6 +309,7 @@ impl Project {
             content_files(&self.root, &definitions, &mut files, 0)?;
         }
         files.sort();
+        files.dedup();
         let dest = output.parent().context("Archive output directory")?;
         let mut temp = tempfile::NamedTempFile::new_in(dest)?;
         {
@@ -264,11 +320,16 @@ impl Project {
                 let name = leaf.iter().map(|x| x.to_str().context("Archive names must be UTF-8"))
                     .collect::<Result<Vec<_>>>()?.join("/");
                 ensure!(name.len() <= 1024 && !name.contains('\\') && !name.contains(':'), "Unsafe archive path");
-                let meta = p.symlink_metadata()?;
-                ensure!(meta.is_file() && meta.len() <= 128 * 1024 * 1024, "Archive input is not a regular file or exceeds 128 MiB");
-                let mut bytes = Vec::new();
-                fs::File::open(&p)?.take(128 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
-                ensure!(bytes.len() as u64 == meta.len(), "Project file changed while creating the archive");
+                let bytes = if let Some(saved) = manifests.remove(&p) {
+                    saved
+                } else {
+                    let meta = p.symlink_metadata()?;
+                    ensure!(meta.is_file() && meta.len() <= 128 * 1024 * 1024, "Archive input is not a regular file or exceeds 128 MiB");
+                    let mut bytes = Vec::new();
+                    fs::File::open(&p)?.take(128 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+                    ensure!(bytes.len() as u64 == meta.len(), "Project file changed while creating the archive");
+                    bytes
+                };
                 let size = u32::try_from(bytes.len())?;
                 let offset = u32::try_from(w.stream_position()?)?;
                 ensure!(u64::from(offset) + u64::from(size) < (2u64 << 30), "Archive exceeds 2 GiB");
@@ -328,5 +389,71 @@ fn project_zip_has_numbered_levels_and_excludes_recovery_or_exports() -> Result<
     }
     assert!(main.zip_saved(&zip).is_err());
     assert_eq!(data, fs::read(&zip)?);
+    Ok(())
+}
+
+
+#[test]
+fn recover_copy_keeps_main_named_level_and_source_autosave_intact() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let project = Project::create(dir.path(), "Film")?;
+    let named = Level::named("Act One")?;
+    project.write_new_level(&named, true)?;
+    for level in [Level::Main, named] {
+        let mut edited = project.open_level(&level, false)?;
+        edited.place_scene_actor(SceneActorKind::Empty, Vec3::Z)?;
+        edited.actors[0].name = "From Crash".into();
+        edited.save_recovery()?;
+        let original = project.root.join(level.manifest(false));
+        let autosave = project.root.join(level.manifest(true));
+        let manual_bytes = fs::read(&original)?;
+        let autosave_bytes = fs::read(&autosave)?;
+        let mut copy = Project::recover_as_new_level(&project.root, &level)?;
+        assert_ne!(copy.level, level);
+        assert_eq!(copy.actors[0].name, "From Crash");
+        copy.actors[0].name = "After Recovery".into();
+        copy.save()?;
+        assert_eq!(project.open_level(&copy.level, false)?.actors[0].name, "After Recovery");
+        let second = Project::recover_as_new_level(&project.root, &level)?;
+        assert_ne!(second.level, copy.level);
+        assert_eq!(second.actors[0].name, "From Crash");
+        assert_eq!(fs::read(original)?, manual_bytes);
+        assert_eq!(fs::read(autosave)?, autosave_bytes);
+    }
+    Ok(())
+}
+
+
+#[test]
+fn invalid_autosave_cannot_replace_or_create_a_level() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let project = Project::create(dir.path(), "Unreadable")?;
+    let original = project.root.join(Project::MANIFEST);
+    let source = project.root.join(Project::RECOVERY);
+    let expected = fs::read(&original)?;
+    fs::write(&source, b"{ unreadable recovery")?;
+    assert!(Project::recover_as_new_level(&project.root, &Level::Main).is_err());
+    assert_eq!(fs::read(original)?, expected);
+    assert_eq!(fs::read(source)?, b"{ unreadable recovery");
+    assert_eq!(project.levels()?, [Level::Main]);
+    Ok(())
+}
+
+
+#[test]
+fn project_zip_omits_superseded_actor_generations() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut project = Project::create(dir.path(), "Actor Archive")?;
+    project.world.ofpa_enabled = true;
+    project.place_scene_actor(SceneActorKind::Empty, Vec3::ZERO)?;
+    project.actors[0].name = "Removed historical actor name".into();
+    project.save()?;
+    project.actors[0].name = "Current actor name".into();
+    project.save()?;
+    let archive = project.root.join("current.zip");
+    project.zip_saved(&archive)?;
+    let bytes = fs::read(&archive)?;
+    assert!(bytes.windows(b"Current actor name".len()).any(|b| b == b"Current actor name"));
+    assert!(!bytes.windows(b"Removed historical actor name".len()).any(|b| b == b"Removed historical actor name"));
     Ok(())
 }

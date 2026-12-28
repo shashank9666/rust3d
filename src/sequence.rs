@@ -140,6 +140,72 @@ impl LensKeys {
             ("Crane Head Pitch", &self.crane_head_pitch),
         ]
     }
+    /// Visit every lens lane, including post effects. The exhaustive pattern
+    /// makes new lanes an explicit decision for authoring tools.
+    pub(crate) fn try_each_track_mut<E>(
+        &mut self,
+        mut visit: impl FnMut(&'static str, &mut BTreeMap<u32, f32>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let Self {
+            focal,
+            ortho_height,
+            focus,
+            aperture,
+            exposure,
+            shake_amplitude,
+            shake_rotation,
+            shake_frequency,
+            post_contrast,
+            post_saturation,
+            post_vignette,
+            post_film_grain,
+            post_bloom,
+            post_bloom_threshold,
+            post_lens_flare,
+            post_lens_flare_threshold,
+            post_chromatic_aberration,
+            post_temperature,
+            post_tint,
+            post_gamma,
+            post_sharpen,
+            post_lens_distortion,
+            crane_mast,
+            crane_boom_length,
+            crane_boom_yaw,
+            crane_boom_pitch,
+            crane_head_yaw,
+            crane_head_pitch,
+        } = self;
+        visit("Focal Length", focal)?;
+        visit("Ortho Height", ortho_height)?;
+        visit("Focus Distance", focus)?;
+        visit("Aperture", aperture)?;
+        visit("Exposure", exposure)?;
+        visit("Shake Amplitude", shake_amplitude)?;
+        visit("Shake Rotation", shake_rotation)?;
+        visit("Shake Frequency", shake_frequency)?;
+        visit("Contrast", post_contrast)?;
+        visit("Saturation", post_saturation)?;
+        visit("Vignette", post_vignette)?;
+        visit("Film Grain", post_film_grain)?;
+        visit("Bloom", post_bloom)?;
+        visit("Bloom Threshold", post_bloom_threshold)?;
+        visit("Lens Flare", post_lens_flare)?;
+        visit("Flare Threshold", post_lens_flare_threshold)?;
+        visit("Chromatic Aberration", post_chromatic_aberration)?;
+        visit("Temperature", post_temperature)?;
+        visit("Tint", post_tint)?;
+        visit("Gamma", post_gamma)?;
+        visit("Sharpen", post_sharpen)?;
+        visit("Lens Distortion", post_lens_distortion)?;
+        visit("Crane Mast", crane_mast)?;
+        visit("Crane Boom Length", crane_boom_length)?;
+        visit("Crane Boom Yaw", crane_boom_yaw)?;
+        visit("Crane Boom Pitch", crane_boom_pitch)?;
+        visit("Crane Head Yaw", crane_head_yaw)?;
+        visit("Crane Head Pitch", crane_head_pitch)?;
+        Ok(())
+    }
     pub(crate) fn valid(&self) -> bool {
         [
             (&self.focal, 1. ..=2000.),

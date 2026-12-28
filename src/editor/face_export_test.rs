@@ -33,6 +33,7 @@ fn pose_snapshot(app: &Editor) -> MovieScene {
         physics: Default::default(),
         physics_ground: None,
         dialogue: None,
+        captions: None,
     }
 }
 

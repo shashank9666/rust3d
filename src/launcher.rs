@@ -51,6 +51,7 @@ pub enum Page {
     New,
 }
 
+#[derive(Clone)]
 enum Request {
     Open(PathBuf),
     Create(PathBuf, String, Starter),
@@ -69,7 +70,7 @@ impl Request {
     fn load(self) -> Result<Project> {
         match self {
             Self::Open(path) => Project::open_existing(&path),
-            Self::Recover(root) => Project::open_recovery(&root),
+            Self::Recover(root) => Project::recover_as_new_level(&root, &crate::project::Level::Main),
             Self::Create(parent, name, starter) => {
                 Project::create_with_starter(&parent, &name, starter)
             }
@@ -82,6 +83,47 @@ impl Request {
                 }
             }
         }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ContentRelinkPrompt {
+    pub(crate) missing: crate::project::MissingContentAsset,
+    pub(crate) donor: String,
+    pub(crate) error: Option<String>,
+}
+pub(crate) enum RelinkChoice { Waiting, Cancel, Restore(PathBuf) }
+impl ContentRelinkPrompt {
+    pub(crate) fn new(missing: crate::project::MissingContentAsset) -> Self {
+        Self { missing, donor: String::new(), error: None }
+    }
+
+    pub(crate) fn show(&mut self, ctx: &egui::Context) -> RelinkChoice {
+        let mut choice = RelinkChoice::Waiting;
+        let modal = egui::Modal::new(egui::Id::new("relink-project-content")).show(ctx, |ui| {
+            ui.set_width(440.);
+            ui.heading("Restore missing project assets");
+            ui.label(format!("Missing Content/{}", self.missing.file));
+            ui.label("Choose the original Content folder for this project. Rust3D checks the level with the missing files before copying them back. Existing files and the saved level are not replaced.");
+            if let Some(error) = &self.error { ui.colored_label(egui::Color32::LIGHT_RED, error); }
+            let field = ui.add(egui::TextEdit::singleline(&mut self.donor)
+                .desired_width(415.).hint_text("Path to moved Content folder"));
+            #[cfg(test)] ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-relink-folder"), field.rect));
+            #[cfg(not(test))] let _ = field;
+            ui.horizontal(|ui| {
+                #[cfg(windows)]
+                if ui.button("Browse…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new().set_title("Locate original Content folder").pick_folder() {
+                        self.donor = path.display().to_string();
+                    }
+                }
+                let restore = ui.add_enabled(!self.donor.trim().is_empty(), egui::Button::new("Restore and Open"));
+                #[cfg(test)] ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-relink-restore"), restore.rect));
+                if restore.clicked() { choice = RelinkChoice::Restore(input_path(&self.donor)); }
+                if ui.button("Cancel").clicked() { choice = RelinkChoice::Cancel; }
+            });
+        });
+        if modal.should_close() { RelinkChoice::Cancel } else { choice }
     }
 }
 
@@ -217,6 +259,7 @@ struct Browser {
     open_path: String,
     selected: Option<PathBuf>,
     error: Option<String>,
+    relink: Option<(Request, ContentRelinkPrompt)>,
 }
 impl Default for Browser {
     fn default() -> Self {
@@ -232,6 +275,7 @@ impl Default for Browser {
             open_path: String::new(),
             selected: None,
             error: None,
+            relink: None,
         }
     }
 }
@@ -970,9 +1014,11 @@ fn splash(ctx: &egui::Context, phase: SplashPhase, percent: u8, started: Instant
         });
 }
 struct Load {
-    result: mpsc::Receiver<Result<(editor::Editor, PathBuf)>>,
+    result: mpsc::Receiver<Result<(editor::Editor, PathBuf, bool)>>,
     stage: Arc<AtomicU8>,
     started: Instant,
+    request: Request,
+    repair: Option<ContentRelinkPrompt>,
 }
 
 pub struct Launcher {
@@ -1064,7 +1110,15 @@ impl Launcher {
     }
 
     fn start_load(&mut self, request: Request, ctx: &egui::Context) {
+        self.start_load_with_repair(request, None, ctx);
+    }
+
+    fn start_load_with_repair(
+        &mut self, request: Request, repair: Option<(ContentRelinkPrompt, PathBuf)>, ctx: &egui::Context,
+    ) {
         self.browser.error = None;
+        let retry = request.clone();
+        let repair_prompt = repair.as_ref().map(|(prompt, _)| prompt.clone());
         let recovering = matches!(request, Request::Recover(_));
         let (tx, rx) = mpsc::channel();
         let repaint = ctx.clone();
@@ -1079,6 +1133,9 @@ impl Launcher {
             .spawn(move || {
                 let result = (|| {
                     if let Some(log) = &startup_log { log.write("INFO", "Reading project and importing assets", started); }
+                    if let Some((prompt, donor)) = repair {
+                        prompt.missing.restore_from(&donor)?;
+                    }
                     let project = request.load()?;
                     if timing {
                         eprintln!(
@@ -1102,7 +1159,7 @@ impl Launcher {
                     viewport.outdoor = false;
                     let mut editor = editor::Editor::from_project(viewport, project)?;
                     if recovering {
-                        editor.resume_recovery();
+                        editor.note_recovered_copy();
                     }
                     job_stage.store(90, Ordering::Relaxed);
                     if let Some(log) = &startup_log { log.write("INFO", "Waiting for GPU uploads", started); }
@@ -1111,7 +1168,7 @@ impl Launcher {
                     let _ = renderer
                         .device
                         .poll(wgpu::Maintain::WaitForSubmissionIndex(submitted));
-                    Ok((editor, root))
+                    Ok((editor, root, recovering))
                 })();
                 let _ = tx.send(result);
                 repaint.request_repaint();
@@ -1121,6 +1178,8 @@ impl Launcher {
                     result: rx,
                     stage,
                     started,
+                    request: retry,
+                    repair: repair_prompt,
                 });
                 ctx.request_repaint();
             }
@@ -1129,13 +1188,32 @@ impl Launcher {
     }
 
     fn show_recovery_prompt(&mut self, ctx: &egui::Context) {
-        // Recovery prompt disabled: always continue with the original request.
-        if let Some(original) = self.recovery_prompt.take() {
-            let request = match original.recovery_root() {
-                Some(root) if !root.join(Project::MANIFEST).is_file() => Request::Recover(root.to_path_buf()),
-                _ => original,
-            };
+        let Some(request) = self.recovery_prompt.take() else { return; };
+        let Some(root) = request.recovery_root().map(Path::to_path_buf) else {
             self.start_load(request, ctx);
+            return;
+        };
+        let saved_available = root.join(Project::MANIFEST).is_file();
+        let mut choose = None;
+        let modal = egui::Modal::new(egui::Id::new("project-recovery")).show(ctx, |ui| {
+            ui.heading("Project autosave found");
+            ui.label("Recover into a new level so future saves cannot overwrite the original.");
+            ui.label("The recovered level uses the existing project Content.");
+            let recover = ui.button("Recover as New Level");
+            let open_saved = ui.add_enabled(saved_available, egui::Button::new("Open Last Save"));
+            #[cfg(test)] ui.ctx().data_mut(|d| {
+                d.insert_temp(egui::Id::new("test-recover-copy"), recover.rect);
+                d.insert_temp(egui::Id::new("test-recover-open-saved"), open_saved.rect);
+            });
+            if recover.clicked() { choose = Some(true); }
+            if open_saved.clicked() { choose = Some(false); }
+            ui.button("Cancel").clicked()
+        });
+        match choose {
+            Some(true) => self.start_load(Request::Recover(root), ctx),
+            Some(false) => self.start_load(request, ctx),
+            None if modal.inner || modal.should_close() => {}
+            None => self.recovery_prompt = Some(request),
         }
     }
 
@@ -1159,6 +1237,14 @@ impl Launcher {
             self.show_recovery_prompt(ctx);
             return;
         }
+        if let Some((request, mut prompt)) = self.browser.relink.take() {
+            match prompt.show(ctx) {
+                RelinkChoice::Waiting => self.browser.relink = Some((request, prompt)),
+                RelinkChoice::Cancel => {}
+                RelinkChoice::Restore(path) => self.start_load_with_repair(request, Some((prompt, path)), ctx),
+            }
+            return;
+        }
         if let Some(load) = &self.load {
             let stage = load.stage.load(Ordering::Relaxed);
             let phase = match stage {
@@ -1175,14 +1261,16 @@ impl Launcher {
             }
             match load.result.try_recv() {
                 Ok(result) => {
-                    self.load = None;
+                    let finished = self.load.take().expect("active load");
                     match result {
-                        Ok((editor, root)) => {
+                        Ok((editor, root, recovering)) => {
                             if let Err(err) = self.recents.record(&root) {
                                 eprintln!("Could not save recent projects: {err:#}");
                             }
                             if let Some(previous) = self.editor.as_mut() {
-                                previous.finish_project_switch();
+                                previous.finish_project_switch(recovering.then_some(
+                                    (root.as_path(), &crate::project::Level::Main)
+                                ));
                             }
                             self.editor = Some(editor);
                             self.switching_project = false;
@@ -1192,7 +1280,20 @@ impl Launcher {
                             ctx.request_repaint();
                             return;
                         }
-                        Err(error) => self.startup_error(format!("{error:#}")),
+                        Err(error) => {
+                            let prompt = error.downcast_ref::<crate::project::MissingContentAsset>()
+                                .map(|missing| ContentRelinkPrompt::new(missing.clone()))
+                                .or_else(|| finished.repair.map(|mut prompt| {
+                                    prompt.error = Some(format!("{error:#}"));
+                                    prompt
+                                }));
+                            if let Some(prompt) = prompt {
+                                self.browser.relink = Some((finished.request, prompt));
+                                ctx.request_repaint();
+                                return;
+                            }
+                            self.startup_error(format!("{error:#}"));
+                        }
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -1456,6 +1557,121 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "native wgpu; opens a project through the actual relink dialog"]
+    fn launcher_restores_missing_content_and_opens_the_original_level() -> Result<()> {
+        let ctx = egui::Context::default();
+        editor::theme(&ctx);
+        let temp = tempfile::tempdir()?;
+        let mut project = Project::create(temp.path(), "Relink UI")?;
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/two-joint-arm.glb");
+        let index = project.import(&source)?;
+        project.place(index)?;
+        project.save()?;
+        let root = project.root.clone();
+        let integrity = fs::read(root.join(Project::MANIFEST))?;
+        let donor = temp.path().join("Archived Content");
+        fs::rename(root.join("Content"), &donor)?;
+        let mut app = Launcher {
+            gpu: crate::editor::tests::offscreen_gpu()?, editor: None,
+            browser: Browser::default(), recents: Recents::load(Some(temp.path().join("recents.json"))),
+            load: None, recovery_prompt: None, direct: None, starting: false, startup_ready: true,
+            splash_visible_since: Instant::now(), load_profile: false, first_browser: false,
+            draw_editor: false, leave: None, switching_project: false, launch_time: Instant::now(),
+            timing: false, startup_log: None,
+        };
+        let draw = |app: &mut Launcher, events| {
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 640.))),
+                events, ..Default::default()
+            }, |ctx| app.frame(ctx));
+        };
+        let pump = |app: &mut Launcher| {
+            let deadline = Instant::now() + Duration::from_secs(150);
+            while app.load.is_some() && Instant::now() < deadline {
+                draw(app, vec![]);
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            assert!(app.load.is_none(), "project loader did not finish");
+        };
+        app.open(Request::Open(root.clone()), &ctx);
+        pump(&mut app);
+        assert!(app.editor.is_none());
+        let (_, prompt) = app.browser.relink.as_mut().context("no repair action for missing Content")?;
+        prompt.donor = donor.display().to_string();
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![]);
+        let point = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("test-relink-restore")))
+            .context("missing Restore and Open action")?.center();
+        for pressed in [true, false] {
+            draw(&mut app, vec![egui::Event::PointerMoved(point), egui::Event::PointerButton {
+                pos: point, button: egui::PointerButton::Primary, pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert!(app.load.is_some(), "restore action did not start");
+        pump(&mut app);
+        assert!(app.editor.is_some() && app.browser.relink.is_none(), "{:?}", app.browser.error);
+        assert_eq!(fs::read(root.join(Project::MANIFEST))?, integrity);
+        let name = &project.assets[index].file;
+        assert_eq!(fs::read(root.join("Content").join(name))?, fs::read(donor.join(name))?);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "native wgpu; exercises project recovery from dialog through reopen"]
+    fn recovery_dialog_opens_new_level_and_preserves_original_save() -> Result<()> {
+        let ctx = egui::Context::default();
+        editor::theme(&ctx);
+        let temp = tempfile::tempdir()?;
+        let mut project = Project::create(temp.path(), "Recovery")?;
+        let root = project.root.clone();
+        let saved = fs::read(root.join(Project::MANIFEST))?;
+        project.place_scene_actor(crate::project::SceneActorKind::Empty, glam::Vec3::ZERO)?;
+        assert!(project.save_recovery()?);
+        let gpu = crate::editor::tests::offscreen_gpu()?;
+        let mut app = Launcher {
+            gpu, editor: None, browser: Browser::default(),
+            recents: Recents::load(Some(temp.path().join("recents.json"))),
+            load: None, recovery_prompt: None, direct: None, starting: false, startup_ready: true,
+            splash_visible_since: Instant::now(), load_profile: false, first_browser: false,
+            draw_editor: false, leave: None, switching_project: false,
+            launch_time: Instant::now(), timing: false, startup_log: None,
+        };
+        app.open(Request::Open(root.clone()), &ctx);
+        assert!(app.recovery_prompt.is_some() && app.load.is_none());
+        let draw = |app: &mut Launcher, events| {
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 640.))),
+                events, ..Default::default()
+            }, |ctx| app.frame(ctx));
+        };
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![]);
+        let point = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("test-recover-copy")))
+            .context("missing recovery option")?.center();
+        for pressed in [true, false] {
+            draw(&mut app, vec![egui::Event::PointerMoved(point), egui::Event::PointerButton {
+                pos: point, button: egui::PointerButton::Primary, pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert!(app.recovery_prompt.is_none() && app.load.is_some());
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while app.load.is_some() && Instant::now() < deadline {
+            draw(&mut app, vec![]);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.load.is_none() && app.editor.is_some(), "{:?}", app.browser.error);
+        let original = Project::open_existing(&root)?;
+        let copy = original.open_level(&crate::project::Level::named("Main Recovered")?, false)?;
+        assert_eq!(copy.actors.len(), 1);
+        assert!(original.actors.is_empty());
+        assert_eq!(fs::read(root.join(Project::MANIFEST))?, saved);
+        assert_eq!(Project::open_recovery(&root)?.actors.len(), 1);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "native wgpu adapter required; optionally capture splash and browser PNGs"]
     fn splash_create_save_and_reopen_through_browser() -> Result<()> {
         use crate::editor::tests::{offscreen_gpu, snapshot};
@@ -1586,7 +1802,7 @@ mod tests {
             Vec<egui::Event>,
         ) -> Vec<egui::epaint::ClippedShape>,
                     app: &mut Launcher| {
-            let deadline = Instant::now() + std::time::Duration::from_secs(30);
+            let deadline = Instant::now() + std::time::Duration::from_secs(120);
             while app.load.is_some() && Instant::now() < deadline {
                 frame(app, vec![]);
                 std::thread::sleep(std::time::Duration::from_millis(2));
@@ -1628,7 +1844,7 @@ mod tests {
         assert!(app.recovery_prompt.is_some());
         assert!(app.load.is_none());
         frame(&mut app, vec![]);
-        frame(&mut app, vec![]);
+        click(&mut frame, &mut app, "test-recover-copy");
         pump(&mut frame, &mut app);
         assert!(app.editor.is_some(), "{:?}", app.browser.error);
         assert!(app.recovery_prompt.is_none());
@@ -1641,6 +1857,10 @@ mod tests {
             "Recovered Landscape"
         );
 
+        let restored = Project::open_existing(&root)?.open_level(
+            &crate::project::Level::named("Main Recovered")?, false)?;
+        assert_eq!(restored.actors[0].name, "Recovered Landscape");
+
         // Direct opening shares the compact splash; the project browser must
         // never appear in between, and only the worker can finish the loader.
         app.editor = None;
@@ -1649,6 +1869,9 @@ mod tests {
         app.first_browser = true;
         app.direct = Some(root.clone());
         frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        assert!(app.recovery_prompt.is_some());
+        click(&mut frame, &mut app, "test-recover-open-saved");
         frame(&mut app, vec![]);
         assert!(app.load.is_some() && app.editor.is_none());
         assert!(!app.startup_ready && app.first_browser);
@@ -1688,6 +1911,7 @@ mod tests {
         assert_eq!(app.recents.entries, [root.clone()]);
         app.open(Request::Open(root), &ctx);
         frame(&mut app, vec![]);
+        click(&mut frame, &mut app, "test-recover-open-saved");
         pump(&mut frame, &mut app);
         assert!(app.editor.is_some() && app.browser.error.is_none(), "{:?}", app.browser.error);
         Ok(())

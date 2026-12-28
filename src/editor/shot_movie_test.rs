@@ -107,3 +107,46 @@ fn nested_shot_edit_renders_fractional_take_and_cut_frames_exactly() -> Result<(
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "native wgpu; compares real Shot Edit monitor pixels with a nonzero-start PNG export"]
+fn shot_monitor_matches_nonzero_start_export_across_camera_cut() -> Result<()> {
+    let gpu = offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;
+    let temp = tempfile::tempdir()?;
+    let mut project = Project::create(temp.path(), "Cut Parity")?;
+    let a = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::new(-0.45, 0.15, 3.))?;
+    let b = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::new(0.55, 0.15, 3.))?;
+    project.sequence.set_cut(0, a, &project.actors)?;
+    project.sequence.set_cut(4, b, &project.actors)?;
+    project.sequence.set_shots(vec![Shot::source("Cut", 0, 8)])?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    assert!(app.place_add_item(crate::editor::add_menu::AddItem::Cube, Some(Vec3::ZERO)));
+    app.chrome.show.post.ambient_occlusion = false;
+    let size = [128, 72];
+    let mut opts = Options::for_format(temp.path(), "cut", size, 3, 5, ExportFormat::PngSequence)?;
+    opts.shot_edit = true;
+    opts.shutter.samples = 1;
+    let scene = app.movie_snapshot(&opts)?;
+    let export = export_movie(&scene, &gpu, &opts, &Progress::default())?;
+    assert_eq!(std::fs::read_dir(&export)?.count(), 3);
+    assert!(!export.join("frame_0000.png").exists());
+    let mut monitor = None;
+    let mut staging = None;
+    let mut frames = Vec::new();
+    for (frame, camera) in [(3, a), (4, b), (5, b)] {
+        let shot = app.project.sequence.shot_edit_map().at(frame, app.project.sequence.camera_cuts())
+            .context("missing edited shot frame")?;
+        assert_eq!(shot.camera, Some(camera));
+        app.render_shot_monitor(&mut monitor, size, shot)?;
+        let mut pixels = Vec::new();
+        monitor.as_ref().context("missing preview target")?.read_rgba(size, &mut staging, &mut pixels)?;
+        let png = image::open(export.join(format!("frame_{frame:04}.png")))?.into_rgba8().into_raw();
+        let diff = pixels.iter().zip(&png).map(|(a,b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert_eq!(pixels.len(), png.len());
+        assert!(diff <= 1, "preview and export differ by {diff} at edit frame {frame}");
+        frames.push(png);
+    }
+    assert_ne!(frames[0], frames[1], "the cut must visibly change the rendered camera");
+    assert_eq!(frames[1], frames[2], "stationary shot after the cut must hold");
+    Ok(())
+}

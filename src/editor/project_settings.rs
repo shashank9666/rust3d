@@ -16,11 +16,15 @@ const LIMIT: u64 = 32 * 1024;
 struct Defaults {
     realtime: bool,
     temporal_aa: bool,
+    #[serde(default, skip_serializing_if = "disabled")]
+    msaa4: bool,
     #[serde(default)]
     edge_aa: bool,
     #[serde(default, skip_serializing_if = "disabled")]
     fxaa: bool,
     occlusion: bool,
+    #[serde(default, skip_serializing_if = "disabled")]
+    gpu_instancing: bool,
     screen_percent: Option<u16>,
     draw_distance: Option<f32>,
     fov: f32,
@@ -42,6 +46,20 @@ struct Defaults {
     lens_flare: f32,
     #[serde(default = "default_lens_flare_threshold")]
     lens_flare_threshold: f32,
+    #[serde(default)]
+    auto_exposure: f32,
+    #[serde(default = "default_exposure_min_ev")]
+    exposure_min_ev: f32,
+    #[serde(default = "default_exposure_max_ev")]
+    exposure_max_ev: f32,
+    #[serde(default)]
+    ssr: f32,
+    #[serde(default = "default_ssr_max_roughness")]
+    ssr_max_roughness: f32,
+    #[serde(default)]
+    lens_dirt: f32,
+    #[serde(default)]
+    outline: f32,
     /// Optional .cube LUT, relative to the project root, replacing ACES.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     color_lut: Option<std::path::PathBuf>,
@@ -52,14 +70,22 @@ fn disabled(value: &bool) -> bool { !*value }
 fn default_bloom_threshold() -> f32 { 1. }
 fn default_lens_flare_threshold() -> f32 { 2. }
 
+fn default_exposure_min_ev() -> f32 { -2. }
+
+fn default_exposure_max_ev() -> f32 { 2. }
+
+fn default_ssr_max_roughness() -> f32 { 0.6 }
+
 impl Default for Defaults {
     fn default() -> Self {
         Self {
             realtime: true,
             temporal_aa: false,
+            msaa4: false,
             edge_aa: false,
             fxaa: false,
             occlusion: false,
+            gpu_instancing: false,
             screen_percent: None,
             draw_distance: None,
             fov: ViewConfig::default().fov_deg,
@@ -74,13 +100,47 @@ impl Default for Defaults {
             bloom_threshold: default_bloom_threshold(),
             lens_flare: 0.,
             lens_flare_threshold: default_lens_flare_threshold(),
+            auto_exposure: 0.,
+            exposure_min_ev: -2.,
+            exposure_max_ev: 2.,
+            ssr: 0.,
+            ssr_max_roughness: 0.6,
+            lens_dirt: 0.,
+            outline: 0.,
             color_lut: None,
         }
     }
 }
 
 impl Defaults {
+    fn display_grade(&self) -> crate::viewport::DisplayGrade {
+        crate::viewport::DisplayGrade {
+            filmic: self.filmic,
+            aces_sdr: self.aces_sdr,
+            contrast: self.contrast,
+            saturation: self.saturation,
+            vignette: self.vignette,
+            film_grain: self.film_grain,
+            bloom: self.bloom,
+            bloom_threshold: self.bloom_threshold,
+            lens_flare: self.lens_flare,
+            lens_flare_threshold: self.lens_flare_threshold,
+            auto_exposure: self.auto_exposure,
+            exposure_min_ev: self.exposure_min_ev,
+            exposure_max_ev: self.exposure_max_ev,
+            ssr: self.ssr,
+            ssr_max_roughness: self.ssr_max_roughness,
+            lens_dirt: self.lens_dirt,
+            outline: self.outline,
+            ..Default::default()
+        }
+    }
+
     fn validate(&self) -> Result<()> {
+        ensure!(
+            !(self.msaa4 && (self.temporal_aa || self.edge_aa || self.fxaa)),
+            "Hardware MSAA cannot be combined with the other viewport AA modes"
+        );
         ensure!(
             !(self.temporal_aa && self.occlusion),
             "Stationary AA and occlusion cannot run together"
@@ -106,6 +166,17 @@ impl Defaults {
                 && (0. ..=1.).contains(&self.lens_flare)
                 && (0. ..=16.).contains(&self.lens_flare_threshold),
             "Invalid exposure or color grade"
+        );
+        ensure!(
+            (0. ..=1.).contains(&self.auto_exposure)
+                && (-8. ..=8.).contains(&self.exposure_min_ev)
+                && (-8. ..=8.).contains(&self.exposure_max_ev)
+                && (0. ..=1.).contains(&self.ssr)
+                && (0. ..=1.).contains(&self.ssr_max_roughness)
+                && (0. ..=2.).contains(&self.lens_dirt)
+                && (0. ..=1.).contains(&self.outline)
+                && self.exposure_min_ev <= self.exposure_max_ev,
+            "Invalid post-processing values or inverted auto-exposure EV range"
         );
         ensure!(
             self.color_lut.as_ref().is_none_or(|path| {
@@ -140,11 +211,25 @@ impl Defaults {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
+        let existing = if replace {
+            match path.symlink_metadata() {
+                Ok(meta) => {
+                    ensure!(meta.is_file(), "Refusing to replace a non-regular settings file");
+                    Some(Self::read(File::open(path)?)
+                        .context("Refusing to overwrite unreadable project settings; export to a new file")?)
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => return Err(err).context("Check the existing project settings"),
+            }
+        } else { None };
         let mut stage = tempfile::NamedTempFile::new_in(parent)?;
         serde_json::to_writer_pretty(stage.as_file_mut(), &self)?;
         stage.write_all(b"\n")?;
         stage.as_file().sync_all()?;
-        if replace {
+        if let Some(existing) = existing {
+            ensure!(path.symlink_metadata()?.is_file()
+                && Self::read(File::open(path)?).context("Project settings changed during Save")? == existing,
+                "Project settings changed during Save");
             stage.persist(path)?;
         } else {
             stage
@@ -224,6 +309,7 @@ pub(super) struct ProjectSettingsUi {
     pub(super) search: String,
     filter: &'static str,
     show_keys: bool,
+    msaa4_supported: bool,
     message: String,
 }
 impl Editor {
@@ -244,28 +330,15 @@ impl Editor {
         let performance = &mut self.chrome.performance;
         performance.realtime = values.realtime;
         performance.temporal_aa = values.temporal_aa;
+        performance.msaa4 = values.msaa4 && self.gpu.hardware_msaa_supported();
         performance.edge_aa = values.edge_aa;
         performance.fxaa = values.fxaa;
         performance.occlusion_enabled = values.occlusion;
+        performance.gpu_instancing = values.gpu_instancing;
         performance.override_percent = values.screen_percent;
         performance.draw_distance = values.draw_distance;
         self.set_free_view_fov(values.fov);
-        self.set_project_display(
-            values.exposure,
-            crate::viewport::DisplayGrade {
-                filmic: values.filmic,
-                aces_sdr: values.aces_sdr,
-                contrast: values.contrast,
-                saturation: values.saturation,
-                vignette: values.vignette,
-                film_grain: values.film_grain,
-                bloom: values.bloom,
-                bloom_threshold: values.bloom_threshold,
-                lens_flare: values.lens_flare,
-                lens_flare_threshold: values.lens_flare_threshold,
-                ..Default::default()
-            },
-        );
+        self.set_project_display(values.exposure, values.display_grade());
         let (lut, error) = match &values.color_lut {
             Some(path) => {
                 let path = self.project.root.join(path);
@@ -291,6 +364,7 @@ impl Editor {
 
     pub(super) fn open_project_settings(&mut self) {
         let settings = &mut self.project_settings;
+        settings.msaa4_supported = self.gpu.hardware_msaa_supported();
         if !settings.open {
             settings.open = true;
             settings.draft = settings.saved.clone();
@@ -589,6 +663,7 @@ fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
     let keys = state.show_keys;
     let root = state.root.clone();
     let mut shown = false;
+    let msaa4_supported = state.msaa4_supported;
     let v = &mut state.draft;
 
     macro_rules! group {
@@ -703,6 +778,7 @@ fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
                 [
                     "Anti-Aliasing Method",
                     "Occlusion Culling",
+                    "GPU Instancing (static meshes)",
                     "Screen Percentage",
                     "Field of View"
                 ],
@@ -713,21 +789,33 @@ fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
                         "Anti-Aliasing Method",
                         "temporal_aa",
                         |ui: &mut egui::Ui| {
-                            let mut aa = v.temporal_aa;
+                            let old = if v.msaa4 { 2 } else { u8::from(v.temporal_aa) };
+                            let mut aa = old;
                             egui::ComboBox::from_id_salt("ps-aa")
-                                .selected_text(if aa {
-                                    "Temporal AA (stationary)"
-                                } else {
-                                    "None"
+                                .selected_text(match aa {
+                                    2 if !msaa4_supported => "4× Hardware MSAA (unavailable)",
+                                    2 => "4× Hardware MSAA",
+                                    1 => "Temporal AA (stationary)",
+                                    _ => "None",
                                 })
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut aa, false, "None");
-                                    ui.selectable_value(&mut aa, true, "Temporal AA (stationary)");
+                                    ui.selectable_value(&mut aa, 0, "None");
+                                    ui.selectable_value(&mut aa, 1, "Temporal AA (stationary)");
+                                    ui.add_enabled_ui(msaa4_supported, |ui| {
+                                        ui.selectable_value(&mut aa, 2, "4× Hardware MSAA");
+                                    });
                                 });
-                            if aa != v.temporal_aa && aa {
-                                v.occlusion = false;
+                            if aa != old {
+                                v.temporal_aa = aa == 1;
+                                v.msaa4 = aa == 2;
+                                if v.temporal_aa {
+                                    v.occlusion = false;
+                                }
+                                if v.msaa4 {
+                                    v.edge_aa = false;
+                                    v.fxaa = false;
+                                }
                             }
-                            v.temporal_aa = aa;
                         }
                     );
                     field!(
@@ -736,7 +824,9 @@ fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
                         "Spatial Edge AA",
                         "edge_aa",
                         |ui: &mut egui::Ui| {
-                            super::workspace::spatial_aa_picker(ui, &mut v.edge_aa, &mut v.fxaa);
+                            ui.add_enabled_ui(!v.msaa4, |ui| {
+                                super::workspace::spatial_aa_picker(ui, &mut v.edge_aa, &mut v.fxaa);
+                            });
                         }
                     );
                     field!(
@@ -749,6 +839,16 @@ fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
                                 !v.temporal_aa,
                                 egui::Checkbox::new(&mut v.occlusion, "Stationary"),
                             );
+                        }
+                    );
+                    field!(
+                        ui,
+                        "Default Viewport",
+                        "GPU Instancing (static meshes)",
+                        "gpu_instancing",
+                        |ui: &mut egui::Ui| {
+                            ui.checkbox(&mut v.gpu_instancing, "Enabled")
+                                .on_hover_text("Viewport only. Actors remain individually editable.");
                         }
                     );
                     field!(
@@ -797,6 +897,13 @@ fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
                     "Bloom Threshold",
                     "Lens Flare Intensity",
                     "Lens Flare Threshold",
+                    "Auto Exposure Strength",
+                    "Auto Exposure Min EV",
+                    "Auto Exposure Max EV",
+                    "Screen Space Reflections",
+                    "SSR Max Roughness",
+                    "Lens Dirt (uses bloom)",
+                    "Outline Intensity",
                     "Color LUT (.cube)"
                 ],
                 |ui: &mut egui::Ui| {
@@ -833,6 +940,48 @@ fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
                                     .speed(0.05)
                                     .suffix(" EV"),
                             );
+                        }
+                    );
+                    field!(
+                        ui, "Default Postprocessing", "Auto Exposure Strength", "auto_exposure",
+                        |ui: &mut egui::Ui| {
+                            ui.add(egui::DragValue::new(&mut v.auto_exposure).range(0. ..=1.).speed(0.01));
+                        }
+                    );
+                    field!(
+                        ui, "Default Postprocessing", "Auto Exposure Min EV", "exposure_min_ev",
+                        |ui: &mut egui::Ui| {
+                            ui.add(egui::DragValue::new(&mut v.exposure_min_ev).range(-8. ..=8.).speed(0.01));
+                        }
+                    );
+                    field!(
+                        ui, "Default Postprocessing", "Auto Exposure Max EV", "exposure_max_ev",
+                        |ui: &mut egui::Ui| {
+                            ui.add(egui::DragValue::new(&mut v.exposure_max_ev).range(-8. ..=8.).speed(0.01));
+                        }
+                    );
+                    field!(
+                        ui, "Default Postprocessing", "Screen Space Reflections", "ssr",
+                        |ui: &mut egui::Ui| {
+                            ui.add(egui::DragValue::new(&mut v.ssr).range(0. ..=1.).speed(0.01));
+                        }
+                    );
+                    field!(
+                        ui, "Default Postprocessing", "SSR Max Roughness", "ssr_max_roughness",
+                        |ui: &mut egui::Ui| {
+                            ui.add(egui::DragValue::new(&mut v.ssr_max_roughness).range(0. ..=1.).speed(0.01));
+                        }
+                    );
+                    field!(
+                        ui, "Default Postprocessing", "Lens Dirt (uses bloom)", "lens_dirt",
+                        |ui: &mut egui::Ui| {
+                            ui.add(egui::DragValue::new(&mut v.lens_dirt).range(0. ..=2.).speed(0.01));
+                        }
+                    );
+                    field!(
+                        ui, "Default Postprocessing", "Outline Intensity", "outline",
+                        |ui: &mut egui::Ui| {
+                            ui.add(egui::DragValue::new(&mut v.outline).range(0. ..=1.).speed(0.01));
                         }
                     );
                     field!(
@@ -956,6 +1105,65 @@ fn color_lut_paths_stay_relative_to_the_project() {
 }
 
 #[test]
+fn post_project_defaults_round_trip_and_allow_camera_overrides() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join(FILE);
+    let mut values = Defaults {
+        auto_exposure: 0.65, exposure_min_ev: -1.5, exposure_max_ev: 3.,
+        ssr: 0.5, ssr_max_roughness: 0.4, lens_dirt: 0.75, outline: 0.25,
+        ..Defaults::default()
+    };
+    values.write(&path, false)?;
+    let saved = Defaults::read(File::open(&path)?)?;
+    let grade = saved.display_grade();
+    assert_eq!((grade.auto_exposure, grade.exposure_min_ev, grade.exposure_max_ev), (0.65, -1.5, 3.));
+    assert_eq!((grade.ssr, grade.ssr_max_roughness, grade.lens_dirt, grade.outline), (0.5, 0.4, 0.75, 0.25));
+    let camera = crate::project::PostProcessSettings { ssr: Some(0.), ..Default::default() };
+    let overridden = camera.apply(grade);
+    assert_eq!((overridden.ssr, overridden.lens_dirt), (0., 0.75));
+    values.exposure_min_ev = 4.;
+    assert!(values.write(&path, true).is_err());
+    assert_eq!(Defaults::read(File::open(path)?)?, saved);
+    Ok(())
+}
+
+#[test]
+fn viewport_msaa_default_round_trips_and_rejects_conflicting_aa() -> Result<()> {
+    let mut values = Defaults { msaa4: true, ..Defaults::default() };
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join(FILE);
+    values.write(&path, false)?;
+    assert!(Defaults::read(File::open(path)?)?.msaa4);
+    let old: Defaults = serde_json::from_value(serde_json::to_value(Defaults::default())?)?;
+    assert!(!old.msaa4);
+    values.temporal_aa = true;
+    assert!(values.validate().is_err());
+    values.temporal_aa = false;
+    values.fxaa = true;
+    assert!(values.validate().is_err());
+    Ok(())
+}
+
+#[test]
+fn legacy_project_settings_default_new_fields_and_corrupt_settings_are_not_replaced() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join(FILE);
+    let mut legacy = serde_json::to_value(Defaults::default())?;
+    for key in ["msaa4", "auto_exposure", "exposure_min_ev", "exposure_max_ev", "ssr",
+                "ssr_max_roughness", "lens_dirt", "outline", "edge_aa", "fxaa", "bloom"] {
+        legacy.as_object_mut().unwrap().remove(key);
+    }
+    let legacy = serde_json::to_vec(&legacy)?;
+    std::fs::write(&path, &legacy)?;
+    assert_eq!(Defaults::read(File::open(&path)?)?, Defaults::default());
+    assert_eq!(std::fs::read(&path)?, legacy);
+    std::fs::write(&path, b"{unreadable")?;
+    assert!(Defaults::default().write(&path, true).is_err());
+    assert_eq!(std::fs::read(&path)?, b"{unreadable");
+    Ok(())
+}
+
+#[test]
 fn settings_file_validation_and_section_merge_do_not_clobber_other_defaults() -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = root.path().join(FILE);
@@ -1010,4 +1218,17 @@ fn record(_ui: &egui::Ui, _id: &'static str, _r: &egui::Response) {
     #[cfg(test)]
     _ui.ctx()
         .data_mut(|d| d.insert_temp(egui::Id::new(_id), _r.rect));
+}
+
+#[cfg(test)]
+#[test]
+fn gpu_instancing_viewport_preference_is_opt_in_and_round_trips() -> Result<()> {
+    let mut legacy = serde_json::to_value(Defaults::default())?;
+    assert!(legacy.get("gpu_instancing").is_none());
+    assert!(!serde_json::from_value::<Defaults>(legacy.clone())?.gpu_instancing);
+    legacy["gpu_instancing"] = true.into();
+    let saved: Defaults = serde_json::from_value(legacy)?;
+    assert!(saved.gpu_instancing);
+    assert_eq!(serde_json::from_slice::<Defaults>(&serde_json::to_vec(&saved)?)?, saved);
+    Ok(())
 }

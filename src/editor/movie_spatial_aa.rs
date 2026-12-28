@@ -26,6 +26,39 @@ fn axis(source: u32, output: u32) -> Vec<Footprint> {
     }).collect()
 }
 
+/// Resolve raw half-float RGBA into planar linear channels without an SDR clamp.
+pub(super) fn linear_exr_channels(
+    size: [u32; 2], output: [u32; 2], bytes: &[u8],
+) -> Result<[Vec<f32>; 4]> {
+    let [width, height] = size;
+    ensure!(bytes.len() == width as usize * height as usize * 8, "Unexpected linear RGBA byte count");
+    ensure!(size.into_iter().zip(output).all(|(src, dst)| dst > 0 && dst <= src
+        && src <= 8192 && src <= dst.saturating_mul(2)), "Invalid linear resolve size");
+    let [out_w, out_h] = output;
+    let ys = axis(height, out_h);
+    let xs = axis(width, out_w);
+    let capacity = out_w as usize * out_h as usize;
+    let mut channels: [Vec<f32>; 4] = std::array::from_fn(|_| Vec::with_capacity(capacity));
+    for y in &ys {
+        for x in &xs {
+            let mut rgba = [0.; 4];
+            for dy in 0..y.count {
+                for dx in 0..x.count {
+                    let offset = (width as usize * (y.start + dy) + x.start + dx) * 8;
+                    let weight = y.weights[dy] * x.weights[dx];
+                    for (acc, sample) in rgba.iter_mut().zip(bytes[offset..offset + 8].chunks_exact(2)) {
+                        *acc += crate::exr::f16_to_f32(u16::from_le_bytes([sample[0], sample[1]])) * weight;
+                    }
+                }
+            }
+            for (channel, value) in channels.iter_mut().zip(rgba) {
+                channel.push(value);
+            }
+        }
+    }
+    Ok(channels)
+}
+
 struct ColorLuts {
     decode: [f32; 256],
     encode: Vec<u8>,

@@ -2,7 +2,7 @@
 //! Data Layers (#73), World Partition (#72), Level Instances (#74),
 //! One File Per Actor (#75), Prefabs (#76), Variant Manager, and Spawnables (#49).
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -279,15 +279,57 @@ struct OfpaActorRecord {
     actor: crate::project::Actor,
 }
 
-pub(crate) fn save_external_actors(
+const ACTOR_LIMIT: u64 = 1024 * 1024;
+const SNAPSHOT_PREFIX: &str = "snapshot-";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExternalActorSnapshot {
+    directory: String,
+    count: usize,
+}
+
+pub(crate) struct StagedExternalActors {
+    dir: tempfile::TempDir,
+    pub snapshot: ExternalActorSnapshot,
+}
+
+impl StagedExternalActors {
+    pub(crate) fn published(self) {
+        // The manifest now owns this generation. Previous generations may
+        // still be referenced by backups and are never deleted during save.
+        let _ = self.dir.keep();
+    }
+}
+
+fn checked_actor_dir(dir: &Path) -> Result<()> {
+    let m = dir.symlink_metadata()?;
+    anyhow::ensure!(
+        m.is_dir() && dir.canonicalize()? == dir,
+        "External actors must use a regular project directory: {}", dir.display()
+    );
+    Ok(())
+}
+
+pub(crate) fn stage_external_actors(
     root: &Path,
     level: &crate::project::Level,
     actors: &mut [crate::project::Actor],
     world: &mut WorldMetadata,
-) -> Result<usize> {
-    let dir = external_actors_dir(root, level);
-    fs::create_dir_all(&dir)?;
-    let mut keep_files = BTreeSet::new();
+) -> Result<StagedExternalActors> {
+    let parent = external_actors_dir(root, level);
+    let container = parent.parent().context("external actors container")?;
+    for path in [container, parent.as_path()] {
+        match fs::create_dir(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error).context("create external actor directory"),
+        }
+        checked_actor_dir(path)?;
+    }
+    let dir = tempfile::Builder::new().prefix(SNAPSHOT_PREFIX).tempdir_in(&parent)?;
+    let directory = dir.path().file_name().and_then(|s| s.to_str())
+        .context("external actor snapshot name")?.to_owned();
     let mut used_uids = BTreeSet::new();
     for (order, actor) in actors.iter_mut().enumerate() {
         let uid = match actor.world.uid {
@@ -301,66 +343,68 @@ pub(crate) fn save_external_actors(
                 fresh
             }
         };
-        let filename = format!("{uid:08x}.actor.json");
-        let path = dir.join(&filename);
-        let record = OfpaActorRecord {
-            version: 1,
-            order,
-            actor: actor.clone(),
-        };
-        let data = serde_json::to_vec_pretty(&record)?;
-        let mut unchanged = false;
-        if let Ok(existing) = fs::read(&path) {
-            if existing == data {
-                unchanged = true;
-            }
-        }
-        if !unchanged {
-            let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-            tmp.write_all(&data)?;
-            tmp.as_file().sync_all()?;
-            tmp.persist(&path)?;
-        }
-        keep_files.insert(filename);
+        let data = serde_json::to_vec_pretty(&OfpaActorRecord { version: 1, order, actor: actor.clone() })?;
+        anyhow::ensure!(data.len() as u64 <= ACTOR_LIMIT, "External actor {} exceeds 1 MiB", actor.name);
+        let mut file = fs::OpenOptions::new().write(true).create_new(true)
+            .open(dir.path().join(format!("{uid:08x}.actor.json")))?;
+        file.write_all(&data)?;
+        file.sync_all()?;
     }
-    if let Ok(entries) = fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let fname = entry.file_name().to_string_lossy().into_owned();
-            if fname.ends_with(".actor.json") && !keep_files.contains(&fname) {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
+    #[cfg(unix)]
+    for path in [dir.path(), parent.as_path(), container, &root.join("Content")] {
+        fs::File::open(path)?.sync_all()?;
     }
-    Ok(keep_files.len())
+    Ok(StagedExternalActors { dir, snapshot: ExternalActorSnapshot { directory, count: actors.len() } })
 }
+
+pub(crate) fn actor_snapshot_dir(
+    root: &Path,
+    level: &crate::project::Level,
+    snapshot: Option<&ExternalActorSnapshot>,
+) -> Result<PathBuf> {
+    let parent = external_actors_dir(root, level);
+    checked_actor_dir(&parent)?;
+    if let Some(snapshot) = snapshot {
+        anyhow::ensure!(snapshot.count <= 1024 && snapshot.directory.len() <= 64
+            && snapshot.directory.strip_prefix(SNAPSHOT_PREFIX).is_some_and(|id| {
+                !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric())
+            }), "Invalid external actor snapshot reference");
+        let dir = parent.join(&snapshot.directory);
+        checked_actor_dir(&dir)?;
+        Ok(dir)
+    } else {
+        // Older projects reference their fixed directory.
+        Ok(parent)
+    }
+}
+
 
 pub(crate) fn load_external_actors(
     root: &Path,
     level: &crate::project::Level,
+    snapshot: Option<&ExternalActorSnapshot>,
 ) -> Result<Vec<crate::project::Actor>> {
-    let dir = external_actors_dir(root, level);
-    if !dir.is_dir() {
-        bail!("Missing OFPA external actors directory {}", dir.display());
-    }
-    let mut loaded: Vec<(usize, crate::project::Actor)> = Vec::new();
+    let dir = actor_snapshot_dir(root, level, snapshot)?;
+    let mut loaded = Vec::new();
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
+        if !entry.file_name().to_string_lossy().ends_with(".actor.json") { continue; }
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json")
-            || !entry
-                .file_name()
-                .to_string_lossy()
-                .ends_with(".actor.json")
-        {
-            continue;
-        }
-        let file = fs::File::open(&path).with_context(|| format!("open {}", path.display()))?;
+        let meta = entry.file_type()?;
+        anyhow::ensure!(meta.is_file() && loaded.len() < 1024, "Invalid external actor file: {}", path.display());
         let mut bytes = Vec::new();
-        file.take(1024 * 1024).read_to_end(&mut bytes)?;
+        fs::File::open(&path)?.take(ACTOR_LIMIT + 1).read_to_end(&mut bytes)?;
+        anyhow::ensure!(bytes.len() as u64 <= ACTOR_LIMIT, "External actor exceeds 1 MiB: {}", path.display());
         let rec: OfpaActorRecord =
             serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
+        anyhow::ensure!(rec.version == 1, "Unsupported external actor version: {}", path.display());
         loaded.push((rec.order, rec.actor));
     }
     loaded.sort_by_key(|(order, _)| *order);
+    if let Some(snapshot) = snapshot {
+        anyhow::ensure!(loaded.len() == snapshot.count
+            && loaded.iter().enumerate().all(|(i, (order, _))| i == *order),
+            "External actor snapshot is incomplete or has duplicate order entries");
+    }
     Ok(loaded.into_iter().map(|(_, a)| a).collect())
 }

@@ -111,6 +111,8 @@ pub(super) fn encode_mp4(
         rendering?;
         bail!("FFmpeg encoding failed ({status})");
     }
+    progress.set_phase(ExportPhase::Publishing);
+    check_cancel(progress)?;
     temporary
         .persist_noclobber(path)
         .with_context(|| format!("Save {}", path.display()))?;

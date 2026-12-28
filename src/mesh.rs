@@ -85,6 +85,27 @@ pub struct Material {
     pub unlit: bool,
 }
 
+/// Explicit coverage override; absent overrides retain the imported mode.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MaterialAlpha {
+    Opaque,
+    Masked(f32),
+    Translucent,
+}
+
+impl MaterialAlpha {
+    pub(crate) fn from_material(material: &Material) -> Self {
+        if material.alpha_blend {
+            Self::Translucent
+        } else if let Some(cutoff) = material.alpha_cutoff {
+            Self::Masked(cutoff)
+        } else {
+            Self::Opaque
+        }
+    }
+}
+
 /// Mutable factors of an imported material. Texture maps remain sourced from
 /// the model, so an edit does not rewrite or duplicate the imported file.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -100,6 +121,14 @@ pub(crate) struct MaterialParams {
     )]
     pub uv_tiling: [f32; 2],
     pub unlit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<MaterialAlpha>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emissive: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occlusion_strength: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearcoat: Option<[f32; 2]>,
 }
 
 pub(crate) fn identity_tiling() -> [f32; 2] {
@@ -119,6 +148,10 @@ impl MaterialParams {
             normal_scale: material.normal_scale,
             uv_tiling: material.uv_tiling,
             unlit: material.unlit,
+            alpha: Some(MaterialAlpha::from_material(material)),
+            emissive: Some(material.emissive),
+            occlusion_strength: Some(material.occlusion_strength),
+            clearcoat: Some(material.clearcoat),
         }
     }
 
@@ -129,6 +162,10 @@ impl MaterialParams {
             .all(|v| (0. ..=1.).contains(&v))
             && (-16. ..=16.).contains(&self.normal_scale)
             && self.uv_tiling.iter().all(|v| (0.01..=64.).contains(v))
+            && !matches!(self.alpha, Some(MaterialAlpha::Masked(v)) if !(0. ..=1.).contains(&v))
+            && self.emissive.is_none_or(|rgb| rgb.into_iter().all(|v| (0. ..=64.).contains(&v)))
+            && self.occlusion_strength.is_none_or(|v| (0. ..=1.).contains(&v))
+            && self.clearcoat.is_none_or(|coat| coat.into_iter().all(|v| (0. ..=1.).contains(&v)))
     }
 
     pub fn apply(self, material: &mut Material) {
@@ -138,6 +175,16 @@ impl MaterialParams {
         material.normal_scale = self.normal_scale;
         material.uv_tiling = self.uv_tiling;
         material.unlit = self.unlit;
+        if let Some(mode) = self.alpha {
+            material.alpha_blend = mode == MaterialAlpha::Translucent;
+            material.alpha_cutoff = match mode {
+                MaterialAlpha::Masked(value) => Some(value),
+                _ => None,
+            };
+        }
+        if let Some(emissive) = self.emissive { material.emissive = emissive; }
+        if let Some(strength) = self.occlusion_strength { material.occlusion_strength = strength; }
+        if let Some(coat) = self.clearcoat { material.clearcoat = coat; }
     }
 }
 

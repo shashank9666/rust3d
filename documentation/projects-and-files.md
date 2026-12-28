@@ -14,6 +14,23 @@ Rust3D starts with a compact splash. The moving progress bar is an estimate; a p
 
 Use **File → New/Open Project** to switch projects, or **New/Open Level** to work within the current project. **Save Current Level As** creates a separate named level without copying the shared Content directory. **Save All** and **Choose Files to Save** handle pending edits. Use Recent Levels, Assets, and Projects to return to recent work. Recovery is separate from a manual save; keep the whole folder together when moving a project.
 
+### Restore a moved Content folder
+
+If a project or level cannot open because a managed mesh, avatar, or motion file is missing, use **Restore missing project assets → Restore and Open**. Choose **that project's original Content folder**, not an unrelated folder with similarly named files. The repair checks the entire opened level against temporary copies first, then copies back only the missing managed files, under their original names. Existing project assets, sources, actor references, and scene JSON are not replaced. A later disk error may leave the files already restored in place so retry can finish. A failed compatibility check copies nothing into Content.
+
+This does not guess renamed source files or automatically recover separate WAV, LUT, or HDRI dependencies. For legacy files without saved hashes, Rust3D checks compatibility but cannot prove the donor files have the original visual content. The familiar workflow is described in [Unreal's Asset Redirectors reference](https://dev.epicgames.com/documentation/unreal-engine/asset-redirectors-in-unreal-engine), but Rust3D restores owned files rather than creating redirectors.
+
+### Open older versions safely
+
+A legacy camera without a saved focus distance now opens with a 10 m manual focus distance. Authored values are preserved. Opening old scenes or settings does not rewrite them. If an existing level or project settings file becomes unreadable, Save refuses to overwrite it. Use **Save Current Level As** for an editable copy. Future/unsupported scene versions are refused, not silently downgraded.
+
+### Recover an autosave without replacing the original
+
+Opening a project or a named level with a newer autosave offers **Recover as New Level**, **Open Last Save**, and **Cancel**. Recovery writes a new named level, for example **Main Recovered**. Subsequent Save and autosave operations stay in that level. The original level and source autosave are not overwritten by recovery. Content files remain shared; this is not an independent copy of the project or its assets. A damaged autosave reports an error and does not replace the last manual save. If the Main manifest is missing, **Open Last Save** is unavailable.
+
+Normal saves stage and sync the manifest in the same directory before replacing it. With **One File Per Actor (OFPA)** enabled, the manifest points to a complete, separately staged actor generation. A failed or interrupted save cannot partially replace the previous generation. Old actor generations remain on disk so older manifests and backups can still refer to them; automated cleanup is not implemented. **Zip Project** includes only actor generations referenced by the saved levels, not superseded generations. Pre-snapshot OFPA projects still open; save with a current build before relying on this protection. Older editor builds do not read the new OFPA snapshot reference. Autosaves still use the 8 MiB scene-manifest limit. This does not guarantee survival of filesystem or hardware failure. See [Epic's Recovery Hub](https://dev.epicgames.com/documentation/unreal-engine/recovery-hub-in-unreal-engine) for the related recovery workflow reference.
+
+
 **Zip Project** packages the saved project and managed assets. Check what you have permission to redistribute before sharing. Do not rely on external links or missing sidecar textures when sharing a project.
 
 | Format | Use and limits |

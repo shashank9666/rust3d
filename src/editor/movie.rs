@@ -23,6 +23,12 @@ use std::{
 mod encoder;
 #[path = "movie_spatial_aa.rs"]
 mod spatial_aa;
+#[path = "movie_captions.rs"]
+mod captions;
+#[path = "movie_checkpoint.rs"]
+mod checkpoint;
+#[path = "movie_storage.rs"]
+mod storage;
 #[path = "movie_widget_overlay.rs"]
 mod widget_overlay;
 #[path = "movie_velocity_timing.rs"]
@@ -276,6 +282,19 @@ const SIZES: [([u32; 2], &str); 4] = [
     ([1080, 1920], "1080 x 1920 (Vertical 9:16)"),
 ];
 
+const CUSTOM_SIZE: usize = SIZES.len();
+const MAX_OUTPUT_AXIS: u32 = 2048;
+
+fn valid_output_size(size: [u32; 2]) -> bool {
+    size.into_iter().all(|v| (2..=MAX_OUTPUT_AXIS).contains(&v) && v % 2 == 0)
+}
+
+fn check_export_msaa(requested: bool, supported: bool) -> Result<()> {
+    ensure!(!requested || supported,
+        "4× hardware MSAA is not supported on this graphics adapter. Turn it off or switch adapters.");
+    Ok(())
+}
+
 const PRESET_FILE: &str = ".rust3d-movie-presets.json";
 const MAX_PRESETS: usize = 16;
 const MAX_PRESET_BYTES: u64 = 16 * 1024;
@@ -288,6 +307,8 @@ struct RenderPreset {
     #[serde(default)]
     supersample: bool,
     #[serde(default)]
+    hardware_msaa: bool,
+    #[serde(default)]
     cinematic_shadows: bool,
     #[serde(default)]
     ambient_occlusion: bool,
@@ -297,7 +318,7 @@ struct RenderPreset {
 
 impl RenderPreset {
     fn valid(self) -> bool {
-        SIZES.iter().any(|(size, _)| *size == self.size)
+        valid_output_size(self.size)
             && SAMPLE_COUNTS.contains(&self.shutter.samples)
             && (0. ..=360.).contains(&self.shutter.angle)
     }
@@ -360,10 +381,49 @@ enum ExportFormat {
     ExrSequence,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ExrBeauty {
+    #[default]
+    DisplayGraded,
+    SceneLinear,
+    SceneLinearAlpha,
+}
+
+impl ExrBeauty {
+    fn label(self) -> &'static str {
+        match self {
+            Self::DisplayGraded => "Display-graded (legacy)",
+            Self::SceneLinear => "Scene-linear HDR",
+            Self::SceneLinearAlpha => "Scene-linear HDR + transparent background",
+        }
+    }
+}
+
+fn exr_beauty_picker(ui: &mut egui::Ui, id: &'static str, aov: &mut AovPasses) {
+    ui.horizontal_wrapped(|ui| {
+        export_field(ui, "EXR Beauty");
+        ui.add_enabled_ui(aov.beauty, |ui| {
+            egui::ComboBox::from_id_salt(id).selected_text(aov.beauty_mode.label()).show_ui(ui, |ui| {
+                for mode in [ExrBeauty::DisplayGraded, ExrBeauty::SceneLinear, ExrBeauty::SceneLinearAlpha] {
+                    ui.selectable_value(&mut aov.beauty_mode, mode, mode.label());
+                }
+            });
+        });
+    });
+    if aov.beauty && aov.beauty_mode != ExrBeauty::DisplayGraded {
+        ui.weak("Keeps HDR lighting and manual exposure. Bypasses display effects; use Sampled shutter.");
+        if aov.beauty_mode == ExrBeauty::SceneLinearAlpha {
+            ui.weak("Premultiplied RGBA; sky and fog omitted, environment lighting retained.");
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct AovPasses {
     beauty: bool,
+    beauty_mode: ExrBeauty,
     depth: bool,
     normals: bool,
     object_id: bool,
@@ -375,6 +435,7 @@ impl Default for AovPasses {
     fn default() -> Self {
         Self {
             beauty: true,
+            beauty_mode: ExrBeauty::DisplayGraded,
             depth: true,
             normals: true,
             object_id: false,
@@ -392,6 +453,9 @@ enum MrqJobStatus {
     Running,
     Completed,
     Failed,
+    Canceled,
+    Interrupted,
+    Partial,
 }
 
 impl MrqJobStatus {
@@ -401,21 +465,45 @@ impl MrqJobStatus {
             Self::Running => "Running",
             Self::Completed => "Done",
             Self::Failed => "Failed",
+            Self::Canceled => "Canceled",
+            Self::Interrupted => "Interrupted",
+            Self::Partial => "Partial output",
         }
     }
 }
+
+#[derive(Debug)]
+struct ExportCancelled;
+impl std::fmt::Display for ExportCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Export canceled; no output was published")
+    }
+}
+impl std::error::Error for ExportCancelled {}
+
+#[derive(Debug)]
+struct PartialSequencePublication(std::path::PathBuf);
+impl std::fmt::Display for PartialSequencePublication {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Some frames could not be cleaned up in {}", self.0.display())
+    }
+}
+impl std::error::Error for PartialSequencePublication {}
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct MrqQueueItem {
     label: String,
     output: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    caption_srt: String,
     format: ExportFormat,
     size: [u32; 2],
     first: u32,
     last: u32,
     shutter: Shutter,
     supersample: bool,
+    hardware_msaa: bool,
     cinematic_shadows: bool,
     ambient_occlusion: bool,
     widget_overlay: bool,
@@ -431,12 +519,14 @@ impl Default for MrqQueueItem {
         Self {
             label: "Shot_1".into(),
             output: "Shot_1.mp4".into(),
+            caption_srt: String::new(),
             format: ExportFormat::Mp4,
             size: [1920, 1080],
             first: 0,
             last: DEFAULT_LAST_FRAME,
             shutter: Shutter::default(),
             supersample: false,
+            hardware_msaa: false,
             cinematic_shadows: false,
             ambient_occlusion: false,
             widget_overlay: false,
@@ -455,13 +545,60 @@ struct MrqQueueFile {
     jobs: Vec<MrqQueueItem>,
 }
 
+impl MrqQueueFile {
+    fn load(path: &Path) -> Result<Self> {
+        let data = std::fs::read(path)?;
+        let mut queue: Self = serde_json::from_slice(&data)?;
+        ensure!(queue.version <= 1, "Unsupported render queue version {}", queue.version);
+        for job in &mut queue.jobs {
+            if job.status == MrqJobStatus::Running {
+                job.status = MrqJobStatus::Interrupted;
+                job.error = Some("The previous render did not report completion. Check the destination before retrying.".into());
+            }
+        }
+        Ok(queue)
+    }
+
+    fn save(&self, path: &Path) -> Result<()> {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer_pretty(staged.as_file_mut(), self)?;
+        staged.as_file_mut().write_all(b"
+")?;
+        staged.as_file().sync_all()?;
+        staged.persist(path).context("Save queue without truncating the old file")?;
+        Ok(())
+    }
+
+    fn retry(&mut self, index: usize, root: &Path, sequence: &Sequence) -> Result<()> {
+        let job = self.jobs.get_mut(index).context("Missing queue job")?;
+        ensure!(matches!(job.status, MrqJobStatus::Failed | MrqJobStatus::Canceled
+            | MrqJobStatus::Interrupted | MrqJobStatus::Partial), "Only unsuccessful jobs can be retried");
+        Options::from_mrq_item(root, job)?.preflight(sequence)?;
+        job.status = MrqJobStatus::Pending;
+        job.error = None;
+        Ok(())
+    }
+
+    fn fail(&mut self, index: usize, error: &anyhow::Error) {
+        if let Some(job) = self.jobs.get_mut(index) {
+            job.status = if error.is::<ExportCancelled>() { MrqJobStatus::Canceled }
+                else if error.is::<PartialSequencePublication>() { MrqJobStatus::Partial }
+                else { MrqJobStatus::Failed };
+            job.error = Some(format!("{error:#}"));
+        }
+    }
+}
+
 pub(in crate::editor) struct MovieUi {
     open: bool,
     destination: String,
+    caption_srt: String,
     frame_folder: String,
     exr_folder: String,
     format: ExportFormat,
     size: usize,
+    custom_size: [u32; 2],
     first: u32,
     last: u32,
     shutter: Shutter,
@@ -470,10 +607,12 @@ pub(in crate::editor) struct MovieUi {
     job: Option<MovieJob>,
     queue: MrqQueueFile,
     active_queue_index: Option<usize>,
+    queue_edit: Option<(usize, MrqQueueItem)>,
     queue_notice: Option<(bool, String)>,
     presets: RenderPresets,
     preset_name: String,
     supersample: bool,
+    hardware_msaa: bool,
     cinematic_shadows: bool,
     ambient_occlusion: bool,
     widget_overlay: bool,
@@ -487,6 +626,10 @@ impl MovieUi {
         self.open
     }
 
+    fn output_size(&self) -> [u32; 2] {
+        SIZES.get(self.size).map_or(self.custom_size, |entry| entry.0)
+    }
+
     fn options(&self, root: &Path) -> Result<Options> {
         let mut opts = Options::for_format(
             root,
@@ -495,18 +638,22 @@ impl MovieUi {
                 ExportFormat::PngSequence => &self.frame_folder,
                 ExportFormat::ExrSequence => &self.exr_folder,
             },
-            SIZES[self.size].0,
+            self.output_size(),
             self.first,
             self.last,
             self.format,
         )?;
         opts.shutter = self.shutter;
         opts.supersample = self.supersample;
+        opts.hardware_msaa = self.hardware_msaa;
         opts.cinematic_shadows = self.cinematic_shadows;
         opts.ambient_occlusion = self.ambient_occlusion;
         opts.widget_overlay = self.widget_overlay;
         opts.shot_edit = self.shot_edit;
         opts.aov = self.aov;
+        if self.format == ExportFormat::Mp4 {
+            opts.caption_srt = captions::path(root, &self.caption_srt)?;
+        }
         Ok(opts)
     }
 
@@ -520,12 +667,14 @@ impl MovieUi {
         MrqQueueItem {
             label,
             output,
+            caption_srt: if self.format == ExportFormat::Mp4 { self.caption_srt.trim().into() } else { String::new() },
             format: self.format,
-            size: SIZES[self.size].0,
+            size: self.output_size(),
             first: self.first,
             last: self.last,
             shutter: self.shutter,
             supersample: self.supersample,
+            hardware_msaa: self.hardware_msaa,
             cinematic_shadows: self.cinematic_shadows,
             ambient_occlusion: self.ambient_occlusion,
             widget_overlay: self.widget_overlay,
@@ -536,23 +685,42 @@ impl MovieUi {
         }
     }
 
-    fn apply_preset(&mut self, preset: RenderPreset) {
-        if let Some(size) = SIZES.iter().position(|(size, _)| *size == preset.size) {
-            self.size = size;
-            self.shutter = preset.shutter;
-            self.supersample = preset.supersample;
-            self.cinematic_shadows = preset.cinematic_shadows;
-            self.ambient_occlusion = preset.ambient_occlusion;
-            self.widget_overlay = preset.widget_overlay;
+    fn save_queue_edit(&mut self, root: &Path, sequence: &Sequence) -> Result<()> {
+        let (index, draft) = self.queue_edit.as_ref().context("No queue job selected")?;
+        let opts = Options::from_mrq_item(root, draft)?;
+        ensure!(opts.last <= opts.end_in(sequence)?, "Frame range goes beyond the job's sequence");
+        let job = self.queue.jobs.get_mut(*index).context("The queue job was removed")?;
+        ensure!(job.status != MrqJobStatus::Running, "Cannot edit a running job");
+        if job != draft {
+            let mut updated = draft.clone();
+            updated.status = MrqJobStatus::Pending;
+            updated.error = None;
+            *job = updated;
         }
+        self.queue_edit = None;
+        Ok(())
+    }
+
+    fn apply_preset(&mut self, preset: RenderPreset) {
+        self.size = SIZES.iter().position(|(size, _)| *size == preset.size).unwrap_or(CUSTOM_SIZE);
+        if self.size == CUSTOM_SIZE {
+            self.custom_size = preset.size;
+        }
+        self.shutter = preset.shutter;
+        self.supersample = preset.supersample;
+        self.hardware_msaa = preset.hardware_msaa;
+        self.cinematic_shadows = preset.cinematic_shadows;
+        self.ambient_occlusion = preset.ambient_occlusion;
+        self.widget_overlay = preset.widget_overlay;
     }
 
     fn save_preset(&mut self, root: &Path, replace: bool) {
         let name = self.preset_name.trim();
         let preset = RenderPreset {
-            size: SIZES[self.size].0,
+            size: self.output_size(),
             shutter: self.shutter,
             supersample: self.supersample,
+            hardware_msaa: self.hardware_msaa,
             cinematic_shadows: self.cinematic_shadows,
             ambient_occlusion: self.ambient_occlusion,
             widget_overlay: self.widget_overlay,
@@ -584,10 +752,12 @@ impl Default for MovieUi {
         Self {
             open: false,
             destination: "Shot_1.mp4".into(),
+            caption_srt: String::new(),
             frame_folder: "Shot_1_frames".into(),
             exr_folder: "Shot_1_exr".into(),
             format: ExportFormat::Mp4,
             size: 1,
+            custom_size: [1920, 1080],
             first: 0,
             last: DEFAULT_LAST_FRAME,
             shutter: Shutter { mode: MotionBlurMode::Sampled, override_camera: false,
@@ -600,10 +770,12 @@ impl Default for MovieUi {
             job: None,
             queue: MrqQueueFile { version: 1, jobs: Vec::new() },
             active_queue_index: None,
+            queue_edit: None,
             queue_notice: None,
             presets: RenderPresets::default(),
             preset_name: String::new(),
             supersample: false,
+            hardware_msaa: false,
             cinematic_shadows: false,
             ambient_occlusion: false,
             widget_overlay: false,
@@ -629,6 +801,8 @@ impl Drop for MovieJob {
 
 #[derive(Default)]
 struct Progress {
+    #[cfg(test)]
+    stop_after: AtomicU32,
     cancel: AtomicBool,
     written: AtomicU32,
     phase: AtomicU32,
@@ -644,6 +818,7 @@ enum ExportPhase {
     Pipelines,
     Frames,
     Finalizing,
+    Publishing,
 }
 
 impl Progress {
@@ -654,7 +829,9 @@ impl Progress {
     fn caption(&self, total: u32, elapsed: Duration) -> String {
         let done = self.written.load(Relaxed);
         let phase = self.phase.load(Relaxed);
-        let caption = if self.cancel.load(Relaxed) {
+        let caption = if phase == ExportPhase::Publishing as u32 {
+            "Publishing finished output".into()
+        } else if self.cancel.load(Relaxed) {
             "Cancelling export".into()
         } else if phase == ExportPhase::Encoder as u32 {
             "Starting FFmpeg encoder".into()
@@ -690,11 +867,14 @@ struct Options {
     last: u32,
     shutter: Shutter,
     supersample: bool,
+    hardware_msaa: bool,
     cinematic_shadows: bool,
     ambient_occlusion: bool,
     widget_overlay: bool,
     shot_edit: bool,
     aov: AovPasses,
+    resume_key: Option<String>,
+    caption_srt: Option<PathBuf>,
     composure: Option<super::super::cinematics_panels::ComposureStack>,
 }
 
@@ -728,8 +908,8 @@ impl Options {
             "Enter a frame range between 0 and {MAX_LAST_FRAME}"
         );
         ensure!(
-            size.iter().all(|&v| (2..=2048).contains(&v) && v % 2 == 0),
-            "Export resolution must be even and within the viewport limits"
+            valid_output_size(size),
+            "Width and height must be even integers from 2 to {MAX_OUTPUT_AXIS}"
         );
         Ok(Self {
             path: root.join(output),
@@ -739,11 +919,14 @@ impl Options {
             last,
             shutter: Shutter::default(),
             supersample: false,
+            hardware_msaa: false,
             cinematic_shadows: false,
             ambient_occlusion: false,
             widget_overlay: false,
             shot_edit: false,
             aov: AovPasses::default(),
+            resume_key: None,
+            caption_srt: None,
             composure: None,
         })
     }
@@ -752,11 +935,15 @@ impl Options {
         let mut opts = Self::for_format(root, &item.output, item.size, item.first, item.last, item.format)?;
         opts.shutter = item.shutter;
         opts.supersample = item.supersample;
+        opts.hardware_msaa = item.hardware_msaa;
         opts.cinematic_shadows = item.cinematic_shadows;
         opts.ambient_occlusion = item.ambient_occlusion;
         opts.widget_overlay = item.widget_overlay;
         opts.shot_edit = item.shot_edit;
         opts.aov = item.aov;
+        ensure!(item.caption_srt.trim().is_empty() || opts.format == ExportFormat::Mp4,
+            "Selectable SRT captions require MP4 export");
+        opts.caption_srt = captions::path(root, &item.caption_srt)?;
         opts.composure = None;
         Ok(opts)
     }
@@ -773,15 +960,54 @@ impl Options {
         self.last - self.first + 1
     }
 
+    /// An EXR lower bound from the actual uncompressed channels and scanlines.
+    /// PNG/MP4 compression depends on image content; only check a small staging reserve.
+    fn minimum_storage_bytes(&self, frames: u32) -> u64 {
+        const STAGING_RESERVE: u64 = 64 * 1024;
+        if self.format != ExportFormat::ExrSequence {
+            return STAGING_RESERVE;
+        }
+        let aov = self.aov;
+        let compact_channels = 4 * u64::from(aov.beauty) + 3 * u64::from(aov.normals)
+            + 2 * u64::from(aov.motion_vectors);
+        let full_channels = 3 * u64::from(aov.object_id) + u64::from(aov.depth);
+        let bytes_per_pixel = compact_channels * (if aov.half_float { 2 } else { 4 })
+            + full_channels * 4;
+        let [w, h] = self.size.map(u64::from);
+        let scanline_overhead = h * 16; // offset table and scanline headers
+        (w * h * bytes_per_pixel + scanline_overhead) * u64::from(frames) + STAGING_RESERVE
+    }
+
+    fn linear_beauty(&self) -> bool {
+        self.format == ExportFormat::ExrSequence && self.aov.beauty
+            && self.aov.beauty_mode != ExrBeauty::DisplayGraded
+    }
+
     fn preflight(&self, sequence: &Sequence) -> Result<RenderPreflight> {
-        ensure!(self.first <= self.last, "First frame must not follow the last frame.");
+        ensure!(self.first <= self.last && self.last <= MAX_LAST_FRAME,
+            "Enter a frame range between 0 and {MAX_LAST_FRAME}");
+        ensure!(valid_output_size(self.size),
+            "Width and height must be even integers from 2 to {MAX_OUTPUT_AXIS}");
+        ensure!(RATES.contains(&sequence.fps), "Unsupported sequence frame rate");
+        ensure!(SAMPLE_COUNTS.contains(&self.shutter.samples)
+            && (0.0..=360.0).contains(&self.shutter.angle),
+            "Invalid shutter angle or temporal sample count");
         let end = self.end_in(sequence)?;
         ensure!(self.last <= end, "Export range goes past the sequence end (frame {end}).");
-        validate_destination(&self.path)?;
+        if self.resume_key.is_none() {
+            storage::validate(&self.path)?;
+        } else {
+            ensure!(self.format != ExportFormat::Mp4, "Only PNG/EXR exports can resume");
+        }
         if self.format == ExportFormat::ExrSequence {
             ensure!(self.aov.beauty || self.aov.depth || self.aov.normals
                     || self.aov.object_id || self.aov.motion_vectors,
                 "Enable at least one AOV channel for EXR export");
+        }
+        if self.linear_beauty() {
+            ensure!(!self.shutter.vector_mode(), "Scene-linear EXR requires Sampled shutter, not Fast motion vectors.");
+            ensure!(!self.widget_overlay && self.composure.is_none(),
+                "Turn off the widget overlay and Composure for scene-linear EXR.");
         }
         Ok(RenderPreflight {
             first_camera: if self.shot_edit {
@@ -797,6 +1023,7 @@ impl Options {
     }
 }
 
+#[derive(Debug)]
 struct RenderPreflight {
     first_camera: Option<usize>,
     frames: u32,
@@ -845,6 +1072,7 @@ struct MovieScene {
     physics: std::cell::RefCell<crate::physics::Playback>,
     physics_ground: Option<(crate::physics::GroundTransform, crate::landscape::Terrain)>,
     dialogue: Option<Vec<u8>>,
+    captions: Option<String>,
 }
 
 #[cfg(test)]
@@ -1208,7 +1436,10 @@ impl Editor {
                             if let Some(next_idx) = self.movie.queue.jobs.iter().position(|j| j.status == MrqJobStatus::Pending) {
                                 self.start_queue_job(next_idx, ctx);
                             } else {
-                                self.movie.queue_notice = Some((true, "All MRQ batch jobs finished".into()));
+                                let all_done = self.movie.queue.jobs.iter().all(|j| j.status == MrqJobStatus::Completed);
+                                self.movie.queue_notice = Some((all_done, if all_done {
+                                    "All MRQ batch jobs finished".into()
+                                } else { "No pending jobs. Unsuccessful jobs remain in the queue.".into() }));
                             }
                         } else {
                             self.movie.open = false;
@@ -1217,10 +1448,8 @@ impl Editor {
                     Err(error) => {
                         let message = format!("{error:#}");
                         if let Some(qi) = completed_idx {
-                            if let Some(item) = self.movie.queue.jobs.get_mut(qi) {
-                                item.status = MrqJobStatus::Failed;
-                                item.error = Some(message.clone());
-                            }
+                            self.movie.queue.fail(qi, &error);
+                            self.movie.queue_notice = Some((false, "Batch paused. Remaining jobs are still pending.".into()));
                         }
                         self.movie.error = Some(message.clone());
                         self.status = (false, message);
@@ -1252,19 +1481,28 @@ impl Editor {
             ui.spacing_mut().interact_size.y = 27.;
             ui.heading(if self.movie.shot_edit { "Export Shot Edit" } else { "Movie Render Queue" });
             if locked {
-                let format = match self.movie.format {
+                let current = self.movie.active_queue_index.and_then(|index| self.movie.queue.jobs.get(index));
+                let (format, path, size, first, last, msaa) = if let Some(item) = current {
+                    ui.strong(&item.label);
+                    (item.format, item.output.as_str(), item.size, item.first, item.last, item.hardware_msaa)
+                } else {
+                    let path = match self.movie.format {
+                        ExportFormat::Mp4 => &self.movie.destination,
+                        ExportFormat::PngSequence => &self.movie.frame_folder,
+                        ExportFormat::ExrSequence => &self.movie.exr_folder,
+                    };
+                    (self.movie.format, path.as_str(), self.movie.output_size(), self.movie.first,
+                        self.movie.last, self.movie.hardware_msaa)
+                };
+                let kind = match format {
                     ExportFormat::Mp4 => "MP4",
                     ExportFormat::PngSequence => "PNG Sequence",
                     ExportFormat::ExrSequence => "EXR Multi-Pass",
                 };
-                let path = match self.movie.format {
-                    ExportFormat::Mp4 => &self.movie.destination,
-                    ExportFormat::PngSequence => &self.movie.frame_folder,
-                    ExportFormat::ExrSequence => &self.movie.exr_folder,
-                };
                 ui.add(egui::Label::new(path).truncate()).on_hover_text(path);
-                ui.weak(format!("{format}  ·  {}  ·  {fps} fps  ·  Frames {}–{}",
-                    SIZES[self.movie.size].1, self.movie.first, self.movie.last));
+                let info = format!("{kind}  ·  {}×{}  ·  {fps} fps  ·  Frames {first}–{last}  ·  {}",
+                    size[0], size[1], if msaa { "4× MSAA" } else { "1× MSAA" });
+                ui.weak(info);
             } else {
                 ui.label(if self.movie.shot_edit {
                     "Animation and dialogue follow the assembled shot ranges."
@@ -1287,9 +1525,9 @@ impl Editor {
                     ui.selectable_value(&mut self.movie.format, ExportFormat::ExrSequence, "EXR (AOV)");
                 });
                 match self.movie.format {
-                    ExportFormat::Mp4 => ui.weak("H.264 with optional dialogue. FFmpeg must be available."),
+                    ExportFormat::Mp4 => ui.weak("H.264 with optional dialogue and selectable captions. FFmpeg must be available."),
                     ExportFormat::PngSequence => ui.weak("Lossless PNG frames in a new folder. No audio or FFmpeg required."),
-                    ExportFormat::ExrSequence => ui.weak("OpenEXR frames with AOV channels and timecode. Beauty contains the display-graded image, not scene-linear HDR."),
+                    ExportFormat::ExrSequence => ui.weak("OpenEXR frames with AOV channels and timecode. Choose the beauty color and background below."),
                 };
                 ui.horizontal_wrapped(|ui| {
                     let is_folder = self.movie.format != ExportFormat::Mp4;
@@ -1305,11 +1543,21 @@ impl Editor {
                         browse = ui.button("Browse.").clicked();
                     }
                 });
+                if self.movie.format == ExportFormat::Mp4 {
+                    ui.horizontal_wrapped(|ui| {
+                        export_field(ui, "SRT captions");
+                        ui.add(egui::TextEdit::singleline(&mut self.movie.caption_srt)
+                            .hint_text("Optional: Content/captions.srt").desired_width(285.));
+                    });
+                    if !self.movie.caption_srt.trim().is_empty() {
+                        ui.weak("Use the selected timeline’s time from frame zero. Exports clip and rebase to the chosen range.");
+                    }
+                }
                 if self.movie.format == ExportFormat::ExrSequence {
                     ui.horizontal_wrapped(|ui| {
                         export_field(ui, "EXR AOV Passes");
                         ui.checkbox(&mut self.movie.aov.beauty, "Beauty RGBA")
-                            .on_hover_text("Display-graded color converted from sRGB to linear channel values; highlights already clipped by the display grade cannot be recovered.");
+                            .on_hover_text("Choose display-graded color or scene-linear HDR below.");
                         ui.checkbox(&mut self.movie.aov.depth, "Depth (Z)");
                         ui.checkbox(&mut self.movie.aov.normals, "Normals (N)");
                         ui.checkbox(&mut self.movie.aov.object_id, "Object ID");
@@ -1317,6 +1565,7 @@ impl Editor {
                             .on_hover_text("Camera reprojection from the depth pass. Does not capture independent actor motion.");
                         ui.checkbox(&mut self.movie.aov.half_float, "16-bit Half");
                     });
+                    exr_beauty_picker(ui, "direct-exr-beauty", &mut self.movie.aov);
                 }
                 ui.weak("Relative paths use the project folder.")
                     .on_hover_text(self.project.root.display().to_string());
@@ -1374,15 +1623,30 @@ impl Editor {
                 ui.horizontal_wrapped(|ui| {
                     export_field(ui, "Resolution");
                     egui::ComboBox::from_id_salt("movie-size")
-                        .selected_text(SIZES[self.movie.size].1)
+                        .selected_text(SIZES.get(self.movie.size).map_or("Custom", |entry| entry.1))
                         .show_ui(ui, |ui| {
                             for (index, (_, name)) in SIZES.iter().enumerate() {
                                 ui.selectable_value(&mut self.movie.size, index, *name);
                             }
+                            if ui.selectable_label(self.movie.size == CUSTOM_SIZE, "Custom Width × Height").clicked()
+                                && self.movie.size != CUSTOM_SIZE {
+                                self.movie.custom_size = self.movie.output_size();
+                                self.movie.size = CUSTOM_SIZE;
+                            }
                         });
                     ui.label(format!("{fps} fps"));
                 });
-                let [width, height] = SIZES[self.movie.size].0;
+                if self.movie.size == CUSTOM_SIZE {
+                    ui.horizontal_wrapped(|ui| {
+                        export_field(ui, "Width × Height");
+                        for (value, name) in self.movie.custom_size.iter_mut().zip(["Width", "Height"]) {
+                            ui.add(egui::DragValue::new(value).speed(2).range(2..=MAX_OUTPUT_AXIS))
+                                .on_hover_text(name);
+                        }
+                        ui.weak("Even pixels");
+                    });
+                }
+                let [width, height] = self.movie.output_size();
                 if width < height {
                     ui.weak("Vertical output fills the frame and keeps the camera's vertical field of view.");
                 }
@@ -1393,7 +1657,7 @@ impl Editor {
                 #[cfg(not(test))]
                 let _ = supersample;
                 if self.movie.supersample {
-                    let [w, h] = capture_size(SIZES[self.movie.size].0, true);
+                    let [w, h] = capture_size(self.movie.output_size(), true);
                     ui.weak(format!("Capture {w} × {h}; output resolution stays unchanged."));
                 }
                 let shadows = ui.checkbox(&mut self.movie.cinematic_shadows, "Cinematic Sun Shadows")
@@ -1426,6 +1690,13 @@ impl Editor {
                 ui.add_space(3.);
                 ui.separator();
                 ui.strong("Anti-Aliasing & Motion Blur");
+                let supported = self.gpu.hardware_msaa_supported();
+                ui.add_enabled(supported || self.movie.hardware_msaa,
+                    egui::Checkbox::new(&mut self.movie.hardware_msaa, "4× MSAA (Hardware)"))
+                    .on_hover_text("Smooths geometry edges in the exported beauty image. Independent of viewport AA, render scale, and shutter samples.");
+                if !supported {
+                    ui.weak("4× hardware MSAA is unavailable on this adapter.");
+                }
                 ui.horizontal_wrapped(|ui| {
                     export_field(ui, "Motion blur");
                     egui::ComboBox::from_id_salt("movie-motion-blur-mode")
@@ -1501,31 +1772,26 @@ impl Editor {
                 ui.separator();
                 ui.collapsing("Batch Render Queue (MRQ)", |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("+ Add Current to Queue").clicked() {
+                        if ui.add_enabled(valid_output_size(self.movie.output_size()), egui::Button::new("+ Add Current to Queue")).clicked() {
                             self.movie.queue.jobs.push(self.movie.queue_item_from_current());
                         }
                         if ui.button("Save Queue JSON").clicked() {
                             let qpath = self.project.root.join("render-queue.mrq.json");
-                            self.movie.queue_notice = Some(match serde_json::to_string_pretty(&self.movie.queue) {
-                                Ok(json) => match std::fs::write(&qpath, format!("{json}\n")) {
-                                    Ok(()) => (true, format!("Saved {}", qpath.display())),
-                                    Err(e) => (false, format!("Save failed: {e}")),
-                                },
-                                Err(e) => (false, format!("Serialize failed: {e}")),
+                            self.movie.queue_notice = Some(match self.movie.queue.save(&qpath) {
+                                Ok(()) => (true, format!("Saved {}", qpath.display())),
+                                Err(e) => (false, format!("Save failed: {e:#}")),
                             });
                         }
                         if ui.button("Load Queue JSON").clicked() {
                             let qpath = self.project.root.join("render-queue.mrq.json");
-                            self.movie.queue_notice = Some(match std::fs::read_to_string(&qpath) {
-                                Ok(raw) => match serde_json::from_str::<MrqQueueFile>(&raw) {
-                                    Ok(q) => {
-                                        let n = q.jobs.len();
-                                        self.movie.queue = q;
-                                        (true, format!("Loaded {n} MRQ job(s)"))
-                                    }
-                                    Err(e) => (false, format!("Invalid MRQ JSON: {e}")),
-                                },
-                                Err(e) => (false, format!("Load failed: {e}")),
+                            self.movie.queue_notice = Some(match MrqQueueFile::load(&qpath) {
+                                Ok(q) => {
+                                    let n = q.jobs.len();
+                                    self.movie.queue = q;
+                                    self.movie.queue_edit = None;
+                                    (true, format!("Loaded {n} MRQ job(s)"))
+                                }
+                                Err(e) => (false, format!("Load failed: {e:#}")),
                             });
                         }
                     });
@@ -1533,20 +1799,88 @@ impl Editor {
                         if *ok { ui.weak(msg); } else { ui.colored_label(ERROR, msg); }
                     }
                     let mut remove_q = None;
+                    let mut edit_q = None;
+                    let mut retry_q = None;
+                    let editing = self.movie.queue_edit.is_some();
                     for (qi, item) in self.movie.queue.jobs.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.strong(format!("[{}]", item.status.label()));
-                            ui.label(&item.label);
-                            ui.weak(format!("F{}–{} ({}x{})", item.first, item.last, item.size[0], item.size[1]));
-                            if ui.small_button("×").clicked() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(format!("[{}]", item.status.label()))
+                                .on_hover_text(item.error.as_deref().unwrap_or(item.status.label()));
+                            ui.label(&item.output).on_hover_text(&item.label);
+                            ui.weak(format!("F{}–{} ({}×{})", item.first, item.last, item.size[0], item.size[1]));
+                            let can_change = !editing && item.status != MrqJobStatus::Running;
+                            if ui.add_enabled(can_change, egui::Button::new("Edit").small()).clicked() {
+                                edit_q = Some((qi, item.clone()));
+                            }
+                            if can_change && matches!(item.status, MrqJobStatus::Failed | MrqJobStatus::Canceled
+                                | MrqJobStatus::Interrupted | MrqJobStatus::Partial) {
+                                if ui.small_button("Requeue").on_hover_text("Validate and make this job pending without overwriting any files.").clicked() {
+                                    retry_q = Some(qi);
+                                }
+                            }
+                            if ui.add_enabled(can_change, egui::Button::new("×").small()).clicked() {
                                 remove_q = Some(qi);
                             }
+                        });
+                    }
+                    if let Some(qi) = retry_q {
+                        self.movie.queue_notice = Some(match self.movie.queue.retry(qi, &self.project.root, &self.project.sequence) {
+                            Ok(()) => (true, "Job is pending again. Use Render Queue to start it.".into()),
+                            Err(e) => (false, format!("Job not requeued: {e:#}")),
                         });
                     }
                     if let Some(qi) = remove_q {
                         self.movie.queue.jobs.remove(qi);
                     }
-                    ui.weak("Headless CLI: rust3d --mrq render-queue.mrq.json [project_dir]");
+                    if let Some(edit) = edit_q {
+                        self.movie.queue_edit = Some(edit);
+                    }
+                    let (mut save_edit, mut cancel_edit) = (false, false);
+                    if let Some((index, draft)) = &mut self.movie.queue_edit {
+                        ui.separator();
+                        ui.strong(format!("Edit queue job {}", *index + 1));
+                        ui.horizontal_wrapped(|ui| {
+                            export_field(ui, "Destination");
+                            ui.text_edit_singleline(&mut draft.output);
+                        });
+                        if draft.format == ExportFormat::Mp4 {
+                            ui.horizontal_wrapped(|ui| {
+                                export_field(ui, "SRT captions");
+                                ui.add(egui::TextEdit::singleline(&mut draft.caption_srt)
+                                    .hint_text("Optional project-relative .srt").desired_width(245.));
+                            });
+                        }
+                        if draft.format == ExportFormat::ExrSequence {
+                            exr_beauty_picker(ui, "queued-exr-beauty", &mut draft.aov);
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            export_field(ui, "Width × Height");
+                            for axis in &mut draft.size {
+                                ui.add(egui::DragValue::new(axis).speed(2).range(2..=MAX_OUTPUT_AXIS));
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            export_field(ui, "Frame range");
+                            ui.add(egui::DragValue::new(&mut draft.first).range(0..=MAX_LAST_FRAME));
+                            ui.label("to");
+                            ui.add(egui::DragValue::new(&mut draft.last).range(0..=MAX_LAST_FRAME));
+                            ui.weak("(inclusive)");
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            save_edit = ui.button("Apply Job Changes").clicked();
+                            cancel_edit = ui.button("Cancel Job Edit").clicked();
+                        });
+                    }
+                    if save_edit {
+                        self.movie.queue_notice = Some(match self.movie.save_queue_edit(&self.project.root, &self.project.sequence) {
+                            Ok(()) => (true, "Queue job updated".into()),
+                            Err(error) => (false, format!("Queue job unchanged: {error:#}")),
+                        });
+                    } else if cancel_edit {
+                        self.movie.queue_edit = None;
+                    }
+                    ui.weak("Headless CLI: rust3d --mrq render-queue.mrq.json [project_dir]")
+                        .on_hover_text("Add --resume-frames for resumable PNG/EXR exports of the saved main level.");
                 });
                 });
             }
@@ -1563,17 +1897,24 @@ impl Editor {
                 let bar = egui::ProgressBar::new(fraction).show_percentage().desired_width(ui.available_width());
                 ui.add(bar);
                 ui.horizontal(|ui| {
-                    if ui.button("Cancel Export").clicked() {
+                    let publishing = job.counts.phase.load(Relaxed) == ExportPhase::Publishing as u32;
+                    if ui.add_enabled(!publishing && !job.counts.cancel.load(Relaxed), egui::Button::new("Cancel Export"))
+                        .on_disabled_hover_text("Cancellation was requested or the completed output is already being published.").clicked()
+                    {
                         job.counts.cancel.store(true, Relaxed);
                     }
                     close = ui.button("Hide").clicked();
                 });
             } else {
                 let preflight = self.movie.options(&self.project.root)
-                    .and_then(|opts| opts.preflight(&self.project.sequence));
+                    .and_then(|opts| {
+                        check_export_msaa(opts.hardware_msaa, self.gpu.hardware_msaa_supported())?;
+                        opts.preflight(&self.project.sequence)
+                    });
                 ui.strong("Render Check");
                 match &preflight {
                     Ok(check) => {
+                        ui.weak(if self.movie.hardware_msaa { "Geometry AA: 4× hardware MSAA" } else { "Geometry AA: single sample (hardware MSAA off)" });
                         let tc_a = self.project.sequence.timecode.format_smpte(self.movie.first, fps);
                         let tc_b = self.project.sequence.timecode.format_smpte(self.movie.last, fps);
                         ui.weak(format!("{} frames  |  {:.2} s  |  TC {tc_a} → {tc_b}", check.frames, check.duration_s));
@@ -1598,10 +1939,10 @@ impl Editor {
                     });
                     start = submit.clicked();
                     if has_pending_queue {
-                        start_queue = ui.button("Render Queue").clicked();
+                        start_queue = ui.add_enabled(self.movie.queue_edit.is_none(), egui::Button::new("Render Queue")).clicked();
                     }
                     let preview = ui.add_enabled(!self.movie.shot_edit, egui::Button::new("Preview Framing"))
-                        .on_hover_text("Open the Animation Editor with this output aspect at the current frame.");
+                        .on_hover_text("Open the Animation Editor in portrait or landscape. Use a short frame export to verify exact custom framing.");
                     #[cfg(test)]
                     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-export-preview-framing"), preview.rect));
                     preview_framing = preview.clicked();
@@ -1626,7 +1967,7 @@ impl Editor {
             self.movie.open = false;
         }
         if preview_framing {
-            let [width, height] = SIZES[self.movie.size].0;
+            let [width, height] = self.movie.output_size();
             self.animation_workspace.portrait = width < height;
             self.open_animation_editor();
         }
@@ -1657,6 +1998,10 @@ impl Editor {
             crate::audio::render_mix(&self.project.root, &self.project.sequence, opts.shot_edit, opts.first, opts.last)?
         } else {
             None
+        };
+        let captions = match &opts.caption_srt {
+            Some(path) => captions::load(path, self.project.sequence.fps, opts.first, opts.last)?,
+            None => None,
         };
         Ok(MovieScene {
             actors: self.project.actors.clone(),
@@ -1697,6 +2042,7 @@ impl Editor {
             physics: crate::physics::Playback::new(physics).into(),
             physics_ground,
             dialogue,
+            captions,
         })
     }
 
@@ -1724,6 +2070,7 @@ impl Editor {
         if opts.composure.is_none() && self.composure.stack.enabled_in_export {
             opts.composure = Some(self.composure.stack.clone());
         }
+        check_export_msaa(opts.hardware_msaa, self.gpu.hardware_msaa_supported())?;
         opts.preflight(&self.project.sequence)?;
         let scene = self.movie_snapshot(&opts)?;
         let state = self.gpu.render_state();
@@ -1767,10 +2114,7 @@ impl Editor {
             }
             Err(err) => {
                 let msg = format!("{err:#}");
-                if let Some(job) = self.movie.queue.jobs.get_mut(index) {
-                    job.status = MrqJobStatus::Failed;
-                    job.error = Some(msg.clone());
-                }
+                self.movie.queue.fail(index, &err);
                 self.movie.error = Some(msg);
             }
         }
@@ -1783,30 +2127,39 @@ fn export_field(ui: &mut egui::Ui, label: &str) {
     });
 }
 
-fn validate_destination(path: &Path) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    ensure!(
-        parent.is_dir(),
-        "Output folder does not exist: {}",
-        parent.display()
-    );
-    ensure!(
-        !path.exists(),
-        "The output already exists: {}",
-        path.display()
-    );
-    Ok(())
+fn check_cancel(progress: &Progress) -> Result<()> {
+    if progress.cancel.load(Relaxed) {
+        Err(ExportCancelled.into())
+    } else {
+        Ok(())
+    }
 }
 
-fn check_cancel(progress: &Progress) -> Result<()> {
-    ensure!(
-        !progress.cancel.load(Relaxed),
-        "Export canceled; no output was published"
-    );
-    Ok(())
+fn publish_frame_sequence(
+    destination: &Path, frames: Vec<(u32, tempfile::TempPath)>, ext: &str, progress: &Progress,
+) -> Result<PathBuf> {
+    progress.set_phase(ExportPhase::Publishing);
+    check_cancel(progress)?;
+    std::fs::create_dir(destination).with_context(|| format!("Create new folder {}", destination.display()))?;
+    let mut written = Vec::new();
+    for (frame, file) in frames {
+        let path = destination.join(format!("frame_{frame:04}.{ext}"));
+        if let Err(error) = file.persist_noclobber(&path) {
+            let partial = written.into_iter().fold(false, |failed, path| {
+                match std::fs::remove_file(path) {
+                    Ok(()) => failed,
+                    Err(e) => failed || e.kind() != std::io::ErrorKind::NotFound,
+                }
+            });
+            let _ = std::fs::remove_dir(destination);
+            if partial {
+                return Err(error).context(PartialSequencePublication(destination.to_owned()));
+            }
+            return Err(error).with_context(|| format!("Publish frame {}", path.display()));
+        }
+        written.push(path);
+    }
+    Ok(destination.to_owned())
 }
 
 fn render_frames(
@@ -1815,13 +2168,14 @@ fn render_frames(
     opts: &Options,
     progress: &Progress,
     size: [u32; 2],
+    begin: u32,
     mut output: impl FnMut(&mut Viewport, &mut Option<wgpu::Buffer>, u32) -> Result<()>,
 ) -> Result<()> {
     progress.set_phase(ExportPhase::Frames);
     viewport.set_baked_shadow(scene.baked_shadow.clone());
     let mut staging = None;
     let edit = opts.shot_edit.then(|| scene.sequence.shot_edit_map());
-    for frame in opts.first..=opts.last {
+    for frame in begin..=opts.last {
         check_cancel(progress)?;
         let shot = edit.as_ref().map(|map| {
             map.at(frame, scene.sequence.camera_cuts()).context("Missing shot at export frame")
@@ -1833,7 +2187,7 @@ fn render_frames(
         });
         let shutter = opts.shutter.for_camera(cam_settings);
         if shutter.vector_mode() {
-            if frame == opts.first {
+            if frame == begin {
                 progress.samples.store(1, Relaxed);
                 progress.sample.store(1, Relaxed);
             }
@@ -1847,17 +2201,17 @@ fn render_frames(
                 window.map(|(open, close, _)| (open, close)),
             )?;
             output(viewport, &mut staging, frame)?;
-            progress.written.fetch_add(1, Relaxed);
+            record_frame(progress)?;
             continue;
         }
         let exposure = shot.map_or_else(|| shutter.times(&scene.sequence, frame), |time| shutter.edit_times(time));
         let (times, n) = preserve_export_coverage(exposure, shutter.samples);
-        if frame == opts.first {
+        if frame == begin {
             progress.samples.store(n as u32, Relaxed);
         }
         for (i, &time) in times[..n].iter().enumerate() {
             check_cancel(progress)?;
-            if frame == opts.first {
+            if frame == begin {
                 progress.sample.store((i + 1) as u32, Relaxed);
             }
             let temporal = (n > 1).then_some((i, n));
@@ -1868,11 +2222,83 @@ fn render_frames(
             }
         }
         output(viewport, &mut staging, frame)?;
-        progress.written.fetch_add(1, Relaxed);
+        record_frame(progress)?;
     }
     Ok(())
 }
 
+fn record_frame(progress: &Progress) -> Result<()> {
+    let _finished = progress.written.fetch_add(1, Relaxed) + 1;
+    #[cfg(test)]
+    if progress.stop_after.load(Relaxed) == _finished {
+        progress.cancel.store(true, Relaxed);
+        check_cancel(progress)?;
+    }
+    Ok(())
+}
+
+enum FrameSink {
+    Atomic { folder: tempfile::TempDir, frames: Vec<(u32, tempfile::TempPath)> },
+    Resumable(checkpoint::Checkpoint),
+}
+
+impl FrameSink {
+    fn new(opts: &Options, ext: &str) -> Result<Self> {
+        if let Some(key) = &opts.resume_key {
+            let journal = checkpoint::Checkpoint::open(&opts.path, key, opts.first, opts.last, ext)?;
+            let remaining = (opts.last + 1) - journal.next();
+            if remaining > 0 {
+                storage::check_folder(journal.stage_dir(), opts.minimum_storage_bytes(remaining))?;
+            }
+            eprintln!("Rust3D MRQ: verified {} existing {ext} frame(s) in {}",
+                journal.next() - opts.first, opts.path.display());
+            Ok(Self::Resumable(journal))
+        } else {
+            let folder = tempfile::Builder::new().prefix(".rust3d-frames-")
+                .tempdir_in(storage::parent(&opts.path))?;
+            Ok(Self::Atomic { folder, frames: Vec::new() })
+        }
+    }
+
+    fn first_unfinished(&self, opts: &Options, progress: &Progress) -> u32 {
+        let begin = match self {
+            Self::Atomic { .. } => opts.first,
+            Self::Resumable(journal) => journal.next(),
+        };
+        progress.written.store(begin - opts.first, Relaxed);
+        begin
+    }
+
+    fn stage(&self) -> Result<tempfile::NamedTempFile> {
+        let dir = match self {
+            Self::Atomic { folder, .. } => folder.path(),
+            Self::Resumable(journal) => journal.stage_dir(),
+        };
+        Ok(tempfile::NamedTempFile::new_in(dir)?)
+    }
+
+    fn store(&mut self, frame: u32, file: tempfile::TempPath) -> Result<()> {
+        match self {
+            Self::Atomic { frames, .. } => {
+                frames.push((frame, file));
+                Ok(())
+            }
+            Self::Resumable(journal) => journal.store(frame, file),
+        }
+    }
+
+    fn finish(self, opts: &Options, ext: &str, progress: &Progress) -> Result<PathBuf> {
+        match self {
+            Self::Atomic { folder: _keep_alive, frames } => publish_frame_sequence(&opts.path, frames, ext, progress),
+            Self::Resumable(journal) => {
+                ensure!(journal.next() == opts.last + 1, "Frame checkpoint is incomplete");
+                Ok(opts.path.clone())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 fn render_png_sequence(
     scene: &MovieScene,
     viewport: &mut Viewport,
@@ -1880,15 +2306,25 @@ fn render_png_sequence(
     progress: &Progress,
     size: [u32; 2],
 ) -> Result<PathBuf> {
+    let sink = FrameSink::new(opts, "png")?;
+    render_png_into(scene, viewport, opts, progress, size, sink)
+}
+
+fn render_png_into(
+    scene: &MovieScene,
+    viewport: &mut Viewport,
+    opts: &Options,
+    progress: &Progress,
+    size: [u32; 2],
+    mut sink: FrameSink,
+) -> Result<PathBuf> {
     use image::{ExtendedColorType, ImageEncoder};
-    let parent = opts.path.parent().context("Missing output parent")?;
-    let pending = tempfile::Builder::new().prefix(".rust3d-png-").tempdir_in(parent)?;
-    let mut frames = Vec::new();
+    let begin = sink.first_unfinished(opts, progress);
     let mut pixels = Vec::new();
     let mut composited = Vec::new();
     let overlay = opts.widget_overlay.then(|| widget_overlay::Overlay::new(&scene.widget_blueprint, opts.size)).transpose()?.flatten();
     let mut spatial = (size != opts.size).then(|| spatial_aa::Resolve::new(size, opts.size)).transpose()?;
-    render_frames(scene, viewport, opts, progress, size, |viewport, staging, frame| {
+    render_frames(scene, viewport, opts, progress, size, begin, |viewport, staging, frame| {
         pixels.clear();
         viewport.read_rgba(size, staging, &mut pixels)?;
         let [width, height] = opts.size;
@@ -1907,32 +2343,14 @@ fn render_png_sequence(
             composited = stack.composite_rgba(width, height, image);
             composited.as_slice()
         } else { image };
-        let mut file = tempfile::NamedTempFile::new_in(pending.path())?;
+        let mut file = sink.stage()?;
         image::codecs::png::PngEncoder::new(file.as_file_mut()).write_image(
             image,
             width, height, ExtendedColorType::Rgba8,
         )?;
-        frames.push((frame, file.into_temp_path()));
-        Ok(())
+        sink.store(frame, file.into_temp_path())
     })?;
-    check_cancel(progress)?;
-    progress.set_phase(ExportPhase::Finalizing);
-    // Claim a brand-new directory only after all frames are encoded. Never reuse
-    // existing folders or files, even if the destination changed during capture.
-    std::fs::create_dir(&opts.path).with_context(|| format!("Create new folder {}", opts.path.display()))?;
-    let mut written = Vec::new();
-    for (frame, file) in frames {
-        let path = opts.path.join(format!("frame_{frame:04}.png"));
-        if let Err(error) = file.persist_noclobber(&path) {
-            for path in written {
-                let _ = std::fs::remove_file(path);
-            }
-            let _ = std::fs::remove_dir(&opts.path);
-            return Err(error).with_context(|| format!("Publish frame {}", path.display()));
-        }
-        written.push(path);
-    }
-    Ok(opts.path.clone())
+    sink.finish(opts, "png", progress)
 }
 
 #[inline]
@@ -1981,15 +2399,18 @@ fn render_exr_sequence(
     opts: &Options,
     progress: &Progress,
     size: [u32; 2],
+    mut sink: FrameSink,
 ) -> Result<PathBuf> {
-    let parent = opts.path.parent().context("Missing output parent")?;
-    let pending = tempfile::Builder::new().prefix(".rust3d-exr-").tempdir_in(parent)?;
-    let mut frames = Vec::new();
+    let begin = sink.first_unfinished(opts, progress);
+    let linear = opts.linear_beauty();
+    viewport.linear_capture = linear;
+    viewport.transparent_capture = linear && opts.aov.beauty_mode == ExrBeauty::SceneLinearAlpha;
+    let mut linear_staging = None;
     let mut beauty_px = Vec::new();
     let mut pass_px = Vec::new();
     let mut composited = Vec::new();
     let overlay = opts.widget_overlay.then(|| widget_overlay::Overlay::new(&scene.widget_blueprint, opts.size)).transpose()?.flatten();
-    let mut spatial = (size != opts.size).then(|| spatial_aa::Resolve::new(size, opts.size)).transpose()?;
+    let mut spatial = (!linear && size != opts.size).then(|| spatial_aa::Resolve::new(size, opts.size)).transpose()?;
     let edit = opts.shot_edit.then(|| scene.sequence.shot_edit_map());
     let [width, height] = opts.size;
     let pixel_count = (width as usize) * (height as usize);
@@ -2000,47 +2421,46 @@ fn render_exr_sequence(
     };
     let aspect = width as f32 / height.max(1) as f32;
 
-    render_frames(scene, viewport, opts, progress, size, |viewport, staging, frame| {
-        beauty_px.clear();
-        viewport.read_rgba(size, staging, &mut beauty_px)?;
+    render_frames(scene, viewport, opts, progress, size, begin, |viewport, staging, frame| {
+        let mut beauty = std::array::from_fn(|_| Vec::new());
+        if linear {
+            beauty_px.clear();
+            viewport.read_linear_rgba(size, &mut linear_staging, &mut beauty_px)?;
+            beauty = spatial_aa::linear_exr_channels(size, opts.size, &beauty_px)?;
+        } else if opts.aov.beauty {
+            beauty_px.clear();
+            viewport.read_rgba(size, staging, &mut beauty_px)?;
 
-        let image = if let Some(resolve) = &mut spatial {
-            resolve.frame(&beauty_px)?
-        } else {
-            beauty_px.as_slice()
-        };
-        let image = if let Some(overlay) = &overlay {
-            composited.clear();
-            composited.extend_from_slice(image);
-            overlay.composite(&mut composited)?;
-            composited.as_slice()
-        } else {
-            image
-        };
-        let image = if let Some(stack) = &opts.composure {
-            composited = stack.composite_rgba(width, height, image);
-            composited.as_slice()
-        } else {
-            image
-        };
+            let image = if let Some(resolve) = &mut spatial {
+                resolve.frame(&beauty_px)?
+            } else {
+                beauty_px.as_slice()
+            };
+            let image = if let Some(overlay) = &overlay {
+                composited.clear();
+                composited.extend_from_slice(image);
+                overlay.composite(&mut composited)?;
+                composited.as_slice()
+            } else {
+                image
+            };
+            let image = if let Some(stack) = &opts.composure {
+                composited = stack.composite_rgba(width, height, image);
+                composited.as_slice()
+            } else {
+                image
+            };
 
-        let mut ch_r = Vec::new();
-        let mut ch_g = Vec::new();
-        let mut ch_b = Vec::new();
-        let mut ch_a = Vec::new();
-        if opts.aov.beauty {
-            ch_r.resize(pixel_count, 0.0);
-            ch_g.resize(pixel_count, 0.0);
-            ch_b.resize(pixel_count, 0.0);
-            ch_a.resize(pixel_count, 0.0);
-            for i in 0..pixel_count {
-                let b = i * 4;
-                ch_r[i] = srgb_to_linear(image[b]);
-                ch_g[i] = srgb_to_linear(image[b + 1]);
-                ch_b[i] = srgb_to_linear(image[b + 2]);
-                ch_a[i] = image[b + 3] as f32 / 255.0;
+            beauty = [Vec::with_capacity(pixel_count), Vec::with_capacity(pixel_count),
+                Vec::with_capacity(pixel_count), Vec::with_capacity(pixel_count)];
+            for pixel in image.chunks_exact(4) {
+                for (channel, &encoded) in beauty[..3].iter_mut().zip(pixel) {
+                    channel.push(srgb_to_linear(encoded));
+                }
+                beauty[3].push(pixel[3] as f32 / 255.0);
             }
         }
+        let [ch_r, ch_g, ch_b, ch_a] = beauty;
 
         let shot = edit.as_ref().and_then(|map| map.at(frame, scene.sequence.camera_cuts()));
         let (source, sample_t, cam_idx) = shot.map_or(
@@ -2177,7 +2597,7 @@ fn render_exr_sequence(
         }
         ensure!(!channels.is_empty(), "Enable at least one AOV channel for EXR export");
 
-        let temp_path = tempfile::NamedTempFile::new_in(pending.path())?.into_temp_path();
+        let temp_path = sink.stage()?.into_temp_path();
         crate::exr::write_exr(
             &temp_path,
             width,
@@ -2188,27 +2608,12 @@ fn render_exr_sequence(
                 scene.sequence.fps,
                 scene.sequence.timecode.drop_frame,
             )),
+            linear,
         )?;
-        frames.push((frame, temp_path));
-        Ok(())
+        sink.store(frame, temp_path)
     })?;
 
-    check_cancel(progress)?;
-    progress.set_phase(ExportPhase::Finalizing);
-    std::fs::create_dir(&opts.path).with_context(|| format!("Create new folder {}", opts.path.display()))?;
-    let mut written = Vec::new();
-    for (frame, file) in frames {
-        let path = opts.path.join(format!("frame_{frame:04}.exr"));
-        if let Err(error) = file.persist_noclobber(&path) {
-            for path in written {
-                let _ = std::fs::remove_file(path);
-            }
-            let _ = std::fs::remove_dir(&opts.path);
-            return Err(error).with_context(|| format!("Publish EXR frame {}", path.display()));
-        }
-        written.push(path);
-    }
-    Ok(opts.path.clone())
+    sink.finish(opts, "exr", progress)
 }
 
 #[cfg(test)]
@@ -2230,26 +2635,27 @@ fn export_movie_inner(
 ) -> Result<PathBuf> {
     progress.set_phase(ExportPhase::Preparing);
     check_cancel(progress)?;
-    ensure!(opts.last <= opts.end_in(&scene.sequence)?, "Export range goes past the sequence end");
+    opts.preflight(&scene.sequence)?;
+    if opts.resume_key.is_none() {
+        storage::check(&opts.path, opts.minimum_storage_bytes(opts.total()))?;
+    }
     ensure!(
         crate::water::supported(state.adapter.get_info().backend)
             || !scene.actors.iter().any(|a| a.visible && matches!(a.scene,Some(crate::project::SceneActor::WaterLake(_)))),
         "The scene contains water, but this graphics backend cannot render it. On Windows, restart with DirectX 12."
     );
-    ensure!(
-        SAMPLE_COUNTS.contains(&opts.shutter.samples)
-            && (0.0..=360.0).contains(&opts.shutter.angle),
-        "Invalid shutter angle or temporal sample count"
-    );
-    ensure!(
-        RATES.contains(&scene.sequence.fps),
-        "Unsupported sequence frame rate"
-    );
+    if opts.linear_beauty() && opts.aov.beauty_mode == ExrBeauty::SceneLinearAlpha {
+        ensure!(!scene.actors.iter().any(|a| a.visible && matches!(a.scene, Some(SceneActor::WaterLake(_)))),
+            "Transparent EXR does not yet support Water Lake. Hide the lake or choose an opaque export.");
+    }
     let render_size = capture_size(opts.size, opts.supersample);
+    let max_axis = state.device.limits().max_texture_dimension_2d;
+    ensure!(render_size.into_iter().all(|axis| axis <= max_axis),
+        "Capture resolution exceeds this GPU's texture limit; lower the output dimensions or turn off 125% Render Scale.");
     let capture_viewport = || -> Result<Viewport> {
         progress.set_phase(ExportPhase::Pipelines);
         check_cancel(progress)?;
-        let viewport = match seed {
+        let mut viewport = match seed {
             Some(seed) => Viewport::new_capture_with_seed(state, seed)
                 .context("The render device changed. Start the export again.")?,
             None => Viewport::new_capture(state),
@@ -2257,20 +2663,32 @@ fn export_movie_inner(
         check_cancel(progress)?;
         ensure!(
             viewport.drawable_size(render_size) == render_size,
-            "Render scale exceeds this GPU's texture limit; try 100% render scale."
+            "Capture resolution exceeds this GPU's texture limit; lower the output dimensions or turn off 125% Render Scale."
         );
+        check_export_msaa(opts.hardware_msaa, viewport.hardware_msaa_supported())?;
+        viewport.msaa4 = opts.hardware_msaa;
         Ok(viewport)
     };
     if opts.format == ExportFormat::PngSequence {
-        return render_png_sequence(scene, &mut capture_viewport()?, opts, progress, render_size);
+        let sink = FrameSink::new(opts, "png")?;
+        if sink.first_unfinished(opts, progress) > opts.last {
+            return sink.finish(opts, "png", progress);
+        }
+        return render_png_into(scene, &mut capture_viewport()?, opts, progress, render_size, sink);
     }
     if opts.format == ExportFormat::ExrSequence {
-        return render_exr_sequence(scene, &mut capture_viewport()?, opts, progress, render_size);
+        let sink = FrameSink::new(opts, "exr")?;
+        if sink.first_unfinished(opts, progress) > opts.last {
+            return sink.finish(opts, "exr", progress);
+        }
+        return render_exr_sequence(scene, &mut capture_viewport()?, opts, progress, render_size, sink);
     }
     progress.set_phase(ExportPhase::Encoder);
     let ffmpeg = std::env::var_os("RE5_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
     let [width, height] = opts.size;
-    let scale_filter = "scale=out_color_matrix=bt709,format=yuv420p";
+    // Tag the converted frames, not just the muxer options: scale may leave
+    // the encoder with unspecified RGB primaries and transfer metadata.
+    let scale_filter = "scale=in_range=full:out_range=limited:out_color_matrix=bt709,format=yuv420p,setparams=range=limited:color_primaries=bt709:color_trc=iec61966-2-1:colorspace=bt709";
     let mut spatial = (render_size != opts.size)
         .then(|| spatial_aa::Resolve::new(render_size, opts.size)).transpose()?;
     let mut pixels = Vec::new();
@@ -2310,12 +2728,27 @@ fn export_movie_inner(
             Ok(file.into_temp_path())
         })
         .transpose()?;
+    let caption_file = scene.captions.as_ref().map(|srt| -> Result<_> {
+        let mut file = tempfile::Builder::new().suffix(".srt").tempfile()?;
+        file.write_all(srt.as_bytes())?;
+        file.flush()?;
+        Ok(file.into_temp_path())
+    }).transpose()?;
     if let Some(file) = &audio_file {
-        command.arg("-i").arg(file).args([
-            "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "160k", "-ar", "48000",
-        ]);
+        command.arg("-i").arg(file);
+    }
+    if let Some(file) = &caption_file {
+        command.args(["-f", "srt", "-i"]).arg(file);
+    }
+    command.args(["-map", "0:v:0"]);
+    if audio_file.is_some() {
+        command.args(["-map", "1:a:0", "-c:a", "aac", "-b:a", "160k", "-ar", "48000"]);
     } else {
         command.arg("-an");
+    }
+    if caption_file.is_some() {
+        let input = if audio_file.is_some() { "2:s:0" } else { "1:s:0" };
+        command.args(["-map", input, "-c:s", "mov_text", "-disposition:s:0", "default"]);
     }
     command.args([
         "-filter_threads",
@@ -2336,8 +2769,10 @@ fn export_movie_inner(
         "bt709",
         "-color_trc",
         "iec61966-2-1",
+        "-color_range",
+        "tv",
         "-movflags",
-        "+faststart",
+        "+faststart+write_colr",
         "-f",
         "mp4",
     ]);
@@ -2345,7 +2780,7 @@ fn export_movie_inner(
         // Start FFmpeg before expensive shader compilation so a missing executable
         // is reported immediately rather than looking like a frozen first frame.
         let mut viewport = capture_viewport()?;
-        render_frames(scene, &mut viewport, opts, progress, render_size, |viewport, staging, _| {
+        render_frames(scene, &mut viewport, opts, progress, render_size, opts.first, |viewport, staging, _| {
             if spatial.is_none() && overlay.is_none() && opts.composure.is_none() {
                 return viewport.read_rgba(render_size, staging, &mut input).context("send frame to FFmpeg");
             }
@@ -2368,16 +2803,22 @@ fn export_movie_inner(
     })
 }
 
-pub(crate) fn run_headless_mrq(queue_path: &Path, project_override: Option<&Path>) -> Result<()> {
-    let raw = std::fs::read_to_string(queue_path)
+pub(crate) fn run_headless_mrq(queue_path: &Path, project_override: Option<&Path>, resume_frames: bool) -> Result<()> {
+    let mut queue = MrqQueueFile::load(queue_path)
         .with_context(|| format!("Read MRQ queue file {}", queue_path.display()))?;
-    let mut queue: MrqQueueFile = serde_json::from_str(&raw)
-        .with_context(|| format!("Parse MRQ queue JSON {}", queue_path.display()))?;
     let project_dir = project_override
         .map(PathBuf::from)
         .or_else(|| queue_path.parent().filter(|p| !p.as_os_str().is_empty()).map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("."));
-    let project = crate::project::Project::open_existing(&project_dir)?;
+    let root = crate::project::Project::workspace_path(&project_dir).canonicalize()?;
+    let eligible = |job: &MrqQueueItem| job.status == MrqJobStatus::Pending
+        || resume_frames && job.format != ExportFormat::Mp4
+            && matches!(job.status, MrqJobStatus::Interrupted | MrqJobStatus::Partial | MrqJobStatus::Failed)
+            && checkpoint::exists(&root.join(job.output.trim()));
+    let check_inputs = resume_frames && queue.jobs.iter().any(|job| eligible(job) && job.format != ExportFormat::Mp4);
+    let saved = check_inputs.then(|| checkpoint::project_key(&root)).transpose()?;
+    let binary = check_inputs.then(checkpoint::executable_key).transpose()?;
+    let project = crate::project::Project::open_existing(&root)?;
 
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -2399,44 +2840,70 @@ pub(crate) fn run_headless_mrq(queue_path: &Path, project_override: Option<&Path
     };
 
     let mut editor = Editor::from_project(Viewport::new_capture(&state), project)?;
-    let root = editor.project.root.clone();
-    let total_pending = queue.jobs.iter().filter(|j| j.status == MrqJobStatus::Pending).count();
+    let total_pending = queue.jobs.iter().filter(|j| eligible(j)).count();
     println!("Rust3D MRQ: running {total_pending} pending job(s) from {}", queue_path.display());
-    for (idx, item) in queue.jobs.iter_mut().enumerate() {
-        if item.status != MrqJobStatus::Pending {
-            continue;
-        }
-        item.status = MrqJobStatus::Running;
-        println!("[{}/{}] Rendering {}...", idx + 1, total_pending.max(1), item.label);
-        let outcome = Options::from_mrq_item(&root, item).and_then(|opts| {
+    let mut attempted = 0;
+    for idx in 0..queue.jobs.len() {
+        if !eligible(&queue.jobs[idx]) { continue; }
+        attempted += 1;
+        queue.jobs[idx].status = MrqJobStatus::Running;
+        queue.save(queue_path)?;
+        let item = &queue.jobs[idx];
+        println!("[{attempted}/{total_pending}] Rendering {}...", item.label);
+        let outcome = Options::from_mrq_item(&root, item).and_then(|mut opts| {
+            if let (Some(saved), Some(binary)) = (&saved, &binary) {
+                if opts.format != ExportFormat::Mp4 {
+                    let parent = storage::parent(&opts.path).canonicalize()
+                        .context("Resumable output parent must already exist")?;
+                    opts.path = parent.join(opts.path.file_name().context("Missing output folder name")?);
+                    ensure!(!opts.path.starts_with(root.join("Content"))
+                        && !opts.path.starts_with(root.join("MeshTerrainDefinitions")),
+                        "Resumable output must not be written inside a project input directory");
+                    opts.resume_key = Some(checkpoint::key(serde_json::to_vec(&(
+                        saved, binary,
+                        format!("{:?}", state.adapter.get_info()),
+                        format!("{:?}", state.device.limits()),
+                        format!("{:?}", state.device.features()),
+                        (opts.format, opts.size, opts.first, opts.last, opts.shutter, opts.supersample,
+                            opts.hardware_msaa, opts.cinematic_shadows, opts.ambient_occlusion,
+                            opts.widget_overlay, opts.shot_edit, opts.aov),
+                    ))?));
+                }
+            }
             opts.preflight(&editor.project.sequence)?;
             let scene = editor.movie_snapshot(&opts)?;
+            if opts.resume_key.is_some() {
+                ensure!(saved.as_ref() == Some(&checkpoint::project_key(&root)?),
+                    "Saved render inputs changed while opening the project. Restart the command after saving.");
+            }
             let progress = Progress::default();
             export_movie_inner(&scene, &state, &opts, &progress, None)
         });
         match outcome {
             Ok(out_path) => {
-                item.status = MrqJobStatus::Completed;
-                item.error = None;
+                queue.jobs[idx].status = MrqJobStatus::Completed;
+                queue.jobs[idx].error = None;
+                queue.save(queue_path)?;
                 println!("  Completed -> {}", out_path.display());
             }
             Err(err) => {
-                let msg = format!("{err:#}");
-                item.status = MrqJobStatus::Failed;
-                item.error = Some(msg.clone());
-                eprintln!("  Failed: {msg}");
-                if let Ok(json) = serde_json::to_string_pretty(&queue) {
-                    let _ = std::fs::write(queue_path, format!("{json}\n"));
-                }
+                queue.fail(idx, &err);
+                eprintln!("  Failed: {err:#}");
+                queue.save(queue_path)?;
                 return Err(err);
             }
         }
     }
-    if let Ok(json) = serde_json::to_string_pretty(&queue) {
-        std::fs::write(queue_path, format!("{json}\n"))?;
-    }
+    queue.save(queue_path)?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "movie_timing_test.rs"]
+mod movie_timing_test;
+#[cfg(test)]
+#[path = "movie_color_test.rs"]
+mod movie_color_test;
 
 #[cfg(test)]
 #[path = "shot_movie_test.rs"]
@@ -3523,6 +3990,425 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires native wgpu; verifies a cut-spanning PNG export"]
+    fn retimed_bloom_reaches_png_export_only_after_the_cut() -> Result<()> {
+        use crate::editor::add_menu::AddItem;
+        let gpu = offscreen_gpu()?;
+        let folder = tempfile::tempdir()?;
+        let mut project = Project::create(folder.path(), "Retime Export")?;
+        let a = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::new(0.3, 0., 3.))?;
+        let b = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::new(0., 0., 3.))?;
+        project.sequence.set_cut(0, a, &project.actors)?;
+        project.sequence.set_cut(4, b, &project.actors)?;
+        project.actors[b].lens_keys.post_bloom.extend([(3, 0.), (5, 6.)]);
+        project.actors[b].lens_keys.post_bloom_threshold.insert(3, 0.05);
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        assert!(app.place_add_item(AddItem::Cube, Some(Vec3::ZERO)));
+        let render = |app: &mut Editor, name: &str| -> Result<_> {
+            let mut opts = Options::for_format(folder.path(), name, [128, 72], 3, 5, ExportFormat::PngSequence)?;
+            opts.shutter.samples = 1;
+            let mut scene = app.movie_snapshot(&opts)?;
+            scene.unlit = true;
+            scene.outdoor = false;
+            let dest = export_movie(&scene, &gpu, &opts, &Progress::default())?;
+            let images = (3..=5).map(|frame| {
+                Ok(image::open(dest.join(format!("frame_{frame:04}.png")))?.into_rgba8())
+            }).collect::<Result<Vec<_>>>()?;
+            Ok(images)
+        };
+        let before = render(&mut app, "before")?;
+        assert!(super::super::dope_sheet::retime_sequence_range(&mut app.project, 5, 5, 1, 1., 1)
+            .map_err(anyhow::Error::msg)?);
+        let after = render(&mut app, "after")?;
+        assert_eq!(app.project.sequence.cut_at(3), Some(a));
+        assert_eq!(app.project.sequence.cut_at(4), Some(b));
+        assert_eq!(before[0], after[0], "retiming camera B must not affect the preceding cut");
+        for i in [1, 2] {
+            let changed = before[i].pixels().zip(after[i].pixels()).filter(|(a, b)| a != b).count();
+            eprintln!("Frame {} after cut: {changed} different pixels", i + 3);
+            assert!(changed > 10, "retimed bloom must change rendered pixels after the cut");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter supporting 4× MSAA"]
+    fn movie_hardware_msaa_changes_exported_geometry_coverage() -> Result<()> {
+        use crate::editor::add_menu::AddItem;
+        let gpu = offscreen_gpu()?;
+        let folder = tempfile::tempdir()?;
+        let mut app = Editor::from_project(
+            Viewport::new(&gpu), Project::create(folder.path(), "Export MSAA")?,
+        )?;
+        ensure!(app.gpu.hardware_msaa_supported(), "Test adapter lacks hardware MSAA");
+        for actor in &mut app.project.actors { actor.visible = false; }
+        let cuts: Vec<_> = app.project.sequence.camera_cuts().keys().copied().collect();
+        for frame in cuts { app.project.sequence.remove_cut(frame); }
+        let cube = app.project.actors.len();
+        assert!(app.place_add_item(AddItem::Cube, Some(Vec3::ZERO)));
+        app.project.actors[cube].rotation = Vec3::new(11., 21., 23.);
+        let render = |app: &mut Editor, aa: bool| -> Result<image::RgbaImage> {
+            app.chrome.performance.msaa4 = !aa;
+            let output = if aa { "msaa-on" } else { "msaa-off" };
+            let mut opts = Options::for_format(folder.path(), output, [122, 82], 0, 0, ExportFormat::PngSequence)?;
+            opts.shutter.samples = 1;
+            opts.hardware_msaa = aa;
+            let mut scene = app.movie_snapshot(&opts)?;
+            scene.unlit = true;
+            scene.outdoor = false;
+            scene.camera = OrbitCamera { target: Vec3::ZERO, distance: 3., yaw: 0., pitch: 0., roll: 0. };
+            let out = export_movie(&scene, &gpu, &opts, &Progress::default())?;
+            Ok(image::open(out.join("frame_0000.png"))?.into_rgba8())
+        };
+        let off = render(&mut app, false)?;
+        let on = render(&mut app, true)?;
+        assert_eq!(on.dimensions(), (122, 82));
+        let changed = off.pixels().zip(on.pixels()).filter(|(a, b)| a != b).count();
+        eprintln!("Movie MSAA A/B: {changed} changed pixels");
+        assert!(changed > 12 && changed < 122 * 82 / 3);
+        Ok(())
+    }
+
+    #[test]
+    fn queue_status_retry_preserves_existing_outputs_and_other_jobs() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let root = folder.path();
+        let next = MrqQueueItem { output: "later".into(), format: ExportFormat::PngSequence, ..Default::default() };
+        let mut queue = MrqQueueFile { version: 1, jobs: vec![
+            MrqQueueItem { status: MrqJobStatus::Running, ..next.clone() },
+            MrqQueueItem { output: "already done".into(), status: MrqJobStatus::Completed, ..next.clone() },
+        ] };
+        let path = root.join("queue.mrq.json");
+        queue.save(&path)?;
+        queue = MrqQueueFile::load(&path)?;
+        assert_eq!(queue.jobs[0].status, MrqJobStatus::Interrupted);
+        assert!(queue.retry(1, root, &Sequence::default()).is_err());
+        queue.fail(0, &ExportCancelled.into());
+        assert_eq!(queue.jobs[0].status, MrqJobStatus::Canceled);
+        queue.fail(0, &anyhow!("encoder failed"));
+        assert_eq!(queue.jobs[0].status, MrqJobStatus::Failed);
+        queue.fail(0, &anyhow!("write failed").context(PartialSequencePublication(root.join("later"))));
+        assert_eq!(queue.jobs[0].status, MrqJobStatus::Partial);
+        std::fs::create_dir(root.join("later"))?;
+        std::fs::write(root.join("later").join("frame_0000.png"), b"existing")?;
+        assert!(queue.retry(0, root, &Sequence::default()).is_err());
+        assert_eq!(std::fs::read(root.join("later").join("frame_0000.png"))?, b"existing");
+        assert_eq!(queue.jobs[0].status, MrqJobStatus::Partial);
+        queue.jobs[0].output = "fresh".into();
+        queue.retry(0, root, &Sequence::default())?;
+        assert_eq!(queue.jobs[0].status, MrqJobStatus::Pending);
+        assert!(queue.jobs[0].error.is_none());
+        assert_eq!(queue.jobs[1].status, MrqJobStatus::Completed);
+        Ok(())
+    }
+
+    #[test]
+    fn frame_publish_failure_or_cancel_leaves_no_partial_sequence() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let stage_frame = || -> Result<tempfile::TempPath> {
+            let mut file = tempfile::NamedTempFile::new_in(temp.path())?;
+            file.write_all(b"test frame")?;
+            Ok(file.into_temp_path())
+        };
+        let destination = temp.path().join("output");
+        let progress = Progress::default();
+        progress.cancel.store(true, Relaxed);
+        let err = publish_frame_sequence(&destination, vec![(0, stage_frame()?)], "png", &progress).unwrap_err();
+        assert!(err.is::<ExportCancelled>());
+        assert!(!destination.exists());
+        progress.cancel.store(false, Relaxed);
+        let frames = vec![(0, stage_frame()?), (0, stage_frame()?)];
+        let err = publish_frame_sequence(&destination, frames, "png", &progress).unwrap_err();
+        assert!(!err.is::<PartialSequencePublication>());
+        assert!(!destination.exists());
+        let frames = vec![(0, stage_frame()?), (1, stage_frame()?)];
+        publish_frame_sequence(&destination, frames, "png", &progress)?;
+        assert_eq!(std::fs::read_dir(&destination)?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires native wgpu; starts, cancels and retries the real queue worker"]
+    fn movie_queue_cancels_without_publishing_then_retries_successfully() -> Result<()> {
+        let gpu = offscreen_gpu()?;
+        let folder = tempfile::tempdir()?;
+        let mut app = Editor::from_project(
+            Viewport::new(&gpu), Project::create(folder.path(), "Queue Retry")?,
+        )?;
+        let root = app.project.root.clone();
+        let job = MrqQueueItem {
+            output: "frames".into(), format: ExportFormat::PngSequence,
+            size: [128, 72], last: 2, shutter: Shutter { samples: 1, ..Default::default() },
+            ..Default::default()
+        };
+        let completed = MrqQueueItem { label: "Prior".into(), status: MrqJobStatus::Completed, ..job.clone() };
+        app.movie.queue.jobs.extend([job, completed.clone()]);
+        let ctx = egui::Context::default();
+        let pump = |app: &mut Editor| {
+            let deadline = Instant::now() + Duration::from_secs(150);
+            while app.movie.job.is_some() && Instant::now() < deadline {
+                app.movie_export_ui(&ctx);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(app.movie.job.is_none(), "queue worker did not finish");
+        };
+        app.start_queue_job(0, &ctx);
+        app.movie.job.as_ref().context("missing queued render worker")?.counts.cancel.store(true, Relaxed);
+        pump(&mut app);
+        assert_eq!(app.movie.queue.jobs[0].status, MrqJobStatus::Canceled);
+        assert!(!root.join("frames").exists());
+        app.movie.queue.retry(0, &root, &app.project.sequence)?;
+        app.start_queue_job(0, &ctx);
+        pump(&mut app);
+        assert_eq!(app.movie.queue.jobs[0].status, MrqJobStatus::Completed);
+        assert_eq!(app.movie.queue.jobs[1], completed);
+        for i in 0..=2 {
+            assert_eq!(image::open(root.join("frames").join(format!("frame_{i:04}.png")))?.into_rgba8().dimensions(), (128, 72));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Vulkan; cancel, reopen and compare PNG/EXR frames against uninterrupted export"]
+    fn resume_frame_sequences_match_uninterrupted_export() -> Result<()> {
+        let gpu = offscreen_gpu()?;
+        let root = tempfile::tempdir()?;
+        let mut project = Project::create(root.path(), "Recovery")?;
+        let cam = project.place_scene_actor(SceneActorKind::CineCamera, glam::Vec3::new(0., 1., 3.))?;
+        project.sequence.set_cut(3, cam, &project.actors)?;
+        let dir = project.root.clone();
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        app.execute_add_item(crate::editor::add_menu::AddItem::Cube, Some(glam::Vec3::new(-0.35, 1., 0.)));
+        let cube = app.project.actors.len() - 1;
+        ensure!(cube != cam, "Could not add the moving test cube");
+        let mut pose = crate::sequence::Pose::capture(&app.project.actors[cube]);
+        app.project.sequence.key(cube, 3, pose)?;
+        pose.position.x += 0.7;
+        app.project.sequence.key(cube, 5, pose)?;
+        app.project.save()?;
+        for (format, ext) in [(ExportFormat::PngSequence, "png"), (ExportFormat::ExrSequence, "exr")] {
+            let mut opts = Options::for_format(&dir, &format!("direct-{ext}"), [80, 48], 3, 5, format)?;
+            opts.shutter.samples = 2;
+            let scene = app.movie_snapshot(&opts)?;
+            let direct = export_movie(&scene, &gpu, &opts, &Progress::default())?;
+            if format == ExportFormat::PngSequence {
+                assert_ne!(std::fs::read(direct.join("frame_0003.png"))?,
+                    std::fs::read(direct.join("frame_0005.png"))?, "fixture must visibly move");
+            }
+            opts.path = dir.join(format!("resume-{ext}"));
+            opts.resume_key = Some(checkpoint::project_key(&dir)?);
+            let stopped = Progress::default();
+            stopped.stop_after.store(1, Relaxed);
+            assert!(export_movie(&scene, &gpu, &opts, &stopped).unwrap_err().is::<ExportCancelled>());
+            let first = opts.path.join(format!("frame_0003.{ext}"));
+            let saved = std::fs::read(&first)?;
+            assert!(!opts.path.join(format!("frame_0004.{ext}")).exists());
+
+            let mut reopened = Editor::from_project(Viewport::new(&gpu), Project::open_existing(&dir)?)?;
+            let resumed_scene = reopened.movie_snapshot(&opts)?;
+            let mut changed = opts.clone();
+            changed.resume_key = Some("changed-inputs".into());
+            let error = export_movie(&resumed_scene, &gpu, &changed, &Progress::default()).unwrap_err();
+            assert!(error.to_string().contains("Cannot resume"));
+            assert_eq!(std::fs::read(&first)?, saved);
+            let path = export_movie(&resumed_scene, &gpu, &opts, &Progress::default())?;
+            for frame in 3..=5 {
+                let name = format!("frame_{frame:04}.{ext}");
+                let resumed = std::fs::read(path.join(&name))?;
+                let reference = std::fs::read(direct.join(&name))?;
+                assert!(resumed == reference, "{ext} frame {frame} differs after resume");
+            }
+            assert_eq!(std::fs::read(&first)?, saved);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Vulkan; executes the same saved queue entry point as --mrq --resume-frames"]
+    fn headless_resume_reuses_checkpoint_and_refuses_edited_scene() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut project = Project::create(root.path(), "Saved Resume")?;
+        let camera = project.place_scene_actor(SceneActorKind::CineCamera, glam::Vec3::new(0., 1., 3.))?;
+        project.sequence.set_cut(2, camera, &project.actors)?;
+        project.save()?;
+        let queue_path = project.root.join("render-queue.mrq.json");
+        let mut queue = MrqQueueFile { version: 1, jobs: vec![MrqQueueItem {
+            format: ExportFormat::PngSequence, output: "take".into(), size: [64, 48],
+            first: 2, last: 3, ..Default::default()
+        }] };
+        queue.save(&queue_path)?;
+        run_headless_mrq(&queue_path, None, true)?;
+        let output = project.root.join("take");
+        let first = output.join("frame_0002.png");
+        let last = output.join("frame_0003.png");
+        let expected = std::fs::read(&last)?;
+        let first_timestamp = first.metadata()?.modified()?;
+        std::fs::remove_file(&last)?;
+        queue.jobs[0].status = MrqJobStatus::Running;
+        queue.save(&queue_path)?;
+
+        // Changing a saved camera changes the real production key, not just the test's key.
+        let manifest = project.root.join(Project::MANIFEST);
+        let original = std::fs::read(&manifest)?;
+        project.actors[camera].position.x += 1.;
+        project.save()?;
+        let error = run_headless_mrq(&queue_path, None, true).unwrap_err();
+        assert!(error.to_string().contains("Cannot resume"));
+        assert!(!last.exists());
+        assert_eq!(first.metadata()?.modified()?, first_timestamp);
+        assert_eq!(MrqQueueFile::load(&queue_path)?.jobs[0].status, MrqJobStatus::Failed);
+
+        std::fs::write(&manifest, original)?;
+        run_headless_mrq(&queue_path, None, true)?;
+        assert_eq!(MrqQueueFile::load(&queue_path)?.jobs[0].status, MrqJobStatus::Completed);
+        assert_eq!(std::fs::read(&last)?, expected);
+        assert_eq!(first.metadata()?.modified()?, first_timestamp);
+        Ok(())
+    }
+
+    #[test]
+    fn queue_reopen_preserves_overrides_and_legacy_defaults() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("render-queue.mrq.json");
+        let job = MrqQueueItem {
+            label: "Night Cut".into(), output: "exports/Night Frames".into(),
+            format: ExportFormat::ExrSequence, size: [720, 960], first: 12, last: 16,
+            shutter: Shutter { angle: 113., samples: 8, override_camera: true,
+                timing: ShutterTiming::Close, mode: MotionBlurMode::Sampled },
+            supersample: true, hardware_msaa: true, cinematic_shadows: true,
+            ambient_occlusion: true, widget_overlay: true, shot_edit: true,
+            aov: AovPasses { beauty: false, beauty_mode: ExrBeauty::SceneLinearAlpha, depth: true, normals: false, object_id: true,
+                motion_vectors: true, half_float: false },
+            ..Default::default()
+        };
+        let queue = MrqQueueFile { version: 1, jobs: vec![job.clone(), MrqQueueItem::default()] };
+        queue.save(&path)?;
+        let saved = std::fs::read(&path)?;
+        let reopened = MrqQueueFile::load(&path)?;
+        assert_eq!(reopened, queue);
+        assert_eq!(std::fs::read(&path)?, saved);
+        let opts = Options::from_mrq_item(folder.path(), &reopened.jobs[0])?;
+        assert_eq!(opts.path, folder.path().join(&job.output));
+        assert_eq!((opts.first, opts.last, opts.size, opts.format), (12, 16, [720, 960], ExportFormat::ExrSequence));
+        assert_eq!(opts.shutter, job.shutter);
+        assert_eq!(opts.aov, job.aov);
+        assert!(opts.supersample && opts.hardware_msaa && opts.cinematic_shadows
+            && opts.ambient_occlusion && opts.widget_overlay && opts.shot_edit);
+        // 1 depth, 3 ID and 2 velocity FLOAT channels. Account for scanline data and offsets.
+        assert_eq!(opts.minimum_storage_bytes(opts.total()), (720 * 960 * 24 + 960 * 16) * 5 + 65536);
+
+        std::fs::write(&path, br#"{"jobs":[{"output":"legacy.mp4","first":2,"last":7}]}"#)?;
+        let legacy = MrqQueueFile::load(&path)?;
+        assert_eq!((legacy.jobs[0].first, legacy.jobs[0].last), (2, 7));
+        assert!(!legacy.jobs[0].hardware_msaa);
+        std::fs::write(&path, br#"{"version":2,"jobs":[]}"#)?;
+        assert!(MrqQueueFile::load(&path).unwrap_err().to_string().contains("Unsupported render queue version 2"));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "native wgpu; executes the reloaded job through the editor queue worker"]
+    fn reopened_render_queue_worker_keeps_original_range_and_dimensions() -> Result<()> {
+        let gpu = offscreen_gpu()?;
+        let folder = tempfile::tempdir()?;
+        let project = Project::create(folder.path(), "Queue Reload")?;
+        let root = project.root.clone();
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        let job = MrqQueueItem {
+            output: "Reopened Take".into(), format: ExportFormat::PngSequence,
+            size: [80, 126], first: 4, last: 6, hardware_msaa: true,
+            supersample: true, ambient_occlusion: true, ..Default::default()
+        };
+        let path = root.join("render-queue.mrq.json");
+        app.movie.queue.jobs.push(job.clone());
+        app.movie.queue.save(&path)?;
+        app.movie.queue.jobs.clear();
+        app.movie.queue = MrqQueueFile::load(&path)?;
+        assert_eq!(app.movie.queue.jobs, vec![job]);
+        let ctx = egui::Context::default();
+        app.start_queue_job(0, &ctx);
+        let deadline = Instant::now() + Duration::from_secs(150);
+        while app.movie.job.is_some() && Instant::now() < deadline {
+            app.movie_export_ui(&ctx);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.movie.queue.jobs[0].status, MrqJobStatus::Completed, "{:?}", app.movie.error);
+        let dest = root.join("Reopened Take");
+        assert_eq!(std::fs::read_dir(&dest)?.count(), 3);
+        for frame in 4..=6 {
+            assert_eq!(image::image_dimensions(dest.join(format!("frame_{frame:04}.png")))?, (80, 126));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn queue_edit_is_validated_in_place_and_keeps_job_settings() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let original = MrqQueueItem {
+            label: "Hero Shot".into(),
+            output: "original.mp4".into(),
+            hardware_msaa: true,
+            status: MrqJobStatus::Completed,
+            ..Default::default()
+        };
+        let mut movie = MovieUi::default();
+        movie.queue.jobs.extend([original.clone(), MrqQueueItem::default()]);
+        let mut edit = original.clone();
+        edit.size = [1025, 576];
+        movie.queue_edit = Some((0, edit));
+        assert!(movie.save_queue_edit(root.path(), &Sequence::default()).is_err());
+        assert_eq!(movie.queue.jobs[0], original);
+        let draft = &mut movie.queue_edit.as_mut().unwrap().1;
+        draft.size = [1024, 576];
+        draft.output = "new.mp4".into();
+        draft.first = 15;
+        draft.last = 30;
+        movie.save_queue_edit(root.path(), &Sequence::default())?;
+        let jobs = &movie.queue.jobs;
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[1], MrqQueueItem::default());
+        let job = &jobs[0];
+        assert_eq!((job.first, job.last, job.size), (15, 30, [1024, 576]));
+        assert_eq!(job.output, "new.mp4");
+        assert_eq!(job.label, "Hero Shot");
+        assert_eq!(job.status, MrqJobStatus::Pending);
+        assert!(job.hardware_msaa);
+        assert!(movie.queue_edit.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn custom_export_dimensions_and_msaa_round_trip() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let root = folder.path();
+        let mut movie = MovieUi::default();
+        movie.size = CUSTOM_SIZE;
+        movie.custom_size = [1024, 576];
+        movie.hardware_msaa = true;
+        movie.preset_name = "Custom review".into();
+        movie.save_preset(root, false);
+        let mut reopened = MovieUi::default();
+        reopened.apply_preset(RenderPresets::load(root)?.0["Custom review"]);
+        let direct = reopened.options(root)?;
+        assert_eq!(direct.size, [1024, 576]);
+        assert!(direct.hardware_msaa);
+        let queued: MrqQueueItem = serde_json::from_str(&serde_json::to_string(&reopened.queue_item_from_current())?)?;
+        let options = Options::from_mrq_item(root, &queued)?;
+        assert_eq!(options.size, direct.size);
+        assert_eq!(options.hardware_msaa, direct.hardware_msaa);
+        assert!(check_export_msaa(true, false).is_err());
+        assert!(check_export_msaa(false, false).is_ok());
+        assert!(check_export_msaa(true, true).is_ok());
+        let legacy: MrqQueueItem = serde_json::from_str("{}")?;
+        assert!(!legacy.hardware_msaa);
+        reopened.custom_size = [1025, 576];
+        assert!(reopened.options(root).is_err());
+        reopened.custom_size = [2050, 576];
+        assert!(reopened.options(root).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn named_movie_presets_round_trip_and_do_not_change_shot_range_or_path() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
@@ -3665,7 +4551,7 @@ mod tests {
             baked_shadow: app.active_baked_shadow(),
             room_lighting: app.active_room_lighting(),
             environment: None,
-            physics: crate::physics::Playback::new(physics).into(), physics_ground: None, dialogue: None,
+            physics: crate::physics::Playback::new(physics).into(), physics_ground: None, dialogue: None, captions: None,
         };
         if let Ok(raw) = std::env::var("R3D_CONTACT_FOOT_ACTOR") {
             let index: usize = raw.parse()?;
@@ -3770,7 +4656,7 @@ mod tests {
             sequence: app.project.sequence.clone(), blueprint: Default::default(),
             widget_blueprint: Default::default(), camera: OrbitCamera::default(),
             view: ViewConfig::default(), exposure_ev: 0., display_grade: Default::default(),
-            outdoor: false, unlit: true, cinematic_shadows: false, ambient_occlusion: false, baked_shadow: None, room_lighting: None, environment: None, physics: Default::default(), physics_ground: None, dialogue: None,
+            outdoor: false, unlit: true, cinematic_shadows: false, ambient_occlusion: false, baked_shadow: None, room_lighting: None, environment: None, physics: Default::default(), physics_ground: None, dialogue: None, captions: None,
         };
         let camera_at = |time| {
             let matrices: Vec<_> = (0..scene.actors.len()).map(|i| scene.transform(i, time, None)).collect();
@@ -3921,7 +4807,7 @@ mod tests {
             camera: OrbitCamera::default(),
             view: ViewConfig::default(),
             exposure_ev: 0., display_grade: Default::default(), outdoor: false,
-            unlit: false, cinematic_shadows: false, ambient_occlusion: false, baked_shadow: None, room_lighting: None, environment: None, physics: Default::default(), physics_ground: None, dialogue: None,
+            unlit: false, cinematic_shadows: false, ambient_occlusion: false, baked_shadow: None, room_lighting: None, environment: None, physics: Default::default(), physics_ground: None, dialogue: None, captions: None,
         };
         let mut viewport = Viewport::new_capture(&gpu);
         scene.render(&mut viewport, [64, 64], 2, 2., None)?;
@@ -3974,7 +4860,7 @@ mod tests {
             baked_shadow: None, room_lighting: None, environment: None,
             physics: Default::default(),
             physics_ground: None,
-            dialogue: None,
+            dialogue: None, captions: None,
         };
         let mut viewport = Viewport::new_capture(&gpu);
         scene.render(&mut viewport, [64, 64], 5, 5.0, None)?;
@@ -4668,7 +5554,7 @@ mod tests {
             baked_shadow: None, room_lighting: None, environment: None,
             physics: Default::default(),
             physics_ground: None,
-            dialogue: None,
+            dialogue: None, captions: None,
         };
         let fps = app.project.sequence.fps;
         for frame in [0, 2, 4, 5] {
@@ -4792,7 +5678,7 @@ mod tests {
         assert!(Options::new(root, "shot.mp4", [1920, 1080], 0, MAX_LAST_FRAME + 1).is_err());
         assert!(Options::new(root, "shot.mp4", [1921, 1080], 0, 2).is_err());
         std::fs::write(&opts.path, "existing video")?;
-        assert!(validate_destination(&opts.path).is_err());
+        assert!(storage::validate(&opts.path).is_err());
         let progress = Progress::default();
         progress.cancel.store(true, Relaxed);
         assert!(check_cancel(&progress).is_err());
@@ -4825,6 +5711,10 @@ mod tests {
             .contains("past the sequence end"));
 
         opts.last = 9;
+        let shutter = opts.shutter;
+        opts.shutter.samples = 3;
+        assert!(opts.preflight(&project.sequence).unwrap_err().to_string().contains("sample count"));
+        opts.shutter = shutter;
         std::fs::write(&opts.path, "existing output")?;
         assert!(opts.preflight(&project.sequence).err().unwrap().to_string()
             .contains("already exists"));
@@ -4841,7 +5731,7 @@ mod tests {
         let mut opts = Options::for_format(root.path(), "frames", [64, 64], 0, 0, ExportFormat::ExrSequence)?;
         opts.aov = AovPasses {
             beauty: false, depth: false, normals: false, object_id: false,
-            motion_vectors: false, half_float: true,
+            motion_vectors: false, half_float: true, ..Default::default()
         };
         let seq = Sequence::default();
         assert!(opts.preflight(&seq).err().unwrap().to_string().contains("Enable at least one AOV channel"));
@@ -5232,7 +6122,7 @@ mod tests {
         let mut app = Editor::from_project(Viewport::new(&gpu), Project::open(folder.path())?)?;
         app.execute_add_item(crate::editor::add_menu::AddItem::Cube, Some(Vec3::new(0., 1., 0.)));
         let mut opts = Options::for_format(folder.path(), "aov_out", [64, 64], 0, 1, ExportFormat::ExrSequence)?;
-        opts.aov = AovPasses { beauty: true, depth: true, normals: true, object_id: true, motion_vectors: true, half_float: true };
+        opts.aov = AovPasses { beauty: true, depth: true, normals: true, object_id: true, motion_vectors: true, half_float: true, ..Default::default() };
         let scene = app.movie_snapshot(&opts)?;
         let out_dir = export_movie(&scene, &gpu, &opts, &Progress::default())?;
         let exr0 = out_dir.join("frame_0000.exr");

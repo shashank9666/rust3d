@@ -51,26 +51,34 @@ impl Default for DopeSheetUi {
     }
 }
 
-fn remap_f32_map<V: Clone>(
-    map: &BTreeMap<u32, V>,
-    start: u32,
-    end: u32,
-    last_frame: u32,
+fn retime_lane<V>(
+    keys: &mut BTreeMap<u32, V>,
+    range: std::ops::RangeInclusive<u32>,
     map_frame: impl Fn(u32) -> u32,
-) -> BTreeMap<u32, V> {
-    let mut out = BTreeMap::new();
-    for (&f, v) in map {
-        if f < start || f > end {
-            out.insert(f, v.clone());
+    apply: bool,
+) -> Result<bool, u32> {
+    let mut moved = Vec::new();
+    let mut occupied = std::collections::BTreeSet::new();
+    for (&old, _) in keys.range(range.clone()) {
+        let new = map_frame(old);
+        if (!range.contains(&new) && keys.contains_key(&new)) || !occupied.insert(new) {
+            return Err(new);
+        }
+        if old != new {
+            moved.push((old, new));
         }
     }
-    for (&f, v) in map {
-        if f >= start && f <= end {
-            let nf = map_frame(f).min(last_frame);
-            out.insert(nf, v.clone());
-        }
+    let changed = !moved.is_empty();
+    if apply {
+        // Vacate every moving key before inserting any of them; shifts may
+        // legitimately land on a key that is itself moving out of the way.
+        let values: Vec<_> = moved
+            .into_iter()
+            .map(|(old, new)| (new, keys.remove(&old).expect("planned source key")))
+            .collect();
+        keys.extend(values);
     }
-    out
+    Ok(changed)
 }
 
 pub(in crate::editor) fn retime_sequence_range(
@@ -80,60 +88,61 @@ pub(in crate::editor) fn retime_sequence_range(
     shift: i32,
     scale: f32,
     snap_step: u32,
-) -> bool {
-    if start > end || !scale.is_finite() || scale <= 0. {
-        return false;
-    }
+) -> Result<bool, String> {
     let last = project.sequence.last_frame();
-    let step = snap_step.max(1);
+    if start > end || end > last || !scale.is_finite() || scale <= 0. {
+        return Err("Invalid retime range or scale".into());
+    }
+    let step = u64::from(snap_step.max(1));
     let mapper = |f: u32| -> u32 {
-        let rel = (f - start) as f32 * scale;
-        let shifted = (start as f32 + rel + shift as f32).round().max(0.) as u32;
+        let shifted = (f64::from(start) + f64::from(f - start) * f64::from(scale)
+            + f64::from(shift)).round().clamp(0., f64::from(u32::MAX)) as u64;
         let snapped = ((shifted + step / 2) / step) * step;
-        snapped.min(last)
+        snapped.min(u64::from(last)) as u32
     };
 
-    for keys in project.sequence.tracks.values_mut() {
-        *keys = remap_f32_map(keys, start, end, last, mapper);
-    }
-    for keys in project.sequence.curve_tangents.values_mut() {
-        *keys = remap_f32_map(keys, start, end, last, mapper);
-    }
-    for keys in project.sequence.rail_tracks.values_mut() {
-        *keys = remap_f32_map(keys, start, end, last, mapper);
-    }
-    project.sequence.time_dilation =
-        remap_f32_map(&project.sequence.time_dilation, start, end, last, mapper);
-    project.sequence.events = remap_f32_map(&project.sequence.events, start, end, last, mapper);
-
-    for actor in &mut project.actors {
-        actor.mouth_keys = remap_f32_map(&actor.mouth_keys, start, end, last, mapper);
-        for track in actor.face_keys.values_mut() {
-            *track = remap_f32_map(track, start, end, last, mapper);
+    let mut changed = false;
+    // A read-only preflight across all affected lanes must succeed before
+    // any lane is mutated. Collisions are lane-local, not actor- or shot-wide.
+    for apply in [false, true] {
+        macro_rules! lane {
+            ($keys:expr, $name:expr) => {
+                changed |= retime_lane($keys, start..=end, mapper, apply)
+                    .map_err(|frame| format!("Retime cancelled: {} has two keys at frame {frame}", $name))?;
+            };
         }
-        for track in actor.body_pose_keys.values_mut() {
-            *track = remap_f32_map(track, start, end, last, mapper);
+        for (&actor, keys) in &mut project.sequence.tracks {
+            lane!(keys, format!("Transform (actor #{actor})"));
         }
-        for track in actor.face_bone_keys.values_mut() {
-            *track = remap_f32_map(track, start, end, last, mapper);
+        for (&actor, keys) in &mut project.sequence.curve_tangents {
+            lane!(keys, format!("Curve Tangents (actor #{actor})"));
         }
-        let lk = &mut actor.lens_keys;
-        lk.focal = remap_f32_map(&lk.focal, start, end, last, mapper);
-        lk.ortho_height = remap_f32_map(&lk.ortho_height, start, end, last, mapper);
-        lk.focus = remap_f32_map(&lk.focus, start, end, last, mapper);
-        lk.aperture = remap_f32_map(&lk.aperture, start, end, last, mapper);
-        lk.exposure = remap_f32_map(&lk.exposure, start, end, last, mapper);
-        lk.shake_amplitude = remap_f32_map(&lk.shake_amplitude, start, end, last, mapper);
-        lk.shake_rotation = remap_f32_map(&lk.shake_rotation, start, end, last, mapper);
-        lk.shake_frequency = remap_f32_map(&lk.shake_frequency, start, end, last, mapper);
-        lk.crane_mast = remap_f32_map(&lk.crane_mast, start, end, last, mapper);
-        lk.crane_boom_length = remap_f32_map(&lk.crane_boom_length, start, end, last, mapper);
-        lk.crane_boom_yaw = remap_f32_map(&lk.crane_boom_yaw, start, end, last, mapper);
-        lk.crane_boom_pitch = remap_f32_map(&lk.crane_boom_pitch, start, end, last, mapper);
-        lk.crane_head_yaw = remap_f32_map(&lk.crane_head_yaw, start, end, last, mapper);
-        lk.crane_head_pitch = remap_f32_map(&lk.crane_head_pitch, start, end, last, mapper);
+        for (&actor, keys) in &mut project.sequence.rail_tracks {
+            lane!(keys, format!("Rail (actor #{actor})"));
+        }
+        lane!(&mut project.sequence.time_dilation, "Time Dilation");
+        lane!(&mut project.sequence.events, "Events");
+        for actor in &mut project.actors {
+            lane!(&mut actor.mouth_keys, format!("{} · Mouth", actor.name));
+            for (channel, track) in &mut actor.face_keys {
+                lane!(track, format!("{} · Expression {channel:?}", actor.name));
+            }
+            for (channel, track) in &mut actor.body_pose_keys {
+                lane!(track, format!("{} · Body Pose {channel:?}", actor.name));
+            }
+            for (channel, track) in &mut actor.face_bone_keys {
+                lane!(track, format!("{} · Face Bone {channel:?}", actor.name));
+            }
+            actor.lens_keys.try_each_track_mut(|name, keys| {
+                lane!(keys, format!("{} · {name}", actor.name));
+                Ok::<_, String>(())
+            })?;
+        }
+        if !changed {
+            break;
+        }
     }
-    true
+    Ok(changed)
 }
 
 impl Editor {
@@ -567,9 +576,12 @@ impl Editor {
                     );
                     ui.label("Snap");
                     ui.add(egui::DragValue::new(&mut self.dope_sheet.snap_step).range(1..=60));
-                    if ui.button("Apply Retime to All Tracks").clicked() {
+                    let apply = ui.button("Retime Supported Keys");
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-dope-retime"), apply.rect));
+                    if apply.clicked() {
                         let before = self.history_snapshot();
-                        if retime_sequence_range(
+                        match retime_sequence_range(
                             &mut self.project,
                             self.dope_sheet.sel_start,
                             self.dope_sheet.sel_end,
@@ -577,14 +589,19 @@ impl Editor {
                             self.dope_sheet.scale_factor,
                             self.dope_sheet.snap_step,
                         ) {
-                            self.dirty = true;
-                            self.record_edit("Dope Sheet Retime All Tracks", before);
-                            self.status = (true, "Retimed all tracks in range".into());
+                            Ok(true) => {
+                                self.dirty = true;
+                                self.record_edit("Dope Sheet Retime Keys", before);
+                                self.status = (true, "Retimed supported keys in range".into());
+                            }
+                            Ok(false) => self.status = (true, "No keys changed".into()),
+                            Err(error) => self.status = (false, error),
                         }
                     }
                 });
                 ui.separator();
 
+                ui.label("Moves transform, tangent, rail, time dilation, event, mouth, expression, body pose, face bone, lens, and post keys. Does not move clips, cuts, shots, audio, raw morphs, or IK.");
                 let mut track_rows: Vec<(String, Vec<u32>, C)> = Vec::new();
                 for (i, actor) in self.project.actors.iter().enumerate() {
                     if let Some(keys) = self.project.sequence.tracks.get(&i).filter(|k| !k.is_empty()) {
@@ -702,6 +719,7 @@ mod tests {
         project.sequence.key(cam, 30, pose)?;
         project.actors[cam].lens_keys.focal.insert(20, 50.);
         project.actors[cam].lens_keys.ortho_height.insert(20, 4.);
+        project.actors[cam].lens_keys.post_bloom.insert(20, 0.75);
         project.sequence.time_dilation.insert(10, 0.5);
         project.sequence.events.insert(
             20,
@@ -713,13 +731,100 @@ mod tests {
             }],
         );
 
-        assert!(retime_sequence_range(&mut project, 10, 30, 10, 2.0, 1));
+        assert!(retime_sequence_range(&mut project, 10, 30, 10, 2.0, 1).map_err(anyhow::Error::msg)?);
         assert!(project.sequence.tracks[&cam].contains_key(&20));
         assert!(project.sequence.tracks[&cam].contains_key(&60));
         assert_eq!(project.actors[cam].lens_keys.focal.get(&40), Some(&50.));
         assert_eq!(project.actors[cam].lens_keys.ortho_height.get(&40), Some(&4.));
+        assert_eq!(project.actors[cam].lens_keys.post_bloom.get(&40), Some(&0.75));
         assert_eq!(project.sequence.time_dilation.get(&20), Some(&0.5));
         assert!(project.sequence.events.contains_key(&40));
+        Ok(())
+    }
+
+    #[test]
+    fn dope_sheet_retime_rejects_late_collision_without_mutating_any_lane() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::create(dir.path(), "Retime Collision")?;
+        let cam = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::ZERO)?;
+        let pose = Pose::capture(&project.actors[cam]);
+        project.sequence.key(cam, 10, pose)?;
+        project.actors[cam].lens_keys.post_bloom.extend([(10, 0.25), (20, 0.75)]);
+        let error = retime_sequence_range(&mut project, 10, 10, 10, 1., 1).unwrap_err();
+        assert!(error.contains("Bloom") && error.contains("frame 20"), "{error}");
+        assert_eq!(project.sequence.tracks[&cam].keys().copied().collect::<Vec<_>>(), [10]);
+        assert_eq!(project.actors[cam].lens_keys.post_bloom, BTreeMap::from([(10, 0.25), (20, 0.75)]));
+        Ok(())
+    }
+
+    #[test]
+    fn dope_sheet_retime_rejects_snap_and_clamp_collisions() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::create(dir.path(), "Snap Collision")?;
+        project.sequence.time_dilation.extend([(10, 0.5), (11, 1.)]);
+        for (shift, scale, snap) in [(0, 1., 10), (0, 0.1, 1), (-20, 1., 1), (999, 1., 1)] {
+            assert!(retime_sequence_range(&mut project, 10, 11, shift, scale, snap).is_err());
+            assert_eq!(project.sequence.time_dilation, BTreeMap::from([(10, 0.5), (11, 1.)]));
+        }
+        assert!(!retime_sequence_range(&mut project, 10, 11, 0, 1., 1).unwrap());
+        assert!(retime_sequence_range(&mut project, 10, 11, 1, 1., 1).unwrap());
+        assert_eq!(project.sequence.time_dilation, BTreeMap::from([(11, 0.5), (12, 1.)]));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter to exercise the Dope Sheet UI"]
+    fn dope_sheet_collision_is_visible_and_success_is_undoable() -> anyhow::Result<()> {
+        let gpu = super::super::tests::offscreen_gpu()?;
+        let folder = tempfile::tempdir()?;
+        let mut project = Project::create(folder.path(), "Dope Sheet UI")?;
+        let cam = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::ZERO)?;
+        let pose = Pose::capture(&project.actors[cam]);
+        project.sequence.key(cam, 10, pose)?;
+        project.actors[cam].lens_keys.post_bloom.extend([(10, 0.25), (20, 0.75)]);
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        app.dirty = false;
+        app.dope_sheet = DopeSheetUi {
+            open: true, sel_start: 10, sel_end: 10, shift_frames: 10,
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let draw = |app: &mut Editor, events| {
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100., 700.))),
+                events, ..Default::default()
+            }, |ctx| app.dope_sheet_window(ctx));
+        };
+        let click = |app: &mut Editor| {
+            draw(app, vec![]);
+            draw(app, vec![]);
+            let point = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("test-dope-retime")))
+                .expect("retime button").center();
+            for pressed in [true, false] {
+                draw(app, vec![egui::Event::PointerMoved(point), egui::Event::PointerButton {
+                    pos: point, button: egui::PointerButton::Primary, pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        };
+        click(&mut app);
+        assert!(!app.status.0 && app.status.1.contains("frame 20"), "{:?}", app.status);
+        assert!(!app.dirty);
+        assert!(app.project.sequence.tracks[&cam].contains_key(&10));
+        app.dope_sheet.shift_frames = 2;
+        click(&mut app);
+        assert!(app.dirty && app.status.0, "{:?}", app.status);
+        assert!(app.project.sequence.tracks[&cam].contains_key(&12));
+        assert_eq!(app.project.actors[cam].lens_keys.post_bloom.get(&12), Some(&0.25));
+        app.run_command(&ctx, super::super::commands::Action::Undo);
+        assert_eq!(app.project.actors[cam].lens_keys.post_bloom.get(&10), Some(&0.25));
+        assert!(app.project.sequence.tracks[&cam].contains_key(&10));
+        app.run_command(&ctx, super::super::commands::Action::Redo);
+        assert!(app.project.sequence.tracks[&cam].contains_key(&12));
+        assert!(app.save());
+        let reopened = Project::open_existing(&app.project.root)?;
+        assert_eq!(reopened.actors[cam].lens_keys.post_bloom.get(&12), Some(&0.25));
+        assert_eq!(reopened.actors[cam].lens_keys.post_bloom.get(&20), Some(&0.75));
         Ok(())
     }
 

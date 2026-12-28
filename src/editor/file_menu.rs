@@ -1,5 +1,5 @@
 use super::{commands::Action, *};
-use crate::project::Level;
+use crate::{launcher::{ContentRelinkPrompt, RelinkChoice}, project::{Level, MissingContentAsset}};
 use std::{fs, path::Path};
 use anyhow::{Context as _, Result};
 
@@ -10,7 +10,7 @@ mod fbx_camera;
 enum Destination { Level(Level, bool), Blank(Level), Project(PathBuf, bool) }
 
 #[derive(Clone, Debug)]
-enum Prompt { New, Open, Asset, Copy, SelectSave, Export, ExportUsd, Zip, Switch(Destination), Recover(Destination) }
+enum Prompt { New, Open, Asset, Copy, SelectSave, Export, ExportUsd, Zip, Switch(Destination), Recover(Destination), Relink(Destination, ContentRelinkPrompt) }
 
 #[derive(Default)]
 pub(super) struct FileUi {
@@ -209,15 +209,43 @@ impl Editor {
     }
 
     fn after_save_prompt(&mut self, target: Destination) -> Result<()> {
-        // Recovery prompt disabled: continue with normal open.
-        self.switch_file(target)
+        let offered = match &target {
+            Destination::Level(level, false) => self.project.level_has_recovery(level),
+            Destination::Project(path, false) => Project::recovery_available(Project::workspace_path(path)),
+            _ => false,
+        };
+        if offered {
+            self.file_ui.error = None;
+            self.file_ui.prompt = Some(Prompt::Recover(target));
+            Ok(())
+        } else {
+            self.switch_or_relink(target)
+        }
+    }
+
+    fn switch_or_relink(&mut self, target: Destination) -> Result<()> {
+        match self.switch_file(target.clone()) {
+            Err(error) if error.is::<MissingContentAsset>() => {
+                let missing = error.downcast::<MissingContentAsset>()?;
+                self.file_ui.prompt = Some(Prompt::Relink(target, ContentRelinkPrompt::new(missing)));
+                Ok(())
+            }
+            result => result,
+        }
     }
 
     fn switch_file(&mut self, target: Destination) -> Result<()> {
+        let recovery_source = match &target {
+            Destination::Level(level, true) => Some(level.clone()),
+            Destination::Project(_, true) => Some(Level::Main),
+            _ => None,
+        };
         let (project, recovered, different_root) = match target {
-            Destination::Level(level, recovery) => (self.project.open_level(&level, recovery)?, recovery, false),
+            Destination::Level(level, true) => (
+                Project::recover_as_new_level(&self.project.root, &level)?, true, false),
+            Destination::Level(level, false) => (self.project.open_level(&level, false)?, false, false),
             Destination::Project(root, recovery) => (
-                if recovery { Project::open_recovery(&root)? } else { Project::open_existing(&root)? },
+                if recovery { Project::recover_as_new_level(Project::workspace_path(&root), &Level::Main)? } else { Project::open_existing(&root)? },
                 recovery, true),
             Destination::Blank(level) => {
                 self.project.write_new_level(&level, true)?;
@@ -229,8 +257,8 @@ impl Editor {
         let recent = if different_root { crate::launcher::remember_open_project(&editor.project.root) } else { Ok(()) }
             .and_then(|_| editor.project.remember_level(false));
         let mut old = std::mem::replace(self, editor);
-        old.finish_autosave(false);
-        if recovered { self.resume_recovery(); }
+        old.finish_project_switch(recovery_source.as_ref().map(|level| (self.project.root.as_path(), level)));
+        if recovered { self.note_recovered_copy(); }
         else { self.status = (true, format!("Opened level {name}")); }
         if let Err(e) = recent { self.status = (false, format!("Opened {name}; recent list not saved: {e:#}")); }
         Ok(())
@@ -242,6 +270,24 @@ impl Editor {
             return;
         }
         let Some(prompt) = self.file_ui.prompt.take() else { return; };
+        let prompt = match prompt {
+            Prompt::Relink(target, mut repair) => {
+                match repair.show(ctx) {
+                    RelinkChoice::Waiting => self.file_ui.prompt = Some(Prompt::Relink(target, repair)),
+                    RelinkChoice::Cancel => {},
+                    RelinkChoice::Restore(donor) => {
+                        let outcome = repair.missing.restore_from(&donor)
+                            .and_then(|_| self.switch_or_relink(target.clone()));
+                        if let Err(error) = outcome {
+                            repair.error = Some(format!("{error:#}"));
+                            self.file_ui.prompt = Some(Prompt::Relink(target, repair));
+                        }
+                    }
+                }
+                return;
+            }
+            other => other,
+        };
         if let Prompt::Switch(target) = &prompt {
             if !self.dirty {
                 if let Err(e) = self.after_save_prompt(target.clone()) {
@@ -263,6 +309,7 @@ impl Editor {
                 Prompt::ExportUsd => "Export Scene to USD",
                 Prompt::Zip => "Zip Project", Prompt::Switch(_) => "Save changes to the current level?",
                 Prompt::Recover(_) => "Recover the destination's autosave?",
+                Prompt::Relink(_, _) => unreachable!("handled before the File dialog"),
             });
             if let Some(error) = &self.file_ui.error { ui.colored_label(ERROR, error); }
             match &prompt {
@@ -317,9 +364,11 @@ impl Editor {
                         alternate = ui.button("Continue Without Saving").clicked();
                     });
                 }
+                Prompt::Relink(_, _) => unreachable!("handled before the File dialog"),
                 Prompt::Recover(_) => {
+                    ui.label("Open the autosave as a separate level. The original level and its Content are not copied or replaced.");
                     ui.horizontal(|ui| {
-                        go = ui.button("Recover Autosave").clicked();
+                        go = ui.button("Recover as New Level").clicked();
                         alternate = ui.button("Open Last Save").clicked();
                     });
                 }
@@ -347,7 +396,7 @@ impl Editor {
                     Destination::Project(p, _) => Destination::Project(p, go),
                     Destination::Blank(l) => Destination::Blank(l),
                 };
-                self.switch_file(target)
+                self.switch_or_relink(target)
             }
             _ => Ok(()),
         };

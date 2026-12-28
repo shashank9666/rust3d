@@ -135,6 +135,7 @@ pub(super) struct Performance {
     pub(super) fxaa: bool,
     pub(super) msaa4: bool,
     pub(super) occlusion_enabled: bool,
+    pub(super) gpu_instancing: bool,
     pub(super) draw_distance: Option<f32>,
     pub(super) preset: PreviewQuality,
     pub(super) material: MaterialQuality,
@@ -155,6 +156,7 @@ impl Default for Performance {
             fxaa: false,
             msaa4: false,
             occlusion_enabled: false,
+            gpu_instancing: false,
             draw_distance: None,
             preset: PreviewQuality::Epic,
             material: MaterialQuality::Epic,
@@ -634,6 +636,8 @@ impl Editor {
     pub(super) fn select_actor(&mut self, i: usize) {
         if self.selected_actor != Some(i) {
             self.pose_draft = None;
+            self.selected_animation_section = None;
+            self.selected_animation_group = None;
         }
         self.selected_actor = Some(i);
         self.update_auto_rig_gizmos();
@@ -999,6 +1003,8 @@ impl Editor {
                 )
                 .on_disabled_hover_text("Turn off Temporal AA to view non-jittered occlusion.");
                 ui.weak("Skips fully hidden meshes when the editor view and scene are unchanged.");
+                ui.checkbox(&mut settings.gpu_instancing, "GPU Instancing (static meshes)")
+                    .on_hover_text("Batch repeated opaque or cutout meshes with shared materials in Lit and Unlit viewport views.");
                 let mut limited = settings.draw_distance.is_some();
                 if ui.checkbox(&mut limited, "Limit Draw Distance").changed() {
                     settings.draw_distance = limited.then_some(150.);

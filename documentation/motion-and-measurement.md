@@ -14,6 +14,12 @@ Open Sequencer, select an actor with transform keys and open the Transform Curve
 
 These actions affect transform tracks. Lens keys, camera cuts, animation clips, dialogue and shot edits keep their times. Save the project to retain edits.
 
+### Retime keys across multiple lanes
+
+In Sequencer, open **Dope Sheet**, choose the inclusive range, and select **Retime Supported Keys**. Scale around the range start, then apply the signed shift and snap to the sequence grid. Transform and camera post keys (including bloom) move together, as do tangent, rail, time dilation, event, mouth, expression, body pose, face bone, and other camera lens keys. If two keys land on one frame in the same lane, the editor names the lane and frame and leaves every lane untouched. A successful change is one undo step.
+
+This is not a ripple edit: clips, camera cuts, shots, audio, raw morphs, and IK do not move. Review these separately before exporting.
+
 ## Preview movement
 
 Enable **Motion trail** or **Onion skin** in the Transform Curve Editor. Leave Sequencer open in the regular viewport. Blue indicates the past and orange the future. Set **Before** and **After** independently in timeline frames. A value of **0** hides that side.

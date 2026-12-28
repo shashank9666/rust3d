@@ -330,10 +330,11 @@ pub(super) const BLUEPRINT_EDIT: &str = "Edit Scene Blueprint";
 const WIDGET_EDIT: &str = "Edit Widget Blueprint";
 const ANIMATION_SECTION_EDIT: &str = "Edit Animation Section";
 pub(super) const MOUTH_CUE_IMPORT: &str = "Import Mouth Cues";
-#[derive(PartialEq, Eq)]
 pub(super) struct Snapshot {
     data: Vec<u8>,
     selected: Option<usize>,
+    clip: Option<(usize, crate::rig::Section)>,
+    clip_group: Option<(usize, Vec<crate::rig::Section>)>,
 }
 struct EditEntry {
     title: &'static str,
@@ -395,6 +396,8 @@ impl Editor {
         (data.len() <= MAX_SNAPSHOT).then_some(Snapshot {
             data,
             selected: self.selected_actor,
+            clip: self.selected_animation_section,
+            clip_group: self.selected_animation_group.clone(),
         })
     }
     pub(super) fn record_edit(&mut self, title: &'static str, before: Option<Snapshot>) {
@@ -429,8 +432,8 @@ impl Editor {
         self.record_scene_edit("Edit Eye or Jaw Key", before, merge)
     }
 
-    pub(super) fn record_animation_section_edit(&mut self, before: Option<Snapshot>, merge: bool) -> bool {
-        self.record_scene_edit(ANIMATION_SECTION_EDIT, before, merge)
+    pub(super) fn record_animation_section_edit(&mut self, before: Snapshot, after: Snapshot, merge: bool) -> bool {
+        self.record_scene_snapshots(ANIMATION_SECTION_EDIT, before, after, merge)
     }
 
     pub(super) fn record_pilot_edit(&mut self, before: Option<Snapshot>, merge: bool) -> bool {
@@ -447,6 +450,10 @@ impl Editor {
             self.command_ui.redo.clear();
             return false;
         };
+        self.record_scene_snapshots(title, before, after, merge)
+    }
+
+    fn record_scene_snapshots(&mut self, title: &'static str, before: Snapshot, after: Snapshot, merge: bool) -> bool {
         if before.data == after.data {
             return merge;
         }
@@ -536,6 +543,8 @@ impl Editor {
         };
         let title = entries[steps - 1].title;
         let selected = goal.selected;
+        let clip = goal.clip;
+        let group = goal.clip_group.clone();
         if self.project.blueprint != blueprint {
             self.blueprint_ui.reset_after_history();
         }
@@ -572,6 +581,16 @@ impl Editor {
             }
         } else if restore_animation {
             self.project.actors = actors;
+        }
+        if restore_scene || restore_animation {
+            let has_clip = |actor: usize, section: &crate::rig::Section| {
+                self.selected_actor == Some(actor)
+                    && self.project.actors.get(actor).is_some_and(|a| a.animation_sections.contains(section))
+            };
+            self.selected_animation_section = clip.filter(|(actor, section)| has_clip(*actor, section));
+            self.selected_animation_group = group.filter(|(actor, clips)| {
+                clips.len() > 1 && clips.iter().all(|s| has_clip(*actor, s))
+            });
         }
         for _ in 0..steps {
             if redo {
@@ -1372,5 +1391,58 @@ fn history_panel_jumps_across_multiple_transactions() -> anyhow::Result<()> {
     assert_eq!(editor.project.actors.len(), 2);
     assert_eq!(editor.project.actors[0].position.x, 99.);
     assert!(editor.command_ui.undo.is_empty() && editor.command_ui.redo.is_empty());
+    Ok(())
+}
+
+
+#[test]
+#[ignore = "native wgpu checks equivalent saved data after editor undo, redo and reopen"]
+fn reopened_sequence_matches_manifest_and_asset_bytes_after_undo_redo() -> anyhow::Result<()> {
+    use crate::project::{Project, SceneActorKind};
+    use crate::sequence::Pose;
+    use crate::viewport::Viewport;
+    use glam::Vec3;
+    use std::{fs, path::PathBuf};
+
+    let gpu = crate::editor::tests::offscreen_gpu()?;
+    let temp = tempfile::tempdir()?;
+    let mut project = Project::create(temp.path(), "Sequence round trip")?;
+    let asset = project.import(&PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures/import/two-joint-arm.glb"))?;
+    let actor = project.place(asset)?;
+    let camera = project.place_scene_actor(SceneActorKind::CineCamera, Vec3::new(0., 0., 4.))?;
+    project.sequence.set_cut(0, camera, &project.actors)?;
+    let leaf = project.assets[asset].file.clone();
+    let owned = project.root.join("Content").join(leaf);
+    let initial_asset = fs::read(&owned)?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    let before = app.history_snapshot();
+    let mut pose = Pose::capture(&app.project.actors[actor]);
+    app.project.sequence.key(actor, 5, pose)?;
+    pose.position.x += 0.5;
+    app.project.sequence.key(actor, 12, pose)?;
+    app.project.actors[camera].lens_keys.post_bloom.insert(12, 0.65);
+    app.project.actors[actor].animation_sections.push(crate::rig::Section {
+        playback: crate::rig::Playback::new(0), end: 18,
+    });
+    app.record_edit("Author timeline test", before);
+    assert!(app.save());
+    let path = app.project.root.join(Project::MANIFEST);
+    let wanted = fs::read(&path)?;
+    let ctx = egui::Context::default();
+    app.run_command(&ctx, Action::Undo);
+    assert!(!app.project.sequence.tracks.contains_key(&actor));
+    assert!(app.save());
+    assert_ne!(fs::read(&path)?, wanted);
+    app.run_command(&ctx, Action::Redo);
+    assert!(app.save());
+    assert_eq!(fs::read(&path)?, wanted);
+    let root = app.project.root.clone();
+    drop(app);
+    let reopened = Project::open_existing(&root)?;
+    assert_eq!(reopened.sequence.sample(actor, 12), Some(pose));
+    reopened.save()?;
+    assert_eq!(fs::read(path)?, wanted);
+    assert_eq!(fs::read(owned)?, initial_asset);
     Ok(())
 }

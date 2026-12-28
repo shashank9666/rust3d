@@ -65,6 +65,56 @@ fn set_transition(
 }
 
 impl Editor {
+    fn select_clips(&mut self, actor: usize, clips: Vec<Section>) {
+        self.selected_animation_section = clips.last().copied().map(|s| (actor, s));
+        self.selected_animation_group = (clips.len() > 1).then_some((actor, clips));
+    }
+
+    fn selected_clips(&self, actor: usize) -> Vec<Section> {
+        if self.selected_actor != Some(actor) { return Vec::new(); }
+        let sections = &self.project.actors[actor].animation_sections;
+        if let Some((_, group)) = self.selected_animation_group.as_ref().filter(|(a, _)| *a == actor) {
+            return group.iter().copied().filter(|s| sections.contains(s)).collect();
+        }
+        self.selected_animation_section
+            .filter(|(a, s)| *a == actor && sections.contains(s))
+            .map(|(_, s)| vec![s]).unwrap_or_default()
+    }
+
+    fn select_clip_row(&mut self, actor: usize, section: Section, extend: bool) {
+        let mut clips = if extend { self.selected_clips(actor) } else { Vec::new() };
+        if let Some(i) = clips.iter().position(|s| *s == section) { clips.remove(i); }
+        else { clips.push(section); }
+        self.select_clips(actor, clips);
+    }
+
+    fn edit_clip_group(&mut self, actor: usize, shift: Option<i32>) -> bool {
+        let selected = self.selected_clips(actor);
+        if selected.len() < 2 { return false; }
+        let mut destination = Vec::new();
+        let mut sections = Vec::new();
+        for &section in &self.project.actors[actor].animation_sections {
+            if !selected.contains(&section) {
+                sections.push(section);
+            } else if let Some(delta) = shift {
+                let start = i64::from(section.start()) + i64::from(delta);
+                let end = i64::from(section.end) + i64::from(delta);
+                if start < 0 || end > i64::from(self.project.sequence.duration_frames()) {
+                    self.status = (false, "No clips moved: the selection would cross a timeline boundary.".into());
+                    return false;
+                }
+                let mut moved = section;
+                moved.playback.start_frame = start as u32;
+                moved.end = end as u32;
+                sections.push(moved);
+                destination.push(moved);
+            }
+        }
+        sections.sort_by_key(|s| s.start());
+        let label = if shift.is_some() { "Moved selected clips" } else { "Deleted selected clips" };
+        self.apply_skeletal_sections(actor, sections, label, false, Some(destination))
+    }
+
     pub(super) fn edit_selected_animation_section(&mut self, action: crate::editor::commands::Action) {
         let result = (|| {
             let (actor, section) = self.selected_animation_section?;
@@ -73,6 +123,7 @@ impl Editor {
             }
             let item = self.project.actors.get(actor)?;
             let sections = &item.animation_sections;
+            if self.selected_clips(actor).len() > 1 { return None; }
             let index = sections.iter().position(|clip| *clip == section)?;
             let rig = self.project.assets.get(item.asset)?.mesh.rig.as_ref()?;
             let (updated, selected) = edited_sections(rig, sections, index, self.transport.frame(), action)?;
@@ -84,8 +135,7 @@ impl Editor {
             } else {
                 "Trimmed animation at playhead"
             };
-            self.apply_skeletal_sections(actor, updated, label, false);
-            self.selected_animation_section = Some((actor, selected));
+            self.apply_skeletal_sections(actor, updated, label, false, Some(vec![selected]));
         } else {
             self.status = (false, "Select an animation section and place the playhead inside it, away from any blend boundary.".into());
         }
@@ -281,7 +331,7 @@ impl Editor {
         let last = self.project.sequence.last_frame();
         let mut frame = self.transport.frame().min(last);
         ui.strong(&item.name);
-        ui.weak("Edit body clips here. Camera Cuts only switch cameras.");
+        ui.weak("Edit body clips here. Shift-click rows to select several clips.");
         if ui.add(egui::Slider::new(&mut frame, 0..=last).text("Playhead")).changed() {
             self.transport.pause();
             self.seek_sequence(frame);
@@ -361,23 +411,53 @@ impl Editor {
             }
             return;
         }
-        let mut selected = self.selected_animation_section
-            .filter(|(a, _)| *a == actor)
-            .and_then(|(_, s)| sections.iter().position(|clip| *clip == s));
-        if selected.is_none() {
-            selected = sections.iter().rposition(|s| s.start() <= frame && frame < s.end).or(Some(0));
-        }
+        let mut selected_clips = self.selected_clips(actor);
+        let default_selection = sections.iter().rposition(|s| s.start() <= frame && frame < s.end).or(Some(0));
         for (i, section) in sections.iter().enumerate() {
             let info = &rig.clips[section.playback.clip];
-            let row = ui.selectable_label(selected == Some(i),
+            let row = ui.selectable_label(selected_clips.contains(section)
+                || (selected_clips.is_empty() && default_selection == Some(i)),
                 format!("{}   {}-{}", info.name, section.start(), section.end - 1));
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("test-sequence-clip-row", i)), row.rect));
             if row.clicked() {
-                selected = Some(i);
-                self.selected_animation_section = Some((actor, *section));
+                let extend = ui.input(|i| i.modifiers.shift);
+                if extend && selected_clips.is_empty() {
+                    if let Some(default) = default_selection.filter(|&default| default != i) {
+                        self.select_clips(actor, vec![sections[default]]);
+                    }
+                }
+                self.select_clip_row(actor, *section, extend);
+                selected_clips = self.selected_clips(actor);
             }
         }
+        if selected_clips.len() > 1 {
+            ui.separator();
+            ui.strong(format!("{} selected clips", selected_clips.len()));
+            let shift_id = ui.id().with(("clip-group-shift", actor));
+            let mut shift: i32 = ui.ctx().data(|d| d.get_temp(shift_id).unwrap_or(1));
+            ui.horizontal_wrapped(|ui| {
+                ui.add(egui::DragValue::new(&mut shift).range(-(last as i32)..=last as i32).prefix("Frames "));
+                let move_group = ui.add_enabled(shift != 0, egui::Button::new("Move Selected"));
+                let delete_group = ui.button("Delete Selected");
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(egui::Id::new("test-clip-group-move"), move_group.rect);
+                    d.insert_temp(egui::Id::new("test-clip-group-delete"), delete_group.rect);
+                });
+                if move_group.clicked() { self.edit_clip_group(actor, Some(shift)); }
+                if delete_group.clicked() { self.edit_clip_group(actor, None); }
+            });
+            ui.ctx().data_mut(|d| d.insert_temp(shift_id, shift));
+            return;
+        }
+        let selected = selected_clips.last().and_then(|s| sections.iter().position(|c| c == s))
+            .or(default_selection);
         let Some(i) = selected else { return; };
         let section = sections[i];
+        if selected_clips.is_empty() {
+            self.select_clips(actor, vec![section]);
+        }
         ui.separator();
         ui.strong("Selected clip");
         if ui.button("Go to clip start").clicked() {
@@ -413,7 +493,10 @@ impl Editor {
         let start_change = ui.add(egui::DragValue::new(&mut start).range(0..=last_frame).prefix("Start "));
         let end_change = ui.add(egui::DragValue::new(&mut last_frame).range(start..=last).prefix("Last "));
         let rate = ui.add(egui::DragValue::new(&mut edited.playback.speed).range(0.05..=4.).speed(0.02).prefix("Speed "));
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-clip-panel-speed"), rate.rect));
         let repeat = ui.checkbox(&mut edited.playback.repeat, "Loop clip");
+        let gesture = [&start_change,&end_change,&rate].into_iter().find_map(section_drag);
         if start_change.changed() || end_change.changed() || rate.changed() || repeat.changed() {
             edited.playback.phase_frames = if start >= section.start() {
                 edited.playback.phase_frames.saturating_add(start - section.start())
@@ -422,7 +505,6 @@ impl Editor {
             };
             edited.playback.start_frame = start;
             edited.end = last_frame + 1;
-            let gesture = [&start_change,&end_change,&rate].into_iter().find_map(section_drag);
             if self.set_skeletal_section(actor, Some(i), Some(edited), gesture.is_some_and(|(_, merge)| merge)) {
                 if let Some((id,_)) = gesture { ui.ctx().data_mut(|d| d.insert_temp(id, true)); }
                 self.selected_animation_section = Some((actor, edited));
@@ -484,36 +566,55 @@ impl Editor {
         let item = &self.project.actors[actor];
         let mut sections = item.animation_sections.clone();
         if let Some(index) = edit {
+            if index >= sections.len() {
+                self.status = (false, "Clip not changed: the edited section no longer exists.".into());
+                return false;
+            }
             sections.remove(index);
         }
         if let Some(section) = value {
             sections.push(section);
         }
         sections.sort_by_key(|s| s.start());
-        let rig = self.project.assets[item.asset].mesh.rig.as_ref().unwrap();
-        if !rig.valid_sections(&sections) || sections.iter().any(|s| s.end > self.project.sequence.duration_frames()) {
-            self.status = (false, "Clip not changed: use distinct starts, increasing ends and at most two overlapping clips.".into());
-            return false;
-        }
-        if sections == item.animation_sections {
-            return false;
-        }
-        if edit.is_none() || edit.is_some_and(|i| self.selected_animation_section == Some((actor, item.animation_sections[i]))) {
-            self.selected_animation_section = value.map(|section| (actor, section));
-        }
-        self.apply_skeletal_sections(actor, sections, "Updated skeletal animation track", merge)
+        let selected = (edit.is_none() || edit.is_some_and(|i| {
+            self.selected_animation_section == Some((actor, item.animation_sections[i]))
+        })).then(|| value.into_iter().collect());
+        self.apply_skeletal_sections(actor, sections, "Updated skeletal animation track", merge, selected)
     }
 
-    fn apply_skeletal_sections(&mut self, actor: usize, sections: Vec<Section>, status: &str, merge: bool) -> bool {
-        if sections == self.project.actors[actor].animation_sections {
+    fn apply_skeletal_sections(
+        &mut self, actor: usize, sections: Vec<Section>, status: &str, merge: bool,
+        selected: Option<Vec<Section>>,
+    ) -> bool {
+        let item = &self.project.actors[actor];
+        if sections == item.animation_sections { return false; }
+        let valid = self.project.assets[item.asset].mesh.rig.as_ref().is_some_and(|rig| rig.valid_sections(&sections))
+            && sections.iter().all(|s| s.end <= self.project.sequence.duration_frames());
+        if !valid {
+            self.status = (false, "Clips not changed: use distinct starts, increasing ends and at most two overlapping clips.".into());
             return false;
         }
-        let before = self.history_snapshot();
-        self.project.actors[actor].animation_sections = sections;
-        self.transport.playing = false;
+        let Some(before) = self.history_snapshot() else {
+            self.status = (false, "Clip edit not applied: this scene exceeds the undo history limit.".into());
+            return false;
+        };
+        let prior_selection = self.selected_animation_section;
+        let prior_group = self.selected_animation_group.clone();
+        let selected = selected.unwrap_or_else(|| self.selected_clips(actor));
+        let selected = selected.into_iter().filter(|s| sections.contains(s)).collect();
+        let prior = std::mem::replace(&mut self.project.actors[actor].animation_sections, sections);
+        self.select_clips(actor, selected);
+        let Some(after) = self.history_snapshot() else {
+            self.project.actors[actor].animation_sections = prior;
+            self.selected_animation_section = prior_selection;
+            self.selected_animation_group = prior_group;
+            self.status = (false, "Clip edit not applied: the revised scene exceeds the undo history limit.".into());
+            return false;
+        };
+        self.transport.pause();
         self.dirty = true;
         self.status = (true, status.into());
-        self.record_animation_section_edit(before, merge)
+        self.record_animation_section_edit(before, after, merge)
     }
 
     pub(super) fn skeletal_row(
@@ -910,7 +1011,9 @@ impl Editor {
             });
             let display = rect(drawn);
             let fill = if self.selected_actor == Some(actor)
-                && self.selected_animation_section == Some((actor, section))
+                && (self.selected_animation_section == Some((actor, section))
+                    || self.selected_animation_group.as_ref()
+                        .is_some_and(|(a, clips)| *a == actor && clips.contains(&section)))
             {
                 C::from_rgb(32, 107, 174)
             } else if frame >= section.start() && frame < section.end {
@@ -952,7 +1055,7 @@ impl Editor {
         drop(rig);
         if let Some(section) = select {
             self.select_actor(actor);
-            self.selected_animation_section = Some((actor, section));
+            self.select_clips(actor, vec![section]);
         }
         if let Some((path, hips)) = mixamo {
             if let Err(err) = self.add_library_motion(actor, &path, hips) {
@@ -990,10 +1093,9 @@ impl Editor {
                 Err(err) => self.status = (false, err.to_string()),
             }
         } else if let Some((updated, selected)) = split {
-            self.apply_skeletal_sections(actor, updated, "Split animation at playhead", false);
-            self.selected_animation_section = Some((actor, selected));
+            self.apply_skeletal_sections(actor, updated, "Split animation at playhead", false, Some(vec![selected]));
         } else if let Some((updated, gesture)) = transition {
-            if self.apply_skeletal_sections(actor, updated, "Updated clip transition", gesture.is_some_and(|(_, merge)| merge)) {
+            if self.apply_skeletal_sections(actor, updated, "Updated clip transition", gesture.is_some_and(|(_, merge)| merge), None) {
                 if let Some((id, _)) = gesture {
                     ui.ctx().data_mut(|d| d.insert_temp(id, true));
                 }
@@ -1069,6 +1171,89 @@ fn transition_range_keeps_order_and_prevents_triple_blends() {
     assert_eq!(transition_range(&tracks, 2), Some(0..=6));
     let lanes = [section(0, 10), section(5, 17), section(10, 23)];
     assert_eq!(transition_range(&lanes, 2), Some(1..=12));
+}
+
+#[test]
+#[ignore = "native wgpu; drives the Sequence Clips panel and editor history"]
+fn clip_panel_speed_gesture_and_group_edits_each_undo_in_one_step() -> anyhow::Result<()> {
+    use crate::editor::commands::Action;
+    let state = crate::editor::tests::offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let project = Project::create(dir.path(), "Clip History")?;
+    let mut app = Editor::from_project(Viewport::new(&state), project)?;
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/two-joint-arm.glb");
+    assert!(app.import_file(source, false));
+    app.place_selected();
+    let actor = app.selected_actor.unwrap();
+    let clip = |start_frame, end| Section {
+        playback: Playback { start_frame, repeat: false, ..Playback::new(0) }, end,
+    };
+    let original = vec![clip(0, 20), clip(30, 50), clip(60, 80)];
+    app.project.actors[actor].animation_sections = original.clone();
+    app.select_clips(actor, vec![original[0]]);
+    let ctx = egui::Context::default();
+    let draw = |app: &mut Editor, modifiers, events| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900., 700.))),
+            events, modifiers, ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.animation_sequence_clips(ui));
+        });
+    };
+    let rect = |id| ctx.data(|d| d.get_temp::<Rect>(id)).expect("clip panel widget");
+    let click = |app: &mut Editor, id, modifiers| {
+        let pos = rect(id).center();
+        for pressed in [true, false] {
+            draw(app, modifiers, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers,
+            }]);
+        }
+        draw(app, egui::Modifiers::NONE, vec![]);
+    };
+    for _ in 0..2 { draw(&mut app, egui::Modifiers::NONE, vec![]); }
+    let pos = rect(egui::Id::new("test-clip-panel-speed")).center();
+    let none = egui::Modifiers::NONE;
+    draw(&mut app, none, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed: true, modifiers: none,
+    }]);
+    for x in [12., 22., 32.] {
+        draw(&mut app, none, vec![egui::Event::PointerMoved(pos + egui::vec2(x, 0.))]);
+    }
+    draw(&mut app, none, vec![egui::Event::PointerButton {
+        pos: pos + egui::vec2(32., 0.), button: egui::PointerButton::Primary,
+        pressed: false, modifiers: none,
+    }]);
+    let faster = app.project.actors[actor].animation_sections.clone();
+    assert!(faster[0].playback.speed > 1.);
+    app.run_command(&ctx, Action::Undo);
+    assert_eq!(app.project.actors[actor].animation_sections, original, "one undo restores the whole drag");
+    app.run_command(&ctx, Action::Redo);
+    assert_eq!(app.project.actors[actor].animation_sections, faster);
+    draw(&mut app, none, vec![]);
+    click(&mut app, egui::Id::new(("test-sequence-clip-row", 2_usize)), egui::Modifiers::SHIFT);
+    assert_eq!(app.selected_clips(actor), vec![faster[0], faster[2]]);
+    click(&mut app, egui::Id::new("test-clip-group-move"), none);
+    let moved = app.project.actors[actor].animation_sections.clone();
+    assert_eq!(moved.iter().map(|s| s.start()).collect::<Vec<_>>(), [1, 30, 61]);
+    assert_eq!(moved[1], faster[1]);
+    app.run_command(&ctx, Action::Undo);
+    assert_eq!(app.project.actors[actor].animation_sections, faster);
+    assert_eq!(app.selected_clips(actor), vec![faster[0], faster[2]]);
+    app.run_command(&ctx, Action::Redo);
+    assert_eq!(app.selected_clips(actor), vec![moved[0], moved[2]]);
+    draw(&mut app, none, vec![]);
+    assert!(!app.edit_clip_group(actor, Some(-2)));
+    assert_eq!(app.project.actors[actor].animation_sections, moved);
+    click(&mut app, egui::Id::new("test-clip-group-delete"), none);
+    assert_eq!(app.project.actors[actor].animation_sections, [moved[1]]);
+    app.run_command(&ctx, Action::Undo);
+    assert_eq!(app.project.actors[actor].animation_sections, moved);
+    assert_eq!(app.selected_clips(actor), vec![moved[0], moved[2]]);
+    app.run_command(&ctx, Action::Redo);
+    assert_eq!(app.project.actors[actor].animation_sections, [moved[1]]);
+    assert!(app.save());
+    assert_eq!(Project::open_existing(&app.project.root)?.actors[actor].animation_sections, [moved[1]]);
+    Ok(())
 }
 
 #[test]

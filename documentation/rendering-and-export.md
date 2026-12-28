@@ -180,6 +180,21 @@ YCbCr matrix, limited range and explicit metadata. This is not HDR video.
 With default, High, Epic, or Cinematic Effects, clouds attenuate sunlight through their own density. Low and Medium use simpler lighting; Cinematic takes more samples toward the sun. The setting does not add moving cloud shadows to terrain.
 
 
+**Last Render Report** shows the most recent attempt in the export dialog.
+An MRQ row's **Last Attempt Report** follows that job and is preserved when
+you save and reload the queue. A retry replaces the report when it starts,
+not when you edit or requeue the job. The headless command emits a
+`Rust3D MRQ report:` JSON record for each finished attempt and stores it in the
+queue it updates. A failure before any job starts is still a CLI setup error.
+
+The report includes the requested destination, successful output path, frame
+range/counts, adapter and backend, elapsed time, last stage, warnings, and
+the error chain if the attempt failed. Rendered frames can be staged, not
+published. Resume reports count the verified prefix separately from newly
+rendered frames; an interrupted attempt or incomplete cleanup can leave the
+published count unknown. The **Copy Report JSON** button includes paths and
+error details, so review the report before sharing it.
+
 The export dialog reports encoder startup, GPU renderer preparation, the first shutter samples, frame counts, and finalization separately. Editor-started exports reuse pipeline programs already compiled for the same graphics device, including the mesh, shadow and color passes. Each job still starts with fresh render targets, shadow state and shutter accumulation. A cold renderer or shader paths not yet used (such as water or bloom) can still compile and delay the first frame. Reuse cuts redundant startup work; it does not change per-frame shading or encoding cost. Start with a short range and one sample when checking framing.
 
 ### Weather

@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
         mpsc, Arc,
     },
     time::{Duration, Instant},
@@ -35,6 +35,8 @@ mod widget_overlay;
 mod velocity_timing;
 #[path = "movie_proof.rs"]
 mod proof;
+#[path = "movie_report.rs"]
+mod report;
 
 const SAMPLE_COUNTS: [u32; 5] = [1, 2, 4, 8, 16];
 
@@ -461,6 +463,12 @@ enum MrqJobStatus {
 }
 
 impl MrqJobStatus {
+    fn from_failure(error: &anyhow::Error) -> Self {
+        if error.is::<ExportCancelled>() { Self::Canceled }
+        else if error.is::<PartialSequencePublication>() { Self::Partial }
+        else { Self::Failed }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Pending => "Pending",
@@ -478,7 +486,7 @@ impl MrqJobStatus {
 struct ExportCancelled;
 impl std::fmt::Display for ExportCancelled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Export canceled; no output was published")
+        write!(f, "Export canceled")
     }
 }
 impl std::error::Error for ExportCancelled {}
@@ -514,6 +522,8 @@ struct MrqQueueItem {
     status: MrqJobStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_report: Option<report::Report>,
 }
 
 impl Default for MrqQueueItem {
@@ -536,6 +546,7 @@ impl Default for MrqQueueItem {
             aov: AovPasses::default(),
             status: MrqJobStatus::Pending,
             error: None,
+            last_report: None,
         }
     }
 }
@@ -556,6 +567,7 @@ impl MrqQueueFile {
             if job.status == MrqJobStatus::Running {
                 job.status = MrqJobStatus::Interrupted;
                 job.error = Some("The previous render did not report completion. Check the destination before retrying.".into());
+                if let Some(report) = &mut job.last_report { report.interrupt(); }
             }
         }
         Ok(queue)
@@ -584,9 +596,7 @@ impl MrqQueueFile {
 
     fn fail(&mut self, index: usize, error: &anyhow::Error) {
         if let Some(job) = self.jobs.get_mut(index) {
-            job.status = if error.is::<ExportCancelled>() { MrqJobStatus::Canceled }
-                else if error.is::<PartialSequencePublication>() { MrqJobStatus::Partial }
-                else { MrqJobStatus::Failed };
+            job.status = MrqJobStatus::from_failure(error);
             job.error = Some(format!("{error:#}"));
         }
     }
@@ -610,6 +620,7 @@ pub(in crate::editor) struct MovieUi {
     proof_job: Option<proof::Job>,
     proof_image: Option<proof::Image>,
     proof_error: Option<String>,
+    last_report: Option<report::Report>,
     queue: MrqQueueFile,
     active_queue_index: Option<usize>,
     queue_edit: Option<(usize, MrqQueueItem)>,
@@ -687,6 +698,7 @@ impl MovieUi {
             aov: self.aov,
             status: MrqJobStatus::Pending,
             error: None,
+            last_report: None,
         }
     }
 
@@ -776,6 +788,7 @@ impl Default for MovieUi {
             proof_job: None,
             proof_image: None,
             proof_error: None,
+            last_report: None,
             queue: MrqQueueFile { version: 1, jobs: Vec::new() },
             active_queue_index: None,
             queue_edit: None,
@@ -798,6 +811,7 @@ struct MovieJob {
     counts: Arc<Progress>,
     total: u32,
     started: Instant,
+    report: report::Report,
     finished: mpsc::Receiver<Result<PathBuf>>,
 }
 
@@ -813,12 +827,16 @@ struct Progress {
     stop_after: AtomicU32,
     cancel: AtomicBool,
     written: AtomicU32,
+    reused: AtomicU32,
+    checkpoint_published: AtomicU32,
+    finished_elapsed_plus_one_ms: AtomicU64,
     phase: AtomicU32,
     sample: AtomicU32,
     samples: AtomicU32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[repr(u32)]
 enum ExportPhase {
     Preparing = 0,
@@ -829,7 +847,40 @@ enum ExportPhase {
     Publishing,
 }
 
+impl ExportPhase {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Preparing => "Preparation",
+            Self::Encoder => "Encoder startup",
+            Self::Pipelines => "GPU pipelines",
+            Self::Frames => "Rendering frames",
+            Self::Finalizing => "Finalizing",
+            Self::Publishing => "Publishing output",
+        }
+    }
+}
+
 impl Progress {
+    fn finish_clock(&self, elapsed: Duration) {
+        let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX - 1);
+        self.finished_elapsed_plus_one_ms.store(ms.saturating_add(1), Relaxed);
+    }
+
+    fn finished_elapsed(&self) -> Option<Duration> {
+        self.finished_elapsed_plus_one_ms.load(Relaxed).checked_sub(1).map(Duration::from_millis)
+    }
+
+    fn current_phase(&self) -> ExportPhase {
+        match self.phase.load(Relaxed) {
+            n if n == ExportPhase::Encoder as u32 => ExportPhase::Encoder,
+            n if n == ExportPhase::Pipelines as u32 => ExportPhase::Pipelines,
+            n if n == ExportPhase::Frames as u32 => ExportPhase::Frames,
+            n if n == ExportPhase::Finalizing as u32 => ExportPhase::Finalizing,
+            n if n == ExportPhase::Publishing as u32 => ExportPhase::Publishing,
+            _ => ExportPhase::Preparing,
+        }
+    }
+
     fn set_phase(&self, phase: ExportPhase) {
         self.phase.store(phase as u32, Relaxed);
     }
@@ -1436,8 +1487,15 @@ impl Editor {
                 Err(mpsc::TryRecvError::Empty) => None,
             };
             if let Some(result) = result {
+                let mut report = job.report.clone();
+                report.finish(&result, &job.counts,
+                    job.counts.finished_elapsed().unwrap_or_else(|| job.started.elapsed()));
                 self.movie.job = None;
                 let completed_idx = self.movie.active_queue_index.take();
+                if let Some(item) = completed_idx.and_then(|idx| self.movie.queue.jobs.get_mut(idx)) {
+                    item.last_report = Some(report.clone());
+                }
+                self.movie.last_report = Some(report);
                 match result {
                     Ok(path) => {
                         if let Some(qi) = completed_idx {
@@ -1457,8 +1515,6 @@ impl Editor {
                                     "All MRQ batch jobs finished".into()
                                 } else { "No pending jobs. Unsuccessful jobs remain in the queue.".into() }));
                             }
-                        } else {
-                            self.movie.open = false;
                         }
                     }
                     Err(error) => {
@@ -1547,6 +1603,9 @@ impl Editor {
                     .show(ui, |ui| {
                 if let Some(error) = &self.movie.proof_error { ui.colored_label(ERROR, error); }
                 if let Some(image) = &self.movie.proof_image { image.show(ui); }
+                if let Some(report) = &self.movie.last_report {
+                    ui.collapsing("Last Render Report", |ui| report.show(ui));
+                }
                 ui.strong("Output");
                 ui.horizontal_wrapped(|ui| {
                     export_field(ui, "Format");
@@ -1861,6 +1920,11 @@ impl Editor {
                                 remove_q = Some(qi);
                             }
                         });
+                        if let Some(report) = &item.last_report {
+                            ui.push_id(("movie-queue-report", qi), |ui| {
+                                ui.collapsing("Last Attempt Report", |ui| report.show(ui));
+                            });
+                        }
                     }
                     if let Some(qi) = retry_q {
                         self.movie.queue_notice = Some(match self.movie.queue.retry(qi, &self.project.root, &self.project.sequence) {
@@ -2114,32 +2178,56 @@ impl Editor {
         }
     }
 
-    fn start_movie(&mut self, mut opts: Options, ctx: &egui::Context) -> Result<()> {
-        ensure!(self.movie.job.is_none(), "An export is already running");
-        ensure!(self.movie.proof_job.is_none(), "Wait for the export frame preview or cancel it");
+    fn start_movie(&mut self, opts: Options, ctx: &egui::Context) -> Result<()> {
+        self.start_labeled_movie(opts, "Direct export", ctx)
+    }
+
+    fn start_labeled_movie(&mut self, mut opts: Options, label: &str, ctx: &egui::Context) -> Result<()> {
+        let started = Instant::now();
         self.apply_movie_composure(&mut opts);
-        check_export_msaa(opts.hardware_msaa, self.gpu.hardware_msaa_supported())?;
-        opts.preflight(&self.project.sequence)?;
-        let scene = self.movie_snapshot(&opts)?;
         let state = self.gpu.render_state();
+        let mut report = report::Report::from_options(label, &opts, self.project.sequence.fps, &state.adapter.get_info());
+        let preparation = (|| {
+            ensure!(self.movie.job.is_none(), "An export is already running");
+            ensure!(self.movie.proof_job.is_none(), "Wait for the export frame preview or cancel it");
+            check_export_msaa(opts.hardware_msaa, self.gpu.hardware_msaa_supported())?;
+            report.preflight(&opts.preflight(&self.project.sequence)?);
+            self.movie_snapshot(&opts)
+        })();
+        let scene = match preparation {
+            Ok(scene) => scene,
+            Err(error) => {
+                report.reject(&error, started.elapsed());
+                self.movie.last_report = Some(report);
+                return Err(error);
+            }
+        };
         let seed = self.gpu.capture_pipeline_seed();
         let total = opts.total();
         let counts = Arc::new(Progress::default());
         let worker_counts = Arc::clone(&counts);
         let (tx, finished) = mpsc::channel();
         let ctx = ctx.clone();
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("re5-movie-export".into())
             .spawn(move || {
-                let _ = tx.send(export_movie_inner(&scene, &state, &opts, &worker_counts, Some(&seed)));
+                let result = export_movie_inner(&scene, &state, &opts, &worker_counts, Some(&seed));
+                worker_counts.finish_clock(started.elapsed());
+                let _ = tx.send(result);
                 ctx.request_repaint();
             })
-            .context("start Sequencer export worker")?;
+            .context("start Sequencer export worker");
+        if let Err(error) = worker {
+            report.reject(&error, started.elapsed());
+            self.movie.last_report = Some(report);
+            return Err(error);
+        }
         self.movie.error = None;
         self.movie.job = Some(MovieJob {
             counts,
             total,
-            started: Instant::now(),
+            started,
+            report,
             finished,
         });
         self.status = (true, "Rendering Sequencer output…".into());
@@ -2150,8 +2238,17 @@ impl Editor {
         let Some(item) = self.movie.queue.jobs.get(index).cloned() else {
             return;
         };
-        let res = Options::from_mrq_item(&self.project.root, &item)
-            .and_then(|opts| self.start_movie(opts, ctx));
+        let start = Instant::now();
+        let res = match Options::from_mrq_item(&self.project.root, &item) {
+            Ok(opts) => self.start_labeled_movie(opts, &item.label, ctx),
+            Err(error) => {
+                let mut report = report::Report::from_item(&self.project.root, &item, self.project.sequence.fps,
+                    &self.gpu.render_state().adapter.get_info());
+                report.reject(&error, start.elapsed());
+                self.movie.last_report = Some(report);
+                Err(error)
+            }
+        };
         match res {
             Ok(()) => {
                 if let Some(job) = self.movie.queue.jobs.get_mut(index) {
@@ -2161,9 +2258,9 @@ impl Editor {
                 self.movie.active_queue_index = Some(index);
             }
             Err(err) => {
-                let msg = format!("{err:#}");
                 self.movie.queue.fail(index, &err);
-                self.movie.error = Some(msg);
+                self.movie.queue.jobs[index].last_report = self.movie.last_report.clone();
+                self.movie.error = Some(format!("{err:#}"));
             }
         }
     }
@@ -2294,9 +2391,13 @@ enum FrameSink {
 }
 
 impl FrameSink {
-    fn new(opts: &Options, ext: &str) -> Result<Self> {
+    fn new(opts: &Options, ext: &str, progress: &Progress) -> Result<Self> {
         if let Some(key) = &opts.resume_key {
             let journal = checkpoint::Checkpoint::open(&opts.path, key, opts.first, opts.last, ext)?;
+            let verified = journal.next() - opts.first;
+            progress.reused.store(verified, Relaxed);
+            progress.written.store(verified, Relaxed);
+            progress.checkpoint_published.store(verified, Relaxed);
             let remaining = (opts.last + 1) - journal.next();
             if remaining > 0 {
                 storage::check_folder(journal.stage_dir(), opts.minimum_storage_bytes(remaining))?;
@@ -2328,13 +2429,17 @@ impl FrameSink {
         Ok(tempfile::NamedTempFile::new_in(dir)?)
     }
 
-    fn store(&mut self, frame: u32, file: tempfile::TempPath) -> Result<()> {
+    fn store(&mut self, frame: u32, file: tempfile::TempPath, progress: &Progress) -> Result<()> {
         match self {
             Self::Atomic { frames, .. } => {
                 frames.push((frame, file));
                 Ok(())
             }
-            Self::Resumable(journal) => journal.store(frame, file),
+            Self::Resumable(journal) => {
+                journal.store(frame, file)?;
+                progress.checkpoint_published.fetch_add(1, Relaxed);
+                Ok(())
+            }
         }
     }
 
@@ -2357,7 +2462,7 @@ fn render_png_sequence(
     progress: &Progress,
     size: [u32; 2],
 ) -> Result<PathBuf> {
-    let sink = FrameSink::new(opts, "png")?;
+    let sink = FrameSink::new(opts, "png", progress)?;
     render_png_into(scene, viewport, opts, progress, size, sink)
 }
 
@@ -2427,7 +2532,7 @@ fn render_png_into(
             image,
             width, height, ExtendedColorType::Rgba8,
         )?;
-        sink.store(frame, file.into_temp_path())
+        sink.store(frame, file.into_temp_path(), progress)
     })?;
     sink.finish(opts, "png", progress)
 }
@@ -2667,7 +2772,7 @@ fn render_exr_sequence(
             )),
             linear,
         )?;
-        sink.store(frame, temp_path)
+        sink.store(frame, temp_path, progress)
     })?;
 
     sink.finish(opts, "exr", progress)
@@ -2735,14 +2840,14 @@ fn export_movie_inner(
     let render_size = capture_size(opts.size, opts.supersample);
     let capture_viewport = || new_movie_capture(state, seed, opts, render_size, progress);
     if opts.format == ExportFormat::PngSequence {
-        let sink = FrameSink::new(opts, "png")?;
+        let sink = FrameSink::new(opts, "png", progress)?;
         if sink.first_unfinished(opts, progress) > opts.last {
             return sink.finish(opts, "png", progress);
         }
         return render_png_into(scene, &mut capture_viewport()?, opts, progress, render_size, sink);
     }
     if opts.format == ExportFormat::ExrSequence {
-        let sink = FrameSink::new(opts, "exr")?;
+        let sink = FrameSink::new(opts, "exr", progress)?;
         if sink.first_unfinished(opts, progress) > opts.last {
             return sink.finish(opts, "exr", progress);
         }
@@ -2894,7 +2999,13 @@ pub(crate) fn run_headless_mrq(queue_path: &Path, project_override: Option<&Path
     for idx in 0..queue.jobs.len() {
         if !eligible(&queue.jobs[idx]) { continue; }
         attempted += 1;
+        let started = Instant::now();
+        let progress = Progress::default();
+        let mut report = report::Report::from_item(&root, &queue.jobs[idx], editor.project.sequence.fps,
+            &state.adapter.get_info());
         queue.jobs[idx].status = MrqJobStatus::Running;
+        queue.jobs[idx].error = None;
+        queue.jobs[idx].last_report = Some(report.clone());
         queue.save(queue_path)?;
         let item = &queue.jobs[idx];
         println!("[{attempted}/{total_pending}] Rendering {}...", item.label);
@@ -2918,15 +3029,17 @@ pub(crate) fn run_headless_mrq(queue_path: &Path, project_override: Option<&Path
                     ))?));
                 }
             }
-            opts.preflight(&editor.project.sequence)?;
+            report.preflight(&opts.preflight(&editor.project.sequence)?);
             let scene = editor.movie_snapshot(&opts)?;
             if opts.resume_key.is_some() {
                 ensure!(saved.as_ref() == Some(&checkpoint::project_key(&root)?),
                     "Saved render inputs changed while opening the project. Restart the command after saving.");
             }
-            let progress = Progress::default();
             export_movie_inner(&scene, &state, &opts, &progress, None)
         });
+        report.finish(&outcome, &progress, started.elapsed());
+        println!("Rust3D MRQ report: {}", serde_json::to_string(&report)?);
+        queue.jobs[idx].last_report = Some(report);
         match outcome {
             Ok(out_path) => {
                 queue.jobs[idx].status = MrqJobStatus::Completed;
@@ -4308,7 +4421,11 @@ mod tests {
 
         std::fs::write(&manifest, original)?;
         run_headless_mrq(&queue_path, None, true)?;
-        assert_eq!(MrqQueueFile::load(&queue_path)?.jobs[0].status, MrqJobStatus::Completed);
+        let resumed = MrqQueueFile::load(&queue_path)?;
+        assert_eq!(resumed.jobs[0].status, MrqJobStatus::Completed);
+        let report = resumed.jobs[0].last_report.as_ref().context("missing resume report")?;
+        assert_eq!((report.resumed_frames, report.rendered_frames, report.published_frames),
+            (Some(1), Some(1), Some(2)));
         assert_eq!(std::fs::read(&last)?, expected);
         assert_eq!(first.metadata()?.modified()?, first_timestamp);
         Ok(())
@@ -4381,6 +4498,13 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(app.movie.queue.jobs[0].status, MrqJobStatus::Completed, "{:?}", app.movie.error);
+        let report = app.movie.queue.jobs[0].last_report.as_ref().context("editor queue did not record its attempt")?;
+        assert_eq!((report.requested_frames, report.rendered_frames, report.published_frames), (Some(3), Some(3), Some(3)));
+        assert_eq!(report.status, MrqJobStatus::Completed);
+        assert!(report.elapsed_ms.is_some() && !report.backend.is_empty() && !report.adapter.is_empty());
+        app.movie.queue.save(&path)?;
+        let reopened = MrqQueueFile::load(&path)?;
+        assert_eq!(reopened.jobs[0].last_report.as_ref(), Some(report));
         let dest = root.join("Reopened Take");
         assert_eq!(std::fs::read_dir(&dest)?.count(), 3);
         for frame in 4..=6 {

@@ -34,7 +34,7 @@ References for workflow decisions: [Epic Sequencer workflow](https://dev.epicgam
 - [x] EX-09 Verify frame numbering, first/last frame timing, captions, and audio sync at 24/25/30/60 fps.
 - [x] EX-10 Verify HDR/EXR transfer, SDR encodes, color metadata, and transparent frame exports.
 - [x] EX-11 Use the same effective exposure, camera overrides, AO, and motion sampling in the export-frame preview and export.
-- [ ] EX-12 Report output path, frame count, backend, timing, warnings, and failure details per job.
+- [x] EX-12 Report output path, frame count, backend, timing, warnings, and failure details per job.
 - [ ] EX-13 Produce a deterministic 30-second 1080p reference sequence with cuts, mocap, and subtitles.
 
 ## P1 · Make the cinematic workflow dependable
@@ -133,6 +133,37 @@ References for workflow decisions: [Epic Sequencer workflow](https://dev.epicgam
 
 For each checked item record **test or fixture → exact scope → result → remaining limits**. A checkbox is not a benchmark. A feature that passes on software Vulkan still needs the relevant Windows/P1000 check. Use the numbered entries above for commits and follow-ups.
 
+### EX-13 · Reference sequence acceptance plan
+
+- Use one small, relocatable set and one licensed character/mocap pair.
+  Keep source, author, license, and asset changes in the project manifest.
+  Choose the set after an import/reopen check; do not use raw assets whose
+  licenses prohibit redistribution in the reference project. First candidates:
+  [Poly Haven’s The Shed](https://blog.polyhaven.com/the-shed/) for the set
+  and a walk/idle pair from [Universal Animation Library 2](https://quaternius.com/packs/universalanimationlibrary2.html).
+  Verify the exact downloads and the separate character license before saving
+  a redistributable fixture. Staged prop candidates are the unmodified texture
+  and mesh payloads for [Planter Box 01](https://polyhaven.com/a/planter_box_01)
+  and [Bench Vice 01](https://polyhaven.com/a/bench_vice_01), repacked as
+  self-contained GLBs at 1K. Their source files contain packed occlusion
+  imagery but no glTF occlusion binding; keep that distinction visible in QA.
+- Target **1920×1080, 24 fps, frames 0–719**. Include a wide shot that
+  reveals the lighting and contacts, a tracked walking/stop/turn shot with
+  planted feet, and a dialogue close-up with readable captions. Lock camera
+  cuts, motion clips, exposure, and seed settings before comparing runs.
+  Suggested edit: frames 0–239 show the set and the actor entering; 240–479
+  show the actor stopping and turning beside the bench at ground level;
+  480–719 cover a line, a look back, and a settled hold.
+- Use the same saved queue and adapter for two exports and compare lossless
+  PNG frames and exact shot boundaries. Verify the deliverable's decoded
+  frame count, 30-second video duration, caption cues, and audio alignment.
+  Record GPU model/API, AA and shutter configuration, elapsed time, peak
+  VRAM, and any rejected or downgraded setting. Software results are
+  separate from a P1000 run.
+- Mark the gate complete only when the scene, provenance, reports, and
+  rerun are available. A three-shot plan or short smoke render is not
+  evidence that a 30-second production export is reliable.
+
 ### Pass 01 implementation
 
 - TL-01–TL-04: all touched lanes preflight before any mutation. Camera post keys follow camera/actor retimes, and the editor lists which lanes are excluded. No ripple edit.
@@ -209,3 +240,26 @@ Verified: 350 standard Linux tests passed, including cancellation of a stalled e
 - **EX-11 · Evaluation parity.** Volume spawn windows apply to the main viewport and movie grading. Fast motion vectors now resolve animated cameras on the same dilated time as actor transforms.
 - **Verification:** 366 standard Linux tests passed. In software Vulkan, the preview worker and PNG export matched all 24,576 RGBA bytes on each frame 7–9 across a cut, with AO enabled in the job but off in the interactive viewport. The fixture also verifies that the outgoing camera's sampled shutter changes the image and that a blur-disabled incoming camera matches an explicit zero shutter. The separate AO fixture measured 428/482 darkened pixels (one/two shutter samples). Windows/P1000 and live-viewport pixel equivalence are not claimed.
 - Reference: [Epic Movie Render Queue image-quality settings](https://dev.epicgames.com/documentation/unreal-engine/cinematic-rendering-image-quality-settings-in-unreal-engine), particularly the separation of interactive previews, spatial sampling, and temporal sampling.
+
+
+### Pass 10 implementation
+
+- **EX-12 · Last-attempt render reports.** The editor exposes a copyable JSON
+  report for the last render and for each queue row. Saving a queue retains
+  the report. Headless MRQ saves it with the queue and prints one JSON record
+  for each finished attempt. Reports capture destination, successful output
+  path, output frame range, elapsed wall time and last stage, adapter/API,
+  warnings, and the error chain. They distinguish staged renders, verified
+  resume frames and published output. Interrupted or partially rolled-back
+  publication does not invent a frame count.
+- **Verification:** 369 standard Linux tests passed. Three software Vulkan
+  checks passed: a headless two-frame PNG job and a blocked destination
+  (0 published, existing file intact); an editor queue report retained
+  through save/reload; and a resumed headless job reporting 1 reused,
+  1 newly rendered and 2 published frames. A changed saved camera was
+  refused against the original checkpoint. No Windows/P1000 timing is
+  inferred from these fixtures.
+- **EX-13 remains open.** The reference edit and measurement protocol are
+  defined, and two CC0 source props have been staged with their maps and
+  credits. The 30-second sequence has not been assembled or rendered.
+- Workflow reference: [Epic Movie Render Pipeline](https://dev.epicgames.com/documentation/en-us/unreal-engine/movie-render-pipeline-in-unreal-engine).

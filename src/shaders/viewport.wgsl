@@ -298,7 +298,8 @@ fn soft_visibility(map: texture_depth_2d, texel: vec2<f32>, depth: f32,
     let fractional_spot = perspective && ((u32(scene.display.w) >> 3u) & 7u) >= 5u;
     let span = near_far.y;
     let receiver = select(depth * span, depth_in_metres(depth, near_far.x, span), perspective);
-    let search = clamp(source * pixels_per_metre, 2.0, 8.0);
+    let footprint_scale = select(1.0, f32(size.x) / 512.0, perspective);
+    let search = clamp(source * pixels_per_metre, 2.0 * footprint_scale, 8.0 * footprint_scale);
     var sum = 0.0;
     var count = 0.0;
     for (var y = -2; y <= 2; y++) {
@@ -318,7 +319,7 @@ fn soft_visibility(map: texture_depth_2d, texel: vec2<f32>, depth: f32,
     let blocker = sum / count;
     let separation = max(receiver - blocker, 0.0);
     let width = source * separation / select(1.0, max(blocker, near_far.x), perspective);
-    let radius = clamp(width * pixels_per_metre, 1.0, 10.0);
+    let radius = clamp(width * pixels_per_metre, footprint_scale, 10.0 * footprint_scale);
     var visible = 0.0;
     for (var y = -2; y <= 2; y++) {
         for (var x = -2; x <= 2; x++) {

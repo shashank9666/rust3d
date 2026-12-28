@@ -4,7 +4,7 @@
 
 Use Lit, Unlit, Wireframe, and available material views to inspect lights, geometry and maps. Light Complexity shows light contributions rather than render time. The viewport uses a native wgpu pipeline and supported PBR inputs. An atmosphere sun drives live sun shadows. A direct-shadow bake is separate and does not simulate bounced light.
 
-The viewport uses a linear HDR scene target before converting for display. Exposure, filmic grading, vignette and grain can change the output look. MP4 is SDR. Viewport scalability and screen percentage affect the working viewport, not the export size. Cinematic shadows use a 2048×2048 live directional shadow map instead of 1024×1024 on supported adapters; baked and spot shadows do not change. The five AA presets range from Off to spatial AA combined with stationary temporal accumulation. Ambient occlusion remains an optional contact effect, not global illumination. Reflections in the root build have limited coverage.
+The viewport uses a linear HDR scene target before converting for display. Exposure, filmic grading, vignette and grain can change the output look. MP4 is SDR. Viewport scalability and screen percentage affect the working viewport, not the export size. Cinematic shadows use a 2048×2048 live directional shadow map instead of 1024×1024 and a 1024×1024 live spotlight map instead of 512×512 on supported adapters. Baked shadows do not change. The five AA presets range from Off to spatial AA combined with stationary temporal accumulation. Ambient occlusion remains an optional contact effect, not global illumination. Reflections in the root build have limited coverage.
 
 ### SDR display transforms
 
@@ -134,7 +134,7 @@ deformation, particles, alpha-blended glass, or changing shadows need to blur
 through the shutter. The 24 fps output cadence and slow-motion edits are
 unchanged by the motion-blur choice.
 
-**Quality > Cinematic Shadows** is an optional MP4 and PNG export setting saved in named presets. With an active live directional shadow caster, it requests the same 2048 x 2048 shadow map and filter as the Cinematic viewport tier on supported GPUs. Existing presets and new exports default to 1024 x 1024. Camera insets and the Animation Editor follow viewport Shadows, not the export override. This also enables smoother soft-spotlight filtering, without changing the spotlight map resolution. Render scale, baked shadows and ambient occlusion are separate.
+**Quality > Cinematic Shadows** is an optional MP4 and PNG export setting saved in named presets. With an active live directional shadow caster, it requests the same 2048 x 2048 shadow map and filter as the Cinematic viewport tier on supported GPUs. Existing presets and new exports default to 1024 x 1024. Camera insets and the Animation Editor follow viewport Shadows, not the export override. With an active live spotlight, it requests a 1024 x 1024 map instead of 512 x 512 and smoother soft-spotlight filtering. The filter footprint stays proportional to the authored light size. Render scale, baked shadows and ambient occlusion are separate.
 
 **Cancel Export** stops FFmpeg even if it has stopped reading frames. Wait for cancellation to finish, then choose **Start Export** to retry the same unused path. Rust3D discards the partial MP4 and never overwrites an existing movie. If the GPU is still compiling shaders or reading back a frame, the editor must wait for that operation to return.
 

@@ -2241,9 +2241,9 @@ fn live_shadow_edge(tier: u32, limit: u32) -> u32 {
     (if tier >= u32::from(CINEMATIC_SHADOW_TIER) { CINEMATIC_SHADOW_EDGE } else { LIVE_SHADOW_EDGE }).min(limit)
 }
 
-fn live_sun_depth_view(device: &wgpu::Device, edge: u32) -> wgpu::TextureView {
+fn live_depth_view(device: &wgpu::Device, edge: u32, label: &str) -> wgpu::TextureView {
     device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("live sun depth map"),
+        label: Some(label),
         size: wgpu::Extent3d { width: edge, height: edge, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
@@ -2266,6 +2266,11 @@ fn bind_camera_effects<'a>(
     })
 }
 const LIVE_SPOT_SHADOW_EDGE: u32 = 512;
+const CINEMATIC_SPOT_SHADOW_EDGE: u32 = 1024;
+
+fn live_spot_shadow_edge(tier: u32, limit: u32) -> u32 {
+    (if tier >= u32::from(CINEMATIC_SHADOW_TIER) { CINEMATIC_SPOT_SHADOW_EDGE } else { LIVE_SPOT_SHADOW_EDGE }).min(limit)
+}
 const CONTACT_DEPTH_EDGE: u32 = 512;
 
 impl SceneEffects {
@@ -2711,6 +2716,7 @@ pub struct Viewport {
     shadow_texture: wgpu::Texture,
     live_sun: LiveDepthShadow,
     live_sun_edge: u32,
+    live_spot_edge: u32,
     live_spot: LiveDepthShadow,
     contact_depth: LiveDepthShadow,
     baked_shadow: Option<std::sync::Arc<crate::light_bake::Shadow>>,
@@ -2890,30 +2896,15 @@ impl Viewport {
         });
         let shadow_view = shadow_texture.create_view(&Default::default());
         let live_sun_edge = live_shadow_edge(0, device.limits().max_texture_dimension_2d);
-        let live_view = live_sun_depth_view(device, live_sun_edge);
+        let live_view = live_depth_view(device, live_sun_edge, "live sun depth map");
         let live_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("live sun transform"),
             size: 144,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let spot_view = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("live spot depth map"),
-                size: wgpu::Extent3d {
-                    width: LIVE_SPOT_SHADOW_EDGE,
-                    height: LIVE_SPOT_SHADOW_EDGE,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: DEPTH,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
+        let live_spot_edge = live_spot_shadow_edge(0, device.limits().max_texture_dimension_2d);
+        let spot_view = live_depth_view(device, live_spot_edge, "live spot depth map");
         let spot_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("live spot transform"),
             size: 144,
@@ -3400,6 +3391,7 @@ impl Viewport {
             shadow_texture,
             live_sun,
             live_sun_edge,
+            live_spot_edge,
             live_spot,
             contact_depth,
             baked_shadow: None,
@@ -4385,10 +4377,20 @@ impl Viewport {
         let edge = live_shadow_edge(if sun_slot.is_some() { tier } else { 0 },
             device.limits().max_texture_dimension_2d);
         if edge != self.live_sun_edge {
-            self.live_sun.view = live_sun_depth_view(device, edge);
+            self.live_sun.view = live_depth_view(device, edge, "live sun depth map");
             self.live_sun_edge = edge;
             self.live_sun.previous = None;
             self.live_sun.casters.clear();
+            self.camera_group_dirty = true;
+        }
+        let spot_projection = live_enabled.then(|| self.scene_effects.live_spot_projection()).flatten();
+        let spot_edge = live_spot_shadow_edge(if spot_projection.is_some() { tier } else { 0 },
+            device.limits().max_texture_dimension_2d);
+        if spot_edge != self.live_spot_edge {
+            self.live_spot.view = live_depth_view(device, spot_edge, "live spot depth map");
+            self.live_spot_edge = spot_edge;
+            self.live_spot.previous = None;
+            self.live_spot.casters.clear();
             self.camera_group_dirty = true;
         }
         if self.camera_group_dirty {
@@ -4400,7 +4402,6 @@ impl Viewport {
             let toward = -Vec3::new(direction[0], direction[1], direction[2]);
             (slot, live_sun_projection(&basis, camera.distance, toward, edge))
         });
-        let spot_projection = live_enabled.then(|| self.scene_effects.live_spot_projection()).flatten();
         let contact_enabled = live_enabled && mode == ViewMode::Lit
             && self.scene_effects.lights.iter().any(|light| {
                 light.color_power[3] > 0. && light.shadow_optics[1] > 0.
@@ -5438,6 +5439,9 @@ mod tests {
         assert_eq!(live_shadow_edge(4, 4096), 1024);
         assert_eq!(live_shadow_edge(5, 4096), 2048);
         assert_eq!(live_shadow_edge(5, 1024), 1024);
+        assert_eq!(live_spot_shadow_edge(4, 4096), 512);
+        assert_eq!(live_spot_shadow_edge(5, 4096), 1024);
+        assert_eq!(live_spot_shadow_edge(5, 512), 512);
     }
 
     #[test]
@@ -8790,6 +8794,20 @@ mod tests {
         assert_eq!(lit[1], shadow[1], "spot occlusion must not dim blue fill");
         assert_eq!(sample(&mut export, 0.), shadow);
         assert_eq!(sample(&mut export, 1.25), lit);
+
+        for target in [&mut viewport, &mut export] {
+            assert_eq!(target.live_spot_edge, 512);
+            target.apply_shadow_tier(CINEMATIC_SHADOW_TIER);
+            let cinema_shadow = sample(target, 0.);
+            assert_eq!(target.live_spot_edge, 1024);
+            let cinema_lit = sample(target, 1.25);
+            assert!(cinema_lit[0] > cinema_shadow[0] + 35);
+            assert_eq!(cinema_lit[1], cinema_shadow[1], "blue fill remains unshadowed");
+            target.apply_shadow_tier(4);
+            assert_eq!(sample(target, 1.25), lit);
+            assert_eq!(target.live_spot_edge, 512);
+            assert_eq!(sample(target, 0.), shadow);
+        }
 
         // Moving the light invalidates the map even when occluders stay put.
         let moved = Mat4::from_translation(Vec3::new(1.4, 1., 3.));

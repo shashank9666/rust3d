@@ -1754,7 +1754,7 @@ impl Editor {
                     ui.weak(format!("Capture {w} × {h}; output resolution stays unchanged."));
                 }
                 let shadows = ui.checkbox(&mut self.movie.cinematic_shadows, "Cinematic Shadows")
-                    .on_hover_text("Use the 2048 x 2048 live directional map and smoother soft-spotlight filtering. Does not enable disabled lights or change baked shadows.");
+                    .on_hover_text("Use higher-resolution live shadow maps (2048 x 2048 directional and 1024 x 1024 spotlight) and smoother soft spotlight filtering. Does not enable disabled lights or change baked shadows.");
                 #[cfg(test)]
                 ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-export-cinematic-shadows"), shadows.rect));
                 #[cfg(not(test))]

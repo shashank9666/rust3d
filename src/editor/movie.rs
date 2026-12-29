@@ -2,7 +2,7 @@ use super::{Editor, ERROR};
 use crate::{
     project::{Actor, SceneActor},
     sequence::{Sequence, DEFAULT_LAST_FRAME, MAX_LAST_FRAME, RATES},
-    viewport::{GpuMesh, Instance, OrbitCamera, ViewConfig, Viewport},
+    viewport::{GpuMesh, Instance, OrbitCamera, ViewConfig, Viewport, EXPORT_SAMPLE_COUNTS},
 };
 use anyhow::{anyhow, ensure, Context, Result};
 use eframe::egui;
@@ -37,8 +37,6 @@ mod velocity_timing;
 mod proof;
 #[path = "movie_report.rs"]
 mod report;
-
-const SAMPLE_COUNTS: [u32; 5] = [1, 2, 4, 8, 16];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -261,7 +259,7 @@ fn preserve_export_coverage(
     (times, count): ([f32; 16], usize),
     requested: u32,
 ) -> ([f32; 16], usize) {
-    if count == 1 && SAMPLE_COUNTS.contains(&requested) {
+    if count == 1 && EXPORT_SAMPLE_COUNTS.contains(&requested) {
         ([times[0]; 16], (requested as usize).min(16))
     } else {
         (times, count)
@@ -323,7 +321,7 @@ struct RenderPreset {
 impl RenderPreset {
     fn valid(self) -> bool {
         valid_output_size(self.size)
-            && SAMPLE_COUNTS.contains(&self.shutter.samples)
+            && EXPORT_SAMPLE_COUNTS.contains(&self.shutter.samples)
             && (0. ..=360.).contains(&self.shutter.angle)
     }
 }
@@ -1048,7 +1046,7 @@ impl Options {
         ensure!(valid_output_size(self.size),
             "Width and height must be even integers from 2 to {MAX_OUTPUT_AXIS}");
         ensure!(RATES.contains(&sequence.fps), "Unsupported sequence frame rate");
-        ensure!(SAMPLE_COUNTS.contains(&self.shutter.samples)
+        ensure!(EXPORT_SAMPLE_COUNTS.contains(&self.shutter.samples)
             && (0.0..=360.0).contains(&self.shutter.angle),
             "Invalid shutter angle or temporal sample count");
         let end = self.end_in(sequence)?;
@@ -1819,7 +1817,7 @@ impl Editor {
                             self.movie.shutter.samples.to_string()
                         })
                         .show_ui(ui, |ui| {
-                            for samples in SAMPLE_COUNTS {
+                            for samples in EXPORT_SAMPLE_COUNTS {
                                 ui.selectable_value(
                                     &mut self.movie.shutter.samples,
                                     samples,
@@ -6235,7 +6233,7 @@ mod tests {
 
     #[test]
     fn mrq_queue_and_16_sample_shutter_round_trip() -> Result<()> {
-        assert!(SAMPLE_COUNTS.contains(&16));
+        assert!(EXPORT_SAMPLE_COUNTS.contains(&16));
         let shutter = Shutter { mode: MotionBlurMode::Sampled, override_camera: false, angle: 180., samples: 16, timing: ShutterTiming::Center };
         let mut seq = Sequence::default();
         let (times, n) = shutter.times_in(&seq, 5, 0, 10);

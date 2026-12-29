@@ -91,8 +91,11 @@ struct ViewBasis {
     grid_normal: f32,
 }
 
-// Centered subpixel patterns, in pixel units. The two-, four-, and
-// eight-sample sets each average to exactly zero in both axes.
+/// Movie Render Queue sample counts, shared by validation and the renderer.
+pub(crate) const EXPORT_SAMPLE_COUNTS: [u32; 5] = [1, 2, 4, 8, 16];
+
+// Centered subpixel patterns, in pixel units. Each set averages to zero
+// on both axes so the image does not shift when quality changes.
 fn export_pixel_offset(index: usize, count: usize) -> Option<[f32; 2]> {
     let pattern: &[[f32; 2]] = match count {
         2 => &[[-0.25, 0.25], [0.25, -0.25]],
@@ -103,6 +106,17 @@ fn export_pixel_offset(index: usize, count: usize) -> Option<[f32; 2]> {
             [0.4375, 0.1875], [-0.1875, 0.4375],
             [-0.3125, -0.0625], [0.0625, -0.3125],
         ],
+        // Opposite pairs with one sample in each of 16 strata per axis.
+        16 => &[
+            [0.03125, -0.15625], [-0.03125, 0.15625],
+            [0.09375, 0.34375], [-0.09375, -0.34375],
+            [0.15625, -0.46875], [-0.15625, 0.46875],
+            [0.21875, 0.09375], [-0.21875, -0.09375],
+            [0.28125, 0.40625], [-0.28125, -0.40625],
+            [0.34375, -0.28125], [-0.34375, 0.28125],
+            [0.40625, 0.21875], [-0.40625, -0.21875],
+            [0.46875, -0.03125], [-0.46875, 0.03125],
+        ],
         _ => return None,
     };
     pattern.get(index).copied()
@@ -111,7 +125,7 @@ fn export_pixel_offset(index: usize, count: usize) -> Option<[f32; 2]> {
 #[cfg(test)]
 #[test]
 fn export_subpixel_patterns_stay_centered_and_distinct() {
-    for n in [2, 4, 8] {
+    for n in EXPORT_SAMPLE_COUNTS.into_iter().filter(|&n| n > 1).map(|n| n as usize) {
         let mut offsets = Vec::new();
         for i in 0..n {
             let p = export_pixel_offset(i, n).unwrap();
@@ -121,10 +135,17 @@ fn export_subpixel_patterns_stay_centered_and_distinct() {
         }
         for axis in 0..2 {
             assert_eq!(offsets.iter().map(|p| p[axis]).sum::<f32>(), 0.0);
+            if n == 16 {
+                let mut strata = [false; 16];
+                for p in &offsets {
+                    strata[((p[axis] + 0.5) * 16.0) as usize] = true;
+                }
+                assert!(strata.into_iter().all(|hit| hit));
+            }
         }
+        assert_eq!(export_pixel_offset(n, n), None);
     }
     assert_eq!(export_pixel_offset(0, 1), None);
-    assert_eq!(export_pixel_offset(4, 4), None);
 }
 
 impl ViewBasis {
@@ -7706,6 +7727,48 @@ mod tests {
         assert_eq!(read64(&state, &viewport), motion);
     }
 
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn sixteen_export_samples_resolve_a_moving_subpixel_edge() {
+        let state = gpu_fixture();
+        eprintln!("Export AA adapter: {:?}", state.adapter.get_info());
+        let mut viewport = Viewport::new_capture(&state);
+        viewport.show_grid = false;
+        viewport.unlit = true;
+        let mut camera = OrbitCamera {
+            target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0., roll: 0.,
+        };
+        let mesh = viewport.upload(&Mesh {
+            vertices: [
+                [-2., -1., 0.], [0., -1., 0.], [0., 1., 0.],
+                [-2., -1., 0.], [0., 1., 0.], [-2., 1., 0.],
+            ].into_iter().map(|position| Vertex {
+                position, normal: [0., 0., 1.], color: [1., 0., 0.],
+            }).collect(),
+            ..Mesh::default()
+        });
+        let instances = [Instance { mesh: &mesh, transform: Mat4::IDENTITY, selected: false }];
+        let pixel_span = camera.basis(viewport.view_config()).vertical_half * 2. * camera.distance / 64.;
+        let read_edge = |v: &Viewport| read64(&state, v)[(32 * 64 + 32) * 4];
+        let mut baseline = Vec::new();
+        let mut accumulated = Vec::new();
+        // Slide the edge across one pixel. Each frame freezes the pose for all samples.
+        for step in 0..8 {
+            camera.target.x = -(step as f32 + 0.5) * pixel_span / 8.;
+            viewport.render_movie_sample([64, 64], &camera, &instances, None);
+            baseline.push(read_edge(&viewport));
+            for i in 0..16 {
+                viewport.render_movie_sample([64, 64], &camera, &instances, Some((i, 16)));
+            }
+            accumulated.push(read_edge(&viewport));
+        }
+        eprintln!("1 sample: {baseline:?}; 16 samples: {accumulated:?}");
+        baseline.dedup();
+        assert_eq!(baseline.len(), 2, "one sample should step across the edge");
+        assert!(accumulated.windows(2).all(|pair| pair[0] < pair[1]),
+            "16 samples should resolve each subpixel camera step");
+    }
 
     #[test]
     #[ignore = "requires a native wgpu adapter"]

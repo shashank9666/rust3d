@@ -1,6 +1,83 @@
 //! Dedicated editor entry point for the disposable game preview.
 use super::*;
 use crate::game_course::{Course, Phase, Run};
+use egui::{Key, PointerButton, ViewportCommand};
+
+const PLAY_KEYS: [Key; 12] = [
+    Key::D, Key::ArrowRight, Key::A, Key::ArrowLeft,
+    Key::W, Key::ArrowUp, Key::S, Key::ArrowDown,
+    Key::Space, Key::E, Key::Enter, Key::R,
+];
+
+#[derive(Default)]
+struct PlayKeys {
+    held: [bool; PLAY_KEYS.len()],
+    blocked_until_release: [bool; PLAY_KEYS.len()],
+    wait_for_shift_release: bool,
+}
+
+impl PlayKeys {
+    fn clear(&mut self, input: &egui::InputState) {
+        // A focus change can produce a synthetic release before the OS
+        // resumes auto-repeat. Quarantine old controls until a release is
+        // observed while focused again, not just while the window was lost.
+        for (index, key) in PLAY_KEYS.iter().enumerate() {
+            self.blocked_until_release[index] |= self.held[index] || input.key_down(*key);
+        }
+        self.held.fill(false);
+        self.wait_for_shift_release |= input.modifiers.shift;
+    }
+
+    fn observe_while_paused(&mut self, input: &egui::InputState) {
+        if !input.modifiers.shift { self.wait_for_shift_release = false; }
+        for event in &input.events {
+            if let egui::Event::Key { key, pressed, .. } = event {
+                if let Some(index) = PLAY_KEYS.iter().position(|candidate| candidate == key) {
+                    self.blocked_until_release[index] = *pressed;
+                }
+            }
+        }
+    }
+
+    fn allowed(&self, key: Key) -> bool {
+        PLAY_KEYS.iter().position(|candidate| *candidate == key)
+            .is_none_or(|index| !self.blocked_until_release[index])
+    }
+
+    fn update(&mut self, input: &egui::InputState, enabled: bool) -> (f32, f32, bool) {
+        if !input.modifiers.shift { self.wait_for_shift_release = false; }
+        for event in &input.events {
+            if let egui::Event::Key { key, pressed, repeat, .. } = event {
+                if let Some(index) = PLAY_KEYS.iter().position(|candidate| candidate == key) {
+                    if !pressed {
+                        self.held[index] = false;
+                        self.blocked_until_release[index] = false;
+                    } else if enabled && !repeat && !self.blocked_until_release[index] {
+                        self.held[index] = true;
+                    }
+                }
+            }
+        }
+        if !enabled { return (0., 0., false); }
+        let pair = |n: usize| f32::from(self.held[n] || self.held[n + 1]);
+        (pair(0) - pair(2), pair(4) - pair(6),
+            input.modifiers.shift && !self.wait_for_shift_release)
+    }
+}
+
+fn pressed(input: &egui::InputState, target: Key) -> bool {
+    input.events.iter().any(|event| matches!(event,
+        egui::Event::Key { key, pressed: true, repeat: false, .. } if *key == target))
+}
+
+fn game_button(ui: &mut egui::Ui, id: &'static str, label: &str) -> egui::Response {
+    let button = ui.button(label);
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("play-control", id)), button.rect));
+    #[cfg(not(test))]
+    let _ = id;
+    button
+}
 
 pub(super) struct PlayTest {
     session: crate::gameplay::PlaySession,
@@ -10,6 +87,46 @@ pub(super) struct PlayTest {
     success_actor: Option<usize>,
     camera_sway: bool,
     footsteps: Option<crate::audio::steps::StepPlayer>,
+    paused: bool,
+    captured: bool,
+    keys: PlayKeys,
+}
+
+impl PlayTest {
+    fn set_capture(&mut self, ctx: &egui::Context, value: bool) {
+        if self.captured == value { return; }
+        self.captured = value;
+        // Windows and X11 support confinement; raw motion keeps arriving at
+        // the clip edge. macOS requires a locked cursor instead. Keep the
+        // right-drag control available without capture.
+        let mode = if !value { egui::viewport::CursorGrab::None }
+            else if cfg!(target_os = "macos") { egui::viewport::CursorGrab::Locked }
+            else { egui::viewport::CursorGrab::Confined };
+        ctx.send_viewport_cmd(ViewportCommand::CursorGrab(mode));
+        ctx.send_viewport_cmd(ViewportCommand::CursorVisible(!value));
+    }
+
+    fn clear_inputs(&mut self, ctx: &egui::Context) {
+        ctx.input(|i| self.keys.clear(i));
+        self.session.clear_input();
+        if let Some(audio) = &mut self.footsteps { audio.stop(); }
+    }
+
+    fn set_paused(&mut self, ctx: &egui::Context, value: bool) {
+        self.paused = value;
+        self.clear_inputs(ctx);
+        self.set_capture(ctx, false);
+    }
+
+    fn restart(&mut self, ctx: &egui::Context) {
+        self.session.reset();
+        if let Some(run) = &mut self.course { run.restart(); }
+        self.set_paused(ctx, false);
+    }
+
+    fn player_active(&self) -> bool {
+        self.course.as_ref().is_none_or(|run| run.phase == Phase::Playing)
+    }
 }
 
 impl Editor {
@@ -57,12 +174,14 @@ impl Editor {
             .filter(|gain| *gain > 0.).map(crate::audio::steps::StepPlayer::new);
         self.transport.pause();
         self.dialogue_preview.stop();
-        self.play_test = Some(PlayTest { session, old_view_mode: self.gpu.active_view_mode(), fov: config.fov_deg, course: course.map(Run::new), success_actor, camera_sway, footsteps });
+        self.play_test = Some(PlayTest { session, old_view_mode: self.gpu.active_view_mode(), fov: config.fov_deg, course: course.map(Run::new), success_actor, camera_sway, footsteps,
+            paused: false, captured: false, keys: PlayKeys::default() });
         self.gpu.set_view_mode(crate::viewport::ViewMode::Lit);
     }
 
-    pub(super) fn stop_play_test(&mut self) {
-        if let Some(play) = self.play_test.take() {
+    pub(super) fn stop_play_test(&mut self, ctx: &egui::Context) {
+        if let Some(mut play) = self.play_test.take() {
+            play.set_capture(ctx, false);
             self.gpu.set_view_mode(play.old_view_mode);
         }
     }
@@ -72,78 +191,102 @@ impl Editor {
     }
 
     pub(super) fn draw_play_session(&mut self, ctx: &egui::Context, standalone: bool) {
-        use egui::{Key, PointerButton};
         if self.play_test.is_none() { return; }
         self.tick_environment_probe(ctx);
         let Some(mut play) = self.play_test.take() else { return; };
-        let mut stop = ctx.input(|i| i.key_pressed(Key::Escape));
+        let (focused, lost_focus, escape) = ctx.input(|i| (i.focused,
+            i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))),
+            pressed(i, Key::Escape)));
+        let mut skip_input = false;
+        let mut stop = false;
+        if !focused || lost_focus {
+            if !play.paused { play.set_paused(ctx, true); }
+            skip_input = true;
+        } else if escape {
+            play.set_paused(ctx, !play.paused);
+            skip_input = true;
+        }
+        if !play.player_active() { play.set_capture(ctx, false); }
+        if focused && !lost_focus && (play.paused || skip_input) {
+            ctx.input(|i| play.keys.observe_while_paused(i));
+        }
+
         egui::TopBottomPanel::top("play-test-toolbar").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if !standalone { ui.strong("Play Test"); }
-                stop |= ui.button(if standalone { "Quit (Esc)" } else { "Stop (Esc)" }).clicked();
-                let retry = play.course.as_ref().is_some_and(|r| r.phase == Phase::Failed)
-                    && ctx.input(|i| i.focused && i.key_pressed(Key::R));
-                let restart = ui.button("Restart (R after failure)").clicked();
-                if retry || restart {
-                    play.session.reset();
-                    if let Some(run) = &mut play.course { run.restart(); }
-                    if let Some(audio) = &mut play.footsteps { audio.stop(); }
-                }
-                ui.label("WASD: walk · Shift: sprint · Right-drag: look · Space: jump");
-                if ui.checkbox(&mut play.camera_sway, "Camera sway")
-                    .on_hover_text("Disable step-driven camera motion without changing movement").changed() {
-                    play.session.set_camera_sway(play.camera_sway);
-                }
-            });
-            if let Some(run) = &play.course {
+            ui.add_enabled_ui(!play.paused, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(&run.course.title);
-                    if run.course.challenge.is_some() { ui.label("E: interact"); }
-                    ui.strong(match run.phase {
-                        Phase::Intro => "Intro · Enter to skip",
-                        Phase::Playing => run.objective(),
-                        Phase::Outro | Phase::Complete => &run.course.success,
-                        Phase::Failed => run.failure_text().unwrap_or("Try again"),
-                    });
-                    if let Some(audio) = &mut play.footsteps {
-                        let toggle = ui.add_enabled(cfg!(windows) && audio.error.is_none(),
-                            egui::Checkbox::new(&mut audio.enabled, "Footsteps"));
-                        let toggle = toggle.on_disabled_hover_text(audio.error.as_deref()
-                            .unwrap_or("Native footstep output currently requires Windows"));
-                        if toggle.changed() && !audio.enabled { audio.stop(); }
+                    if !standalone { ui.strong("Play Test"); }
+                    stop |= game_button(ui, "stop", if standalone { "Quit" } else { "Stop Play Test" }).clicked();
+                    if game_button(ui, "pause", "Pause (Esc)").clicked() {
+                        play.set_paused(ctx, true);
+                        skip_input = true;
+                    }
+                    let retry = focused && !play.paused
+                        && play.course.as_ref().is_some_and(|r| r.phase == Phase::Failed)
+                        && play.keys.allowed(Key::R) && ctx.input(|i| pressed(i, Key::R));
+                    if retry || ui.button("Restart").clicked() {
+                        play.restart(ctx);
+                        skip_input = true;
+                    }
+                    ui.label("WASD · Shift sprint · Space jump");
+                    ui.small(if play.captured { "Mouse look · Esc releases" }
+                        else { "Click viewport for mouse look · Right-drag also works" });
+                    if ui.checkbox(&mut play.camera_sway, "Camera sway")
+                        .on_hover_text("Disable step-driven camera motion without changing movement").changed() {
+                        play.session.set_camera_sway(play.camera_sway);
                     }
                 });
-            }
+                if let Some(run) = &play.course {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(&run.course.title);
+                        if run.course.challenge.is_some() { ui.label("E: interact"); }
+                        ui.strong(match run.phase {
+                            Phase::Intro => "Intro · Enter to skip",
+                            Phase::Playing => run.objective(),
+                            Phase::Outro | Phase::Complete => &run.course.success,
+                            Phase::Failed => run.failure_text().unwrap_or("Try again"),
+                        });
+                        if let Some(audio) = &mut play.footsteps {
+                            let toggle = ui.add_enabled(cfg!(windows) && audio.error.is_none(),
+                                egui::Checkbox::new(&mut audio.enabled, "Footsteps"));
+                            let toggle = toggle.on_disabled_hover_text(audio.error.as_deref()
+                                .unwrap_or("Native footstep output currently requires Windows"));
+                            if toggle.changed() && !audio.enabled { audio.stop(); }
+                        }
+                    });
+                }
+            });
         });
         if stop {
-            if standalone { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+            play.set_capture(ctx, false);
+            if standalone { ctx.send_viewport_cmd(ViewportCommand::Close); }
             self.gpu.set_view_mode(play.old_view_mode);
             ctx.request_repaint();
             return;
         }
 
         egui::CentralPanel::default().frame(egui::Frame::new().fill(BG)).show(ctx, |ui| {
-            let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::drag());
-            let focused = ctx.input(|i| i.focused);
-            if focused {
+            let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+            #[cfg(test)]
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new(("play-control", "viewport")), rect));
+            if focused && !play.paused && !skip_input {
+                let just_captured = play.player_active() && !play.captured
+                    && response.clicked_by(PointerButton::Primary);
+                if just_captured { play.set_capture(ctx, true); }
                 ctx.input(|i| {
                     let mods = i.modifiers;
                     let enabled = !mods.ctrl && !mods.command && !mods.alt;
-                    let held = |a, b| enabled && (i.key_down(a) || i.key_down(b));
-                    let x = f32::from(held(Key::D, Key::ArrowRight)) - f32::from(held(Key::A, Key::ArrowLeft));
-                    let z = f32::from(held(Key::W, Key::ArrowUp)) - f32::from(held(Key::S, Key::ArrowDown));
-                    let delta = if response.dragged_by(PointerButton::Secondary) {
+                    let delta = if play.captured && !just_captured {
+                        i.pointer.motion().unwrap_or(Vec2::ZERO)
+                    } else if !play.captured && response.dragged_by(PointerButton::Secondary) {
                         i.pointer.motion().unwrap_or_else(|| i.pointer.delta())
                     } else { Vec2::ZERO };
-                    let jump = enabled && i.events.iter().any(|event| matches!(event,
-                        egui::Event::Key { key: Key::Space, pressed: true, repeat: false, .. }));
-                    let can_play = play.course.as_ref().is_none_or(|run| run.phase == Phase::Playing);
-                    if can_play {
-                        play.session.tick(i.stable_dt, x, z, glam::Vec2::new(delta.x, delta.y), jump, enabled && mods.shift);
-                        let interact = enabled && i.events.iter().any(|event| matches!(event,
-                            egui::Event::Key { key: Key::E, pressed: true, repeat: false, .. }));
+                    if play.player_active() {
+                        let (x, z, sprint) = play.keys.update(i, enabled);
+                        let jump = enabled && play.keys.allowed(Key::Space) && pressed(i, Key::Space);
+                        play.session.tick(i.stable_dt, x, z, glam::Vec2::new(delta.x, delta.y), jump, sprint);
+                        let interact = enabled && play.keys.allowed(Key::E) && pressed(i, Key::E);
                         if let Some(run) = &mut play.course {
-                            let running = enabled && mods.shift && play.session.ground_speed() > run.running_threshold();
+                            let running = sprint && play.session.ground_speed() > run.running_threshold();
                             run.update_play(play.session.feet(), interact, running, i.stable_dt);
                         }
                         let contact = play.session.take_step_contact();
@@ -153,14 +296,16 @@ impl Editor {
                             } else if let Some(speed) = contact { audio.play(speed); }
                         }
                     } else if let Some(run) = &mut play.course {
+                        // Observe releases so a previous gameplay hold can't
+                        // bleed through a cut, but don't arm movement in a shot.
+                        play.keys.observe_while_paused(i);
                         if let Some(audio) = &mut play.footsteps { audio.stop(); }
-                        run.update_shot(i.stable_dt, i.key_pressed(Key::Enter));
+                        run.update_shot(i.stable_dt, pressed(i, Key::Enter));
                     }
                 });
-            } else {
-                play.session.clear_input();
-                if let Some(audio) = &mut play.footsteps { audio.stop(); }
             }
+            if !play.player_active() { play.set_capture(ctx, false); }
+            if play.captured { ctx.set_cursor_icon(egui::CursorIcon::None); }
 
             let view = play.course.as_ref().and_then(Run::shot_camera).unwrap_or_else(|| play.session.camera());
             let grade = self.display_grade();
@@ -177,7 +322,7 @@ impl Editor {
             self.gpu.focus_blur = None;
             self.gpu.exposure_ev = exposure;
             self.gpu.show_grid = false;
-            self.gpu.realtime = true;
+            self.gpu.realtime = !play.paused;
             self.gpu.temporal_aa = false;
             self.gpu.msaa4 = performance.msaa4;
             self.gpu.occlusion_enabled = false;
@@ -250,22 +395,55 @@ impl Editor {
                 }
             }
         });
+        if play.paused {
+            egui::Modal::new(egui::Id::new("play-test-paused")).show(ctx, |ui| {
+                ui.heading("Paused");
+                ui.label("Press Esc or Resume. Click the viewport again to capture the mouse.");
+                if game_button(ui, "resume", "Resume").clicked() { play.set_paused(ctx, false); }
+                if game_button(ui, "restart-paused", "Restart").clicked() { play.restart(ctx); }
+                stop |= game_button(ui, "stop-paused", if standalone { "Quit Game" } else { "Stop Play Test" }).clicked();
+            });
+        }
+        if stop {
+            play.set_capture(ctx, false);
+            if standalone { ctx.send_viewport_cmd(ViewportCommand::Close); }
+            self.gpu.set_view_mode(play.old_view_mode);
+            ctx.request_repaint();
+            return;
+        }
+        if !play.paused { ctx.request_repaint_after(std::time::Duration::from_millis(16)); }
         self.play_test = Some(play);
-        ctx.request_repaint_after(std::time::Duration::from_millis(16));
     }
 }
 
 #[cfg(test)]
 #[test]
 #[ignore = "requires a wgpu adapter; exercises toolbar and runtime input"]
-fn play_test_toolbar_walks_and_esc_restores_authoring() -> anyhow::Result<()> {
-    use egui::{Event, Key, Modifiers, PointerButton};
+fn play_test_capture_pause_and_focus_restore_authoring_safely() -> anyhow::Result<()> {
+    use crate::game_course::{Challenge, Interaction};
+    use egui::{Event, Modifiers};
+    use std::cell::Cell;
     let state = super::tests::offscreen_gpu()?;
+    eprintln!("Play Test control check adapter: {:?}", state.adapter.get_info());
     let folder = tempfile::tempdir()?;
     let project = Project::open(folder.path())?;
+    let step = |z| Interaction {
+        center: Vec3::new(0., 0., z), radius: 0.9,
+        objective: "Test the relay".into(), prompt: "Use relay".into(),
+    };
+    let course = Course {
+        title: "Controls test".into(), objective: "Escape".into(), success: "Clear".into(),
+        spawn_eye: Vec3::new(0., 1.6, 0.), spawn_look_at: Vec3::new(0., 1.6, -1.),
+        goal: Vec3::new(0., 0., -20.), goal_radius: 0.7,
+        challenge: Some(Challenge { seconds: 14., steps: vec![step(0.), step(-10.)],
+            failed: "Time ran out".into(), exit_prompt: "Exit".into(), noise: None, success_motion: None }),
+        movement: None, footstep_gain: None, intro: vec![], outro: vec![],
+    };
+    std::fs::write(project.root.join(Course::FILE), serde_json::to_vec_pretty(&course)?)?;
     let mut app = Editor::from_project(Viewport::new(&state), project)?;
     app.chrome.performance.override_percent = Some(25);
-    app.camera = OrbitCamera { target: Vec3::new(0., 1.6, -1.), distance: 1., yaw: 0., pitch: 0., roll: 0. };
+    app.chrome.performance.shadow_tier = 0;
+    app.camera = OrbitCamera { target: Vec3::new(4., 2., -1.), distance: 1., yaw: 0., pitch: 0., roll: 0. };
     app.transport.seek(12);
     app.gpu.set_view_mode(crate::viewport::ViewMode::Wireframe);
     let camera = app.camera;
@@ -273,30 +451,98 @@ fn play_test_toolbar_walks_and_esc_restores_authoring() -> anyhow::Result<()> {
     let actor_count = app.project.actors.len();
     let ctx = egui::Context::default();
     theme(&ctx);
-    let draw = |app: &mut Editor, events| {
-        let _ = ctx.run(egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600., 900.))),
-            events, ..Default::default()
-        }, |ctx| app.draw(ctx));
+    let clock = Cell::new(0.);
+    let draw = |app: &mut Editor, focused, modifiers, events| {
+        let now = clock.get() + 1. / 60.;
+        clock.set(now);
+        ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1360., 820.))),
+            time: Some(now), focused, modifiers, events, ..Default::default()
+        }, |ctx| app.draw(ctx))
     };
-    draw(&mut app, vec![]);
-    draw(&mut app, vec![]);
-    let rect: Rect = ctx.data(|d| d.get_temp(egui::Id::new("test-workspace-play-test"))).unwrap();
-    let pos = rect.center();
-    for pressed in [true, false] {
-        draw(&mut app, vec![Event::PointerMoved(pos), Event::PointerButton {
+    let plain = |app: &mut Editor, events| draw(app, true, Modifiers::NONE, events);
+    let click = |app: &mut Editor, id| {
+        let pos: Rect = ctx.data(|d| d.get_temp(id)).expect("play control region");
+        let pos = pos.center();
+        let click_event = |pressed| vec![Event::PointerMoved(pos), Event::PointerButton {
             pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
-        }]);
-    }
-    let eye = |app: &Editor| app.play_test.as_ref().unwrap().session.camera().eye();
-    let spawn = eye(&app);
-    let key = |key, pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
-    draw(&mut app, vec![key(Key::W, true)]);
-    for _ in 0..3 { draw(&mut app, vec![]); }
-    assert!(eye(&app).z < spawn.z - 0.05, "W must move the play camera");
+        }];
+        plain(app, click_event(true));
+        plain(app, click_event(false))
+    };
+    let key = |key, pressed, repeat| Event::Key {
+        key, physical_key: None, pressed, repeat, modifiers: Modifiers::NONE,
+    };
+    let remaining = |app: &Editor| app.play_test.as_ref().unwrap().course.as_ref().unwrap().remaining().unwrap();
+    let feet = |app: &Editor| app.play_test.as_ref().unwrap().session.feet();
+    let planar_drift = |a: Vec3, b: Vec3| (a.x - b.x).hypot(a.z - b.z);
+    let yaw = |app: &Editor| app.play_test.as_ref().unwrap().session.camera().yaw;
+    let command = |output: &egui::FullOutput, wanted: fn(&ViewportCommand) -> bool|
+        output.viewport_output.values().flat_map(|viewport| &viewport.commands).any(wanted);
+
+    plain(&mut app, vec![]);
+    plain(&mut app, vec![]);
+    click(&mut app, egui::Id::new("test-workspace-play-test"));
+    plain(&mut app, vec![key(Key::E, true, false)]);
+    plain(&mut app, vec![key(Key::E, false, false)]);
+    assert!(remaining(&app) > 13.8);
+    let viewport = egui::Id::new(("play-control", "viewport"));
+    let out = click(&mut app, viewport);
+    assert!(app.play_test.as_ref().unwrap().captured);
+    assert!(command(&out, |cmd| matches!(cmd, ViewportCommand::CursorGrab(
+        egui::viewport::CursorGrab::Locked | egui::viewport::CursorGrab::Confined))));
+    assert!(command(&out, |cmd| matches!(cmd, ViewportCommand::CursorVisible(false))));
+    let before_look = yaw(&app);
+    // Raw delta updates the view without a pointer-position event.
+    plain(&mut app, vec![Event::MouseMoved(Vec2::new(55., 0.))]);
+    assert!((yaw(&app) - before_look).abs() > 0.1);
+    plain(&mut app, vec![key(Key::W, true, false)]);
+    for _ in 0..5 { plain(&mut app, vec![]); }
+    assert!(feet(&app).z < -0.04);
+    let before_pause = feet(&app);
+    let clock_before_pause = remaining(&app);
+    let out = plain(&mut app, vec![key(Key::Escape, true, false)]);
+    assert!(command(&out, |cmd| matches!(cmd, ViewportCommand::CursorGrab(egui::viewport::CursorGrab::None))));
+    assert!(command(&out, |cmd| matches!(cmd, ViewportCommand::CursorVisible(true))));
+    assert!(app.play_test.as_ref().unwrap().paused);
+    for _ in 0..8 { plain(&mut app, vec![key(Key::W, true, true)]); }
+    assert_eq!(feet(&app), before_pause);
+    assert_eq!(remaining(&app), clock_before_pause);
+
+    plain(&mut app, vec![key(Key::Escape, false, false)]);
+    plain(&mut app, vec![key(Key::Escape, true, false)]);
+    assert!(!app.play_test.as_ref().unwrap().paused);
+    assert!(!app.play_test.as_ref().unwrap().captured);
+    for _ in 0..4 { plain(&mut app, vec![key(Key::W, true, true)]); }
+    assert!(planar_drift(feet(&app), before_pause) < 0.0001,
+        "held or repeating W must not restart planar movement");
+    assert!((feet(&app).y - before_pause.y).abs() < 0.01, "resuming must not cause a vertical jump");
+    assert!(remaining(&app) < clock_before_pause);
+    plain(&mut app, vec![key(Key::W, false, false)]);
+    click(&mut app, viewport);
+    assert!(app.play_test.as_ref().unwrap().captured);
+    plain(&mut app, vec![key(Key::W, true, false)]);
+    let before_blur = feet(&app);
+
+    let out = draw(&mut app, false, Modifiers { shift: true, ..Modifiers::NONE },
+        vec![Event::WindowFocused(false), key(Key::W, false, false)]);
+    assert!(app.play_test.as_ref().unwrap().paused);
+    assert!(command(&out, |cmd| matches!(cmd, ViewportCommand::CursorGrab(egui::viewport::CursorGrab::None))));
+    plain(&mut app, vec![Event::WindowFocused(true)]);
+    assert!(app.play_test.as_ref().unwrap().paused, "focus regain cannot silently resume");
+    assert_eq!(feet(&app), before_blur);
+    click(&mut app, egui::Id::new(("play-control", "resume")));
+    for _ in 0..3 { plain(&mut app, vec![key(Key::W, true, true)]); }
+    assert!(planar_drift(feet(&app), before_blur) < 0.0001,
+        "synthetic release + OS repeat is still quarantined");
+    plain(&mut app, vec![key(Key::W, false, false)]);
+    plain(&mut app, vec![key(Key::W, true, false)]);
+    for _ in 0..5 { plain(&mut app, vec![]); }
+    assert!(feet(&app).distance(before_blur) > 0.02, "a clean release and press restores movement");
     assert!(!app.transport.playing);
-    assert_eq!(app.transport.frame(), 12);
-    draw(&mut app, vec![key(Key::W, false), key(Key::Escape, true)]);
+    plain(&mut app, vec![key(Key::Escape, false, false)]);
+    plain(&mut app, vec![key(Key::Escape, true, false)]);
+    click(&mut app, egui::Id::new(("play-control", "stop-paused")));
     assert!(app.play_test.is_none());
     assert_eq!(app.camera, camera);
     assert_eq!(app.transport.frame(), 12);

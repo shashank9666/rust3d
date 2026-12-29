@@ -89,7 +89,7 @@ pub(crate) fn export_windows_game(
     write_new(&staged.path().join("RUST3D-LICENSE.txt"), include_bytes!("../LICENSE"))?;
     write_new(
         &staged.path().join("README.txt"),
-        b"Rust3D Windows game\r\n\r\nExtract the whole folder, then double-click Play.exe.\r\nKeep the Rust3DGame folder beside Play.exe. Press Esc to quit.\r\nProject credits and any project-specific instructions are inside Rust3DGame.\r\n",
+        b"Rust3D Windows game\r\n\r\nExtract the whole folder, then double-click Play.exe.\r\nKeep the Rust3DGame folder beside Play.exe. Press Esc to pause, then choose Quit Game to exit.\r\nProject credits and any project-specific instructions are inside Rust3DGame.\r\n",
     )?;
 
     let mut copied = BTreeSet::new();

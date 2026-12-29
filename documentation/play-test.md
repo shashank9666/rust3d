@@ -2,8 +2,9 @@
 
 **Play Test** in the main toolbar starts a local first-person walkthrough from the current viewport eye and direction. Pilot a saved camera before starting if you want a repeatable viewpoint. This is separate from **Play Animation**.
 
-- **WASD / arrow keys:** walk. Hold **Shift** while moving forward to sprint. **Right-drag:** look. **Space:** jump. Movement accelerates and brakes instead of snapping to full speed, and a jump pressed just before landing is queued briefly.
-- **Restart:** return to the start. **Esc** or **Stop:** return to the editor.
+- **WASD / arrow keys:** walk. Hold **Shift** while moving forward to sprint. **Click the viewport:** capture the mouse for first-person look. **Right-drag** remains available without capture. **Space:** jump. Movement accelerates and brakes instead of snapping to full speed, and a jump pressed just before landing is queued briefly.
+- **Escape:** pause and release the mouse. **Resume** (or Escape again) returns to play without re-capturing; click the viewport to capture again. **Restart** returns to the start. **Stop Play Test** returns to the editor.
+- Losing window focus pauses automatically. Returning focus does not resume. If you held a movement key while leaving the window, release it and press it again after resuming. Timed objectives and cutscenes do not advance during the pause.
 - Assign **Details → Physics → Static Collider** to the meshes you need to bump into. The controller uses the authored box, sphere, or capsule proxy, not the visible triangles. An upright, visible Landscape uses its sculpted heights and holes as collision. The Y=0 floor is used only when there is no supported Landscape, so valleys below zero and holes have no invisible floor. Falling far below the terrain respawns the player. Dynamic rigid bodies and moving platforms are not yet supported.
 - The view uses authored static actor transforms rather than playing the Sequencer. Play Test keeps its camera, input, and collisions in memory, so it cannot move authored actors or write timeline keys. Starting it pauses animation playback and stopping preserves the playhead.
 
@@ -68,7 +69,7 @@ a parent directory. Rust3D creates a new `<project name> - Windows Game` folder
 with `Play.exe` and its `Rust3DGame` data folder. An existing export is not
 overwritten. Send the entire folder (or zip the folder), not just the EXE.
 On Windows, double-click **Play.exe**. The game starts without the editor;
-**Esc** quits this player instead of returning to authoring. The launcher
+**Escape** opens Pause; choose **Quit Game** to exit the standalone window. The launcher
 name and data-folder placement must stay intact.
 
 The target is the architecture of the running Windows editor. The player uses

@@ -59,7 +59,7 @@ impl Editor {
 #[cfg(test)]
 #[test]
 #[ignore = "requires native wgpu; validates the editor-free player entry"]
-fn standalone_game_renders_and_escape_closes_instead_of_opening_editor() -> Result<()> {
+fn standalone_pause_quit_closes_instead_of_opening_editor() -> Result<()> {
     use eframe::egui::{self, Event, Key, Modifiers, Pos2, Rect, Vec2};
     let root = tempfile::tempdir()?;
     let project = Project::open(root.path())?;
@@ -71,6 +71,8 @@ fn standalone_game_renders_and_escape_closes_instead_of_opening_editor() -> Resu
     }"#)?;
     let gpu = crate::editor::tests::offscreen_gpu()?;
     let mut game = StandaloneGame::open(&gpu, root.path())?;
+    game.editor.chrome.performance.override_percent = Some(25);
+    game.editor.chrome.performance.shadow_tier = 0;
     let ctx = egui::Context::default();
     super::theme(&ctx);
     let input = |events| egui::RawInput {
@@ -84,8 +86,20 @@ fn standalone_game_renders_and_escape_closes_instead_of_opening_editor() -> Resu
         key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
     };
     let result = ctx.run(input(vec![escape]), |ctx| game.editor.draw_play_session(ctx, true));
-    assert!(result.viewport_output.values().any(|out|
-        out.commands.iter().any(|cmd| matches!(cmd, egui::ViewportCommand::Close))));
+    let closed = |output: &egui::FullOutput| output.viewport_output.values().any(|out|
+        out.commands.iter().any(|cmd| matches!(cmd, egui::ViewportCommand::Close)));
+    assert!(!closed(&result), "Escape pauses, it must not close the game");
+    assert!(game.editor.play_test.is_some());
+    for _ in 0..2 {
+        let _ = ctx.run(input(Vec::new()), |ctx| game.editor.draw_play_session(ctx, true));
+    }
+    let position = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(("play-control", "stop-paused")))).unwrap().center();
+    let click = |pressed| vec![Event::PointerMoved(position), Event::PointerButton {
+        pos: position, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+    }];
+    let _ = ctx.run(input(click(true)), |ctx| game.editor.draw_play_session(ctx, true));
+    let result = ctx.run(input(click(false)), |ctx| game.editor.draw_play_session(ctx, true));
+    assert!(closed(&result));
     assert!(game.editor.play_test.is_none());
     Ok(())
 }

@@ -3801,7 +3801,7 @@ impl Editor {
                 self.draw_play_test(ctx);
                 return;
             }
-            self.stop_play_test();
+            self.stop_play_test(ctx);
         }
         self.release_animation_preview();
         self.tick_weather(ctx);

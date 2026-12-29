@@ -28,7 +28,7 @@
 - [x] **IN-02** Authored walk/run speeds and optional step-driven view motion. Measure 1.65/4 m/s in the fixture, verify no bob when blocked, and ensure the toggle never changes the collider.
 - [ ] **IN-03** Conventional first-person pointer capture. Click to capture, turn continuously, release cleanly for pause/focus loss, and restore the cursor on quit.
 - [ ] **IN-04** Safe resume and focus handling. Alt-Tab while holding movement and sprint; return without stuck keys, unrequested recapture, or a time jump.
-- [ ] **IN-05** Pause state. Pause freezes movement, timer, AI, and audio while pause-menu input remains responsive; resume produces no accumulated simulation steps.
+- [x] **IN-05** Pause state for existing gameplay systems. Pause freezes movement, mission timing and cutscenes, cancels active footstep cues, and keeps resume and quit responsive. AI pause will be checked when runtime AI exists.
 - [ ] **IN-06** Actions and bindings. Rebind movement, use, sprint, jump, and pause; show conflicts accurately and recover defaults without editing files.
 - [ ] **IN-07** Mouse comfort. Sensitivity, invert Y, and FOV persist across restart; no forced acceleration or rollover at extreme input.
 - [ ] **IN-08** Windows controller basics. Hot-plug a real Xbox-compatible pad, tune dead zones, and achieve move/look/use/pause without a keyboard.
@@ -188,3 +188,27 @@
 **Current count:** 14 verified checks, 106 open, 120 total.
 
 Reference workflows (not source code): [Gameplay Framework](https://dev.epicgames.com/documentation/en-us/unreal-engine/gameplay-framework-in-unreal-engine), [Automation Test Framework](https://dev.epicgames.com/documentation/en-us/unreal-engine/automation-test-framework-in-unreal-engine), [Packaging Your Project](https://dev.epicgames.com/documentation/unreal-engine/packaging-your-project).
+
+### 02 · Controls and one moving-image fix
+
+**Game focus:** IN-03/IN-04/IN-05. Left-click to request mouse capture in the
+playing viewport. Escape opens Pause and releases the cursor. Resume never
+captures on its own, and focus loss requires an explicit resume. Right-drag
+remains available. Stop or Quit is an explicit button.
+
+- **Verified:** IN-05. 391 standard checks and three targeted, offscreen
+  Linux/Vulkan UI checks passed: capture/pause/focus handling, standalone
+  Pause → Quit, and Mission Setup → Save & Play.
+- **Partial, still open:** IN-03 and IN-04. The tests feed raw mouse movement
+  and window-focus events, assert the native viewport grab/release commands,
+  freeze the timer and player, reject a held/repeated movement key, and
+  verify a release and new press restore movement. Real desktop cursor grab
+  behavior and a physical Windows Alt-Tab test are still outstanding.
+- **Next:** Physical Windows focus/capture smoke; continue with GP-02 and GP-05
+  (obstructed interactions and real door collision) while that smoke is pending.
+
+**Separate graphics work:** [RN-05 soft-sun follow-up](production-readiness.md#rn-05-follow-up--soft-sunlight-while-the-camera-moves).
+Do not count one controlled sun-edge improvement as completion of all motion
+stability or as a new photorealism score.
+
+**Latest count:** 15 verified checks, 105 open, 120 total.

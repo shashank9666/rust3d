@@ -9,6 +9,29 @@
 
 This is the gameplay foundation shared by the editor preview and Windows player. Spawn actors, general game scripting, gamepads, and runtime animation are future work.
 
+## Mission Setup in the editor
+
+Open the saved **Main** level and choose **File → Mission Setup…**. Before
+opening the form, aim the perspective viewport where the player should start.
+In the form, **Use viewport position & aim** captures those two points. Set the
+goal in metres, or capture the position of the uniquely named actor selected
+in the saved Main scene. Save scene changes first if actor capture is disabled.
+
+A simple mission ends on reaching the goal. Enable **Timed ordered interactions**
+to add, remove or reorder steps, set their reach and prompts, and set the
+countdown. Timed missions need at least two steps. Existing intro/outro shots,
+movement settings, and footstep gain stay in the course. Existing noise and
+success motion stay in a timed challenge unless you explicitly disable the
+challenge and save.
+
+**Save** updates only `play-course.json`; **Save & Play** also enters the
+ordinary Play Test and is available when Main has no pending scene edits.
+**Cancel** does not change the file. If validation fails, the draft stays
+open for corrections. If a separate edit changed the course while the form
+was open, cancel and reopen instead of overwriting it. Waypoint gizmos,
+multiple playable levels and reachability analysis are [separate checklist
+items](game-development-readiness.md).
+
 ## Optional course and cutscenes
 
 A saved project can supply a `play-course.json` beside its scene manifest. The

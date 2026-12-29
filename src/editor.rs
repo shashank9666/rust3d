@@ -18,6 +18,7 @@ mod motion_tools;
 mod measure;
 mod socket_tools;
 mod file_menu;
+mod game_course_ui;
 mod landscape_weights;
 mod large_worlds;
 mod media_plate;
@@ -306,6 +307,7 @@ pub struct Editor {
     selected_animation_group: Option<(usize, Vec<crate::rig::Section>)>,
     game_view: bool,
     play_test: Option<play_test::PlayTest>,
+    mission_setup: Option<game_course_ui::MissionSetup>,
     show_transform_curves: bool,
     dope_sheet: sequencer::DopeSheetUi,
     motion_tools: motion_tools::Tools,
@@ -956,6 +958,7 @@ impl Editor {
             selected_animation_group: None,
             game_view: false,
             play_test: None,
+            mission_setup: None,
             show_transform_curves: false,
             dope_sheet: Default::default(),
             motion_tools: Default::default(),
@@ -3175,6 +3178,7 @@ impl Editor {
                 let cinematic = clean_view || (self.cinematic_viewport() && !paint_tool);
                 let modal_blocks_view = self.model_export.is_some()
                     || self.show_import
+                    || self.mission_setup.is_some()
                     || self.media_plate_request.is_some()
                     || self.preferences.is_some()
                     || self.exit_prompt
@@ -3812,6 +3816,7 @@ impl Editor {
             && self.project_prompt.is_none()
             && self.model_export.is_none()
             && self.media_plate_request.is_none()
+            && self.mission_setup.is_none()
             && !self.file_ui.modal_open();
         if drawer_shortcuts
             && self.drawer_open
@@ -3834,7 +3839,9 @@ impl Editor {
         if drawer_shortcuts && !over_dedicated_editor {
             self.viewport_insert_key_shortcut(ctx);
         }
-        if !self.exit_prompt && self.project_prompt.is_none() && !self.movie.is_open() && !self.file_ui.modal_open() {
+        if !self.exit_prompt && self.project_prompt.is_none() && !self.movie.is_open()
+            && !self.file_ui.modal_open() && self.mission_setup.is_none()
+        {
             if self.project_settings.open
                 && !ctx.wants_keyboard_input()
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -3998,6 +4005,7 @@ impl Editor {
         if !self.exit_prompt && self.project_prompt.is_none() {
             self.file_window(ctx);
             self.draw_workspace_windows(ctx);
+            if !self.file_ui.modal_open() { self.draw_mission_setup(ctx); }
         }
         self.tick_autosave(ctx, std::time::Instant::now());
     }

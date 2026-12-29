@@ -2,11 +2,11 @@
 use anyhow::{ensure, Context, Result};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
-use std::{io::Read, path::Path};
+use std::{io::{Read, Write}, path::Path};
 
 use crate::viewport::OrbitCamera;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Shot {
     pub eye_from: Vec3,
@@ -36,7 +36,7 @@ impl Shot {
 
 /// Optional ordered interactables. The countdown starts after step zero;
 /// the goal is deliberately a separate final interaction.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Challenge {
     pub seconds: f32,
@@ -50,7 +50,7 @@ pub(crate) struct Challenge {
 }
 
 /// An authored mesh translated in world space during the success shot.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SuccessMotion {
     pub actor: String,
@@ -58,7 +58,7 @@ pub(crate) struct SuccessMotion {
     pub seconds: f32,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Noise {
     /// Seconds of sustained running that trigger the listener.
@@ -68,7 +68,7 @@ pub(crate) struct Noise {
     pub failure: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Interaction {
     pub center: Vec3,
@@ -97,7 +97,7 @@ impl Challenge {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Movement {
     pub walk_mps: f32,
@@ -108,7 +108,7 @@ impl Movement {
     fn valid(self) -> bool { crate::gameplay::valid_pace(self.walk_mps, self.sprint_mps) }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Course {
     pub title: String,
@@ -143,6 +143,7 @@ fn look_at(eye: Vec3, target: Vec3) -> OrbitCamera {
 
 impl Course {
     pub(crate) const FILE: &'static str = "play-course.json";
+    const MAX_BYTES: u64 = 32 * 1024;
 
     pub(crate) fn load(root: &Path) -> Result<Option<Self>> {
         let path = root.join(Self::FILE);
@@ -151,27 +152,58 @@ impl Course {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e).with_context(|| format!("Inspect {}", path.display())),
         };
-        const LIMIT: u64 = 32 * 1024;
         ensure!(metadata.is_file(), "Play course must be a regular project file");
-        ensure!(metadata.len() <= LIMIT, "Play course exceeds 32 KB");
+        ensure!(metadata.len() <= Self::MAX_BYTES, "Play course exceeds 32 KB");
         let file = std::fs::File::open(&path).with_context(|| format!("Open {}", path.display()))?;
         let mut bytes = Vec::new();
-        file.take(LIMIT + 1).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= LIMIT as usize, "Play course exceeds 32 KB");
+        file.take(Self::MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= Self::MAX_BYTES as usize, "Play course exceeds 32 KB");
         let course: Self = serde_json::from_slice(&bytes).context("Invalid play-course.json")?;
-        ensure!(valid_text(&course.title) && valid_text(&course.objective) && valid_text(&course.success)
-            && [course.spawn_eye, course.spawn_look_at, course.goal].into_iter().all(valid_point)
-            && course.spawn_eye.distance(course.spawn_look_at) > 0.1
-            && (0.1..=30.).contains(&course.goal_radius)
-            && [&course.intro, &course.outro].into_iter().all(|shots|
-                shots.len() <= 8 && shots.iter().all(Shot::valid)),
-            "Play course has invalid text, pose, goal, or camera shots");
-        ensure!(course.challenge.as_ref().is_none_or(|c| c.valid() && course.goal_radius <= 3.),
-            "Play course has an invalid timed challenge");
-        ensure!(course.movement.is_none_or(Movement::valid), "Play course has an invalid walk or sprint pace");
-        ensure!(course.footstep_gain.is_none_or(|gain| (0. ..=1.).contains(&gain)),
-            "Play course footstep gain must be between 0 and 1");
+        course.validate()?;
         Ok(Some(course))
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(valid_text(&self.title) && valid_text(&self.objective) && valid_text(&self.success),
+            "Mission title, exit objective and success text need 1–96 printable characters");
+        ensure!([self.spawn_eye, self.spawn_look_at].into_iter().all(valid_point)
+            && self.spawn_eye.distance(self.spawn_look_at) > 0.1,
+            "Spawn and aim must be valid points at least 10 cm apart");
+        ensure!(valid_point(self.goal) && (0.1..=30.).contains(&self.goal_radius),
+            "Exit center or radius is invalid; choose a radius between 0.1 and 30 m");
+        ensure!([&self.intro, &self.outro].into_iter().all(|shots|
+            shots.len() <= 8 && shots.iter().all(Shot::valid)), "Play course has invalid camera shots");
+        ensure!(self.challenge.as_ref().is_none_or(|c| c.valid() && self.goal_radius <= 3.),
+            "Timed missions need valid text, 2–16 steps, a valid countdown, and an exit radius of at most 3 m");
+        ensure!(self.movement.is_none_or(Movement::valid), "Play course has an invalid walk or sprint pace");
+        ensure!(self.footstep_gain.is_none_or(|gain| (0. ..=1.).contains(&gain)),
+            "Play course footstep gain must be between 0 and 1");
+        Ok(())
+    }
+
+    /// Save only a validated Main course, with the editor's original snapshot
+    /// as the guard against blindly overwriting a newer independent edit.
+    pub(crate) fn save_if_current(&self, root: &Path, expected: Option<&Self>) -> Result<()> {
+        self.validate()?;
+        let manifest = root.join(crate::project::Project::MANIFEST);
+        ensure!(manifest.symlink_metadata().is_ok_and(|m| m.is_file()),
+            "Save the Main project before saving its mission");
+        let mut bytes = serde_json::to_vec_pretty(self).context("Encode mission")?;
+        bytes.push(b'\n');
+        ensure!(bytes.len() <= Self::MAX_BYTES as usize, "Play course exceeds 32 KB");
+        let mut staged = tempfile::NamedTempFile::new_in(root).context("Stage the new mission")?;
+        staged.write_all(&bytes).context("Write staged mission")?;
+        staged.as_file().sync_all().context("Flush staged mission")?;
+        let current = Self::load(root).context("Cannot save over an unreadable mission")?;
+        ensure!(current.as_ref() == expected,
+            "This mission changed since it was opened. Cancel and reopen before saving");
+        let dest = root.join(Self::FILE);
+        if expected.is_some() {
+            staged.persist(&dest).context("Replace the saved mission")?;
+        } else {
+            staged.persist_noclobber(&dest).context("Publish the new mission without overwriting")?;
+        }
+        Ok(())
     }
 
     pub(crate) fn spawn(&self) -> OrbitCamera {
@@ -408,6 +440,62 @@ mod tests {
         course.footstep_gain = None;
         std::fs::write(path, serde_json::to_vec(&course)?)?;
         assert!(Course::load(project.path())?.unwrap().movement.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn editor_mission_round_trips_without_touching_main_or_hidden_settings() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let project = crate::project::Project::create(root.path(), "Mission Edit")?;
+        project.save()?;
+        let manifest = project.root.join(crate::project::Project::MANIFEST);
+        let original_main = std::fs::read(&manifest)?;
+        let mut draft = challenge_course();
+        draft.movement = Some(Movement { walk_mps: 1.65, sprint_mps: 4. });
+        draft.footstep_gain = Some(0.7);
+        let shot = Shot { eye_from: Vec3::new(2., 3., 4.), eye_to: Vec3::new(1., 2., 3.),
+            look_at: Vec3::ZERO, seconds: 1. };
+        draft.intro.push(shot.clone());
+        draft.outro.push(shot);
+        draft.save_if_current(&project.root, None)?;
+        let original = Course::load(&project.root)?.unwrap();
+        assert_eq!(original, draft);
+        draft.title = "Edited title".into();
+        draft.challenge.as_mut().unwrap().steps.swap(0, 1);
+        draft.save_if_current(&project.root, Some(&original))?;
+        assert_eq!(Course::load(&project.root)?, Some(draft));
+        assert_eq!(std::fs::read(manifest)?, original_main);
+        Ok(())
+    }
+
+    #[test]
+    fn editor_save_rejects_invalid_stale_and_unreadable_destination() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let project = crate::project::Project::create(dir.path(), "Mission Guard")?;
+        project.save()?;
+        let path = project.root.join(Course::FILE);
+        let mut draft = challenge_course();
+        draft.title.clear();
+        assert!(draft.save_if_current(&project.root, None).is_err());
+        assert!(!path.exists());
+        draft.title = "First".into();
+        draft.save_if_current(&project.root, None)?;
+        let first = draft.clone();
+        let original_bytes = std::fs::read(&path)?;
+        // A no-existing-file draft cannot replace a separately created course.
+        assert!(draft.save_if_current(&project.root, None).is_err());
+        let mut invalid = draft.clone();
+        invalid.spawn_look_at = invalid.spawn_eye;
+        assert!(invalid.save_if_current(&project.root, Some(&first)).is_err());
+        assert_eq!(std::fs::read(&path)?, original_bytes);
+        draft.title = "Second".into();
+        draft.save_if_current(&project.root, Some(&first))?;
+        let concurrent = std::fs::read(&path)?;
+        assert!(first.save_if_current(&project.root, Some(&first)).is_err());
+        assert_eq!(std::fs::read(&path)?, concurrent);
+        std::fs::write(&path, b"not valid JSON")?;
+        assert!(draft.save_if_current(&project.root, Some(&draft)).is_err());
+        assert_eq!(std::fs::read(&path)?, b"not valid JSON");
         Ok(())
     }
 

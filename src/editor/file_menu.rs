@@ -200,6 +200,17 @@ impl Editor {
                 }
             }
         }
+        if m("PLAY", "Mission Setup") {
+            menu_section(ui, "PLAY");
+            let button = ui.add_enabled(self.project.level == Level::Main, egui::Button::new("Mission Setup…"))
+                .on_disabled_hover_text("Open Main to set up a mission for this project.");
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("file-mission-setup"), button.rect));
+            if button.clicked() {
+                ui.close_menu();
+                self.open_mission_setup();
+            }
+        }
         if contains("Exit") {
             menu_section(ui, "EXIT");
             if ui.button("Exit").clicked() {

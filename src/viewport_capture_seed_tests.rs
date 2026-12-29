@@ -26,7 +26,7 @@ fn warm_movie_preserves_pixels_and_fresh_histories() -> Result<()> {
         intensity: 4., color: [1.,0.8,0.63], range: 12., cone_deg: 45.,
         width: 3., height: 3., atmosphere_sun: false, live_shadows: Some(true),
         shadow_source_size: Some(0.53), contact_shadow_length: None,
-        temperature_kelvin: None, inverse_square_falloff: false,
+        temperature_kelvin: None, spot_inner_cone_deg: None, inverse_square_falloff: false,
     });
     let aim = Mat4::from_rotation_x(-0.42) * Mat4::from_rotation_y(0.17);
     let camera = OrbitCamera { target: Vec3::ZERO, distance: 4.5, yaw: 0., pitch: 0., roll: 0., };

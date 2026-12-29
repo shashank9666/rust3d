@@ -210,7 +210,7 @@ impl Editor {
                                                 )
                                                 .changed();
                                             if kind == SceneActorKind::SpotLight {
-                                                edited |= ui
+                                                if ui
                                                     .add_sized(
                                                         [52., 20.],
                                                         egui::DragValue::new(&mut l.cone_deg)
@@ -218,7 +218,11 @@ impl Editor {
                                                             .range(1. ..=89.)
                                                             .speed(0.5),
                                                     )
-                                                    .changed();
+                                                    .changed()
+                                                {
+                                                    l.clamp_spot_inner_cone();
+                                                    edited = true;
+                                                }
                                             }
                                             edited |= ui
                                                 .checkbox(&mut l.inverse_square_falloff, "1/d²")

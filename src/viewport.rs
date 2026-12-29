@@ -2224,7 +2224,8 @@ impl SceneEffects {
                     } else { 0. },
                     // Reuse a spare uniform channel without changing the light buffer layout.
                     f32::from(settings.inverse_square_falloff && (kind == 2. || kind == 3.)),
-                    0.,
+                    // Zero is a safe legacy sentinel; supported cone angles are under 90°.
+                    if kind == 3. { settings.spot_inner_cone_cos().unwrap_or(0.) } else { 0. },
                 ],
             };
         }
@@ -5123,6 +5124,7 @@ mod tests {
             color: [1.;3], intensity: 1.1, range: 25., cone_deg: 45., width: 1., height: 1.,
             atmosphere_sun: false, live_shadows: Some(true), shadow_source_size: None,
             contact_shadow_length: None, temperature_kelvin: None,
+            spot_inner_cone_deg: None,
             inverse_square_falloff: false,
         });
         let light_pose = Mat4::from_quat(glam::Quat::from_rotation_arc(Vec3::Z, light));
@@ -5695,6 +5697,7 @@ mod tests {
             intensity: 0.5, color: [1.;3], range: 100., cone_deg: 45., width: 5., height: 3.,
             atmosphere_sun: false, live_shadows: None, shadow_source_size: None, contact_shadow_length: None,
             temperature_kelvin: None,
+            spot_inner_cone_deg: None,
             inverse_square_falloff: false,
         };
         let key = SceneActor::DirectionalLight(light);
@@ -5847,6 +5850,7 @@ mod tests {
             shadow_source_size: None,
             contact_shadow_length: None,
             temperature_kelvin: None,
+            spot_inner_cone_deg: None,
             inverse_square_falloff: false,
         };
         let device = &state.device;
@@ -6028,6 +6032,7 @@ mod tests {
             cone_deg: 45., width: 5., height: 3., atmosphere_sun: false,
             live_shadows: None, shadow_source_size: None, contact_shadow_length: None,
             temperature_kelvin: None,
+            spot_inner_cone_deg: None,
             inverse_square_falloff: false,
         });
         let light_pose = Mat4::from_rotation_y(27.0f32.to_radians())
@@ -6643,6 +6648,7 @@ mod tests {
             shadow_source_size: None,
             contact_shadow_length: None,
             temperature_kelvin: None,
+            spot_inner_cone_deg: None,
             inverse_square_falloff: false,
         });
         let sun_transform = Mat4::from_quat(glam::Quat::from_rotation_arc(
@@ -6745,6 +6751,7 @@ mod tests {
                 shadow_source_size: None,
                 contact_shadow_length: None,
                 temperature_kelvin: None,
+                spot_inner_cone_deg: None,
                 inverse_square_falloff: false,
             });
             v.set_scene_effects([(&clouds, Mat4::IDENTITY), (&sun, transform(elev))]);
@@ -8193,6 +8200,7 @@ mod tests {
             color: [1.;3], intensity: 1.1, range: 25., cone_deg: 45., width: 1., height: 1.,
             atmosphere_sun: false, live_shadows: Some(true), shadow_source_size: None,
             contact_shadow_length: None, temperature_kelvin: None,
+            spot_inner_cone_deg: None,
             inverse_square_falloff: false,
         });
         let pose = Mat4::from_quat(glam::Quat::from_rotation_arc(Vec3::Z, light));
@@ -8270,6 +8278,7 @@ mod tests {
             color: [1.;3], intensity: 2.0, range: 25., cone_deg: 45., width: 1., height: 1.,
             atmosphere_sun: true, live_shadows: Some(true), shadow_source_size: None,
             contact_shadow_length: None, temperature_kelvin: None,
+            spot_inner_cone_deg: None,
             inverse_square_falloff: false,
         };
         let camera = OrbitCamera { target: Vec3::new(0., 0., -44.), distance: 48., yaw: 0., pitch: 0., roll: 0., };
@@ -8335,6 +8344,7 @@ mod tests {
         let sun = SceneActor::DirectionalLight(LightSettings {
             color: [1.; 3], intensity: 1.5, range: 10., cone_deg: 45.,
             width: 1., height: 1., atmosphere_sun: true, live_shadows: None, shadow_source_size: None, contact_shadow_length: None, temperature_kelvin: None,
+            spot_inner_cone_deg: None,
             inverse_square_falloff: false,
         });
         let tilt = 0.32;
@@ -8401,6 +8411,7 @@ mod tests {
             shadow_source_size: None,
             contact_shadow_length: None,
             temperature_kelvin: None,
+            spot_inner_cone_deg: None,
             inverse_square_falloff: false,
         });
         let rotation = Mat4::from_rotation_x(-0.45);
@@ -8508,6 +8519,7 @@ mod tests {
                 color: [1., 0.46, 0.13], intensity: 32., range, cone_deg: angle,
                 width: 1., height: 1., atmosphere_sun: false, live_shadows: Some(false),
                 shadow_source_size: None, contact_shadow_length: None, temperature_kelvin: None,
+                spot_inner_cone_deg: None,
                 inverse_square_falloff: false,
             });
             let camera = OrbitCamera { target: Vec3::ZERO, distance: 5., yaw, pitch: 0., roll: 0. };
@@ -8571,6 +8583,7 @@ mod tests {
             color: [1., 0.46, 0.13], intensity: 32., range: 5., cone_deg: 23.,
             width: 1., height: 1., atmosphere_sun: false, live_shadows: Some(true),
             shadow_source_size: None, contact_shadow_length: None, temperature_kelvin: None,
+            spot_inner_cone_deg: None,
             inverse_square_falloff: false,
         });
         let light = Mat4::from_rotation_translation(
@@ -8639,6 +8652,7 @@ mod tests {
             color: [1., 0.46, 0.13], intensity: 32., range: 5., cone_deg: 23.,
             width: 1., height: 1., atmosphere_sun: false, live_shadows: Some(true),
             shadow_source_size: None, contact_shadow_length: None, temperature_kelvin: None,
+            spot_inner_cone_deg: None,
             inverse_square_falloff: false,
         };
         let light_pose = Mat4::from_rotation_translation(
@@ -8729,6 +8743,7 @@ mod tests {
             shadow_source_size: None,
             contact_shadow_length: None,
             temperature_kelvin: None,
+            spot_inner_cone_deg: None,
             inverse_square_falloff: false,
         };
         let spot = SceneActor::SpotLight(key);
@@ -8886,6 +8901,7 @@ mod tests {
             color: [1., 0., 0.], intensity: 1.6, range: 10., cone_deg: 45.,
             width: 1., height: 1., atmosphere_sun: false, live_shadows: Some(true),
             shadow_source_size: None, contact_shadow_length: None, temperature_kelvin: None,
+            spot_inner_cone_deg: None,
             inverse_square_falloff: false,
         };
         let fill = SceneActor::DirectionalLight(LightSettings {
@@ -8957,6 +8973,84 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a wgpu adapter and rendered image readback"]
+    fn authored_spot_falloff_is_visible_and_legacy_pixels_are_unchanged() -> anyhow::Result<()> {
+        use crate::project::{SceneActor, SceneActorKind};
+        const EDGE: usize = 256;
+        const SIZE: [u32; 2] = [EDGE as u32; 2];
+        let state = gpu_fixture();
+        eprintln!("Spotlight falloff adapter: {:?}", state.adapter.get_info());
+        // Compile the old attenuation expression against the identical scene pipeline.
+        let shader = include_str!("shaders/viewport.wgsl");
+        let start = shader.find("        let authored_inner = light.shadow_optics.w;").unwrap();
+        let end = start + shader[start..].find("    } else if kind == 4.0 {").unwrap();
+        let legacy_shader = format!(
+            "{}        attenuation *= smoothstep(outer, mix(outer, 1.0, 0.24), face);\n{}",
+            &shader[..start], &shader[end..],
+        );
+        let mut original = Viewport::capture_with_shader(&state, &legacy_shader);
+        let mut capture = Viewport::new_capture(&state);
+        let mut preview = Viewport::new(&state);
+        let SceneActor::SpotLight(mut light) = SceneActorKind::SpotLight.settings()
+        else { unreachable!() };
+        light.intensity = 6.;
+        light.range = 18.;
+        light.cone_deg = 30.;
+        light.live_shadows = Some(false);
+        light.inverse_square_falloff = true;
+
+        let plane = capture.upload(&Mesh {
+            vertices: [[-3.,-3.,0.], [3.,-3.,0.], [3.,3.,0.], [-3.,-3.,0.], [3.,3.,0.], [-3.,3.,0.]]
+                .into_iter().map(|position| Vertex { position, normal: [0., 0., 1.], color: [0.6; 3] })
+                .collect(),
+            ..Mesh::default()
+        });
+        let camera = OrbitCamera {
+            target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0., roll: 0.,
+        };
+        let mut staging = None;
+        let mut sample = |view: &mut Viewport, inner, enabled| -> anyhow::Result<Vec<u8>> {
+            view.show_grid = false;
+            let spot = SceneActor::SpotLight(crate::project::LightSettings {
+                spot_inner_cone_deg: inner,
+                intensity: if enabled { light.intensity } else { 0. },
+                ..light
+            });
+            view.set_scene_effects([(&spot, Mat4::from_translation(Vec3::Z * 2.))]);
+            view.render(SIZE, &camera, &[Instance {
+                mesh: &plane, transform: Mat4::IDENTITY, selected: false,
+            }]);
+            let mut pixels = Vec::new();
+            view.read_rgba(SIZE, &mut staging, &mut pixels)?;
+            Ok(pixels)
+        };
+        let legacy = sample(&mut capture, None, true)?;
+        let old = sample(&mut original, None, true)?;
+        let soft = sample(&mut capture, Some(8.), true)?;
+        let sharp = sample(&mut capture, Some(30.), true)?;
+        let off = sample(&mut capture, None, false)?;
+        assert_eq!(legacy, old);
+        assert_eq!(soft, sample(&mut preview, Some(8.), true)?);
+        let red = |pixels: &[u8], x| pixels[(EDGE / 2 * EDGE + x) * 4];
+        assert_eq!(red(&soft, EDGE / 2), red(&legacy, EDGE / 2));
+        assert!(red(&legacy, EDGE / 2) > red(&off, EDGE / 2) + 30);
+        assert_eq!(red(&soft, EDGE - 4), red(&off, EDGE - 4));
+        let in_transition = |pixels: &[u8]| (EDGE / 2..EDGE)
+            .filter(|&x| red(pixels, x) > red(&off, x).saturating_add(4)
+                && red(pixels, x).saturating_add(4) < red(&sharp, x)).count();
+        let (before, after) = (in_transition(&legacy), in_transition(&soft));
+        eprintln!("Partial-light pixel widths (legacy, custom): {before}, {after}");
+        assert!(before > 0 && after > before * 2);
+        if let Some(dir) = std::env::var_os("RUST3D_SPOT_FALLOFF_PROOF") {
+            for (label, pixels) in [("legacy", &legacy), ("soft", &soft)] {
+                image::save_buffer(std::path::Path::new(&dir).join(format!("{label}.png")),
+                    pixels, SIZE[0], SIZE[1], image::ColorType::Rgba8)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn inverse_square_falloff_is_opt_in_and_local_to_each_point_or_spot() {
         use crate::project::{LightSettings, SceneActor, SceneActorKind};
         let SceneActor::PointLight(base) = SceneActorKind::PointLight.settings() else { unreachable!() };
@@ -8988,6 +9082,7 @@ mod tests {
             intensity: 1., color: [1.; 3], range: 10., cone_deg: 45.,
             width: 1., height: 1., atmosphere_sun: true, live_shadows: None, shadow_source_size: None, contact_shadow_length: None,
             temperature_kelvin: None,
+            spot_inner_cone_deg: None,
             inverse_square_falloff: false,
         };
         let legacy = serde_json::to_value(light).unwrap();
@@ -9061,6 +9156,7 @@ mod tests {
                 shadow_source_size: None,
                 contact_shadow_length: None,
                 temperature_kelvin: None,
+                spot_inner_cone_deg: None,
                 inverse_square_falloff: false,
             })
         };
@@ -9171,6 +9267,7 @@ mod tests {
             shadow_source_size: None,
             contact_shadow_length: None,
             temperature_kelvin: None,
+            spot_inner_cone_deg: None,
             inverse_square_falloff: false,
         };
         let front = Mat4::from_translation(Vec3::Z * 3.);

@@ -64,6 +64,7 @@ fn key() -> (LightSettings, Mat4) {
             shadow_source_size: None,
             contact_shadow_length: None,
             temperature_kelvin: None,
+            spot_inner_cone_deg: None,
             inverse_square_falloff: false,
         },
         Mat4::from_translation(Vec3::new(CENTRES[0].x + 0.46, 1.6, -1.35)),

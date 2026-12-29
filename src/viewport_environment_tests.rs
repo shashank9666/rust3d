@@ -133,7 +133,7 @@ fn matched_light_probe_native_fixture() -> Result<()> {
         let sun=SceneActor::DirectionalLight(LightSettings {
             intensity:power,color:[1.;3],range:10.,cone_deg:45.,width:5.,height:3.,
             atmosphere_sun:false,live_shadows:Some(false),shadow_source_size:None,
-            contact_shadow_length:None,temperature_kelvin:None,inverse_square_falloff:false,
+            contact_shadow_length:None,temperature_kelvin:None,spot_inner_cone_deg: None, inverse_square_falloff:false,
         });
         let env=match name {
             "MarkerZero"=>Some(resolve("Marker.hdr",&marker,0.)),

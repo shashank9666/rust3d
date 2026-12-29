@@ -221,7 +221,15 @@ fn sample_light(light: PreviewLight, world: vec3<f32>) -> LightSample {
     let face = dot(-toward, forward);
     if kind == 3.0 {
         let outer = light.shape.x;
-        attenuation *= smoothstep(outer, mix(outer, 1.0, 0.24), face);
+        let authored_inner = light.shadow_optics.w;
+        if authored_inner == 0.0 {
+            attenuation *= smoothstep(outer, mix(outer, 1.0, 0.24), face);
+        } else if authored_inner <= outer {
+            // Equal angles request a hard edge. smoothstep has undefined results here.
+            attenuation *= step(outer, face);
+        } else {
+            attenuation *= smoothstep(outer, authored_inner, face);
+        }
     } else if kind == 4.0 {
         // Finite broad-source approximation for the viewport, not shadow casting.
         let extent = light.shape.y * light.shape.z * 0.25;

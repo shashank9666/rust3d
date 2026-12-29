@@ -59,3 +59,12 @@ python3 tools/classroom_motion_y4m.py "$CLASSROOM_WORKDIR/comparison" 16 | \
   -o "$CLASSROOM_WORKDIR/Classroom-Motion.webm" -
 vpxdec --noblit --summary "$CLASSROOM_WORKDIR/Classroom-Motion.webm"
 ```
+
+
+## Isolate angular beam falloff
+
+For a Rust3D-only A/B, use the same GLB and camera samples and set only
+`light.spot_inner_cone_deg` in a copy of `match.json`. Leave it absent for
+the legacy beam. Use a new output directory and the same fixed exposure
+for both. This setting does not affect the Cycles script. This checks the
+beam's edge, not shadow penumbra or indirect illumination.

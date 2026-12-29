@@ -101,6 +101,7 @@ impl SceneActorKind {
             shadow_source_size: None,
             contact_shadow_length: None,
             temperature_kelvin: None,
+            spot_inner_cone_deg: None,
             inverse_square_falloff: false,
         };
         match self {
@@ -1053,6 +1054,9 @@ pub struct LightSettings {
     pub range: f32,
     /// Outer cone angle, in degrees, from light axis to the edge.
     pub cone_deg: f32,
+    /// Optional full-brightness half-angle for spotlights; absent preserves legacy falloff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spot_inner_cone_deg: Option<f32>,
     pub width: f32,
     pub height: f32,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1074,6 +1078,21 @@ pub struct LightSettings {
 }
 
 impl LightSettings {
+    pub(crate) fn legacy_spot_inner_cone_deg(self) -> f32 {
+        let outer = self.cone_deg.to_radians().cos();
+        (outer + 0.24 * (1. - outer)).acos().to_degrees()
+    }
+
+    pub(crate) fn spot_inner_cone_cos(self) -> Option<f32> {
+        self.spot_inner_cone_deg.map(|angle| angle.clamp(0., self.cone_deg).to_radians().cos())
+    }
+
+    pub(crate) fn clamp_spot_inner_cone(&mut self) {
+        if let Some(angle) = self.spot_inner_cone_deg.as_mut() {
+            *angle = angle.min(self.cone_deg);
+        }
+    }
+
     pub fn effective_color(self) -> [f32; 3] {
         let Some(k) = self.temperature_kelvin else {
             return self.color;
@@ -1368,6 +1387,9 @@ impl SceneActor {
                     && l.contact_shadow_length.is_none_or(|value| (0. ..=1.).contains(&value))
                     && (0.05..=10_000.).contains(&l.range)
                     && (1.0..=89.).contains(&l.cone_deg)
+                    && l.spot_inner_cone_deg.is_none_or(|angle| {
+                        matches!(self, Self::SpotLight(_)) && (0. ..=l.cone_deg).contains(&angle)
+                    })
                     && (0.01..=10_000.).contains(&l.width)
                     && (0.01..=10_000.).contains(&l.height)
             }
@@ -3770,6 +3792,29 @@ mod tests {
         light.contact_shadow_length = Some(-0.1);
         project.actors[index].scene = Some(SceneActor::SpotLight(light));
         assert!(project.save().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn spot_inner_angle_validates_and_preserves_legacy_json() -> Result<()> {
+        let SceneActor::SpotLight(legacy) = SceneActorKind::SpotLight.settings()
+        else { unreachable!() };
+        let json = serde_json::to_value(legacy)?;
+        assert!(json.get("spot_inner_cone_deg").is_none());
+        let decoded: LightSettings = serde_json::from_value(json)?;
+        assert_eq!(decoded, legacy);
+        for angle in [-1., legacy.cone_deg + 0.1, f32::NAN] {
+            assert!(!SceneActor::SpotLight(LightSettings {
+                spot_inner_cone_deg: Some(angle), ..legacy
+            }).valid());
+        }
+        let mut explicit = LightSettings { spot_inner_cone_deg: Some(legacy.cone_deg), ..legacy };
+        assert!(SceneActor::SpotLight(explicit).valid());
+        assert!(!SceneActor::PointLight(explicit).valid());
+        explicit.cone_deg = 9.;
+        explicit.clamp_spot_inner_cone();
+        assert_eq!(explicit.spot_inner_cone_deg, Some(9.));
+        assert!(SceneActor::SpotLight(explicit).valid());
         Ok(())
     }
 

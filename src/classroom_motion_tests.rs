@@ -20,6 +20,8 @@ struct Spot {
     target: Vec3,
     color: [f32; 3],
     cone_deg: f32,
+    #[serde(default)]
+    spot_inner_cone_deg: Option<f32>,
     radius_m: f32,
     watts: f32,
 }
@@ -82,6 +84,7 @@ fn native_classroom_motion_capture() -> Result<()> {
     ensure!(setup.light.position.is_finite() && setup.light.target.is_finite()
         && setup.light.color.iter().all(|c| (0. ..=4.).contains(c))
         && (1. ..=89.).contains(&setup.light.cone_deg)
+        && setup.light.spot_inner_cone_deg.is_none_or(|inner| (0. ..=setup.light.cone_deg).contains(&inner))
         && (0. ..=1.).contains(&setup.light.radius_m)
         && (0. ..=50000.).contains(&setup.light.watts), "Invalid spot settings");
     let frames = setup.frames.iter().map(sample_camera).collect::<Result<Vec<_>>>()?;
@@ -110,7 +113,7 @@ fn native_classroom_motion_capture() -> Result<()> {
         cone_deg: setup.light.cone_deg,
         width: 1., height: 1., atmosphere_sun: false, live_shadows: Some(true),
         shadow_source_size: Some(setup.light.radius_m), contact_shadow_length: None,
-        temperature_kelvin: None, inverse_square_falloff: true,
+        temperature_kelvin: None, spot_inner_cone_deg: setup.light.spot_inner_cone_deg, inverse_square_falloff: true,
     };
     let spot = SceneActor::SpotLight(light_settings);
     let forward = (setup.light.target - setup.light.position).try_normalize().context("Spot needs orientation")?;
@@ -119,6 +122,7 @@ fn native_classroom_motion_capture() -> Result<()> {
     let sky = SceneActor::SkyLight(LightSettings {
         intensity: setup.world_strength.unwrap_or(0.16).clamp(0., 2.),
         color: [1.; 3],
+        spot_inner_cone_deg: None,
         ..light_settings
     });
     viewport.set_scene_effects([(&spot, pose), (&sky, Mat4::IDENTITY)]);
@@ -142,6 +146,7 @@ fn native_classroom_motion_capture() -> Result<()> {
         "base_color_maps": maps, "normal_maps": normals, "adapter": state.adapter.get_info().name,
         "capture_elapsed_s": start.elapsed().as_secs_f64(), "shadow_tier": "Cinematic",
         "aa": "4x MSAA", "motion_blur": false, "direct_light": "spot inverse square",
+        "rust3d_inner_cone_deg": setup.light.spot_inner_cone_deg,
         "rust3d_relative_power": setup.light.watts / (4. * std::f32::consts::PI),
         "rust3d_constant_fill": setup.world_strength.unwrap_or(0.16),
         "notes": "Rust3D intensity is relative; division by 4pi is an approximation, not photometric calibration."

@@ -1230,7 +1230,24 @@ impl Editor {
                     });
                 }
                 if kind == SceneActorKind::SpotLight {
-                    changed |= number(ui, "Outer Cone Angle", &mut light.cone_deg, 1. ..=89., 0.2, defaults.cone_deg);
+                    if number(ui, "Outer Cone Angle", &mut light.cone_deg, 1. ..=89., 0.2, defaults.cone_deg) {
+                        light.clamp_spot_inner_cone();
+                        changed = true;
+                    }
+                    let mut custom_cone = light.spot_inner_cone_deg.is_some();
+                    let response = ui.checkbox(&mut custom_cone, "Custom Cone Falloff")
+                        .on_hover_text("Off preserves the legacy beam. On lets you feather the cone independently of shadow softness.");
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-custom-spot-cone"), response.rect));
+                    if response.changed() {
+                        light.spot_inner_cone_deg = custom_cone.then(|| light.legacy_spot_inner_cone_deg());
+                        changed = true;
+                    }
+                    let legacy_angle = light.legacy_spot_inner_cone_deg();
+                    if let Some(angle) = &mut light.spot_inner_cone_deg {
+                        changed |= number(ui, "Inner Cone Angle", angle, 0. ..=light.cone_deg, 0.2, legacy_angle);
+                        ui.weak("Full brightness inside the inner cone. Lower it for a wider fade; equal angles give a hard edge.");
+                    }
                     changed |= live_shadow_control(ui, &mut light.live_shadows);
                     changed |= shadow_optics_control(ui, light, kind == SceneActorKind::DirectionalLight);
                 }

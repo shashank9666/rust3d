@@ -2428,11 +2428,19 @@ fn spotlight_details_live_shadow_setting_saves_and_reopens() -> Result<()> {
     assert_eq!(get(&app.project).live_shadows, Some(true));
     app.run_command(&ctx, commands::Action::Redo);
     assert!(get(&app.project).inverse_square_falloff);
+    draw(&mut app, vec![]);
+    assert_eq!(get(&app.project).spot_inner_cone_deg, None);
+    click(&mut app, "test-custom-spot-cone")?;
+    let custom = get(&app.project);
+    assert_eq!(custom.spot_inner_cone_deg, Some(custom.legacy_spot_inner_cone_deg()));
+    app.run_command(&ctx, commands::Action::Undo);
+    assert_eq!(get(&app.project).spot_inner_cone_deg, None);
+    app.run_command(&ctx, commands::Action::Redo);
+    assert_eq!(get(&app.project), custom);
     assert!(app.dirty);
     assert!(app.save());
     let saved = get(&Project::open(dir.path())?);
-    assert_eq!(saved.live_shadows, Some(true));
-    assert!(saved.inverse_square_falloff);
+    assert_eq!(saved, custom);
     Ok(())
 }
 

@@ -23,6 +23,7 @@ pub(crate) struct Light {
     power: Vec3,
     range: f32,
     outer: f32,
+    inner: Option<f32>,
     area: f32,
     inverse_square: bool,
 }
@@ -45,6 +46,7 @@ impl Light {
             power: Vec3::from_array(l.effective_color()) * l.intensity,
             range: l.range.max(0.01),
             outer: l.cone_deg.to_radians().cos(),
+            inner: if kind == 3 { l.spot_inner_cone_cos() } else { None },
             area: l.width * l.height * world.x_axis.truncate().length_squared() * 0.25,
             inverse_square: l.inverse_square_falloff,
         })
@@ -62,6 +64,11 @@ impl Light {
             .chain([self.range, self.outer, self.area])
         {
             hash.float(f);
+        }
+        // Keep fingerprints of existing legacy bakes valid.
+        if let Some(inner) = self.inner {
+            hash.integer(0x5350_4f54_5f43_4f4e);
+            hash.float(inner);
         }
     }
 
@@ -81,8 +88,16 @@ impl Light {
         };
         let face = (-ray).dot(self.forward);
         if self.kind == 3 {
-            let t = ((face - self.outer) / (0.24 * (1. - self.outer)).max(0.0001)).clamp(0., 1.);
-            attenuation *= t * t * (3. - 2. * t);
+            let width = self.inner.map_or(
+                (0.24 * (1. - self.outer)).max(0.0001),
+                |inner| inner - self.outer,
+            );
+            if width <= 0. {
+                attenuation *= f32::from(face >= self.outer);
+            } else {
+                let t = ((face - self.outer) / width).clamp(0., 1.);
+                attenuation *= t * t * (3. - 2. * t);
+            }
         }
         if self.kind == 4 {
             attenuation *= face.max(0.) * self.area / (self.area + 0.16 * d2 + 1e-4);
@@ -467,4 +482,37 @@ pub(super) fn bake_with_secondary_rays(
     let set = ProbeSet { probes };
     set.validate()?;
     Ok(set)
+}
+
+#[test]
+fn authored_cone_shapes_baked_illumination_and_invalidates_old_bake() {
+    let crate::project::SceneActor::SpotLight(base) =
+        crate::project::SceneActorKind::SpotLight.settings()
+    else { unreachable!() };
+    let base = crate::project::LightSettings { cone_deg: 60., range: 8., ..base };
+    let make = |spot_inner_cone_deg| Light::from_actor(
+        SceneActor::SpotLight(crate::project::LightSettings { spot_inner_cone_deg, ..base }),
+        Mat4::IDENTITY,
+    ).unwrap();
+    let legacy = make(None);
+    let soft = make(Some(12.));
+    let hard = make(Some(60.));
+    let light_at = |light: &Light, degrees: f32| {
+        let theta = degrees.to_radians();
+        light.at(Vec3::new(theta.sin(), 0., -theta.cos()) * 2.).2.x
+    };
+    let full = light_at(&legacy, 0.);
+    assert!(full > 0.);
+    assert_eq!(light_at(&soft, 0.), full);
+    assert!((light_at(&hard, 45.) - full).abs() < 1e-5);
+    assert!(light_at(&soft, 45.) < light_at(&legacy, 45.) * 0.7);
+    assert_eq!(light_at(&soft, 65.), 0.);
+    assert_eq!(light_at(&hard, 65.), 0.);
+    let key = |light: &Light| {
+        let mut hash = Fingerprint::new();
+        light.signature(&mut hash);
+        hash.finish()
+    };
+    assert_ne!(key(&legacy), key(&soft));
+    assert_ne!(key(&soft), key(&hard));
 }

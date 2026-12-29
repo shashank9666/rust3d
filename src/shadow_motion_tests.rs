@@ -135,6 +135,7 @@ fn moving_slope_box_and_rail_shadows() -> anyhow::Result<()> {
         shadow_source_size: Some(3.0),
         contact_shadow_length: Some(0.30),
         temperature_kelvin: None,
+        spot_inner_cone_deg: None,
         inverse_square_falloff: false,
     });
     let light = slope
@@ -270,6 +271,7 @@ fn cinematic_soft_sun_filter_smooths_camera_motion() -> anyhow::Result<()> {
         shadow_source_size: Some(5.8),
         contact_shadow_length: None,
         temperature_kelvin: None,
+        spot_inner_cone_deg: None,
         inverse_square_falloff: false,
     });
     let direction = Vec3::new(0.25, 0.67, 0.70).normalize();

@@ -7,6 +7,7 @@ pub(super) struct PlayTest {
     old_view_mode: crate::viewport::ViewMode,
     fov: f32,
     course: Option<Run>,
+    success_actor: Option<usize>,
 }
 
 impl Editor {
@@ -20,6 +21,17 @@ impl Editor {
                 return;
             }
         };
+        let mut success_actor = None;
+        if let Some(target) = course.as_ref().and_then(|c| c.challenge.as_ref())
+            .and_then(|c| c.success_motion.as_ref()) {
+            let mut matches = self.project.actors.iter().enumerate().filter(|(_, a)|
+                a.visible && a.scene.is_none() && a.name == target.actor);
+            success_actor = matches.next().map(|(index, _)| index);
+            if success_actor.is_none() || matches.next().is_some() {
+                self.status = (false, format!("Play Test: success motion needs one visible mesh named {}", target.actor));
+                return;
+            }
+        }
         let view = course.as_ref().map_or(view, Course::spawn);
         let landscape = self.project.physics_landscape().map(|(index, _, terrain)| {
             (terrain, self.project.actors[index].transform())
@@ -37,7 +49,7 @@ impl Editor {
         let session = crate::gameplay::PlaySession::new(view, collision, landscape);
         self.transport.pause();
         self.dialogue_preview.stop();
-        self.play_test = Some(PlayTest { session, old_view_mode: self.gpu.active_view_mode(), fov: config.fov_deg, course: course.map(Run::new) });
+        self.play_test = Some(PlayTest { session, old_view_mode: self.gpu.active_view_mode(), fov: config.fov_deg, course: course.map(Run::new), success_actor });
         self.gpu.set_view_mode(crate::viewport::ViewMode::Lit);
     }
 
@@ -55,20 +67,26 @@ impl Editor {
             ui.horizontal_wrapped(|ui| {
                 ui.strong("Play Test");
                 stop |= ui.button("Stop (Esc)").clicked();
-                if ui.button("Respawn").clicked() {
+                let retry = play.course.as_ref().is_some_and(|r| r.phase == Phase::Failed)
+                    && ctx.input(|i| i.focused && i.key_pressed(Key::R));
+                if retry || ui.button("Restart (R after failure)").clicked() {
                     play.session.reset();
                     if let Some(run) = &mut play.course { run.restart(); }
                 }
-                if let Some(run) = &play.course {
-                    ui.label(&run.course.title);
-                    ui.strong(match run.phase {
-                        Phase::Intro => "Intro · Enter to skip",
-                        Phase::Playing => &run.course.objective,
-                        Phase::Outro | Phase::Complete => &run.course.success,
-                    });
-                }
                 ui.label("WASD: walk · Shift: sprint · Right-drag: look · Space: jump");
             });
+            if let Some(run) = &play.course {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(&run.course.title);
+                    if run.course.challenge.is_some() { ui.label("E: interact"); }
+                    ui.strong(match run.phase {
+                        Phase::Intro => "Intro · Enter to skip",
+                        Phase::Playing => run.objective(),
+                        Phase::Outro | Phase::Complete => &run.course.success,
+                        Phase::Failed => run.failure_text().unwrap_or("Try again"),
+                    });
+                });
+            }
         });
         if stop {
             self.gpu.set_view_mode(play.old_view_mode);
@@ -93,8 +111,17 @@ impl Editor {
                         egui::Event::Key { key: Key::Space, pressed: true, repeat: false, .. }));
                     let can_play = play.course.as_ref().is_none_or(|run| run.phase == Phase::Playing);
                     if can_play {
+                        let before = play.session.feet();
                         play.session.tick(i.stable_dt, x, z, glam::Vec2::new(delta.x, delta.y), jump, enabled && mods.shift);
-                        if let Some(run) = &mut play.course { run.check_goal(play.session.feet()); }
+                        let interact = enabled && i.events.iter().any(|event| matches!(event,
+                            egui::Event::Key { key: Key::E, pressed: true, repeat: false, .. }));
+                        if let Some(run) = &mut play.course {
+                            let feet = play.session.feet();
+                            let planar = (feet - before).with_y(0.);
+                            let running = enabled && mods.shift && i.stable_dt > 0.
+                                && planar.length() / i.stable_dt > 4.9;
+                            run.update_play(feet, interact, running, i.stable_dt);
+                        }
                     } else if let Some(run) = &mut play.course {
                         run.update_shot(i.stable_dt, i.key_pressed(Key::Enter));
                     }
@@ -137,9 +164,13 @@ impl Editor {
                 Some((scene, actor.transform()))
             }));
             self.gpu.apply_shadow_tier(performance.shadow_tier);
-            let instances: Vec<_> = self.project.actors.iter().filter_map(|actor| {
+            let offset = play.course.as_ref().map_or(Vec3::ZERO, Run::success_offset);
+            let instances: Vec<_> = self.project.actors.iter().enumerate().filter_map(|(index, actor)| {
                 if !actor.visible || actor.scene.is_some() { return None; }
-                Some(Instance { mesh: self.meshes.get(actor.asset)?, transform: actor.transform(), selected: false })
+                let transform = if Some(index) == play.success_actor {
+                    glam::Mat4::from_translation(offset) * actor.transform()
+                } else { actor.transform() };
+                Some(Instance { mesh: self.meshes.get(actor.asset)?, transform, selected: false })
             }).collect();
             let scale = ctx.pixels_per_point();
             let px = performance.scaled([
@@ -147,7 +178,45 @@ impl Editor {
                 (rect.height() * scale).round().max(1.) as u32,
             ]);
             let image = self.gpu.draw(px, &view, &instances);
-            ui.painter().image(image, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)), C::WHITE);
+            let painter = ui.painter();
+            painter.image(image, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)), C::WHITE);
+            if let Some(run) = &play.course {
+                if run.course.challenge.is_some() {
+                    let center = rect.center();
+                    if run.phase == Phase::Playing {
+                        painter.circle_filled(center, 2., C::WHITE);
+                        if let Some(left) = run.remaining() {
+                            painter.text(rect.right_top() + Vec2::new(-16., 15.),
+                                egui::Align2::RIGHT_TOP, format!("{:.1} s", left),
+                                egui::FontId::monospace(22.), C::from_rgb(255, 154, 126));
+                        }
+                        if let Some(noise) = run.noise_level() {
+                            let left = rect.right_top() + Vec2::new(-126., 44.);
+                            let bar = Rect::from_min_size(left, Vec2::new(110., 5.));
+                            painter.rect_filled(bar, 2., C::from_black_alpha(220));
+                            painter.rect_filled(Rect::from_min_size(left, Vec2::new(110. * noise, 5.)),
+                                2., C::from_rgb(255, 110, 81));
+                            painter.text(left + Vec2::new(0., 8.), egui::Align2::LEFT_TOP,
+                                "RUNNING NOISE", egui::FontId::monospace(11.), C::WHITE);
+                        }
+                        if let Some(prompt) = run.interaction_prompt(play.session.feet()) {
+                            let at = center + Vec2::new(0., 36.);
+                            painter.rect_filled(Rect::from_center_size(at, Vec2::new(
+                                rect.width().min(prompt.chars().count() as f32 * 9. + 52.), 34.)),
+                                5., C::from_black_alpha(200));
+                            painter.text(at, egui::Align2::CENTER_CENTER, format!("E  {prompt}"),
+                                egui::FontId::proportional(16.), C::WHITE);
+                        }
+                    } else if let Some(failure) = (run.phase == Phase::Failed).then(|| run.failure_text()).flatten() {
+                        painter.rect_filled(rect, 0., C::from_black_alpha(190));
+                        painter.text(center - Vec2::new(0., 16.), egui::Align2::CENTER_CENTER,
+                            failure,
+                            egui::FontId::proportional(24.), C::from_rgb(255, 155, 136));
+                        painter.text(center + Vec2::new(0., 17.), egui::Align2::CENTER_CENTER, "R  Retry",
+                            egui::FontId::proportional(17.), C::WHITE);
+                    }
+                }
+            }
         });
         self.play_test = Some(play);
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
@@ -232,6 +301,7 @@ fn relay_course_plays_intro_jumps_barrier_and_reaches_outro() -> anyhow::Result<
         spawn_eye: Vec3::new(0., 1.6, 3.),
         spawn_look_at: Vec3::new(0., 1.45, -8.),
         goal: Vec3::new(0., 0., -8.),
+        challenge: None,
         goal_radius: 0.75,
         intro: vec![
             shot(Vec3::new(8.,5.,7.), Vec3::new(5.,3.8,4.), Vec3::new(0.,1.,-7.), 1.4),

@@ -34,6 +34,69 @@ impl Shot {
     }
 }
 
+/// Optional ordered interactables. The countdown starts after step zero;
+/// the goal is deliberately a separate final interaction.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Challenge {
+    pub seconds: f32,
+    pub steps: Vec<Interaction>,
+    pub exit_prompt: String,
+    pub failed: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub success_motion: Option<SuccessMotion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise: Option<Noise>,
+}
+
+/// An authored mesh translated in world space during the success shot.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SuccessMotion {
+    pub actor: String,
+    pub offset: Vec3,
+    pub seconds: f32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Noise {
+    /// Seconds of sustained running that trigger the listener.
+    pub exposure_seconds: f32,
+    /// Fraction of the exposure meter recovered per quiet second.
+    pub recovery_per_second: f32,
+    pub failure: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Interaction {
+    pub center: Vec3,
+    pub radius: f32,
+    pub objective: String,
+    pub prompt: String,
+}
+
+fn valid_text(text: &str) -> bool {
+    !text.trim().is_empty() && text.chars().count() <= 96 && !text.chars().any(char::is_control)
+}
+
+impl Challenge {
+    fn valid(&self) -> bool {
+        (2. ..=900.).contains(&self.seconds)
+            && (2..=16).contains(&self.steps.len())
+            && valid_text(&self.exit_prompt) && valid_text(&self.failed)
+            && self.success_motion.as_ref().is_none_or(|motion| valid_text(&motion.actor)
+                && motion.offset.is_finite() && motion.offset.length() <= 20.
+                && (0.1..=15.).contains(&motion.seconds))
+            && self.noise.as_ref().is_none_or(|n| (0.3..=20.).contains(&n.exposure_seconds)
+                && (0.05..=4.).contains(&n.recovery_per_second) && valid_text(&n.failure))
+            && self.steps.iter().all(|step| valid_point(step.center)
+                && (0.2..=3.).contains(&step.radius)
+                && valid_text(&step.objective) && valid_text(&step.prompt))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Course {
@@ -44,6 +107,8 @@ pub(crate) struct Course {
     pub spawn_look_at: Vec3,
     pub goal: Vec3,
     pub goal_radius: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub challenge: Option<Challenge>,
     #[serde(default)]
     pub intro: Vec<Shot>,
     #[serde(default)]
@@ -79,15 +144,15 @@ impl Course {
         file.take(LIMIT + 1).read_to_end(&mut bytes)?;
         ensure!(bytes.len() <= LIMIT as usize, "Play course exceeds 32 KB");
         let course: Self = serde_json::from_slice(&bytes).context("Invalid play-course.json")?;
-        let text = |s: &str| !s.trim().is_empty() && s.chars().count() <= 96
-            && !s.chars().any(char::is_control);
-        ensure!(text(&course.title) && text(&course.objective) && text(&course.success)
+        ensure!(valid_text(&course.title) && valid_text(&course.objective) && valid_text(&course.success)
             && [course.spawn_eye, course.spawn_look_at, course.goal].into_iter().all(valid_point)
             && course.spawn_eye.distance(course.spawn_look_at) > 0.1
             && (0.1..=30.).contains(&course.goal_radius)
             && [&course.intro, &course.outro].into_iter().all(|shots|
                 shots.len() <= 8 && shots.iter().all(Shot::valid)),
             "Play course has invalid text, pose, goal, or camera shots");
+        ensure!(course.challenge.as_ref().is_none_or(|c| c.valid() && course.goal_radius <= 3.),
+            "Play course has an invalid timed challenge");
         Ok(Some(course))
     }
 
@@ -100,15 +165,19 @@ pub(crate) struct Run {
     pub course: Course,
     pub phase: Phase,
     time: f32,
+    completed_steps: usize,
+    time_left: Option<f32>,
+    noise_level: f32,
+    heard: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Phase { Intro, Playing, Outro, Complete }
+pub(crate) enum Phase { Intro, Playing, Outro, Complete, Failed }
 
 impl Run {
     pub(crate) fn new(course: Course) -> Self {
         let phase = if course.intro.is_empty() { Phase::Playing } else { Phase::Intro };
-        Self { course, phase, time: 0. }
+        Self { course, phase, time: 0., completed_steps: 0, time_left: None, noise_level: 0., heard: false }
     }
 
     pub(crate) fn update_shot(&mut self, dt: f32, skip: bool) {
@@ -123,10 +192,75 @@ impl Run {
         }
     }
 
-    pub(crate) fn check_goal(&mut self, feet: Vec3) {
-        if self.phase == Phase::Playing && feet.distance(self.course.goal) <= self.course.goal_radius {
-            self.time = 0.;
-            self.phase = if self.course.outro.is_empty() { Phase::Complete } else { Phase::Outro };
+    fn finish(&mut self) {
+        self.time = 0.;
+        self.phase = if self.course.outro.is_empty() { Phase::Complete } else { Phase::Outro };
+    }
+
+    pub(crate) fn objective(&self) -> &str {
+        self.course.challenge.as_ref()
+            .and_then(|c| c.steps.get(self.completed_steps)).map_or(&self.course.objective, |s| &s.objective)
+    }
+
+    pub(crate) fn remaining(&self) -> Option<f32> {
+        self.time_left
+    }
+
+    pub(crate) fn interaction_prompt(&self, feet: Vec3) -> Option<&str> {
+        let challenge = self.course.challenge.as_ref()?;
+        if self.phase != Phase::Playing { return None; }
+        if let Some(step) = challenge.steps.get(self.completed_steps) {
+            (feet.distance(step.center) <= step.radius).then_some(&step.prompt)
+        } else {
+            (feet.distance(self.course.goal) <= self.course.goal_radius).then_some(&challenge.exit_prompt)
+        }
+    }
+
+    pub(crate) fn noise_level(&self) -> Option<f32> {
+        (self.time_left.is_some() && self.course.challenge.as_ref()?.noise.is_some())
+            .then_some(self.noise_level)
+    }
+
+    pub(crate) fn success_offset(&self) -> Vec3 {
+        let Some(motion) = self.course.challenge.as_ref().and_then(|c| c.success_motion.as_ref())
+            else { return Vec3::ZERO; };
+        let t = match self.phase {
+            Phase::Outro => (self.time / motion.seconds).clamp(0., 1.),
+            Phase::Complete => 1.,
+            _ => 0.,
+        };
+        motion.offset * (t * t * (3. - 2. * t))
+    }
+
+    pub(crate) fn failure_text(&self) -> Option<&str> {
+        let challenge = self.course.challenge.as_ref()?;
+        if self.heard { challenge.noise.as_ref().map(|n| n.failure.as_str()) }
+        else { Some(&challenge.failed) }
+    }
+
+    pub(crate) fn update_play(&mut self, feet: Vec3, interact: bool, running: bool, dt: f32) {
+        if self.phase != Phase::Playing { return; }
+        let Some(challenge) = &self.course.challenge else {
+            if feet.distance(self.course.goal) <= self.course.goal_radius { self.finish(); }
+            return;
+        };
+        let dt = if dt.is_finite() { dt.clamp(0., 0.1) } else { 0. };
+        if let Some(left) = &mut self.time_left {
+            // Count focused simulation time, not wall-clock time across a
+            // suspended window or renderer stall.
+            *left = (*left - dt).max(0.);
+            if *left == 0. { self.phase = Phase::Failed; return; }
+            if let Some(noise) = &challenge.noise {
+                let rate = if running { 1. / noise.exposure_seconds } else { -noise.recovery_per_second };
+                self.noise_level = (self.noise_level + dt * rate).clamp(0., 1.);
+                if self.noise_level == 1. { self.heard = true; self.phase = Phase::Failed; return; }
+            }
+        }
+        if interact && self.interaction_prompt(feet).is_some() {
+            if self.completed_steps < challenge.steps.len() {
+                self.completed_steps += 1;
+                self.time_left.get_or_insert(challenge.seconds);
+            } else { self.finish(); }
         }
     }
 
@@ -134,7 +268,7 @@ impl Run {
         let shots = match self.phase {
             Phase::Intro => &self.course.intro,
             Phase::Outro | Phase::Complete => &self.course.outro,
-            Phase::Playing => return None,
+            Phase::Playing | Phase::Failed => return None,
         };
         let mut time = self.time;
         for shot in shots {
@@ -147,12 +281,99 @@ impl Run {
     pub(crate) fn restart(&mut self) {
         self.phase = Phase::Playing;
         self.time = 0.;
+        self.completed_steps = 0;
+        self.time_left = None;
+        self.noise_level = 0.;
+        self.heard = false;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn challenge_course() -> Course {
+        let step = |z| Interaction {
+            center: Vec3::new(0., 0., z), radius: 0.8,
+            objective: format!("Find panel {z}"), prompt: "Use panel".into(),
+        };
+        Course {
+            title: "Night Shift".into(), objective: "Open exit".into(), success: "Escaped".into(),
+            spawn_eye: Vec3::new(0., 1.6, 3.), spawn_look_at: Vec3::new(0., 1.6, 0.),
+            goal: Vec3::new(0., 0., -10.), goal_radius: 0.8, intro: vec![], outro: vec![],
+            challenge: Some(Challenge {
+                seconds: 3., steps: vec![step(1.), step(-5.)], exit_prompt: "Open door".into(),
+                failed: "Out of time".into(),
+                success_motion: Some(SuccessMotion { actor: "Door".into(), offset: Vec3::Y * 2., seconds: 0.5 }),
+                noise: Some(Noise {
+                    exposure_seconds: 0.5, recovery_per_second: 0.5, failure: "It heard you".into(),
+                }),
+            }),
+        }
+    }
+
+    #[test]
+    fn ordered_interactions_and_a_distinct_exit_are_required() {
+        let mut run = Run::new(challenge_course());
+        let first = Vec3::Z;
+        let next = Vec3::Z * -5.;
+        let exit = run.course.goal;
+        run.update_play(exit, true, false, 0.01);
+        run.update_play(next, true, false, 0.01);
+        run.update_play(first, false, false, 0.01);
+        assert_eq!(run.remaining(), None);
+        assert!(run.interaction_prompt(first).is_some());
+        assert!(run.interaction_prompt(next).is_none());
+        run.update_play(first, true, false, 0.01);
+        assert_eq!(run.remaining(), Some(3.));
+        run.update_play(exit, true, false, 0.01);
+        assert_eq!(run.phase, Phase::Playing);
+        run.update_play(next, true, false, 0.01);
+        run.update_play(exit, false, false, 0.01);
+        assert_eq!(run.phase, Phase::Playing);
+        run.update_play(exit, true, false, 0.01);
+        assert_eq!(run.phase, Phase::Complete);
+        assert_eq!(run.success_offset(), Vec3::Y * 2.);
+        run.restart();
+        assert_eq!(run.success_offset(), Vec3::ZERO);
+    }
+
+    #[test]
+    fn running_exposure_and_timeout_fail_separately_and_retry_clears_state() {
+        let mut run = Run::new(challenge_course());
+        run.update_play(Vec3::Z, true, false, 0.);
+        for _ in 0..3 { run.update_play(Vec3::ZERO, false, true, 0.1); }
+        let loud = run.noise_level().unwrap();
+        run.update_play(Vec3::ZERO, false, false, 0.1);
+        assert!(run.noise_level().unwrap() < loud);
+        for _ in 0..5 { run.update_play(Vec3::ZERO, false, true, 0.1); }
+        assert_eq!(run.phase, Phase::Failed);
+        assert_eq!(run.failure_text(), Some("It heard you"));
+        assert!(run.interaction_prompt(Vec3::Z).is_none());
+        run.restart();
+        assert_eq!(run.remaining(), None);
+        assert_eq!(run.noise_level(), None);
+        run.update_play(Vec3::Z, true, false, 0.);
+        for _ in 0..31 { run.update_play(Vec3::ZERO, false, false, 0.1); }
+        assert_eq!(run.phase, Phase::Failed);
+        assert_eq!(run.failure_text(), Some("Out of time"));
+    }
+
+    #[test]
+    fn challenge_config_rejects_bad_parameters_and_keeps_legacy_projects_compatible() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let path = project.path().join(Course::FILE);
+        let mut course = challenge_course();
+        std::fs::write(&path, serde_json::to_vec(&course)?)?;
+        assert!(Course::load(project.path())?.unwrap().challenge.is_some());
+        course.challenge.as_mut().unwrap().noise.as_mut().unwrap().exposure_seconds = 0.;
+        std::fs::write(&path, serde_json::to_vec(&course)?)?;
+        assert!(Course::load(project.path()).is_err());
+        course.challenge = None;
+        std::fs::write(path, serde_json::to_vec(&course)?)?;
+        assert!(Course::load(project.path())?.unwrap().challenge.is_none());
+        Ok(())
+    }
 
     #[test]
     fn course_timing_blocks_goal_before_play_and_cuts_without_blending() {
@@ -162,11 +383,11 @@ mod tests {
         next.eye_from += Vec3::Z * 4.;
         let mut run = Run::new(Course {
             title: "Relay".into(), objective: "Reach relay".into(), success: "Online".into(),
-            spawn_eye: Vec3::Y, spawn_look_at: Vec3::ZERO, goal: Vec3::ZERO, goal_radius: 1.,
+            spawn_eye: Vec3::Y, spawn_look_at: Vec3::ZERO, goal: Vec3::ZERO, goal_radius: 1., challenge: None,
             intro: vec![shot.clone(), next.clone()], outro: vec![shot],
         });
         let start = run.shot_camera().unwrap().eye();
-        run.check_goal(Vec3::ZERO);
+        run.update_play(Vec3::ZERO, false, false, 0.);
         assert_eq!(run.phase, Phase::Intro);
         run.update_shot(0.1, false);
         assert!(run.shot_camera().unwrap().eye().distance(start) > 0.1);
@@ -174,7 +395,7 @@ mod tests {
         assert!(run.shot_camera().unwrap().eye().distance(next.eye_from) < 0.001);
         run.update_shot(0., true);
         assert_eq!(run.phase, Phase::Playing);
-        run.check_goal(Vec3::ZERO);
+        run.update_play(Vec3::ZERO, false, false, 0.);
         assert_eq!(run.phase, Phase::Outro);
         run.update_shot(0.1, false);
         run.update_shot(0.1, false);

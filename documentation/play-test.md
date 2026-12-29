@@ -57,3 +57,11 @@ one of the engine's wgpu backends. Exporting from another host to Windows is
 not an editor feature, and Linux/macOS distribution is not yet supported.
 For developer smoke tests only, `rust3d --play-package path/to/project` can
 start the standalone player directly on a host with a matching Rust3D build.
+
+### Walking pace and camera comfort
+
+A course can optionally set `"movement": {"walk_mps": 1.65, "sprint_mps": 4.0}`.
+Pace is in metres per second. The profile changes the runtime's collision-driven
+movement speed, not the scale of the world. Legacy courses retain their old speeds.
+**Camera sway** can be switched off in Play Test or the packaged player; it changes
+only the view and never changes the player collider, interaction reach, or sprint noise.

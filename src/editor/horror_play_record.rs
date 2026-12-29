@@ -1,6 +1,6 @@
 //! Native editor proof with real key events and full viewport + HUD capture.
 use super::*;
-use crate::game_course::{Challenge, Interaction, Noise, Shot, SuccessMotion};
+use crate::game_course::{Challenge, Interaction, Movement, Noise, Shot, SuccessMotion};
 use egui::{Event, Key, Modifiers};
 
 #[path = "horror_level_fixture.rs"]
@@ -17,8 +17,11 @@ fn horror_sprint_is_heard_then_quiet_retry_escapes() -> anyhow::Result<()> {
     std::fs::create_dir_all(root)?;
     let frames = root.join("frames");
     if recording.is_some() { std::fs::create_dir_all(&frames)?; }
-    let project = horror_level_fixture::stage_horror_level(root, &assets)?;
-    let level = project.root.clone();
+    let existing = std::env::var_os("RUST3D_HORROR_PROJECT").map(PathBuf::from);
+    let level = match existing {
+        Some(ref path) => path.clone(),
+        None => horror_level_fixture::stage_horror_level(root, &assets)?.root,
+    };
     let step = |x, z, objective: &str, prompt: &str| Interaction {
         center: Vec3::new(x, 0., z), radius: 1.62,
         objective: objective.into(), prompt: prompt.into(),
@@ -31,8 +34,9 @@ fn horror_sprint_is_heard_then_quiet_retry_escapes() -> anyhow::Result<()> {
         spawn_look_at: Vec3::new(0., 1.6, -8.),
         goal: Vec3::new(0., 0., -10.5),
         goal_radius: 1.0,
+        movement: Some(Movement { walk_mps: 1.65, sprint_mps: 4.0 }),
         challenge: Some(Challenge {
-            seconds: 9.,
+            seconds: 14.,
             steps: vec![
                 step(2.05, 1.4, "Reset the alarm relay", "Reset alarm relay"),
                 step(-2.05, -5.5, "Restore exit power. Walk quietly.", "Throw breaker"),
@@ -54,21 +58,22 @@ fn horror_sprint_is_heard_then_quiet_retry_escapes() -> anyhow::Result<()> {
             look_at: Vec3::new(0., 1.42, -12.9), seconds: 1.15,
         }],
     };
-    std::fs::write(level.join(Course::FILE), serde_json::to_vec_pretty(&course)?)?;
-    std::fs::write(level.join("project-settings.re5.json"), serde_json::to_vec_pretty(&serde_json::json!({
+    if existing.is_none() {
+        std::fs::write(level.join(Course::FILE), serde_json::to_vec_pretty(&course)?)?;
+        std::fs::write(level.join("project-settings.re5.json"), serde_json::to_vec_pretty(&serde_json::json!({
         "realtime": true, "temporal_aa": false, "msaa4": true, "occlusion": false,
         "screen_percent": null, "draw_distance": null, "fov": 63.0, "exposure": 0.1,
         "filmic": true, "aces_sdr": true, "contrast": 1.02, "saturation": 0.93,
         "vignette": 0.14, "bloom": 0.10, "bloom_threshold": 1.2,
-    }))?)?;
-    drop(project);
+        }))?)?;
+    }
     let project = Project::open_existing(&level)?;
     let gpu = crate::editor::tests::offscreen_gpu()?;
     eprintln!("Last Shift GPU: {:?}", gpu.adapter.get_info());
     let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
-    app.chrome.performance.msaa4 = true;
-    app.chrome.performance.override_percent = Some(100);
-    app.chrome.performance.shadow_tier = 4;
+    app.chrome.performance.msaa4 = recording.is_some();
+    app.chrome.performance.override_percent = Some(if recording.is_some() { 100 } else { 25 });
+    app.chrome.performance.shadow_tier = if recording.is_some() { 4 } else { 0 };
     app.start_play_test();
     anyhow::ensure!(app.play_test.is_some(), "{}", app.status.1);
     let ctx = egui::Context::default();
@@ -90,7 +95,7 @@ fn horror_sprint_is_heard_then_quiet_retry_escapes() -> anyhow::Result<()> {
     let mut quiet_interactions = Vec::new();
     let mut prompt_hold = 0;
     let mut premature_exit_tested = false;
-    for frame in 0..FPS * 12 {
+    for frame in 0..FPS * 26 {
         let play = app.play_test.as_ref().unwrap();
         let run = play.course.as_ref().unwrap();
         let phase = run.phase;

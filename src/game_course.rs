@@ -97,6 +97,17 @@ impl Challenge {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Movement {
+    pub walk_mps: f32,
+    pub sprint_mps: f32,
+}
+
+impl Movement {
+    fn valid(self) -> bool { crate::gameplay::valid_pace(self.walk_mps, self.sprint_mps) }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Course {
@@ -109,6 +120,8 @@ pub(crate) struct Course {
     pub goal_radius: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub challenge: Option<Challenge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub movement: Option<Movement>,
     #[serde(default)]
     pub intro: Vec<Shot>,
     #[serde(default)]
@@ -153,6 +166,7 @@ impl Course {
             "Play course has invalid text, pose, goal, or camera shots");
         ensure!(course.challenge.as_ref().is_none_or(|c| c.valid() && course.goal_radius <= 3.),
             "Play course has an invalid timed challenge");
+        ensure!(course.movement.is_none_or(Movement::valid), "Play course has an invalid walk or sprint pace");
         Ok(Some(course))
     }
 
@@ -200,6 +214,11 @@ impl Run {
     pub(crate) fn objective(&self) -> &str {
         self.course.challenge.as_ref()
             .and_then(|c| c.steps.get(self.completed_steps)).map_or(&self.course.objective, |s| &s.objective)
+    }
+
+    pub(crate) fn running_threshold(&self) -> f32 {
+        self.course.movement.map_or(4.9, |pace|
+            pace.walk_mps + ((pace.sprint_mps - pace.walk_mps) * 0.15).max(0.05))
     }
 
     pub(crate) fn remaining(&self) -> Option<f32> {
@@ -300,7 +319,7 @@ mod tests {
         Course {
             title: "Night Shift".into(), objective: "Open exit".into(), success: "Escaped".into(),
             spawn_eye: Vec3::new(0., 1.6, 3.), spawn_look_at: Vec3::new(0., 1.6, 0.),
-            goal: Vec3::new(0., 0., -10.), goal_radius: 0.8, intro: vec![], outro: vec![],
+            goal: Vec3::new(0., 0., -10.), goal_radius: 0.8, movement: None, intro: vec![], outro: vec![],
             challenge: Some(Challenge {
                 seconds: 3., steps: vec![step(1.), step(-5.)], exit_prompt: "Open door".into(),
                 failed: "Out of time".into(),
@@ -370,8 +389,17 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&course)?)?;
         assert!(Course::load(project.path()).is_err());
         course.challenge = None;
+        course.movement = Some(Movement { walk_mps: 1.65, sprint_mps: 4. });
+        std::fs::write(&path, serde_json::to_vec(&course)?)?;
+        let loaded = Course::load(project.path())?.unwrap();
+        assert!(loaded.challenge.is_none());
+        assert!((loaded.movement.unwrap().walk_mps - 1.65).abs() < 0.0001);
+        course.movement.as_mut().unwrap().sprint_mps = 0.9;
+        std::fs::write(&path, serde_json::to_vec(&course)?)?;
+        assert!(Course::load(project.path()).is_err());
+        course.movement = None;
         std::fs::write(path, serde_json::to_vec(&course)?)?;
-        assert!(Course::load(project.path())?.unwrap().challenge.is_none());
+        assert!(Course::load(project.path())?.unwrap().movement.is_none());
         Ok(())
     }
 
@@ -383,7 +411,7 @@ mod tests {
         next.eye_from += Vec3::Z * 4.;
         let mut run = Run::new(Course {
             title: "Relay".into(), objective: "Reach relay".into(), success: "Online".into(),
-            spawn_eye: Vec3::Y, spawn_look_at: Vec3::ZERO, goal: Vec3::ZERO, goal_radius: 1., challenge: None,
+            spawn_eye: Vec3::Y, spawn_look_at: Vec3::ZERO, goal: Vec3::ZERO, goal_radius: 1., challenge: None, movement: None,
             intro: vec![shot.clone(), next.clone()], outro: vec![shot],
         });
         let start = run.shot_camera().unwrap().eye();

@@ -18,6 +18,56 @@ const HALF_HEIGHT: f32 = 0.85;
 const RADIUS: f32 = 0.28;
 const GRAVITY: f32 = 9.81;
 
+pub(crate) fn valid_pace(walk_mps: f32, sprint_mps: f32) -> bool {
+    (0.5..=6.).contains(&walk_mps) && (walk_mps..=12.).contains(&sprint_mps)
+}
+
+/// A distance-driven, presentation-only gait. No acceleration, angular sway,
+/// or movement is fed back to the collision capsule.
+#[derive(Default)]
+struct CameraSway {
+    enabled: bool,
+    phase: f32,
+    weight: f32,
+    run_mix: f32,
+    previous: glam::Vec2,
+    current: glam::Vec2,
+}
+
+impl CameraSway {
+    fn reset(&mut self) {
+        *self = Self { enabled: self.enabled, ..Self::default() };
+    }
+
+    fn advance(&mut self, speed: f32) {
+        if !self.enabled { return; }
+        self.previous = self.current;
+        // At a 1.65 m/s walk, an 82 cm step gives about 2.0 contacts/s.
+        // At a 4 m/s run, stretch to 1.25 m (3.2 contacts/s). Cap high-speed
+        // cadence so old fast navigation presets don't produce a buzzing view.
+        let run = ((speed - 1.65) / (4. - 1.65)).clamp(0., 1.);
+        let target = if speed > 0.08 { (speed / 1.65).min(1.) } else { 0. };
+        let response = if target > self.weight { 12. } else { 22. };
+        self.weight += (target - self.weight) * (1. - (-response * STEP).exp());
+        if target > 0. {
+            self.run_mix += (run - self.run_mix) * (1. - (-12. * STEP).exp());
+            let step_length = 0.82 + (1.25 - 0.82) * run;
+            let contacts = (speed / step_length).min(3.6);
+            // Full cycle = same foot to same foot, two vertical impulses.
+            self.phase = (self.phase + std::f32::consts::PI * contacts * STEP)
+                .rem_euclid(std::f32::consts::TAU);
+        } else if self.weight < 0.001 {
+            self.phase = 0.;
+            self.weight = 0.;
+            self.run_mix = 0.;
+        }
+        self.current = glam::Vec2::new(
+            self.phase.sin() * (0.009 + 0.005 * self.run_mix),
+            -(2. * self.phase).cos() * (0.014 + 0.010 * self.run_mix),
+        ) * self.weight;
+    }
+}
+
 /// Use the same vertices, cell diagonal and visibility as the rendered Landscape.
 fn landscape_collider(terrain: &crate::landscape::Terrain, world: Mat4) -> Option<Collider> {
     crate::physics::GroundTransform::new(world)?;
@@ -56,6 +106,10 @@ pub(crate) struct PlaySession {
     pitch: f32,
     velocity_y: f32,
     planar_velocity: Vec3,
+    walk_mps: f32,
+    sprint_mps: f32,
+    ground_speed: f32,
+    sway: CameraSway,
     grounded: bool,
     accumulator: f32,
     jump_buffer: f32,
@@ -105,6 +159,8 @@ impl PlaySession {
         let mut session = Self {
             spawn, spawn_feet, fall_limit, position: Vec3::ZERO, yaw: 0., pitch: 0., velocity_y: 0.,
             planar_velocity: Vec3::ZERO,
+            walk_mps: WALK_SPEED, sprint_mps: SPRINT_SPEED, ground_speed: 0.,
+            sway: CameraSway::default(),
             grounded: false, accumulator: 0., jump_buffer: 0.,
             controller: KinematicCharacterController::default(),
             capsule: Capsule::new_y(HALF_HEIGHT - RADIUS, RADIUS),
@@ -123,7 +179,24 @@ impl PlaySession {
         self.accumulator = 0.;
         self.jump_buffer = 0.;
         self.planar_velocity = Vec3::ZERO;
+        self.ground_speed = 0.;
+        self.sway.reset();
     }
+
+    pub(crate) fn set_pace(&mut self, walk_mps: f32, sprint_mps: f32) -> bool {
+        if !valid_pace(walk_mps, sprint_mps) { return false; }
+        self.walk_mps = walk_mps;
+        self.sprint_mps = sprint_mps;
+        true
+    }
+
+    pub(crate) fn set_camera_sway(&mut self, enabled: bool) {
+        if self.sway.enabled != enabled {
+            self.sway = CameraSway { enabled, ..CameraSway::default() };
+        }
+    }
+
+    pub(crate) fn ground_speed(&self) -> f32 { self.ground_speed }
 
     pub(crate) fn feet(&self) -> Vec3 { self.position }
 
@@ -131,7 +204,17 @@ impl PlaySession {
         let mut camera = crate::viewport::OrbitCamera {
             target: Vec3::ZERO, distance: 1., yaw: self.yaw, pitch: self.pitch, roll: 0.,
         };
-        camera.target = self.position + Vec3::Y * EYE_HEIGHT - camera.eye();
+        let sway = if self.sway.enabled {
+            // Interpolate the smooth offset only. The camera's base position
+            // and aim continue to follow the live collision/aim state.
+            let alpha = (self.accumulator / STEP).clamp(0., 1.);
+            let offset = self.sway.previous.lerp(self.sway.current, alpha);
+            let (sin, cos) = self.yaw.sin_cos();
+            Vec3::new(cos, 0., -sin) * offset.x + Vec3::Y * offset.y
+        } else {
+            Vec3::ZERO
+        };
+        camera.target = self.position + Vec3::Y * EYE_HEIGHT + sway - camera.eye();
         camera
     }
 
@@ -139,6 +222,8 @@ impl PlaySession {
         self.accumulator = 0.;
         self.jump_buffer = 0.;
         self.planar_velocity = Vec3::ZERO;
+        self.ground_speed = 0.;
+        self.sway.reset();
     }
 
     pub(crate) fn tick(&mut self, dt: f32, right: f32, forward: f32, look: glam::Vec2, jump: bool, sprint: bool) {
@@ -154,7 +239,7 @@ impl PlaySession {
             .clamp_length_max(1.);
         // Sprint never increases backwards/sideways-only speed or grants an
         // instant midair boost. Normalize diagonal input at both speeds.
-        let speed = if sprint && forward > 0. { SPRINT_SPEED } else { WALK_SPEED };
+        let speed = if sprint && forward > 0. { self.sprint_mps } else { self.walk_mps };
         let desired = direction * speed;
         while self.accumulator + 1e-7 >= STEP {
             self.accumulator = (self.accumulator - STEP).max(0.);
@@ -163,7 +248,7 @@ impl PlaySession {
             } else {
                 AIR_ACCELERATION
             };
-            let air_speed = self.planar_velocity.length().max(WALK_SPEED).min(speed);
+            let air_speed = self.planar_velocity.length().max(self.walk_mps).min(speed);
             let target = if self.grounded { desired } else { direction * air_speed };
             self.planar_velocity += (target - self.planar_velocity).clamp_length_max(acceleration * STEP);
             if self.jump_buffer > 0. && self.grounded {
@@ -173,6 +258,7 @@ impl PlaySession {
             } else {
                 self.jump_buffer = (self.jump_buffer - STEP).max(0.);
             }
+            let was_grounded = self.grounded;
             self.velocity_y = (self.velocity_y - GRAVITY * STEP).max(-35.);
             let offset = self.position + Vec3::Y * HALF_HEIGHT;
             let motion = (self.planar_velocity + Vec3::Y * self.velocity_y) * STEP;
@@ -198,6 +284,14 @@ impl PlaySession {
                 break;
             }
             self.grounded = result.grounded;
+            // Use the solved horizontal displacement, not requested or
+            // pre-collision velocity. A wall stops cadence and footstep noise.
+            self.ground_speed = if was_grounded && self.grounded {
+                moved.x.hypot(moved.z) / STEP
+            } else {
+                0.
+            };
+            self.sway.advance(self.ground_speed);
             if (self.grounded && self.velocity_y < 0.)
                 || (self.velocity_y > 0. && hit_ceiling) {
                 self.velocity_y = 0.;
@@ -215,6 +309,106 @@ mod tests {
         PlaySession::new(OrbitCamera {
             target: Vec3::new(0., EYE_HEIGHT, -1.), distance: 1., yaw: 0., pitch: 0., roll: 0.,
         }, walls, None)
+    }
+
+    fn authored_session(walls: Vec<crate::physics::Body>) -> PlaySession {
+        let mut player = session(walls);
+        assert!(player.set_pace(1.65, 4.));
+        player.set_camera_sway(true);
+        player
+    }
+
+    fn eye_offset(player: &PlaySession) -> Vec3 {
+        player.camera().eye() - (player.feet() + Vec3::Y * EYE_HEIGHT)
+    }
+
+    #[test]
+    fn authored_pace_and_sway_follow_measured_contact_cadence() {
+        for (sprint, expected_speed, expected_contacts) in [(false, 1.65, 2.), (true, 4., 3.2)] {
+            let mut player = authored_session(vec![]);
+            assert!(!player.set_pace(f32::NAN, 4.));
+            assert!(!player.set_pace(1.65, 1.));
+            assert!(!player.set_pace(0.49, 12.));
+            assert!(!player.set_pace(6., 12.01));
+            for _ in 0..120 { player.tick(STEP, 0., 1., glam::Vec2::ZERO, false, sprint); }
+            let mut phase_delta = 0.;
+            let mut max_bob = 0_f32;
+            let start = player.feet();
+            for _ in 0..120 {
+                let phase = player.sway.phase;
+                player.tick(STEP, 0., 1., glam::Vec2::ZERO, false, sprint);
+                phase_delta += (player.sway.phase - phase).rem_euclid(std::f32::consts::TAU);
+                max_bob = max_bob.max(eye_offset(&player).length());
+            }
+            assert!((player.ground_speed() - expected_speed).abs() < 0.02);
+            assert!((player.feet().distance(start) - expected_speed).abs() < 0.02);
+            assert!((phase_delta / std::f32::consts::PI - expected_contacts).abs() < 0.06);
+            assert!((0.012..=0.03).contains(&max_bob), "max sway: {max_bob}");
+            player.set_camera_sway(false);
+            assert!(eye_offset(&player).length() < 0.0001);
+            assert!((player.ground_speed() - expected_speed).abs() < 0.02);
+        }
+        assert!(valid_pace(1.65, 1.65));
+    }
+
+    #[test]
+    fn sway_settles_on_stop_wall_or_jump_and_focus_loss_clears_immediately() {
+        let wall = crate::physics::Body {
+            transform: Mat4::from_translation(Vec3::new(0., 1., -1.5)),
+            bounds_min: Vec3::new(-2., -1., -0.15),
+            bounds_max: Vec3::new(2., 1., 0.15),
+            settings: crate::physics::PhysicsSettings::default(),
+        };
+        let mut blocked = authored_session(vec![wall]);
+        for _ in 0..240 { blocked.tick(STEP, 0., 1., glam::Vec2::ZERO, false, false); }
+        assert!((-1.10..-0.90).contains(&blocked.feet().z), "feet: {:?}", blocked.feet());
+        assert!(blocked.ground_speed() < 0.08);
+        assert!(eye_offset(&blocked).length() < 0.0001);
+
+        let mut player = authored_session(vec![]);
+        for _ in 0..120 { player.tick(STEP, 0., 1., glam::Vec2::ZERO, false, false); }
+        assert!(eye_offset(&player).length() > 0.003);
+        player.tick(STEP, 0., 1., glam::Vec2::ZERO, true, false);
+        assert!(!player.grounded && player.ground_speed() == 0.);
+        for _ in 0..50 { player.tick(STEP, 0., 0., glam::Vec2::ZERO, false, false); }
+        assert!(!player.grounded && eye_offset(&player).length() < 0.0001);
+        for _ in 0..180 { player.tick(STEP, 0., 1., glam::Vec2::ZERO, false, false); }
+        assert!(player.ground_speed() > 1.5 && eye_offset(&player).length() > 0.003);
+        player.clear_input();
+        assert_eq!(player.ground_speed(), 0.);
+        assert!(eye_offset(&player).length() < 0.0001);
+        for _ in 0..60 { player.tick(STEP, 0., 1., glam::Vec2::ZERO, false, false); }
+        for _ in 0..75 { player.tick(STEP, 0., 0., glam::Vec2::ZERO, false, false); }
+        assert!(player.ground_speed() < 0.001 && eye_offset(&player).length() < 0.0001);
+        player.reset();
+        assert!(player.feet().distance(Vec3::ZERO) < 0.0001);
+        assert!(player.sway.enabled && eye_offset(&player).length() < 0.0001);
+    }
+
+    #[test]
+    fn authored_sway_is_fixed_step_and_preserves_aim_and_capsule_motion() {
+        let (mut a, mut b, mut stable) =
+            (authored_session(vec![]), authored_session(vec![]), authored_session(vec![]));
+        stable.set_camera_sway(false);
+        let look = glam::Vec2::new(91., -25.);
+        a.tick(0., 0., 0., look, false, false);
+        b.tick(0., 0., 0., look, false, false);
+        stable.tick(0., 0., 0., look, false, false);
+        for _ in 0..60 {
+            a.tick(STEP * 2., 0.5, 1., glam::Vec2::ZERO, false, false);
+            stable.tick(STEP * 2., 0.5, 1., glam::Vec2::ZERO, false, false);
+        }
+        for _ in 0..120 { b.tick(STEP, 0.5, 1., glam::Vec2::ZERO, false, false); }
+        assert!(a.camera().eye().distance(b.camera().eye()) < 0.0001);
+        assert_eq!(a.feet(), stable.feet());
+        assert_eq!((a.camera().yaw, a.camera().pitch, a.camera().roll),
+                   (stable.camera().yaw, stable.camera().pitch, stable.camera().roll));
+        let before = a.camera().eye();
+        a.tick(STEP * 0.5, 0.5, 1., glam::Vec2::ZERO, false, false);
+        assert_eq!(a.feet(), stable.feet());
+        let interpolated_change = before.distance(a.camera().eye());
+        assert!((0.00001..0.003).contains(&interpolated_change),
+                "half-step sway change: {interpolated_change}");
     }
 
     #[test]

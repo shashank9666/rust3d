@@ -8,6 +8,7 @@ pub(super) struct PlayTest {
     fov: f32,
     course: Option<Run>,
     success_actor: Option<usize>,
+    camera_sway: bool,
 }
 
 impl Editor {
@@ -46,10 +47,14 @@ impl Editor {
                 transform: actor.transform(), bounds_min, bounds_max, settings,
             })
         });
-        let session = crate::gameplay::PlaySession::new(view, collision, landscape);
+        let mut session = crate::gameplay::PlaySession::new(view, collision, landscape);
+        let movement = course.as_ref().and_then(|c| c.movement);
+        if let Some(pace) = movement { session.set_pace(pace.walk_mps, pace.sprint_mps); }
+        let camera_sway = movement.is_some();
+        session.set_camera_sway(camera_sway);
         self.transport.pause();
         self.dialogue_preview.stop();
-        self.play_test = Some(PlayTest { session, old_view_mode: self.gpu.active_view_mode(), fov: config.fov_deg, course: course.map(Run::new), success_actor });
+        self.play_test = Some(PlayTest { session, old_view_mode: self.gpu.active_view_mode(), fov: config.fov_deg, course: course.map(Run::new), success_actor, camera_sway });
         self.gpu.set_view_mode(crate::viewport::ViewMode::Lit);
     }
 
@@ -81,6 +86,10 @@ impl Editor {
                     if let Some(run) = &mut play.course { run.restart(); }
                 }
                 ui.label("WASD: walk · Shift: sprint · Right-drag: look · Space: jump");
+                if ui.checkbox(&mut play.camera_sway, "Camera sway")
+                    .on_hover_text("Disable step-driven camera motion without changing movement").changed() {
+                    play.session.set_camera_sway(play.camera_sway);
+                }
             });
             if let Some(run) = &play.course {
                 ui.horizontal_wrapped(|ui| {
@@ -119,16 +128,12 @@ impl Editor {
                         egui::Event::Key { key: Key::Space, pressed: true, repeat: false, .. }));
                     let can_play = play.course.as_ref().is_none_or(|run| run.phase == Phase::Playing);
                     if can_play {
-                        let before = play.session.feet();
                         play.session.tick(i.stable_dt, x, z, glam::Vec2::new(delta.x, delta.y), jump, enabled && mods.shift);
                         let interact = enabled && i.events.iter().any(|event| matches!(event,
                             egui::Event::Key { key: Key::E, pressed: true, repeat: false, .. }));
                         if let Some(run) = &mut play.course {
-                            let feet = play.session.feet();
-                            let planar = (feet - before).with_y(0.);
-                            let running = enabled && mods.shift && i.stable_dt > 0.
-                                && planar.length() / i.stable_dt > 4.9;
-                            run.update_play(feet, interact, running, i.stable_dt);
+                            let running = enabled && mods.shift && play.session.ground_speed() > run.running_threshold();
+                            run.update_play(play.session.feet(), interact, running, i.stable_dt);
                         }
                     } else if let Some(run) = &mut play.course {
                         run.update_shot(i.stable_dt, i.key_pressed(Key::Enter));
@@ -310,6 +315,7 @@ fn relay_course_plays_intro_jumps_barrier_and_reaches_outro() -> anyhow::Result<
         spawn_look_at: Vec3::new(0., 1.45, -8.),
         goal: Vec3::new(0., 0., -8.),
         challenge: None,
+        movement: None,
         goal_radius: 0.75,
         intro: vec![
             shot(Vec3::new(8.,5.,7.), Vec3::new(5.,3.8,4.), Vec3::new(0.,1.,-7.), 1.4),

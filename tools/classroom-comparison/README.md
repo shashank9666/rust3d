@@ -68,3 +68,14 @@ For a Rust3D-only A/B, use the same GLB and camera samples and set only
 the legacy beam. Use a new output directory and the same fixed exposure
 for both. This setting does not affect the Cycles script. This checks the
 beam's edge, not shadow penumbra or indirect illumination.
+
+## Isolate skylight in the room bake
+
+In a Rust3D-only A/B, keep the mesh, spot, camera, room geometry and display gain
+fixed. Add `room_bake` to copies of `match.json` with the same axis-aligned
+`centre` and `half` vectors in glTF coordinates. Vary only `sky_strength`
+(0 for the existing room bake, a nonnegative relative strength for an upper
+hemisphere). Capture into distinct output directories. This invokes the same
+CPU room bake as the editor. It deliberately bypasses scene authoring and cache
+serialization. Interior geometry that closes off all apertures can yield
+identical lighting; don't increase global fill to hide that outcome.

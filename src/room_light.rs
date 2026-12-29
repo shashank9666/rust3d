@@ -13,7 +13,9 @@ use std::{
     io::{Read, Write},
     path::Path,
 };
-pub(crate) use trace::{bake, Light, MeshInput};
+pub(crate) use trace::{bake_with_sky, Light, MeshInput};
+#[cfg(test)]
+pub(crate) use trace::bake;
 
 pub(crate) const EDGE: u32 = 32;
 pub(crate) const MIPS: u32 = EDGE.ilog2() + 1;

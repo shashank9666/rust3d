@@ -27,6 +27,14 @@ struct Spot {
 }
 
 #[derive(Deserialize)]
+struct RoomBake {
+    centre: Vec3,
+    half: Vec3,
+    #[serde(default)]
+    sky_strength: f32,
+}
+
+#[derive(Deserialize)]
 struct Match {
     width: u32,
     height: u32,
@@ -36,6 +44,7 @@ struct Match {
     frames: Vec<Frame>,
     light: Spot,
     world_strength: Option<f32>,
+    room_bake: Option<RoomBake>,
 }
 
 fn sample_camera(frame: &Frame) -> Result<OrbitCamera> {
@@ -127,6 +136,18 @@ fn native_classroom_motion_capture() -> Result<()> {
     });
     viewport.set_scene_effects([(&spot, pose), (&sky, Mat4::IDENTITY)]);
     viewport.apply_editor_show_flags(false, false, false, 0, 5);
+    if let Some(room) = &setup.room_bake {
+        use crate::room_light::{bake_with_sky, Bounds, Light, MeshInput};
+        let start = Instant::now();
+        let probes = bake_with_sky(
+            &[Bounds { centre: room.centre, half: room.half }],
+            &[MeshInput { mesh: &model, world: Mat4::IDENTITY, tint: Vec3::ONE }],
+            &[Light::from_actor(spot, pose).context("Expected a bakeable spotlight")?],
+            &[Vec3::splat(room.sky_strength)],
+        )?;
+        eprintln!("Room bake took {:.2}s, diffuse DC {:?}", start.elapsed().as_secs_f32(), probes.probes[0].sh[0]);
+        viewport.set_room_lighting(Some(std::sync::Arc::new(probes)));
+    }
     let mesh = viewport.upload(&model);
     let instances = [Instance { mesh: &mesh, transform: Mat4::IDENTITY, selected: false }];
     let size = [setup.width, setup.height];
@@ -149,6 +170,7 @@ fn native_classroom_motion_capture() -> Result<()> {
         "rust3d_inner_cone_deg": setup.light.spot_inner_cone_deg,
         "rust3d_relative_power": setup.light.watts / (4. * std::f32::consts::PI),
         "rust3d_constant_fill": setup.world_strength.unwrap_or(0.16),
+        "rust3d_baked_room_sky_strength": setup.room_bake.as_ref().map(|r| r.sky_strength),
         "notes": "Rust3D intensity is relative; division by 4pi is an approximation, not photometric calibration."
     }))?)?;
     Ok(())

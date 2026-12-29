@@ -148,6 +148,7 @@ impl SceneActorKind {
             K::Volume => SceneActor::Volume(VolumeSettings {
                 size: Vec3::splat(6.),
                 room_lighting: false,
+                room_sky: false,
                 unbound: false,
                 priority: 0.0,
                 blend_weight: 1.0,
@@ -1217,6 +1218,9 @@ pub struct VolumeSettings {
     pub size: Vec3,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) room_lighting: bool,
+    /// Allow static skylight through unoccluded openings when baking this room.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) room_sky: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub unbound: bool,
     #[serde(default)]

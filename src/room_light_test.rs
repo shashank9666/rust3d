@@ -359,3 +359,50 @@ fn two_room_native_bounce_and_rough_reflection() -> Result<()> {
         set.probes.len()*BYTES_PER_CUBE);
     Ok(())
 }
+
+/// The right room's roof deliberately lies beyond the configured probe bounds.
+fn skylight_shell() -> (Mesh, [Bounds; 2]) {
+    let (mut mesh, mut bounds) = shell();
+    mesh.vertices.drain(6..12); // remove only the left roof
+    bounds[1].half.y -= 0.14;
+    // Ceiling is outside the right capture volume, but still blocks sky.
+    (mesh, bounds)
+}
+
+#[test]
+fn room_skylight_bounces_through_opening_but_respects_external_blockers() -> Result<()> {
+    let (mut shell, bounds) = skylight_shell();
+    let sky = Vec3::new(0.60, 1.1, 2.0);
+    let bake = |mesh: &Mesh, colors: &[Vec3]| {
+        bake_with_sky(&bounds, &[MeshInput { mesh, world: Mat4::IDENTITY, tint: Vec3::ONE }],
+            &[], colors)
+    };
+    let is_dark = |probe: &Probe| {
+        probe.sh.iter().flatten().all(|&v| v == 0.) &&
+            probe.mips.iter().flat_map(|(_, texels)| texels.chunks_exact(4))
+                .all(|rgba| rgba[..3] == [0, 0, 0])
+    };
+    let disabled = bake(&shell, &[Vec3::ZERO, sky])?;
+    assert!(disabled.probes.iter().all(is_dark));
+    let enabled = bake(&shell, &[sky, sky])?;
+    assert!(is_dark(&enabled.probes[1]), "a roof just outside the bounds must block skylight");
+    let open = &enabled.probes[0];
+    assert!(open.sh[0][2] > 0.3 && open.sh[0][2] > 2. * open.sh[0][0], "open sky DC {:?}", open.sh[0]);
+    // WebGPU cube layer -Y: these primary rays hit the floor, not the sky.
+    // Positive RGB at the center proves reflected sky, not just a visible aperture.
+    let floor = (3 * EDGE * EDGE + EDGE / 2 * EDGE + EDGE / 2) as usize * 4;
+    let rgb = &open.mips[0].1[floor..floor + 3];
+    eprintln!("Baked floor RGB16F bit patterns: {rgb:?}");
+    assert!(rgb[2] > rgb[0] && rgb[0] > 0);
+    // Cap the window from OUTSIDE the room, not by changing the probe.
+    shell.vertices.extend(quad(
+        CENTRES[0] + Vec3::Y * 1.5, Vec3::X * 2., Vec3::Z * 2., Vec3::splat(0.2),
+    ));
+    let mut sealed_bounds = bounds;
+    sealed_bounds[0].half.y -= 0.14;
+    let sealed = bake_with_sky(&sealed_bounds, &[MeshInput {
+        mesh: &shell, world: Mat4::IDENTITY, tint: Vec3::ONE,
+    }], &[], &[sky, sky])?;
+    assert!(sealed.probes.iter().all(is_dark));
+    Ok(())
+}

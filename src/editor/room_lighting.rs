@@ -28,6 +28,7 @@ struct JobResult {
 
 struct Inputs<'a> {
     bounds: Vec<Bounds>,
+    room_sky: Vec<Vec3>,
     meshes: Vec<(usize, MeshInput<'a>)>,
     lights: Vec<Light>,
     live_key: u64,
@@ -74,7 +75,7 @@ pub(crate) fn run_headless_room_bake(project_path: &std::path::Path) -> Result<(
     let cache_key = inputs.cache_key(&editor.project.root, &editor.project.assets);
     let geometry = inputs.meshes.into_iter().map(|(_, mesh)| mesh).collect::<Vec<_>>();
     let start = std::time::Instant::now();
-    let probes = room_light::bake(&inputs.bounds, &geometry, &inputs.lights)?;
+    let probes = room_light::bake_with_sky(&inputs.bounds, &geometry, &inputs.lights, &inputs.room_sky)?;
     let path = editor.project.level_cache_path("room-lighting.re5cache");
     probes.save(&path, cache_key)?;
     let adapter = state.adapter.get_info();
@@ -95,6 +96,7 @@ impl Editor {
                     .is_some_and(|keys| !keys.is_empty())
         };
         let mut bounds = Vec::new();
+        let mut use_sky = Vec::new();
         for (i, a) in self
             .project
             .actors
@@ -113,6 +115,7 @@ impl Editor {
                     "Room volume must be Static, unanimated, with zero rotation: {}",
                     a.name
                 );
+                use_sky.push(volume.room_sky);
                 bounds.push(Bounds {
                     centre: a.position,
                     half: volume.size * a.effective_scale() * 0.5,
@@ -133,6 +136,7 @@ impl Editor {
         let mut light_slots = 0;
         let mut meshes = Vec::new();
         let mut lights = Vec::new();
+        let mut sky = Vec3::ZERO;
         for (i, a) in self
             .project
             .actors
@@ -142,6 +146,12 @@ impl Editor {
         {
             let world = a.transform();
             if let Some(scene) = a.scene {
+                if let SceneActor::SkyLight(light) = scene {
+                    if a.mobility == Mobility::Static && !animated(i) {
+                        sky = (sky + Vec3::from_array(light.color) * light.intensity)
+                            .clamp(Vec3::ZERO, Vec3::splat(64.));
+                    }
+                }
                 if matches!(
                     scene,
                     SceneActor::DirectionalLight(_)
@@ -201,8 +211,21 @@ impl Editor {
             }
             meshes.push((a.asset, input));
         }
+        let room_sky = use_sky.iter().map(|&enabled| if enabled { sky } else { Vec3::ZERO })
+            .collect::<Vec<_>>();
+        // Legacy caches remain valid when no room opts in. Hidden or dynamic
+        // sky lights don't affect the signature or a baked probe.
+        if use_sky.contains(&true) {
+            hash.integer(0x534b_595f_524f_4f4d);
+            for &sky in &room_sky {
+                for channel in sky.to_array() {
+                    hash.float(channel);
+                }
+            }
+        }
         Ok(Some(Inputs {
             bounds,
+            room_sky,
             meshes,
             lights,
             live_key: hash.finish(),
@@ -257,6 +280,7 @@ impl Editor {
         let cache_key = inputs.cache_key(&self.project.root, &self.project.assets);
         let path = self.project.level_cache_path("room-lighting.re5cache");
         let bounds = inputs.bounds;
+        let room_sky = inputs.room_sky;
         let lights = inputs.lights;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
@@ -270,7 +294,7 @@ impl Editor {
                         tint: *tint,
                     })
                     .collect::<Vec<_>>();
-                let probes = room_light::bake(&bounds, &geometry, &lights);
+                let probes = room_light::bake_with_sky(&bounds, &geometry, &lights, &room_sky);
                 let _ = tx.send(JobResult {
                     live_key,
                     cache_key,
@@ -363,4 +387,58 @@ impl Editor {
             ui.weak("Set Room Lighting on a Bounds Volume in each room.");
         }
     }
+}
+
+#[test]
+#[ignore = "requires the native editor's Details UI and a wgpu adapter"]
+fn skylight_bake_option_reopens_and_tracks_static_sky_changes() -> Result<()> {
+    use crate::project::SceneActorKind;
+    let state = super::tests::offscreen_gpu()?;
+    let dir = tempfile::tempdir()?;
+    let mut app = Editor::from_project(Viewport::new(&state), Project::open(dir.path())?)?;
+    let room = app.project.place_scene_actor(SceneActorKind::Volume, Vec3::ZERO)?;
+    let sky = app.project.place_scene_actor(SceneActorKind::SkyLight, Vec3::ZERO)?;
+    app.project.actors[sky].mobility = Mobility::Static;
+    let Some(SceneActor::Volume(volume)) = &mut app.project.actors[room].scene else { unreachable!() };
+    volume.room_lighting = true;
+    assert!(serde_json::to_value(*volume)?.get("room_sky").is_none());
+    app.selected_actor = Some(room);
+    let ctx = egui::Context::default();
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 900.))),
+            events,
+            ..Default::default()
+        }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| app.actor_details(ui)); });
+    };
+    let config = |app: &Editor| -> Result<(Vec<Vec3>, u64)> {
+        let inputs = app.room_lighting_inputs()?.context("Expected one room volume")?;
+        Ok((inputs.room_sky, inputs.live_key))
+    };
+    let (legacy, original) = config(&app)?;
+    assert_eq!(legacy, [Vec3::ZERO]);
+    draw(&mut app, vec![]);
+    draw(&mut app, vec![]);
+    let pos = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("test-bake-room-sky")))
+        .context("Sky bake Details control must be visible")?.center();
+    for pressed in [true, false] {
+        draw(&mut app, vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE },
+        ]);
+    }
+    let (values, enabled) = config(&app)?;
+    assert!(values[0].min_element() > 0.);
+    assert_ne!(enabled, original);
+    assert!(app.save());
+    let loaded = Project::open_existing(&app.project.root)?;
+    assert!(matches!(loaded.actors[room].scene, Some(SceneActor::Volume(v)) if v.room_lighting && v.room_sky));
+    app.project.actors[sky].visible = false;
+    assert_eq!(config(&app)?.0, [Vec3::ZERO]);
+    assert_ne!(config(&app)?.1, enabled);
+    app.project.actors[sky].visible = true;
+    app.project.actors[sky].mobility = Mobility::Movable;
+    assert_eq!(config(&app)?.0, [Vec3::ZERO]);
+    Ok(())
 }

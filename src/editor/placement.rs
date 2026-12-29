@@ -1326,6 +1326,13 @@ impl Editor {
                 changed |= super::reset_vector_header(ui, "Bounds Size", &mut volume.size, defaults.size);
                 changed |= xyz(ui, &mut volume.size, 0.05..=1000., 0.1, None);
                 changed |= ui.checkbox(&mut volume.room_lighting, "Room Lighting").changed();
+                if volume.room_lighting {
+                    let sky_control = ui.checkbox(&mut volume.room_sky, "Bake Skylight Through Openings")
+                        .on_hover_text("Uses visible Static Sky Lights. Solid geometry blocks the sky; rebuild room lighting after changes.");
+                    changed |= sky_control.changed();
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-bake-room-sky"), sky_control.rect));
+                }
                 ui.small(if volume.room_lighting {
                     "Fit to one room, leave rotation at zero, and separate rooms inside shared walls. Use Build > Bake Room Lighting."
                 } else { "Editor bounds only. Does not affect physics or rendering." });

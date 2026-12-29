@@ -352,6 +352,16 @@ fn direct(bvh: &Bvh<'_>, lights: &[Light], p: Vec3, n: Vec3) -> Vec3 {
         .sum()
 }
 
+/// The volume bounds only scope local reflectors. Real static geometry outside
+/// those bounds still blocks the sky, including walls just beyond a fitted box.
+fn escaped_sky(bvh: &Bvh<'_>, origin: Vec3, ray: Vec3, sky: Vec3) -> Vec3 {
+    if sky == Vec3::ZERO || ray.y <= 0. || bvh.trace(origin, ray, FAR, true).is_some() {
+        Vec3::ZERO
+    } else {
+        sky
+    }
+}
+
 fn secondary_gather(
     bvh: &Bvh<'_>,
     bounds: Bounds,
@@ -359,6 +369,7 @@ fn secondary_gather(
     p: Vec3,
     n: Vec3,
     sample_count: u32,
+    sky: Vec3,
 ) -> Vec3 {
     if sample_count == 0 {
         return Vec3::ZERO;
@@ -380,25 +391,51 @@ fn secondary_gather(
             if color != Vec3::ZERO {
                 incoming += color * direct(bvh, lights, q, qn);
             }
+        } else {
+            incoming += escaped_sky(bvh, origin, ray, sky);
         }
     }
     incoming / sample_count as f32
 }
 
+#[cfg(test)]
 pub(crate) fn bake(
     bounds: &[Bounds],
     inputs: &[MeshInput<'_>],
     lights: &[Light],
 ) -> Result<ProbeSet> {
-    bake_with_secondary_rays(bounds, inputs, lights, SECONDARY_RAYS)
+    bake_with_sky(bounds, inputs, lights, &[])
 }
 
+pub(crate) fn bake_with_sky(
+    bounds: &[Bounds],
+    inputs: &[MeshInput<'_>],
+    lights: &[Light],
+    room_sky: &[Vec3],
+) -> Result<ProbeSet> {
+    bake_impl(bounds, inputs, lights, SECONDARY_RAYS, room_sky)
+}
+
+#[cfg(test)]
 pub(super) fn bake_with_secondary_rays(
     bounds: &[Bounds],
     inputs: &[MeshInput<'_>],
     lights: &[Light],
     secondary_rays: u32,
 ) -> Result<ProbeSet> {
+    bake_impl(bounds, inputs, lights, secondary_rays, &[])
+}
+
+fn bake_impl(
+    bounds: &[Bounds],
+    inputs: &[MeshInput<'_>],
+    lights: &[Light],
+    secondary_rays: u32,
+    room_sky: &[Vec3],
+) -> Result<ProbeSet> {
+    ensure!(room_sky.is_empty() || (room_sky.len() == bounds.len()
+        && room_sky.iter().all(|&c| c.cmpge(Vec3::ZERO).all() && c.cmple(Vec3::splat(64.)).all())),
+        "Invalid per-room skylight");
     validate_bounds(bounds.iter())?;
     let mut faces = Vec::new();
     for input in inputs {
@@ -460,16 +497,18 @@ pub(super) fn bake_with_secondary_rays(
     let bvh = Bvh::new(faces);
     let probes = bounds
         .iter()
-        .map(|&bounds| {
+        .enumerate()
+        .map(|(i, &bounds)| {
+            let sky = room_sky.get(i).copied().unwrap_or(Vec3::ZERO);
             let cap = Cube::capture(EDGE, |ray| {
                 let Some((p, n, color, glow)) = surface_hit(&bvh, bounds, bounds.centre, ray) else {
-                    return Vec3::ZERO;
+                    return escaped_sky(&bvh, bounds.centre, ray, sky);
                 };
                 if color == Vec3::ZERO {
                     return glow;
                 }
                 let irradiance = direct(&bvh, lights, p, n);
-                let indirect = secondary_gather(&bvh, bounds, lights, p, n, secondary_rays);
+                let indirect = secondary_gather(&bvh, bounds, lights, p, n, secondary_rays, sky);
                 glow + color * (irradiance + indirect)
             });
             Probe {

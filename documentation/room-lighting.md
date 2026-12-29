@@ -11,3 +11,19 @@ Move the camera and compare a matte surface with a rough metal surface. The matt
 Room lighting uses the same baked data in the main viewport, camera monitor, Animation Editor and movie rendering. It overrides ambient sky within the volume but does not disable separate direct lights. Existing projects stay unchanged until a room bake is authored. Static scene edits invalidate the current bake; choose **Bake Room Lighting** again. **Clear Room Lighting** removes the derived cache, not the volumes or scene. The cache is level-specific and reloads when the same scene is opened. Project ZIP files include the saved volumes and content, not derived probe data; rebake after extracting a ZIP.
 
 Rust3D supports up to four non-overlapping, axis-aligned rooms. It approximates reflections with a box-projected, roughness-filtered 32×32 HDR cube per room. It does not bounce dynamic light, light through glass, or replace direct shadows. Textures are sampled into a small capture; very thin details may not appear. The nominal six-mip cube payload is 65,520 bytes per room before driver allocation overhead. There is no full-scene real-time GI pass.
+
+## Skylight through openings
+
+For an interior with windows or an open roof, enable **Details > Room Lighting >
+Bake Skylight Through Openings** on its Bounds Volume, add a visible **Static Sky
+Light**, and rebuild. The baker uses its color and intensity as a uniform upper
+hemisphere. It adds that light only in directions not blocked by static geometry,
+including objects outside the volume. Light from the sky can reflect off the
+floor or walls into the probe rather than lifting all shadows uniformly. Rooms
+with the option off keep the old bake. Moving or animated lights don't contribute.
+
+This is baked lighting, not Lumen, a dynamic sky, an HDRI bake, or a glass
+transmission simulation. An open mesh can admit light even where it looks
+closed; alpha-blended geometry is non-occluding. One probe still serves the
+whole volume, so it cannot reproduce the exact brightness falloff from every
+window. The cache size and runtime sampling are unchanged.

@@ -33,3 +33,53 @@ radiator rectangle `[444,187,463,217]` (480×270) went from 0.07583 to
 0.01558 in median scene-linear luminance. The chalkboard remained dark
 (0.01074 to 0.01109 for `[223,116,280,134]`). The two no-bake Sunlit Trail
 shadow-test PNGs were byte-identical before and after the room changes.
+
+## Sponza path-traced reference
+
+Copy `sponza-baked.json` to `match.json` in the capture directory. Keep the
+licensed GLB there as `sponza.glb`. The same Cycles harness accepts either
+native coordinates or authored Blender coordinates. The conversion of falloff
+to a Cycles spotlight uses the cosine start and end of the authored cone.
+Emitter integration, the Rust3D finite-range window, and the background
+response are still different from Cycles.
+
+```sh
+CLASSROOM_WORKDIR="$PWD" CYCLES_ASSET="$PWD/sponza.glb" \
+  CYCLES_MATCH="$PWD/match.json" CYCLES_SPP=96 CYCLES_LINEAR=1 \
+  CYCLES_OUTPUT=cycles-linear blender -b --python-exit-code 3 \
+  -P /absolute/rust3d/tools/classroom-comparison/render_cycles.py
+```
+
+Write the three native captures into `direct/`, `prior/`, and `latest/`.
+Their JSON configurations must be `match-direct.json`, `match-prior.json`,
+and `match-latest.json`. Use the no-bake and current-bake presets, and set
+`room_bake.prior_spatial=true` only in the prior variant. Source geometry,
+camera samples and light setup are shared. Then run:
+
+```sh
+python /absolute/rust3d/tools/environment-lighting/compare_atrium.py "$PWD" proof
+```
+
+The comparator locks a single linear gain to the bright floor in the first
+direct-only Rust3D view, then applies it to both views and all native variants.
+It reports the floor separately from the galleries and far wall. An optional
+Cycles ablation (`CYCLES_FRAMES=1 CYCLES_DIFFUSE_BOUNCES=0` with a fresh
+output folder) measures the sensitivity to diffuse bounces inside the same
+offline renderer; pass that folder with `--no-diffuse-reference`. Direct and
+glossy lighting are still on in that ablation.
+
+### Recorded result
+
+The [registered Sponza result](sponza-reference-results.json) uses the pinned
+asset, two matched camera poses, Cycles CPU at a 96-sample budget with OIDN,
+and native software Vulkan. Mean display RGB deviation across the two views
+was 12.34 codes without a room bake, 12.31 with the prior bake, and 11.19 with
+the normal-aware bake. The comparison rejects mismatched camera/lens/light
+inputs. It does not validate performance or full photometric equivalence.
+
+The darker bake is closer in the right gallery and far wall samples, while
+the left patch lacks light. At the second pose, disabling diffuse bounces in
+Cycles dropped the right-gallery median from 0.002395 to 0.000310 in linear
+luma. The latest native bake's right-gallery patch was still about 1.5×
+that of the full Cycles reference. More global fill is therefore not the
+appropriate lever; resolve diffuse distribution by surface and position.

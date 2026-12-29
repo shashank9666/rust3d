@@ -1,0 +1,123 @@
+{
+  "shared_glb_sha256": "581b0eb4817fb92223412f1be15a39557c115d6555c099ce7f114885fce7f5bd",
+  "asset": "Sponza by Frank Meinl/Crytek, CC BY 3.0, Radiance untextured GLB conversion",
+  "native_linear_gain": 0.33670086097781776,
+  "shared_display_gain": 1.8413971327529404,
+  "floor_anchor_native": 1.1476093530654907,
+  "floor_anchor_cycles": 0.38640105724334717,
+  "regions_px": {
+    "lit_floor_anchor": [
+      222,
+      221,
+      260,
+      248
+    ],
+    "left_gallery": [
+      18,
+      43,
+      57,
+      86
+    ],
+    "right_gallery": [
+      404,
+      74,
+      455,
+      132
+    ],
+    "far_wall": [
+      219,
+      77,
+      270,
+      112
+    ]
+  },
+  "variants": {
+    "cycles": {
+      "region_linear_luma_by_view": [
+        {
+          "lit_floor_anchor": 0.38640105724334717,
+          "left_gallery": 0.045514628291130066,
+          "right_gallery": 0.002574780024588108,
+          "far_wall": 0.0015306962886825204
+        },
+        {
+          "lit_floor_anchor": 0.3866181969642639,
+          "left_gallery": 0.008753226138651371,
+          "right_gallery": 0.002394961193203926,
+          "far_wall": 0.0015161449555307627
+        }
+      ],
+      "mean_display_rgb_mae_codes": 0.0
+    },
+    "direct": {
+      "region_linear_luma_by_view": [
+        {
+          "lit_floor_anchor": 0.38640105724334717,
+          "left_gallery": 0.035259317606687546,
+          "right_gallery": 0.010059831663966179,
+          "far_wall": 0.008558139204978943
+        },
+        {
+          "lit_floor_anchor": 0.3857671916484833,
+          "left_gallery": 0.008558139204978943,
+          "right_gallery": 0.010059831663966179,
+          "far_wall": 0.008558139204978943
+        }
+      ],
+      "mean_display_rgb_mae_codes": 12.336769547325103
+    },
+    "prior": {
+      "region_linear_luma_by_view": [
+        {
+          "lit_floor_anchor": 0.3720057010650635,
+          "left_gallery": 0.04213200882077217,
+          "right_gallery": 0.01443252619355917,
+          "far_wall": 0.011156373657286167
+        },
+        {
+          "lit_floor_anchor": 0.37160104513168335,
+          "left_gallery": 0.016559284180402756,
+          "right_gallery": 0.013783321715891361,
+          "far_wall": 0.011350096203386784
+        }
+      ],
+      "mean_display_rgb_mae_codes": 12.312890946502058
+    },
+    "latest": {
+      "region_linear_luma_by_view": [
+        {
+          "lit_floor_anchor": 0.3720057010650635,
+          "left_gallery": 0.028750967234373093,
+          "right_gallery": 0.0035552135668694973,
+          "far_wall": 0.004766253288835287
+        },
+        {
+          "lit_floor_anchor": 0.37160104513168335,
+          "left_gallery": 0.004019586369395256,
+          "right_gallery": 0.0035429606214165688,
+          "far_wall": 0.0047623226419091225
+        }
+      ],
+      "mean_display_rgb_mae_codes": 11.185689300411523
+    }
+  },
+  "caveat": "Registered visual trend, not photometric validation. Spot evaluation, shadows and sky transport differ.",
+  "cycles_view_1_diffuse_bounce_test": {
+    "lit_floor_anchor": {
+      "full": 0.3866181969642639,
+      "no_diffuse_bounces": 0.37319523096084595
+    },
+    "left_gallery": {
+      "full": 0.008753226138651371,
+      "no_diffuse_bounces": 0.00031990150455385447
+    },
+    "right_gallery": {
+      "full": 0.002394961193203926,
+      "no_diffuse_bounces": 0.0003099021269008517
+    },
+    "far_wall": {
+      "full": 0.0015161449555307627,
+      "no_diffuse_bounces": 0.0002840917441062629
+    }
+  }
+}

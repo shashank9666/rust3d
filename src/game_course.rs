@@ -122,6 +122,8 @@ pub(crate) struct Course {
     pub challenge: Option<Challenge>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub movement: Option<Movement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footstep_gain: Option<f32>,
     #[serde(default)]
     pub intro: Vec<Shot>,
     #[serde(default)]
@@ -167,6 +169,8 @@ impl Course {
         ensure!(course.challenge.as_ref().is_none_or(|c| c.valid() && course.goal_radius <= 3.),
             "Play course has an invalid timed challenge");
         ensure!(course.movement.is_none_or(Movement::valid), "Play course has an invalid walk or sprint pace");
+        ensure!(course.footstep_gain.is_none_or(|gain| (0. ..=1.).contains(&gain)),
+            "Play course footstep gain must be between 0 and 1");
         Ok(Some(course))
     }
 
@@ -319,7 +323,7 @@ mod tests {
         Course {
             title: "Night Shift".into(), objective: "Open exit".into(), success: "Escaped".into(),
             spawn_eye: Vec3::new(0., 1.6, 3.), spawn_look_at: Vec3::new(0., 1.6, 0.),
-            goal: Vec3::new(0., 0., -10.), goal_radius: 0.8, movement: None, intro: vec![], outro: vec![],
+            goal: Vec3::new(0., 0., -10.), goal_radius: 0.8, movement: None, footstep_gain: None, intro: vec![], outro: vec![],
             challenge: Some(Challenge {
                 seconds: 3., steps: vec![step(1.), step(-5.)], exit_prompt: "Open door".into(),
                 failed: "Out of time".into(),
@@ -398,6 +402,10 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&course)?)?;
         assert!(Course::load(project.path()).is_err());
         course.movement = None;
+        course.footstep_gain = Some(1.1);
+        std::fs::write(&path, serde_json::to_vec(&course)?)?;
+        assert!(Course::load(project.path()).is_err());
+        course.footstep_gain = None;
         std::fs::write(path, serde_json::to_vec(&course)?)?;
         assert!(Course::load(project.path())?.unwrap().movement.is_none());
         Ok(())
@@ -411,7 +419,7 @@ mod tests {
         next.eye_from += Vec3::Z * 4.;
         let mut run = Run::new(Course {
             title: "Relay".into(), objective: "Reach relay".into(), success: "Online".into(),
-            spawn_eye: Vec3::Y, spawn_look_at: Vec3::ZERO, goal: Vec3::ZERO, goal_radius: 1., challenge: None, movement: None,
+            spawn_eye: Vec3::Y, spawn_look_at: Vec3::ZERO, goal: Vec3::ZERO, goal_radius: 1., challenge: None, movement: None, footstep_gain: None,
             intro: vec![shot.clone(), next.clone()], outro: vec![shot],
         });
         let start = run.shot_camera().unwrap().eye();

@@ -9,6 +9,7 @@ pub(super) struct PlayTest {
     course: Option<Run>,
     success_actor: Option<usize>,
     camera_sway: bool,
+    footsteps: Option<crate::audio::steps::StepPlayer>,
 }
 
 impl Editor {
@@ -52,9 +53,11 @@ impl Editor {
         if let Some(pace) = movement { session.set_pace(pace.walk_mps, pace.sprint_mps); }
         let camera_sway = movement.is_some();
         session.set_camera_sway(camera_sway);
+        let footsteps = course.as_ref().and_then(|c| c.footstep_gain)
+            .filter(|gain| *gain > 0.).map(crate::audio::steps::StepPlayer::new);
         self.transport.pause();
         self.dialogue_preview.stop();
-        self.play_test = Some(PlayTest { session, old_view_mode: self.gpu.active_view_mode(), fov: config.fov_deg, course: course.map(Run::new), success_actor, camera_sway });
+        self.play_test = Some(PlayTest { session, old_view_mode: self.gpu.active_view_mode(), fov: config.fov_deg, course: course.map(Run::new), success_actor, camera_sway, footsteps });
         self.gpu.set_view_mode(crate::viewport::ViewMode::Lit);
     }
 
@@ -84,6 +87,7 @@ impl Editor {
                 if retry || restart {
                     play.session.reset();
                     if let Some(run) = &mut play.course { run.restart(); }
+                    if let Some(audio) = &mut play.footsteps { audio.stop(); }
                 }
                 ui.label("WASD: walk · Shift: sprint · Right-drag: look · Space: jump");
                 if ui.checkbox(&mut play.camera_sway, "Camera sway")
@@ -101,6 +105,13 @@ impl Editor {
                         Phase::Outro | Phase::Complete => &run.course.success,
                         Phase::Failed => run.failure_text().unwrap_or("Try again"),
                     });
+                    if let Some(audio) = &mut play.footsteps {
+                        let toggle = ui.add_enabled(cfg!(windows) && audio.error.is_none(),
+                            egui::Checkbox::new(&mut audio.enabled, "Footsteps"));
+                        let toggle = toggle.on_disabled_hover_text(audio.error.as_deref()
+                            .unwrap_or("Native footstep output currently requires Windows"));
+                        if toggle.changed() && !audio.enabled { audio.stop(); }
+                    }
                 });
             }
         });
@@ -135,12 +146,20 @@ impl Editor {
                             let running = enabled && mods.shift && play.session.ground_speed() > run.running_threshold();
                             run.update_play(play.session.feet(), interact, running, i.stable_dt);
                         }
+                        let contact = play.session.take_step_contact();
+                        if let Some(audio) = &mut play.footsteps {
+                            if play.course.as_ref().is_some_and(|run| run.phase != Phase::Playing) {
+                                audio.stop();
+                            } else if let Some(speed) = contact { audio.play(speed); }
+                        }
                     } else if let Some(run) = &mut play.course {
+                        if let Some(audio) = &mut play.footsteps { audio.stop(); }
                         run.update_shot(i.stable_dt, i.key_pressed(Key::Enter));
                     }
                 });
             } else {
                 play.session.clear_input();
+                if let Some(audio) = &mut play.footsteps { audio.stop(); }
             }
 
             let view = play.course.as_ref().and_then(Run::shot_camera).unwrap_or_else(|| play.session.camera());
@@ -316,6 +335,7 @@ fn relay_course_plays_intro_jumps_barrier_and_reaches_outro() -> anyhow::Result<
         goal: Vec3::new(0., 0., -8.),
         challenge: None,
         movement: None,
+        footstep_gain: None,
         goal_radius: 0.75,
         intro: vec![
             shot(Vec3::new(8.,5.,7.), Vec3::new(5.,3.8,4.), Vec3::new(0.,1.,-7.), 1.4),

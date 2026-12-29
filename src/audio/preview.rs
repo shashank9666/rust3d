@@ -81,6 +81,15 @@ impl Preview {
     pub fn output_is_open(&self) -> bool { self.output.is_some() }
 }
 
+#[cfg(windows)]
+pub(super) struct OneShot { _output: Output }
+
+#[cfg(windows)]
+pub(super) fn play_mono(rate: u32, bytes: Vec<u8>) -> Result<OneShot> {
+    let output = Output::open(Pcm { rate, channels: 1, bytes })?;
+    Ok(OneShot { _output: output })
+}
+
 struct Pcm { rate: u32, channels: u16, bytes: Vec<u8> }
 fn packet(root: &Path, sequence: &crate::sequence::Sequence, assembled: Option<&[crate::sequence::Shot]>,
     frame: f64, grain: bool, cache: &mut AudioCache) -> Result<Option<Pcm>> {

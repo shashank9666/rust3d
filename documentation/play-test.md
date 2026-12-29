@@ -65,3 +65,16 @@ Pace is in metres per second. The profile changes the runtime's collision-driven
 movement speed, not the scale of the world. Legacy courses retain their old speeds.
 **Camera sway** can be switched off in Play Test or the packaged player; it changes
 only the view and never changes the player collider, interaction reach, or sprint noise.
+
+### Footstep effects
+
+Add `"footstep_gain": 0.72` at the top level of `play-course.json` to enable
+the built-in heel/sole effects (0 is silent; 1 is full level). Existing courses
+without this setting stay silent. Footstep contacts follow actual grounded
+motion, not held keys, and use the same cadence whether **Camera sway** is on
+or off. They stop when the player stands still, pushes against a wall, or is
+airborne. The **Footsteps** checkbox mutes them during the current session.
+Focus loss, cutscenes, restart, and exit cancel pending effects. Native audio
+output currently uses the Windows default sound device, without changing its
+volume or requiring an external player. Linux still runs the same simulation
+and can render the test PCM to a file; it does not play these effects live.

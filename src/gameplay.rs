@@ -39,9 +39,9 @@ impl CameraSway {
         *self = Self { enabled: self.enabled, ..Self::default() };
     }
 
-    fn advance(&mut self, speed: f32) {
-        if !self.enabled { return; }
+    fn advance(&mut self, speed: f32) -> bool {
         self.previous = self.current;
+        let mut contact = false;
         // At a 1.65 m/s walk, an 82 cm step gives about 2.0 contacts/s.
         // At a 4 m/s run, stretch to 1.25 m (3.2 contacts/s). Cap high-speed
         // cadence so old fast navigation presets don't produce a buzzing view.
@@ -54,17 +54,22 @@ impl CameraSway {
             let step_length = 0.82 + (1.25 - 0.82) * run;
             let contacts = (speed / step_length).min(3.6);
             // Full cycle = same foot to same foot, two vertical impulses.
-            self.phase = (self.phase + std::f32::consts::PI * contacts * STEP)
-                .rem_euclid(std::f32::consts::TAU);
+            let next = self.phase + std::f32::consts::PI * contacts * STEP;
+            contact = (next / std::f32::consts::PI).floor()
+                > (self.phase / std::f32::consts::PI).floor();
+            self.phase = next.rem_euclid(std::f32::consts::TAU);
         } else if self.weight < 0.001 {
             self.phase = 0.;
             self.weight = 0.;
             self.run_mix = 0.;
         }
-        self.current = glam::Vec2::new(
-            self.phase.sin() * (0.009 + 0.005 * self.run_mix),
-            -(2. * self.phase).cos() * (0.014 + 0.010 * self.run_mix),
-        ) * self.weight;
+        if self.enabled {
+            self.current = glam::Vec2::new(
+                self.phase.sin() * (0.009 + 0.005 * self.run_mix),
+                -(2. * self.phase).cos() * (0.014 + 0.010 * self.run_mix),
+            ) * self.weight;
+        }
+        contact
     }
 }
 
@@ -109,6 +114,7 @@ pub(crate) struct PlaySession {
     walk_mps: f32,
     sprint_mps: f32,
     ground_speed: f32,
+    step_contact: Option<f32>,
     sway: CameraSway,
     grounded: bool,
     accumulator: f32,
@@ -159,7 +165,7 @@ impl PlaySession {
         let mut session = Self {
             spawn, spawn_feet, fall_limit, position: Vec3::ZERO, yaw: 0., pitch: 0., velocity_y: 0.,
             planar_velocity: Vec3::ZERO,
-            walk_mps: WALK_SPEED, sprint_mps: SPRINT_SPEED, ground_speed: 0.,
+            walk_mps: WALK_SPEED, sprint_mps: SPRINT_SPEED, ground_speed: 0., step_contact: None,
             sway: CameraSway::default(),
             grounded: false, accumulator: 0., jump_buffer: 0.,
             controller: KinematicCharacterController::default(),
@@ -180,6 +186,7 @@ impl PlaySession {
         self.jump_buffer = 0.;
         self.planar_velocity = Vec3::ZERO;
         self.ground_speed = 0.;
+        self.step_contact = None;
         self.sway.reset();
     }
 
@@ -192,11 +199,19 @@ impl PlaySession {
 
     pub(crate) fn set_camera_sway(&mut self, enabled: bool) {
         if self.sway.enabled != enabled {
-            self.sway = CameraSway { enabled, ..CameraSway::default() };
+            self.sway.enabled = enabled;
+            self.sway.previous = glam::Vec2::ZERO;
+            self.sway.current = glam::Vec2::ZERO;
         }
     }
 
     pub(crate) fn ground_speed(&self) -> f32 { self.ground_speed }
+
+    /// At most one contact per bounded simulation update. Render frequency
+    /// and the accessibility camera toggle cannot create or duplicate it.
+    pub(crate) fn take_step_contact(&mut self) -> Option<f32> {
+        self.step_contact.take()
+    }
 
     pub(crate) fn feet(&self) -> Vec3 { self.position }
 
@@ -223,10 +238,12 @@ impl PlaySession {
         self.jump_buffer = 0.;
         self.planar_velocity = Vec3::ZERO;
         self.ground_speed = 0.;
+        self.step_contact = None;
         self.sway.reset();
     }
 
     pub(crate) fn tick(&mut self, dt: f32, right: f32, forward: f32, look: glam::Vec2, jump: bool, sprint: bool) {
+        self.step_contact = None;
         if look.is_finite() {
             self.yaw = (self.yaw - look.x * 0.003).rem_euclid(std::f32::consts::TAU);
             self.pitch = (self.pitch + look.y * 0.003).clamp(-1.5, 1.5);
@@ -291,7 +308,7 @@ impl PlaySession {
             } else {
                 0.
             };
-            self.sway.advance(self.ground_speed);
+            if self.sway.advance(self.ground_speed) { self.step_contact = Some(self.ground_speed); }
             if (self.grounded && self.velocity_y < 0.)
                 || (self.velocity_y > 0. && hit_ceiling) {
                 self.velocity_y = 0.;

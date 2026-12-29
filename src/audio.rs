@@ -1,5 +1,6 @@
 //! Bounded, portable PCM dialogue and layered audio sections.
 pub(crate) mod preview;
+pub(crate) mod steps;
 use crate::sequence::{MAX_LAST_FRAME, RATES};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};

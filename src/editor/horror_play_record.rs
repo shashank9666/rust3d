@@ -35,6 +35,7 @@ fn horror_sprint_is_heard_then_quiet_retry_escapes() -> anyhow::Result<()> {
         goal: Vec3::new(0., 0., -10.5),
         goal_radius: 1.0,
         movement: Some(Movement { walk_mps: 1.65, sprint_mps: 4.0 }),
+        footstep_gain: Some(0.72),
         challenge: Some(Challenge {
             seconds: 14.,
             steps: vec![

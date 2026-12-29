@@ -404,3 +404,7 @@ fn relay_course_plays_intro_jumps_barrier_and_reaches_outro() -> anyhow::Result<
 #[cfg(test)]
 #[path = "outdoor_play_record.rs"]
 mod outdoor_play_record;
+
+#[cfg(test)]
+#[path = "horror_play_record.rs"]
+mod horror_play_record;

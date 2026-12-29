@@ -330,3 +330,7 @@ fn relay_course_plays_intro_jumps_barrier_and_reaches_outro() -> anyhow::Result<
     eprintln!("Relay completed in {} recorded frames. Jump peak {peak:.3} m.", phases.len());
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "outdoor_play_record.rs"]
+mod outdoor_play_record;

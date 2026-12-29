@@ -477,23 +477,25 @@ struct MaterialPalette {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct TextureSamplerKey([u8; 5]);
+struct TextureSamplerKey([u8; 6]);
 
 impl TextureSamplerKey {
-    fn for_map(map: &TextureMap) -> Self {
+    fn for_map(map: &TextureMap, anisotropy: u8) -> Self {
         let wrap = |mode| match mode {
             Wrap::Clamp => 0,
             Wrap::Repeat => 1,
             Wrap::Mirror => 2,
         };
+        let trilinear = map.min_linear && map.mag_linear && map.mip_linear == Some(true);
+        let anisotropy = if trilinear { anisotropy } else { 1 };
         Self([
             wrap(map.wrap_u), wrap(map.wrap_v), u8::from(map.min_linear),
-            u8::from(map.mag_linear), u8::from(map.mip_linear == Some(true)),
+            u8::from(map.mag_linear), u8::from(map.mip_linear == Some(true)), anisotropy,
         ])
     }
 
     fn descriptor(&self) -> wgpu::SamplerDescriptor<'static> {
-        let [u, v, min, mag, mip] = self.0;
+        let [u, v, min, mag, mip, anisotropy] = self.0;
         let address = |mode| match mode {
             1 => wgpu::AddressMode::Repeat,
             2 => wgpu::AddressMode::MirrorRepeat,
@@ -510,6 +512,7 @@ impl TextureSamplerKey {
             min_filter: filter(min),
             mag_filter: filter(mag),
             mipmap_filter: filter(mip),
+            anisotropy_clamp: u16::from(anisotropy),
             ..Default::default()
         }
     }
@@ -520,8 +523,9 @@ struct MaterialResources {
     white: wgpu::TextureView,
     flat_normal: wgpu::TextureView,
     sampler: wgpu::Sampler,
-    // State space is 3×3 wrap modes and three binary filters (72 entries).
-    // Share sampler objects per device; it does not bypass DX12 bind-group limits.
+    // Anisotropy adds at most one trilinear entry per wrap pair. Samplers
+    // remain shared; this does not add a texture or a render pass.
+    anisotropy: u8,
     samplers: std::cell::RefCell<std::collections::HashMap<TextureSamplerKey, wgpu::Sampler>>,
     texture_meter: crate::texture_telemetry::TextureMeter,
 }
@@ -537,7 +541,7 @@ struct MaterialData {
 }
 
 impl MaterialResources {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, anisotropy: u8) -> Self {
         let pairs = (0..5).flat_map(|i| {
             [
                 wgpu::BindGroupLayoutEntry {
@@ -586,6 +590,7 @@ impl MaterialResources {
                 false,
             ),
             sampler: device.create_sampler(&Default::default()),
+            anisotropy,
             samplers: Default::default(),
             texture_meter: Default::default(),
         }
@@ -720,7 +725,10 @@ impl MaterialResources {
                             view
                         })
                         .clone();
-                    let key = TextureSamplerKey::for_map(map);
+                    // Preserve the filter and mip coverage of masked and blended materials.
+                    let anisotropy = if mat.alpha_cutoff.is_none() && !mat.alpha_blend
+                        && image.width.max(image.height) > 1 { self.anisotropy } else { 1 };
+                    let key = TextureSamplerKey::for_map(map, anisotropy);
                     let sampler = self.samplers.borrow_mut().entry(key)
                         .or_insert_with(|| device.create_sampler(&key.descriptor())).clone();
                     return (view, sampler, true);
@@ -3072,7 +3080,9 @@ impl Viewport {
             bind_group_layouts: &[&camera_layout],
             push_constant_ranges: &[],
         }));
-        let mut materials = MaterialResources::new(device, &state.queue);
+        let anisotropy = if state.adapter.get_downlevel_capabilities().flags
+            .contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING) { 4 } else { 1 };
+        let mut materials = MaterialResources::new(device, &state.queue, anisotropy);
         if let Some(s) = seed {
             materials.layout = s.material_layout.clone();
         }
@@ -5026,14 +5036,21 @@ mod tests {
                                 image: image.clone(), tex_coord: 0, uv_transform: glam::Affine2::IDENTITY,
                                 wrap_u, wrap_v, min_linear, mag_linear, mip_linear: Some(linear),
                             };
-                            let key = TextureSamplerKey::for_map(&map);
+                            let key = TextureSamplerKey::for_map(&map, 1);
+                            let enhanced = TextureSamplerKey::for_map(&map, 4);
+                            if min_linear && mag_linear && linear {
+                                assert_ne!(enhanced, key);
+                                assert_eq!(enhanced.descriptor().anisotropy_clamp, 4);
+                            } else {
+                                assert_eq!(enhanced, key, "authored filters must not change");
+                            }
                             let desc = key.descriptor();
                             assert!(keys.insert(key));
                             assert_eq!((desc.address_mode_u, desc.address_mode_v), (address_u, address_v));
                             assert_eq!((desc.min_filter, desc.mag_filter, desc.mipmap_filter), (min, mag, mip));
                             if !linear {
                                 map.mip_linear = None;
-                                assert_eq!(key, TextureSamplerKey::for_map(&map));
+                                assert_eq!(key, TextureSamplerKey::for_map(&map, 4));
                             }
                         }
                     }
@@ -6154,6 +6171,66 @@ mod tests {
         Ok(())
     }
 
+
+    #[test]
+    #[ignore = "requires a wgpu adapter with anisotropic filtering"]
+    fn oblique_trilinear_material_preserves_cross_slope_texture_detail() {
+        let state = gpu_fixture();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/import/material-panels.glb");
+        let mut material = crate::import::load(&fixture).unwrap().materials[0].clone();
+        material.base_color = [1.; 4];
+        material.unlit = true;
+        material.alpha_blend = false;
+        material.alpha_cutoff = None;
+        material.emissive = [0.; 3];
+        material.emissive_texture = None;
+        let map = material.base_color_texture.as_mut().unwrap();
+        map.image = std::sync::Arc::new(ImportedImage {
+            name: "Oblique filter witness".into(), width: 256, height: 256,
+            rgba: (0..256 * 256).flat_map(|i| {
+                let level = if i / 256 / 3 % 2 == 0 { 18 } else { 237 };
+                [level, level, level, 255]
+            }).collect(),
+        });
+        map.min_linear = true;
+        map.mag_linear = true;
+        map.mip_linear = Some(true);
+        let mesh = Mesh {
+            vertices: [
+                [-2.,-2.,0.],[2.,-2.,0.],[2.,2.,0.],
+                [-2.,-2.,0.],[2.,2.,0.],[-2.,2.,0.],
+            ].into_iter().map(|position| Vertex {
+                position, normal:[0.,0.,1.], color:[1.;3],
+            }).collect(),
+            uvs: [[0.,0.],[1.,0.],[1.,1.],[0.,0.],[1.,1.],[0.,1.]].into_iter()
+                .map(|base| TexCoords { base, ..Default::default() }).collect(),
+            primitives: vec![Primitive { first: 0, count: 6, material: 0 }],
+            materials: vec![material],
+            ..Mesh::default()
+        };
+        let mut v = Viewport::new_capture(&state);
+        v.show_grid = false;
+        assert_eq!(v.materials.anisotropy, 4);
+        eprintln!("Material filtering adapter: {:?}", state.adapter.get_info());
+        let filtered = v.upload(&mesh);
+        v.materials.anisotropy = 1;
+        let ordinary = v.upload(&mesh);
+        let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 1.28, pitch: 0., roll: 0., };
+        let signal = |v: &mut Viewport, mesh| {
+            let size = [128, 128];
+            v.render_movie_sample(size, &camera, &[Instance { mesh, transform: Mat4::IDENTITY, selected: false }], None);
+            let mut rgba = Vec::new();
+            v.read_rgba(size, &mut None, &mut rgba).unwrap();
+            let values = (48..80).map(|y| f32::from(rgba[(y * 128 + 64) * 4]));
+            let values = values.collect::<Vec<_>>();
+            values.windows(2).map(|w| (w[1] - w[0]).abs()).sum::<f32>()
+        };
+        let base = signal(&mut v, &ordinary);
+        let enhanced = signal(&mut v, &filtered);
+        eprintln!("Interior stripe contrast, trilinear -> anisotropic: {base:.2} -> {enhanced:.2}");
+        assert!(enhanced > base * 1.15 + 20., "oblique stripes should retain more contrast");
+    }
 
     #[test]
     #[ignore = "requires a wgpu adapter; measures imported texture minification"]

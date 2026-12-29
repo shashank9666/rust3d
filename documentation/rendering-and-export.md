@@ -43,6 +43,8 @@ Open **Visibility & Anti-Aliasing** in the viewport performance menu and enable 
 
 This filter is preview-only and skips views using depth of field. It does not round mesh corners, fix faceted normals, or stabilize all textures during motion. Use geometry bevels or corrected normals for shape and shading problems; use **125% Render Scale** for spatial supersampling on export.
 
+Opaque trilinear material textures use up to 4× anisotropic filtering on supported adapters, preserving more detail at grazing angles in preview and export. Nearest, non-mipmapped, masked, and blended materials retain their existing filtering. This is separate from silhouette and shadow anti-aliasing.
+
 Choose **4× Hardware MSAA** under **Default Viewport** to save it as the project's viewport default. It is exclusive with stationary temporal AA and the spatial edge filters in the viewport. On an unsupported adapter the saved preference is retained but the viewport uses single-sample rendering. The **Movie Export** MSAA setting is separate.
 
 Under **Rendering → Default Postprocessing**, project defaults also cover auto-exposure strength and EV bounds, screen-space reflections and maximum roughness, lens dirt, and outline intensity. Cameras and bounded Post Process Volumes can override these defaults. Lens dirt requires bloom; SSR only reflects visible screen data.

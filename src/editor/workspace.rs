@@ -761,6 +761,12 @@ impl Editor {
                         self.transport.seek(0);
                         self.pose_draft = None;
                     }
+                    let play_test = ui.button("Play Test").on_hover_text("Walk the current level without changing actors or Sequencer keys");
+                    record(ui, "test-workspace-play-test", &play_test);
+                    if play_test.clicked() {
+                        self.start_play_test();
+                        ctx.request_repaint();
+                    }
                     ui.separator();
                     if icon_action(
                         ui,

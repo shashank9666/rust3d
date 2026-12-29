@@ -22,6 +22,7 @@
 | [Widget Blueprint Studio](widget-blueprints.md) | Widget layout, visual scripting and interactive preview |
 | [UE5 gap checklist progress](ue5-gap-progress.md) | Original checklist, verified items, remaining work |
 | [Production readiness](production-readiness.md) | Prioritized cinematic release gates and acceptance checks |
+| [Play Test](play-test.md) | First-person gameplay preview, controls, and collision scope |
 | [Architecture and testing](development.md) | Source map, build checks and contributions |
 | [Licensing and assets](licensing.md) | License scope and third-party notices |
 

@@ -23,6 +23,7 @@ mod modeling;
 mod mouth;
 mod particles;
 mod physics;
+mod gameplay;
 mod pose_ik;
 mod pose_library;
 mod project;

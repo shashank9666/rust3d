@@ -66,30 +66,49 @@ fn rotation(rigid: &RigidBody) -> Quat {
     Quat::from_xyzw(q.i, q.j, q.k, q.w).normalize()
 }
 
+// Match the cinematic collider dimensions and orientation without creating
+// dynamic rigid bodies or exposing their mutable state to a play session.
+pub(crate) fn fixed_play_collider(body: &Body) -> Option<Collider> {
+    if body.settings.enabled { return None; }
+    let (pose, shape) = collision_proxy(body)?;
+    Some(ColliderBuilder::new(shape).position(pose).build())
+}
+
+fn collision_proxy(body: &Body) -> Option<(Isometry<Real>, SharedShape)> {
+    use super::ColliderShape::*;
+    let proxy = State::from_body(body)?;
+    let legacy = body.settings.collider == LegacyBox;
+    let (scale, rot, _) = body.transform.to_scale_rotation_translation();
+    if !legacy && (!scale.is_finite() || scale.abs().min_element() < 1e-6 || !rot.is_finite()) {
+        return None;
+    }
+    let half = if legacy { proxy.half } else {
+        ((body.bounds_max - body.bounds_min) * 0.5 * scale.abs()).max(Vec3::splat(0.005))
+    };
+    let rotation = if legacy { UnitQuaternion::identity() } else {
+        UnitQuaternion::new_normalize(Quaternion::new(rot.w, rot.x, rot.y, rot.z))
+    };
+    let shape = match body.settings.collider {
+        LegacyBox | Box => SharedShape::cuboid(half.x, half.y, half.z),
+        Sphere => SharedShape::ball(half.max_element()),
+        Capsule => {
+            let radius = half.x.min(half.z).min(half.y);
+            SharedShape::capsule_y((half.y - radius).max(0.0001), radius)
+        }
+    };
+    Some((Isometry::from_parts(Translation3::from(to_vector(proxy.center)), rotation), shape))
+}
+
 impl RigidPlayback {
     pub(super) fn new(inputs: &[(usize, Body)]) -> Self {
         use super::ColliderShape::*;
         let mut world = World::new();
         let shapes = inputs.iter().map(|(_, body)| {
-            let proxy = State::from_body(body)?;
+            let (pose, shared_shape) = collision_proxy(body)?;
             let settings = body.settings;
             let legacy = settings.collider == LegacyBox;
-            let (scale, rot, _) = body.transform.to_scale_rotation_translation();
-            if !legacy && (!scale.is_finite() || scale.abs().min_element() < 1e-6 || !rot.is_finite()) {
-                return None;
-            }
+            let (scale, _, _) = body.transform.to_scale_rotation_translation();
             let local_center = (body.bounds_min + body.bounds_max) * 0.5;
-            let half = if legacy {
-                proxy.half
-            } else {
-                ((body.bounds_max - body.bounds_min) * 0.5 * scale.abs()).max(Vec3::splat(0.005))
-            };
-            let position = Translation3::from(to_vector(proxy.center));
-            let rotation = if legacy {
-                UnitQuaternion::identity()
-            } else {
-                UnitQuaternion::new_normalize(Quaternion::new(rot.w, rot.x, rot.y, rot.z))
-            };
             let mut builder = if settings.enabled {
                 RigidBodyBuilder::dynamic()
                     .linvel(to_vector(settings.linear_velocity))
@@ -101,15 +120,8 @@ impl RigidPlayback {
             if legacy || settings.lock_rotation {
                 builder = builder.lock_rotations();
             }
-            let rigid = world.bodies.insert(builder.position(Isometry::from_parts(position, rotation)));
-            let collider = match settings.collider {
-                LegacyBox | Box => ColliderBuilder::cuboid(half.x, half.y, half.z),
-                Sphere => ColliderBuilder::ball(half.max_element()),
-                Capsule => {
-                    let radius = half.x.min(half.z).min(half.y);
-                    ColliderBuilder::capsule_y((half.y - radius).max(0.0001), radius)
-                }
-            }
+            let rigid = world.bodies.insert(builder.position(pose));
+            let collider = ColliderBuilder::new(shared_shape)
             .mass(settings.mass)
             .friction(if legacy { 0. } else { settings.friction })
             .restitution(settings.restitution)

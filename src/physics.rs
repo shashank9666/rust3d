@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 #[path = "physics_rapier.rs"]
 mod rigid;
+pub(crate) use rigid::fixed_play_collider;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -26,6 +26,7 @@ mod mesh_terrain_mode;
 mod modes;
 mod model_components;
 mod placement;
+mod play_test;
 mod project_settings;
 mod property_matrix;
 mod sequencer;
@@ -302,6 +303,7 @@ pub struct Editor {
     selected_animation_section: Option<(usize, crate::rig::Section)>,
     selected_animation_group: Option<(usize, Vec<crate::rig::Section>)>,
     game_view: bool,
+    play_test: Option<play_test::PlayTest>,
     show_transform_curves: bool,
     dope_sheet: sequencer::DopeSheetUi,
     motion_tools: motion_tools::Tools,
@@ -951,6 +953,7 @@ impl Editor {
             selected_animation_section: None,
             selected_animation_group: None,
             game_view: false,
+            play_test: None,
             show_transform_curves: false,
             dope_sheet: Default::default(),
             motion_tools: Default::default(),
@@ -3783,6 +3786,17 @@ impl Editor {
     }
 
     pub(crate) fn draw(&mut self, ctx: &egui::Context) {
+        if self.dirty && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.exit_prompt = true;
+        }
+        if self.play_test.is_some() {
+            if !self.exit_prompt {
+                self.draw_play_test(ctx);
+                return;
+            }
+            self.stop_play_test();
+        }
         self.release_animation_preview();
         self.tick_weather(ctx);
         self.tick_environment_probe(ctx);
@@ -3802,10 +3816,6 @@ impl Editor {
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.drawer_open = false;
-        }
-        if self.dirty && ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.exit_prompt = true;
         }
         // Floating preview controls must not delete or move actors in the level behind them.
         let over_dedicated_editor = self.model_export.is_some()
@@ -3882,6 +3892,10 @@ impl Editor {
             self.toolbar(ctx);
             self.status_bar(ctx)
         };
+        if self.play_test.is_some() && !self.exit_prompt {
+            self.draw_play_test(ctx);
+            return;
+        }
         if !self.chrome.immersive && !self.chrome.hide_sidebar
             && (!self.window_ui.hide_outliner || !self.window_ui.hide_details) {
             self.sidebars(ctx);

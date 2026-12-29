@@ -89,3 +89,34 @@ With `room_bake.spatial_diffuse` enabled, the benchmark-only
 placement. It defaults to true. The log reports unchanged, relocated, and
 center-fallback counts. Compare at the same exposure with the same room,
 lights and mesh; only the probe capture positions should change.
+
+### Compare pre- and post-change bakes against Cycles
+
+Use `compare_bakes.py` on captures that share the same GLB and registered
+camera poses. Pass the selected indices from the full match file as
+`--frames 0 24`, and put the native captures for those poses in slots
+`0000`, `0001` within each variant directory. Render the reference with
+`CYCLES_FRAMES=0,24` and preserve its original indices. Provide a JSON map
+from visible feature names to normalized `[left, top, right, bottom]` boxes.
+Pass each native configuration using `--variant LABEL FOLDER CAPTURE_MATCH`;
+poses, lens and clip distances are validated against the reference order. Pass the
+actual reference sample budget via `--cycles-spp`. Reuse a preselected `--gain` for every variant rather than independently
+normalizing their brightness. The report stores the shared asset hash,
+full-frame mean absolute error in display RGB codes and median luminance
+in each named region. This isolates trends; it is not photometric validation
+because both engines' light units, shading and shadow methods still differ.
+
+The recorded [probe lighting comparison](probe-reference-results.json) uses
+the same shared GLB in all three Rust3D variants and Cycles, camera positions
+0 and 24, 96 requested Cycles samples with OIDN, and a frozen 0.408467× linear
+display gain across the native captures. The fixed and geometry-aware bake
+variants differ **only** in placement. The older no-room-bake comparison also
+uses the legacy inner cone, so it does not isolate the bake by itself.
+
+Mean display RGB absolute deviation across the two views was 13.70 code values
+without the room bake, 20.96 with fixed probes, and 12.74 with geometry-aware
+probes. At pose 24 the geometry-aware chalkboard rectangle is still too dark
+and the radiator still too bright relative to Cycles. These measurements single
+out local lighting distribution and shading as the next diagnostic, not global
+exposure. No frame-rate, temporal stability, or physically equivalent light
+transport conclusions follow from this run.

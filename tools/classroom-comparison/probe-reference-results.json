@@ -1,0 +1,352 @@
+{
+  "shared_asset_sha256": "df9d137bcac00131a4c64041d6a453e669bbd26f8fb747a5d04a7dd650f307c4",
+  "width": 480,
+  "height": 270,
+  "frames": [
+    0,
+    24
+  ],
+  "native_gain": 0.408467,
+  "regions": {
+    "Ceiling": [
+      254,
+      27,
+      298,
+      51
+    ],
+    "Chalkboard": [
+      223,
+      116,
+      280,
+      134
+    ],
+    "Radiator": [
+      444,
+      187,
+      463,
+      217
+    ],
+    "Teacher desk": [
+      292,
+      166,
+      323,
+      189
+    ],
+    "Front-right tabletop": [
+      298,
+      225,
+      400,
+      249
+    ]
+  },
+  "cycles_settings": {
+    "view_transform": "Standard",
+    "exposure_ev": 0,
+    "gamma": 1,
+    "max_bounces": 5,
+    "diffuse_bounces": 3,
+    "glossy_bounces": 3,
+    "transmission_bounces": 2,
+    "samples_per_pixel": 96,
+    "animated_seed": false,
+    "denoiser": "OpenImageDenoise CPU (RGB + albedo + normals)"
+  },
+  "note": "Shared visual registration. Light units, BRDFs and light transport are not identical.",
+  "variants": {
+    "no-bake": {
+      "capture": {
+        "aa": "4x MSAA",
+        "adapter": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "base_color_maps": 45,
+        "capture_elapsed_s": 9.361158283,
+        "direct_light": "spot inverse square",
+        "fps": 16.0,
+        "frames": 2,
+        "height": 270,
+        "materials": 75,
+        "motion_blur": false,
+        "normal_maps": 0,
+        "notes": "Rust3D intensity is relative; division by 4pi is an approximation, not photometric calibration.",
+        "rust3d_baked_room_sky_strength": null,
+        "rust3d_constant_fill": 0.1599999964237213,
+        "rust3d_inner_cone_deg": null,
+        "rust3d_relative_power": 67.6408462524414,
+        "rust3d_spatial_diffuse": false,
+        "shadow_tier": "Cinematic",
+        "triangles": 607364,
+        "width": 480
+      },
+      "room_bake": null,
+      "authored_inner_cone_deg": null,
+      "rgb_mae_codes": 13.703958333333333,
+      "frames": {
+        "0": {
+          "rgb_mae_codes": 13.613623971193416,
+          "regions": {
+            "Ceiling": {
+              "rust_display_linear_luma_median": 0.017727503553032875,
+              "cycles_display_linear_luma_median": 0.021434679627418518,
+              "rgb_mae_codes": 6.680871212121212
+            },
+            "Chalkboard": {
+              "rust_display_linear_luma_median": 0.002124688820913434,
+              "cycles_display_linear_luma_median": 0.013871463015675545,
+              "rgb_mae_codes": 22.50519818063678
+            },
+            "Radiator": {
+              "rust_display_linear_luma_median": 0.011162807233631611,
+              "cycles_display_linear_luma_median": 0.004444741643965244,
+              "rgb_mae_codes": 12.517543859649123
+            },
+            "Teacher desk": {
+              "rust_display_linear_luma_median": 0.20173083245754242,
+              "cycles_display_linear_luma_median": 0.14133913815021515,
+              "rgb_mae_codes": 18.50958391771856
+            },
+            "Front-right tabletop": {
+              "rust_display_linear_luma_median": 0.1506912112236023,
+              "cycles_display_linear_luma_median": 0.05742194503545761,
+              "rgb_mae_codes": 20.148420479302832
+            }
+          }
+        },
+        "24": {
+          "rgb_mae_codes": 13.794292695473251,
+          "regions": {
+            "Ceiling": {
+              "rust_display_linear_luma_median": 0.017727503553032875,
+              "cycles_display_linear_luma_median": 0.01910662092268467,
+              "rgb_mae_codes": 7.506944444444445
+            },
+            "Chalkboard": {
+              "rust_display_linear_luma_median": 0.002341771498322487,
+              "cycles_display_linear_luma_median": 0.016362983733415604,
+              "rgb_mae_codes": 25.153021442495128
+            },
+            "Radiator": {
+              "rust_display_linear_luma_median": 0.040915198624134064,
+              "cycles_display_linear_luma_median": 0.013760039582848549,
+              "rgb_mae_codes": 25.850877192982455
+            },
+            "Teacher desk": {
+              "rust_display_linear_luma_median": 0.2043343037366867,
+              "cycles_display_linear_luma_median": 0.14838998019695282,
+              "rgb_mae_codes": 17.36231884057971
+            },
+            "Front-right tabletop": {
+              "rust_display_linear_luma_median": 0.025339355692267418,
+              "cycles_display_linear_luma_median": 0.04615955799818039,
+              "rgb_mae_codes": 19.145288671023966
+            }
+          }
+        }
+      }
+    },
+    "fixed-probes": {
+      "capture": {
+        "aa": "4x MSAA",
+        "adapter": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "base_color_maps": 45,
+        "capture_elapsed_s": 17.639978117,
+        "direct_light": "spot inverse square",
+        "fps": 16.0,
+        "frames": 2,
+        "height": 270,
+        "materials": 75,
+        "motion_blur": false,
+        "normal_maps": 0,
+        "notes": "Rust3D intensity is relative; division by 4pi is an approximation, not photometric calibration.",
+        "rust3d_baked_room_sky_strength": 0.1599999964237213,
+        "rust3d_constant_fill": 0.1599999964237213,
+        "rust3d_inner_cone_deg": 24.0,
+        "rust3d_relative_power": 67.6408462524414,
+        "rust3d_spatial_diffuse": true,
+        "shadow_tier": "Cinematic",
+        "triangles": 607364,
+        "width": 480
+      },
+      "room_bake": {
+        "centre": [
+          -0.58,
+          1.55,
+          0.66
+        ],
+        "half": [
+          5.11,
+          1.56,
+          4.28
+        ],
+        "sky_strength": 0.16,
+        "spatial_diffuse": true,
+        "geometry_aware": false
+      },
+      "authored_inner_cone_deg": 24.0,
+      "rgb_mae_codes": 20.95636445473251,
+      "frames": {
+        "0": {
+          "rgb_mae_codes": 20.35077160493827,
+          "regions": {
+            "Ceiling": {
+              "rust_display_linear_luma_median": 0.0019490075064823031,
+              "cycles_display_linear_luma_median": 0.021434679627418518,
+              "rgb_mae_codes": 28.43371212121212
+            },
+            "Chalkboard": {
+              "rust_display_linear_luma_median": 0.0012993382988497615,
+              "cycles_display_linear_luma_median": 0.013871463015675545,
+              "rgb_mae_codes": 25.976608187134502
+            },
+            "Radiator": {
+              "rust_display_linear_luma_median": 0.0014929278986528516,
+              "cycles_display_linear_luma_median": 0.004444741643965244,
+              "rgb_mae_codes": 9.734502923976608
+            },
+            "Teacher desk": {
+              "rust_display_linear_luma_median": 0.18582960963249207,
+              "cycles_display_linear_luma_median": 0.14133913815021515,
+              "rgb_mae_codes": 14.564749883122955
+            },
+            "Front-right tabletop": {
+              "rust_display_linear_luma_median": 0.05605057254433632,
+              "cycles_display_linear_luma_median": 0.05742194503545761,
+              "rgb_mae_codes": 13.617647058823529
+            }
+          }
+        },
+        "24": {
+          "rgb_mae_codes": 21.56195730452675,
+          "regions": {
+            "Ceiling": {
+              "rust_display_linear_luma_median": 0.0029969364404678345,
+              "cycles_display_linear_luma_median": 0.01910662092268467,
+              "rgb_mae_codes": 27.937184343434343
+            },
+            "Chalkboard": {
+              "rust_display_linear_luma_median": 0.0012993382988497615,
+              "cycles_display_linear_luma_median": 0.016362983733415604,
+              "rgb_mae_codes": 29.20240415854451
+            },
+            "Radiator": {
+              "rust_display_linear_luma_median": 0.0019709221087396145,
+              "cycles_display_linear_luma_median": 0.013760039582848549,
+              "rgb_mae_codes": 22.26783625730994
+            },
+            "Teacher desk": {
+              "rust_display_linear_luma_median": 0.1633792221546173,
+              "cycles_display_linear_luma_median": 0.14838998019695282,
+              "rgb_mae_codes": 8.990182328190743
+            },
+            "Front-right tabletop": {
+              "rust_display_linear_luma_median": 0.054972950369119644,
+              "cycles_display_linear_luma_median": 0.04615955799818039,
+              "rgb_mae_codes": 10.390795206971678
+            }
+          }
+        }
+      }
+    },
+    "checked-probes": {
+      "capture": {
+        "aa": "4x MSAA",
+        "adapter": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "base_color_maps": 45,
+        "capture_elapsed_s": 16.094086442,
+        "direct_light": "spot inverse square",
+        "fps": 16.0,
+        "frames": 2,
+        "height": 270,
+        "materials": 75,
+        "motion_blur": false,
+        "normal_maps": 0,
+        "notes": "Rust3D intensity is relative; division by 4pi is an approximation, not photometric calibration.",
+        "rust3d_baked_room_sky_strength": 0.1599999964237213,
+        "rust3d_constant_fill": 0.1599999964237213,
+        "rust3d_inner_cone_deg": 24.0,
+        "rust3d_relative_power": 67.6408462524414,
+        "rust3d_spatial_diffuse": true,
+        "shadow_tier": "Cinematic",
+        "triangles": 607364,
+        "width": 480
+      },
+      "room_bake": {
+        "centre": [
+          -0.58,
+          1.55,
+          0.66
+        ],
+        "half": [
+          5.11,
+          1.56,
+          4.28
+        ],
+        "sky_strength": 0.16,
+        "spatial_diffuse": true,
+        "geometry_aware": true
+      },
+      "authored_inner_cone_deg": 24.0,
+      "rgb_mae_codes": 12.73582561728395,
+      "frames": {
+        "0": {
+          "rgb_mae_codes": 12.595625,
+          "regions": {
+            "Ceiling": {
+              "rust_display_linear_luma_median": 0.023957563564181328,
+              "cycles_display_linear_luma_median": 0.021434679627418518,
+              "rgb_mae_codes": 5.829229797979798
+            },
+            "Chalkboard": {
+              "rust_display_linear_luma_median": 0.00397454621270299,
+              "cycles_display_linear_luma_median": 0.013871463015675545,
+              "rgb_mae_codes": 18.28460038986355
+            },
+            "Radiator": {
+              "rust_display_linear_luma_median": 0.0018407154129818082,
+              "cycles_display_linear_luma_median": 0.004444741643965244,
+              "rgb_mae_codes": 8.867836257309941
+            },
+            "Teacher desk": {
+              "rust_display_linear_luma_median": 0.19968371093273163,
+              "cycles_display_linear_luma_median": 0.14133913815021515,
+              "rgb_mae_codes": 18.047685834502104
+            },
+            "Front-right tabletop": {
+              "rust_display_linear_luma_median": 0.0565352737903595,
+              "cycles_display_linear_luma_median": 0.05742194503545761,
+              "rgb_mae_codes": 13.589188453159041
+            }
+          }
+        },
+        "24": {
+          "rgb_mae_codes": 12.8760262345679,
+          "regions": {
+            "Ceiling": {
+              "rust_display_linear_luma_median": 0.027366921305656433,
+              "cycles_display_linear_luma_median": 0.01910662092268467,
+              "rgb_mae_codes": 9.321969696969697
+            },
+            "Chalkboard": {
+              "rust_display_linear_luma_median": 0.0043397764675319195,
+              "cycles_display_linear_luma_median": 0.016362983733415604,
+              "rgb_mae_codes": 20.253736192332685
+            },
+            "Radiator": {
+              "rust_display_linear_luma_median": 0.03084186278283596,
+              "cycles_display_linear_luma_median": 0.013760039582848549,
+              "rgb_mae_codes": 17.203508771929826
+            },
+            "Teacher desk": {
+              "rust_display_linear_luma_median": 0.177546888589859,
+              "cycles_display_linear_luma_median": 0.14838998019695282,
+              "rgb_mae_codes": 10.886863020102853
+            },
+            "Front-right tabletop": {
+              "rust_display_linear_luma_median": 0.05605057254433632,
+              "cycles_display_linear_luma_median": 0.04615955799818039,
+              "rgb_mae_codes": 10.510757080610022
+            }
+          }
+        }
+      }
+    }
+  }
+}

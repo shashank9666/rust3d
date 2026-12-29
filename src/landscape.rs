@@ -628,7 +628,7 @@ impl Terrain {
         Ok(pixels)
     }
 
-    fn grid_y(&self, x: usize, z: usize) -> f32 {
+    pub(crate) fn grid_y(&self, x: usize, z: usize) -> f32 {
         self.grid[self.record.grid.index(x, z)].position[1]
     }
 
@@ -783,7 +783,7 @@ impl Terrain {
         self.cell_hidden(q.x as usize, q.y as usize)
     }
 
-    fn cell_hidden(&self, x: usize, z: usize) -> bool {
+    pub(crate) fn cell_hidden(&self, x: usize, z: usize) -> bool {
         self.record.cell_in_removed_component(x, z)
             || self
                 .record

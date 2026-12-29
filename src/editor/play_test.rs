@@ -1,27 +1,43 @@
 //! Dedicated editor entry point for the disposable game preview.
 use super::*;
+use crate::game_course::{Course, Phase, Run};
 
 pub(super) struct PlayTest {
     session: crate::gameplay::PlaySession,
     old_view_mode: crate::viewport::ViewMode,
     fov: f32,
+    course: Option<Run>,
 }
 
 impl Editor {
     pub(super) fn start_play_test(&mut self) {
         if self.play_test.is_some() { return; }
         let (view, config) = self.displayed_view();
+        let course = match Course::load(&self.project.root) {
+            Ok(course) => course,
+            Err(error) => {
+                self.status = (false, format!("Play Test: {error:#}"));
+                return;
+            }
+        };
+        let view = course.as_ref().map_or(view, Course::spawn);
+        let landscape = self.project.physics_landscape().map(|(index, _, terrain)| {
+            (terrain, self.project.actors[index].transform())
+        });
         let collision = self.project.actors.iter().filter_map(|actor| {
+            if self.project.assets.get(actor.asset)?.builtin == Some(crate::project::Builtin::Landscape) {
+                return None;
+            }
             let settings = actor.physics.filter(|s| !s.enabled && actor.visible && actor.scene.is_none())?;
             let (bounds_min, bounds_max) = Viewport::local_bounds(self.meshes.get(actor.asset)?)?;
             Some(crate::physics::Body {
                 transform: actor.transform(), bounds_min, bounds_max, settings,
             })
         });
-        let session = crate::gameplay::PlaySession::new(view, collision);
+        let session = crate::gameplay::PlaySession::new(view, collision, landscape);
         self.transport.pause();
         self.dialogue_preview.stop();
-        self.play_test = Some(PlayTest { session, old_view_mode: self.gpu.active_view_mode(), fov: config.fov_deg });
+        self.play_test = Some(PlayTest { session, old_view_mode: self.gpu.active_view_mode(), fov: config.fov_deg, course: course.map(Run::new) });
         self.gpu.set_view_mode(crate::viewport::ViewMode::Lit);
     }
 
@@ -39,7 +55,18 @@ impl Editor {
             ui.horizontal_wrapped(|ui| {
                 ui.strong("Play Test");
                 stop |= ui.button("Stop (Esc)").clicked();
-                if ui.button("Respawn").clicked() { play.session.reset(); }
+                if ui.button("Respawn").clicked() {
+                    play.session.reset();
+                    if let Some(run) = &mut play.course { run.restart(); }
+                }
+                if let Some(run) = &play.course {
+                    ui.label(&run.course.title);
+                    ui.strong(match run.phase {
+                        Phase::Intro => "Intro · Enter to skip",
+                        Phase::Playing => &run.course.objective,
+                        Phase::Outro | Phase::Complete => &run.course.success,
+                    });
+                }
                 ui.label("WASD / arrows: walk · Right-drag: look · Space: jump");
             });
         });
@@ -64,13 +91,19 @@ impl Editor {
                     } else { Vec2::ZERO };
                     let jump = enabled && i.events.iter().any(|event| matches!(event,
                         egui::Event::Key { key: Key::Space, pressed: true, repeat: false, .. }));
-                    play.session.tick(i.stable_dt, x, z, glam::Vec2::new(delta.x, delta.y), jump);
+                    let can_play = play.course.as_ref().is_none_or(|run| run.phase == Phase::Playing);
+                    if can_play {
+                        play.session.tick(i.stable_dt, x, z, glam::Vec2::new(delta.x, delta.y), jump);
+                        if let Some(run) = &mut play.course { run.check_goal(play.session.feet()); }
+                    } else if let Some(run) = &mut play.course {
+                        run.update_shot(i.stable_dt, i.key_pressed(Key::Enter));
+                    }
                 });
             } else {
                 play.session.clear_input();
             }
 
-            let view = play.session.camera();
+            let view = play.course.as_ref().and_then(Run::shot_camera).unwrap_or_else(|| play.session.camera());
             let grade = self.display_grade();
             let exposure = self.viewport_exposure_ev();
             let room = self.active_room_lighting();
@@ -169,5 +202,131 @@ fn play_test_toolbar_walks_and_esc_restores_authoring() -> anyhow::Result<()> {
     assert_eq!(app.gpu.active_view_mode(), crate::viewport::ViewMode::Wireframe);
     assert_eq!(app.dirty, dirty);
     assert_eq!(app.project.actors.len(), actor_count);
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "play_course_fixture.rs"]
+mod play_course_fixture;
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires native wgpu; records a real input-driven Play Test run"]
+fn relay_course_plays_intro_jumps_barrier_and_reaches_outro() -> anyhow::Result<()> {
+    use crate::game_course::Shot;
+    use egui::{Event, Key, Modifiers};
+    use std::io::Write;
+    let temporary = tempfile::tempdir()?;
+    let output = std::env::var_os("RUST3D_PLAY_RECORD").map(PathBuf::from);
+    let root = output.as_deref().unwrap_or(temporary.path());
+    let frames = root.join("frames");
+    if output.is_some() { std::fs::create_dir_all(&frames)?; }
+    let level_root = root.join("Relay 07");
+    std::fs::create_dir_all(&level_root)?;
+    let project = play_course_fixture::stage_relay_level(&level_root)?;
+    let shot = |eye_from, eye_to, look_at, seconds| Shot { eye_from, eye_to, look_at, seconds };
+    let course = Course {
+        title: "RELAY 07".into(),
+        objective: "Reach the signal tower".into(),
+        success: "Relay online".into(),
+        spawn_eye: Vec3::new(0., 1.6, 3.),
+        spawn_look_at: Vec3::new(0., 1.45, -8.),
+        goal: Vec3::new(0., 0., -8.),
+        goal_radius: 0.75,
+        intro: vec![
+            shot(Vec3::new(8.,5.,7.), Vec3::new(5.,3.8,4.), Vec3::new(0.,1.,-7.), 1.4),
+            shot(Vec3::new(-2.5,1.8,4.), Vec3::new(-0.7,1.55,2.8), Vec3::new(0.,1.6,-8.), 0.85),
+        ],
+        outro: vec![
+            shot(Vec3::new(-3.5,2.1,-5.6), Vec3::new(-1.8,2.9,-7.), Vec3::new(0.,1.7,-8.2), 1.6),
+        ],
+    };
+    let project_root = project.root.clone();
+    std::fs::write(project_root.join(Course::FILE), serde_json::to_vec_pretty(&course)?)?;
+    std::fs::write(project_root.join("project-settings.re5.json"), serde_json::to_vec_pretty(&serde_json::json!({
+        "realtime": true, "temporal_aa": false, "msaa4": true, "occlusion": false,
+        "screen_percent": null, "draw_distance": null, "fov": 55.0, "exposure": 0.18,
+        "filmic": true, "aces_sdr": true, "contrast": 1.04, "saturation": 1.01,
+        "vignette": 0.15, "bloom": 0.18, "bloom_threshold": 0.72,
+    }))?)?;
+    drop(project);
+    let project = Project::open_existing(&project_root)?;
+    let state = super::tests::offscreen_gpu()?;
+    eprintln!("Relay gameplay recording adapter: {:?}", state.adapter.get_info());
+    let mut app = Editor::from_project(Viewport::new(&state), project)?;
+    app.chrome.performance.override_percent = Some(100);
+    app.chrome.performance.shadow_tier = 4;
+    app.chrome.performance.msaa4 = true;
+    app.chrome.performance.edge_aa = false;
+    app.start_play_test();
+    assert!(app.play_test.is_some(), "{}", app.status.1);
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let key = |key, pressed| Event::Key {
+        key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE,
+    };
+    const FPS: u32 = 24;
+    let mut held = false;
+    let mut jumped = false;
+    let mut released_jump = false;
+    let mut peak = 0.0_f32;
+    let mut phases = Vec::new();
+    let mut completed = 0;
+    for frame in 0..(FPS * 10) {
+        let play = app.play_test.as_ref().unwrap();
+        let phase = play.course.as_ref().unwrap().phase;
+        let mut events = Vec::new();
+        if phase == Phase::Playing && !held {
+            events.push(key(Key::W, true)); held = true;
+        }
+        if phase == Phase::Playing && !jumped && play.session.feet().z < -0.12 {
+            events.push(key(Key::Space, true)); jumped = true;
+        } else if jumped && !released_jump {
+            events.push(key(Key::Space, false)); released_jump = true;
+        }
+        if phase == Phase::Outro && held {
+            events.push(key(Key::W, false)); held = false;
+        }
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640., 440.))),
+            time: Some(f64::from(frame) / f64::from(FPS)),
+            predicted_dt: 1. / FPS as f32,
+            events,
+            ..Default::default()
+        }, |ctx| app.draw(ctx));
+        let play = app.play_test.as_ref().unwrap();
+        let phase = play.course.as_ref().unwrap().phase;
+        peak = peak.max(play.session.feet().y);
+        phases.push(format!("{phase:?}"));
+        if output.is_some() {
+            let size = app.gpu.drawable_extent();
+            let mut rgba = Vec::new();
+            app.gpu.read_rgba(size, &mut None, &mut rgba)?;
+            let mut image = image::RgbaImage::from_raw(size[0], size[1], rgba).unwrap();
+            // Toolbar wrapping changes the viewport height across phases.
+            // Keep the recording gate fixed so every encoded frame matches.
+            anyhow::ensure!(size[0] >= 640 && size[1] >= 360, "Play Test recording gate is too small: {size:?}");
+            image::imageops::crop(&mut image, (size[0] - 640) / 2, (size[1] - 360) / 2, 640, 360)
+                .to_image().save(frames.join(format!("frame_{frame:04}.png")))?;
+        }
+        if phase == Phase::Complete {
+            completed += 1;
+            if completed == 13 { break; }
+        }
+    }
+    assert!(jumped && peak > 0.5, "jump was not recorded: {peak}");
+    assert_eq!(app.play_test.as_ref().unwrap().course.as_ref().unwrap().phase,
+        Phase::Complete, "route ended at {:?}", app.play_test.as_ref().unwrap().session.feet());
+    assert!(phases.iter().any(|p| p == "Intro") && phases.iter().any(|p| p == "Outro"));
+    assert!(!app.transport.playing);
+    if output.is_some() {
+        let mut f = std::fs::File::create(root.join("recording.json"))?;
+        serde_json::to_writer_pretty(&mut f, &serde_json::json!({
+            "fps": FPS, "frames": phases.len(), "phases": phases, "peak_jump_m": peak,
+            "adapter": state.adapter.get_info().name, "project": project_root,
+        }))?;
+        f.write_all(b"\n")?;
+    }
+    eprintln!("Relay completed in {} recorded frames. Jump peak {peak:.3} m.", phases.len());
     Ok(())
 }

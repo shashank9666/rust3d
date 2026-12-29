@@ -401,7 +401,7 @@ fn secondary_gather(
 fn occluded_anchor(bvh: &Bvh<'_>, centre: Vec3, candidate: Vec3, clearance: f32) -> bool {
     let delta = candidate - centre;
     let distance = delta.length();
-    if distance > BIAS && bvh.trace(centre, delta / distance, distance, true).is_some() {
+    if distance > BIAS && bvh.trace(centre, delta / distance, distance + BIAS * 2., true).is_some() {
         return true;
     }
     let diag = 1. / 3f32.sqrt();
@@ -421,30 +421,37 @@ fn occluded_anchor(bvh: &Bvh<'_>, centre: Vec3, candidate: Vec3, clearance: f32)
 /// its original octant. Reject opaque surfaces and masked texels using the
 /// same traversal as the bake. This is conservative placement, not per-pixel
 /// probe visibility; separate rooms still need separate volumes.
-fn spatial_origin(bvh: &Bvh<'_>, bounds: Bounds, octant: Vec3) -> Option<Vec3> {
+fn spatial_origin(bvh: &Bvh<'_>, bounds: Bounds, octant: Vec3, expanded: bool) -> Option<Vec3> {
     let axis = octant * bounds.half;
     let target = bounds.centre + axis * 0.5;
     let clearance = (bounds.half.min_element() * 0.12).clamp(BIAS * 4., 0.15);
     if !occluded_anchor(bvh, bounds.centre, target, clearance) {
         return Some(target);
     }
-    let mut nearest = f32::INFINITY;
-    let mut found = None;
-    for x in [0.5, 0.32, 0.68] {
-        for y in [0.5, 0.32, 0.68] {
-            for z in [0.5, 0.32, 0.68] {
-                let point = bounds.centre + axis * Vec3::new(x, y, z);
-                let d2 = point.distance_squared(target);
-                if d2 > 0. && d2 < nearest
-                    && !occluded_anchor(bvh, bounds.centre, point, clearance)
-                {
-                    nearest = d2;
-                    found = Some(point);
+    let nearest_clear = |steps: &[f32]| {
+        let mut nearest = f32::INFINITY;
+        let mut found = None;
+        for &x in steps {
+            for &y in steps {
+                for &z in steps {
+                    let point = bounds.centre + axis * Vec3::new(x, y, z);
+                    let d2 = point.distance_squared(target);
+                    if d2 > 0. && d2 < nearest
+                        && !occluded_anchor(bvh, bounds.centre, point, clearance)
+                    {
+                        nearest = d2;
+                        found = Some(point);
+                    }
                 }
             }
         }
-    }
-    found
+        found
+    };
+    nearest_clear(&[0.5, 0.32, 0.68]).or_else(|| {
+        // Large galleries can be obstructed at every regular candidate.
+        // Search farther toward a clear walkway without crossing octants.
+        expanded.then(|| nearest_clear(&[0.18, 0.25, 0.5, 0.68, 0.8])).flatten()
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -452,6 +459,8 @@ enum Placement {
     GeometryAware,
     #[cfg(test)]
     Fixed,
+    #[cfg(test)]
+    PriorGeometryAware,
 }
 
 #[derive(Default, Debug)]
@@ -499,9 +508,12 @@ pub(crate) fn bake_spatial_comparison(
     room_sky: &[Vec3],
     spatial_rooms: &[bool],
     geometry_aware: bool,
+    prior_spatial: bool,
 ) -> Result<(ProbeSet, PlacementAudit)> {
     let mut audit = PlacementAudit::default();
-    let placement = if geometry_aware { Placement::GeometryAware } else { Placement::Fixed };
+    let placement = if !geometry_aware { Placement::Fixed } else if prior_spatial {
+        Placement::PriorGeometryAware
+    } else { Placement::GeometryAware };
     let probes = bake_impl(bounds, inputs, lights, SECONDARY_RAYS, room_sky, spatial_rooms,
         placement, &mut audit)?;
     Ok((probes, audit))
@@ -610,6 +622,7 @@ fn bake_impl(
             });
             let cap = capture(EDGE, bounds.centre);
             let sh = cap.diffuse();
+            let mut origins = [[0.; 4]; 8];
             let spatial = spatial_rooms.get(i).copied().unwrap_or(false).then(|| {
                 Box::new(std::array::from_fn(|corner| {
                     let octant = Vec3::new(
@@ -619,7 +632,9 @@ fn bake_impl(
                     );
                     let nominal = bounds.centre + bounds.half * (octant * 0.5);
                     let recommended = match placement {
-                        Placement::GeometryAware => spatial_origin(&bvh, bounds, octant),
+                        Placement::GeometryAware => spatial_origin(&bvh, bounds, octant, true),
+                        #[cfg(test)]
+                        Placement::PriorGeometryAware => spatial_origin(&bvh, bounds, octant, false),
                         #[cfg(test)]
                         Placement::Fixed => {
                             let crowded = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z]
@@ -629,6 +644,7 @@ fn bake_impl(
                     };
                     let Some(origin) = recommended else {
                         audit.centre_fallback += 1;
+                        origins[corner] = bounds.centre.extend(0.).to_array();
                         return sh;
                     };
                     if origin.distance_squared(nominal) > 1e-8 {
@@ -636,10 +652,13 @@ fn bake_impl(
                     } else {
                         audit.unchanged += 1;
                     }
+                    origins[corner] = origin.extend(1.).to_array();
                     capture(EDGE / 2, origin).diffuse()
                 }))
             });
-            Probe { bounds, sh, spatial, mips: cap.mips() }
+            let sample_origins = (spatial.is_some() && matches!(placement, Placement::GeometryAware))
+                .then_some(origins);
+            Probe { bounds, sh, spatial, sample_origins, mips: cap.mips() }
         })
         .collect();
     let set = ProbeSet { probes };
@@ -695,10 +714,14 @@ fn geometry_aware_probe_stays_on_the_visible_side_of_a_partition() {
     };
     let geometry = wall(0.88);
     assert!(occluded_anchor(&geometry, bounds.centre, Vec3::ONE, 0.15));
-    let moved = spatial_origin(&geometry, bounds, Vec3::ONE).unwrap();
+    let moved = spatial_origin(&geometry, bounds, Vec3::ONE, true).unwrap();
     assert!(moved.distance(Vec3::new(0.64, 1., 1.)) < 1e-5);
     assert!(!occluded_anchor(&geometry, bounds.centre, moved, 0.15));
-    assert_eq!(spatial_origin(&geometry, bounds, -Vec3::ONE), Some(-Vec3::ONE));
-    assert_eq!(spatial_origin(&wall(0.50), bounds, Vec3::ONE), None,
-        "when every in-octant candidate is behind the wall, the caller must use the centre sample");
+    assert_eq!(spatial_origin(&geometry, bounds, -Vec3::ONE, true), Some(-Vec3::ONE));
+    let close = wall(0.60);
+    assert_eq!(spatial_origin(&close, bounds, Vec3::ONE, false), None);
+    let expanded = spatial_origin(&close, bounds, Vec3::ONE, true).unwrap();
+    assert!(expanded.x < 0.45);
+    assert_eq!(spatial_origin(&wall(0.50), bounds, Vec3::ONE, true), None,
+        "when no safe in-octant candidate remains, the caller must use the centre sample");
 }

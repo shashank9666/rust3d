@@ -18,3 +18,18 @@ RUST3D_OUTDOOR_EXISTING=/absolute/sunlit-trail-project \
 RUST3D_OUTDOOR_AB=/absolute/scratch/trail \
 cargo test --locked native_outdoor_shadow_ab_for_saved_project -- --ignored --nocapture
 ```
+
+The test-only `room_bake.prior_spatial` flag selects the previous narrow
+placement and unweighted interpolation. Leave it absent in normal regression
+runs. On identical frames it is possible to compare that baseline with the
+expanded-search, normal-aware bake while holding the reflection cube, lights
+and display fixed. Keep Sunlit Trail as a no-room-bake regression.
+
+In the native renderer check on two registered Classroom and Sponza poses,
+the wider search removed all four Sponza center fallbacks. Some gallery
+shadows became darker; there was no matched offline reference for Sponza, so
+that is not evidence of reference parity. On Classroom pose 24, the
+radiator rectangle `[444,187,463,217]` (480×270) went from 0.07583 to
+0.01558 in median scene-linear luminance. The chalkboard remained dark
+(0.01074 to 0.01109 for `[223,116,280,134]`). The two no-bake Sunlit Trail
+shadow-test PNGs were byte-identical before and after the room changes.

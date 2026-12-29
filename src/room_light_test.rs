@@ -438,11 +438,12 @@ fn spatial_room_bake_varies_diffuse_without_changing_reflection_cubes() -> Resul
     let path = dir.path().join("spatial.re5cache");
     spatial.save(&path, 5)?;
     let bytes = std::fs::read(&path)?;
-    assert_eq!(&bytes[..8], b"R3DRL002");
+    assert_eq!(&bytes[..8], b"R3DRL003");
     let opened = ProbeSet::load(&path, 5)?.unwrap();
     assert!(ProbeSet::load(&path, 6).is_err());
     for (a, b) in spatial.probes.iter().zip(&opened.probes) {
         assert_eq!(a.spatial, b.spatial);
+        assert_eq!(a.sample_origins, b.sample_origins);
         assert_eq!(a.mips, b.mips);
     }
     Ok(())

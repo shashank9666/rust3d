@@ -35,6 +35,8 @@ struct RoomBake {
     #[serde(default)]
     spatial_diffuse: bool,
     geometry_aware: Option<bool>,
+    #[serde(default)]
+    prior_spatial: bool,
 }
 
 #[derive(Deserialize)]
@@ -149,6 +151,7 @@ fn native_classroom_motion_capture() -> Result<()> {
             &[Vec3::splat(room.sky_strength)],
             &[room.spatial_diffuse],
             room.geometry_aware.unwrap_or(true),
+            room.prior_spatial,
         )?;
         eprintln!("Room bake took {:.2}s, diffuse DC {:?}, {audit:?}", start.elapsed().as_secs_f32(), probes.probes[0].sh[0]);
         Some(std::sync::Arc::new(probes))
@@ -167,6 +170,7 @@ fn native_classroom_motion_capture() -> Result<()> {
         let without = |diffuse: bool| std::sync::Arc::new(ProbeSet {
             probes: original.probes.iter().map(|p| Probe {
                 bounds: p.bounds,
+                sample_origins: p.sample_origins,
                 sh: if diffuse { [[0.; 4]; 9] } else { p.sh },
                 spatial: p.spatial.as_ref().map(|s| {
                     if diffuse { Box::new([[[0.; 4]; 9]; 8]) } else { s.clone() }

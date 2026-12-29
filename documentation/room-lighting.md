@@ -40,9 +40,9 @@ Use separate volumes for rooms divided by a wall. Interpolation inside one
 volume does not resolve interior partition visibility, and a sparse grid is not
 a substitute for texel lightmaps or dynamic GI. Keep the capture region out of
 dense solid geometry. Bakes take more CPU time. There are no new passes or
-reflection textures; the new spatial cache costs 1,156 bytes per room
+reflection textures; the new spatial cache costs 1,284 bytes per room
 (including the flag in a cache containing any spatial room), and the room
-uniform is 5,328 bytes total. With the option off, the single-sample mode and
+uniform is 5,840 bytes total. With the option off, the single-sample mode and
 old cache format are retained.
 
 Spatial captures use a small geometry-aware search. A candidate too close to an
@@ -53,3 +53,12 @@ reflection cube do not move. Rebuild older spatial room caches to use the new
 placement; single-sample room caches are unaffected. This is only a
 bake-time placement check, not a substitute for separate volumes on opposite
 sides of a wall or for per-pixel visibility.
+
+On rebake, heavily obstructed subvolumes now search a wider range inside their
+own octant before falling back to the center. The actual sample origins are
+saved with the grid. Mixing still follows the nominal grid, but samples behind
+the receiver normal contribute less, avoiding a hard on/off edge while the
+camera or a character moves. This does not trace receiver-to-probe visibility;
+a partition still needs separate room volumes. Runtime uses the same textures
+and adds 512 bytes to the four-room uniform. Bake again to update spatial
+caches; single-sample projects do not need to rebuild.

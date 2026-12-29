@@ -756,6 +756,7 @@ struct RoomLightProbe {
     high: vec4<f32>,
     diffuse_sh: array<vec4<f32>, 9>,
     spatial_sh: array<array<vec4<f32>, 9>, 8>,
+    sample_origins: array<vec4<f32>, 8>,
 };
 struct RoomLights {
     count: vec4<u32>,
@@ -803,6 +804,26 @@ fn room_diffuse(world: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
     let width = max(high - low, vec3<f32>(1e-5));
     let t = clamp(2.0 * (world - low) / width - 0.5, vec3<f32>(0.), vec3<f32>(1.));
     var sh: array<vec4<f32>, 9>;
+    if room_lights.probes[i].low.w > 1.5 {
+        var weight_sum = 0.;
+        for (var k = 0u; k < 8u; k += 1u) {
+            let capture = room_lights.probes[i].sample_origins[k];
+            let corner = vec3<bool>((k & 1u) != 0u, (k & 2u) != 0u, (k & 4u) != 0u);
+            let blend = select(1. - t, t, corner);
+            let offset = capture.xyz - world;
+            let toward = offset * inverseSqrt(max(dot(offset, offset), 1e-8));
+            // Don't borrow most of a sample's light from behind the receiving
+            // normal. A soft floor maintains continuity at grazing angles.
+            let face = mix(0.08, 1.0, smoothstep(-0.12, 0.45, dot(n, toward)));
+            let w = blend.x * blend.y * blend.z * face;
+            weight_sum += w;
+            for (var j = 0u; j < 9u; j += 1u) {
+                sh[j] += room_lights.probes[i].spatial_sh[k][j] * w;
+            }
+        }
+        for (var j = 0u; j < 9u; j += 1u) { sh[j] /= max(weight_sum, 1e-6); }
+        return vec4<f32>(environment_sh(n, sh), 1.);
+    }
     for (var j = 0u; j < 9u; j += 1u) {
         let a = mix(room_lights.probes[i].spatial_sh[0][j], room_lights.probes[i].spatial_sh[1][j], t.x);
         let b = mix(room_lights.probes[i].spatial_sh[2][j], room_lights.probes[i].spatial_sh[3][j], t.x);

@@ -83,3 +83,9 @@ identical lighting; don't increase global fill to hide that outcome.
 For the spatial-bounce A/B, also hold `room_bake.sky_strength` fixed and vary
 only `room_bake.spatial_diffuse` (false vs true). This isolates position-dependent
 diffuse lighting from direct shadows and the unchanged reflection cube.
+
+With `room_bake.spatial_diffuse` enabled, the benchmark-only
+`room_bake.geometry_aware` flag switches between fixed and geometry-aware
+placement. It defaults to true. The log reports unchanged, relocated, and
+center-fallback counts. Compare at the same exposure with the same room,
+lights and mesh; only the probe capture positions should change.

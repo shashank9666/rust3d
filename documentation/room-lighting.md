@@ -44,3 +44,12 @@ reflection textures; the new spatial cache costs 1,156 bytes per room
 (including the flag in a cache containing any spatial room), and the room
 uniform is 5,328 bytes total. With the option off, the single-sample mode and
 old cache format are retained.
+
+Spatial captures use a small geometry-aware search. A candidate too close to an
+opaque surface, or blocked from the volume center by one, is moved to the
+closest clear candidate in the same subvolume. If there is no clear candidate,
+that slot uses the central probe. The nominal interpolation grid and the
+reflection cube do not move. Rebuild older spatial room caches to use the new
+placement; single-sample room caches are unaffected. This is only a
+bake-time placement check, not a substitute for separate volumes on opposite
+sides of a wall or for per-pixel visibility.

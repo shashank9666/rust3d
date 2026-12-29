@@ -227,7 +227,8 @@ impl Editor {
             }
         }
         if spatial_rooms.contains(&true) {
-            hash.integer(0x5350_4154_4941_4c47);
+            // Bump only the spatial cache key when changing probe placement.
+            hash.integer(0x5350_4154_4941_4c48);
             for &enabled in &spatial_rooms {
                 hash.integer(u64::from(enabled));
             }

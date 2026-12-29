@@ -398,6 +398,69 @@ fn secondary_gather(
     incoming / sample_count as f32
 }
 
+fn occluded_anchor(bvh: &Bvh<'_>, centre: Vec3, candidate: Vec3, clearance: f32) -> bool {
+    let delta = candidate - centre;
+    let distance = delta.length();
+    if distance > BIAS && bvh.trace(centre, delta / distance, distance, true).is_some() {
+        return true;
+    }
+    let diag = 1. / 3f32.sqrt();
+    let axis_rays = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];
+    let diagonal_rays = (0..8).map(|i| {
+        Vec3::new(
+            if i & 1 == 0 { -diag } else { diag },
+            if i & 2 == 0 { -diag } else { diag },
+            if i & 4 == 0 { -diag } else { diag },
+        )
+    });
+    axis_rays.into_iter().chain(diagonal_rays)
+        .any(|ray| bvh.trace(candidate, ray, clearance, true).is_some())
+}
+
+/// Choose the closest evaluated position to the nominal grid anchor, within
+/// its original octant. Reject opaque surfaces and masked texels using the
+/// same traversal as the bake. This is conservative placement, not per-pixel
+/// probe visibility; separate rooms still need separate volumes.
+fn spatial_origin(bvh: &Bvh<'_>, bounds: Bounds, octant: Vec3) -> Option<Vec3> {
+    let axis = octant * bounds.half;
+    let target = bounds.centre + axis * 0.5;
+    let clearance = (bounds.half.min_element() * 0.12).clamp(BIAS * 4., 0.15);
+    if !occluded_anchor(bvh, bounds.centre, target, clearance) {
+        return Some(target);
+    }
+    let mut nearest = f32::INFINITY;
+    let mut found = None;
+    for x in [0.5, 0.32, 0.68] {
+        for y in [0.5, 0.32, 0.68] {
+            for z in [0.5, 0.32, 0.68] {
+                let point = bounds.centre + axis * Vec3::new(x, y, z);
+                let d2 = point.distance_squared(target);
+                if d2 > 0. && d2 < nearest
+                    && !occluded_anchor(bvh, bounds.centre, point, clearance)
+                {
+                    nearest = d2;
+                    found = Some(point);
+                }
+            }
+        }
+    }
+    found
+}
+
+#[derive(Clone, Copy)]
+enum Placement {
+    GeometryAware,
+    #[cfg(test)]
+    Fixed,
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct PlacementAudit {
+    pub unchanged: usize,
+    pub relocated: usize,
+    pub centre_fallback: usize,
+}
+
 #[cfg(test)]
 pub(crate) fn bake(
     bounds: &[Bounds],
@@ -424,7 +487,24 @@ pub(crate) fn bake_spatial(
     room_sky: &[Vec3],
     spatial_rooms: &[bool],
 ) -> Result<ProbeSet> {
-    bake_impl(bounds, inputs, lights, SECONDARY_RAYS, room_sky, spatial_rooms)
+    bake_impl(bounds, inputs, lights, SECONDARY_RAYS, room_sky, spatial_rooms,
+        Placement::GeometryAware, &mut PlacementAudit::default())
+}
+
+#[cfg(test)]
+pub(crate) fn bake_spatial_comparison(
+    bounds: &[Bounds],
+    inputs: &[MeshInput<'_>],
+    lights: &[Light],
+    room_sky: &[Vec3],
+    spatial_rooms: &[bool],
+    geometry_aware: bool,
+) -> Result<(ProbeSet, PlacementAudit)> {
+    let mut audit = PlacementAudit::default();
+    let placement = if geometry_aware { Placement::GeometryAware } else { Placement::Fixed };
+    let probes = bake_impl(bounds, inputs, lights, SECONDARY_RAYS, room_sky, spatial_rooms,
+        placement, &mut audit)?;
+    Ok((probes, audit))
 }
 
 #[cfg(test)]
@@ -434,7 +514,8 @@ pub(super) fn bake_with_secondary_rays(
     lights: &[Light],
     secondary_rays: u32,
 ) -> Result<ProbeSet> {
-    bake_impl(bounds, inputs, lights, secondary_rays, &[], &[])
+    bake_impl(bounds, inputs, lights, secondary_rays, &[], &[],
+        Placement::GeometryAware, &mut PlacementAudit::default())
 }
 
 fn bake_impl(
@@ -444,6 +525,8 @@ fn bake_impl(
     secondary_rays: u32,
     room_sky: &[Vec3],
     spatial_rooms: &[bool],
+    placement: Placement,
+    audit: &mut PlacementAudit,
 ) -> Result<ProbeSet> {
     ensure!(spatial_rooms.is_empty() || spatial_rooms.len() == bounds.len(),
         "Invalid per-room diffuse sampling flags");
@@ -529,23 +612,31 @@ fn bake_impl(
             let sh = cap.diffuse();
             let spatial = spatial_rooms.get(i).copied().unwrap_or(false).then(|| {
                 Box::new(std::array::from_fn(|corner| {
-                    let offset = Vec3::new(
-                        f32::from(corner & 1 != 0) - 0.5,
-                        f32::from(corner & 2 != 0) - 0.5,
-                        f32::from(corner & 4 != 0) - 0.5,
+                    let octant = Vec3::new(
+                        f32::from(corner & 1 != 0) * 2. - 1.,
+                        f32::from(corner & 2 != 0) * 2. - 1.,
+                        f32::from(corner & 4 != 0) * 2. - 1.,
                     );
-                    let origin = bounds.centre + bounds.half * offset;
-                    // Very close surface hits are unstable with the trace bias.
-                    // In that case keep the room's baseline at this anchor.
-                    if [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z]
-                        .into_iter().any(|axis| bvh.trace(origin, axis, BIAS * 4., true).is_some())
-                    {
-                        sh
+                    let nominal = bounds.centre + bounds.half * (octant * 0.5);
+                    let recommended = match placement {
+                        Placement::GeometryAware => spatial_origin(&bvh, bounds, octant),
+                        #[cfg(test)]
+                        Placement::Fixed => {
+                            let crowded = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z]
+                                .into_iter().any(|axis| bvh.trace(nominal, axis, BIAS * 4., true).is_some());
+                            (!crowded).then_some(nominal)
+                        }
+                    };
+                    let Some(origin) = recommended else {
+                        audit.centre_fallback += 1;
+                        return sh;
+                    };
+                    if origin.distance_squared(nominal) > 1e-8 {
+                        audit.relocated += 1;
                     } else {
-                        // The trilinear samples are diffuse-only; no extra
-                        // filtered reflection maps or GPU texture allocations.
-                        capture(EDGE / 2, origin).diffuse()
+                        audit.unchanged += 1;
                     }
+                    capture(EDGE / 2, origin).diffuse()
                 }))
             });
             Probe { bounds, sh, spatial, mips: cap.mips() }
@@ -587,4 +678,27 @@ fn authored_cone_shapes_baked_illumination_and_invalidates_old_bake() {
     };
     assert_ne!(key(&legacy), key(&soft));
     assert_ne!(key(&soft), key(&hard));
+}
+
+#[test]
+fn geometry_aware_probe_stays_on_the_visible_side_of_a_partition() {
+    let bounds = Bounds { centre: Vec3::ZERO, half: Vec3::splat(2.) };
+    let wall = |x| {
+        let [a, b, c, d] = [
+            Vec3::new(x, -2., -2.), Vec3::new(x, 2., -2.),
+            Vec3::new(x, 2., 2.), Vec3::new(x, -2., 2.),
+        ];
+        Bvh::new(vec![[a, b, c], [a, c, d]].into_iter().map(|p| Face {
+            p, color: [Vec3::ONE; 3], uv: [Vec2::ZERO; 3],
+            emit_uv: [Vec2::ZERO; 3], material: None,
+        }).collect())
+    };
+    let geometry = wall(0.88);
+    assert!(occluded_anchor(&geometry, bounds.centre, Vec3::ONE, 0.15));
+    let moved = spatial_origin(&geometry, bounds, Vec3::ONE).unwrap();
+    assert!(moved.distance(Vec3::new(0.64, 1., 1.)) < 1e-5);
+    assert!(!occluded_anchor(&geometry, bounds.centre, moved, 0.15));
+    assert_eq!(spatial_origin(&geometry, bounds, -Vec3::ONE), Some(-Vec3::ONE));
+    assert_eq!(spatial_origin(&wall(0.50), bounds, Vec3::ONE), None,
+        "when every in-octant candidate is behind the wall, the caller must use the centre sample");
 }

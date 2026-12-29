@@ -34,6 +34,7 @@ struct RoomBake {
     sky_strength: f32,
     #[serde(default)]
     spatial_diffuse: bool,
+    geometry_aware: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -139,16 +140,17 @@ fn native_classroom_motion_capture() -> Result<()> {
     viewport.set_scene_effects([(&spot, pose), (&sky, Mat4::IDENTITY)]);
     viewport.apply_editor_show_flags(false, false, false, 0, 5);
     if let Some(room) = &setup.room_bake {
-        use crate::room_light::{bake_spatial, Bounds, Light, MeshInput};
+        use crate::room_light::{bake_spatial_comparison, Bounds, Light, MeshInput};
         let start = Instant::now();
-        let probes = bake_spatial(
+        let (probes, audit) = bake_spatial_comparison(
             &[Bounds { centre: room.centre, half: room.half }],
             &[MeshInput { mesh: &model, world: Mat4::IDENTITY, tint: Vec3::ONE }],
             &[Light::from_actor(spot, pose).context("Expected a bakeable spotlight")?],
             &[Vec3::splat(room.sky_strength)],
             &[room.spatial_diffuse],
+            room.geometry_aware.unwrap_or(true),
         )?;
-        eprintln!("Room bake took {:.2}s, diffuse DC {:?}", start.elapsed().as_secs_f32(), probes.probes[0].sh[0]);
+        eprintln!("Room bake took {:.2}s, diffuse DC {:?}, {audit:?}", start.elapsed().as_secs_f32(), probes.probes[0].sh[0]);
         viewport.set_room_lighting(Some(std::sync::Arc::new(probes)));
     }
     let mesh = viewport.upload(&model);

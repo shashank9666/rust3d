@@ -271,3 +271,27 @@ Verified: 350 standard Linux tests passed, including cancellation of a stalled e
 - Local Windows GNU: 368 standard editor tests and 2 MCP tests passed. The opt-in dialogue UI test also passed, including playback, pause, seek, hiding the Sequencer, and project-switch cleanup.
 - Two opt-in Movie Render Queue checks passed on Quadro P1000/Vulkan. A blocked job preserved its existing output. A resumed PNG job refused an edited camera, then reused one frame and regenerated the other byte-for-byte once the original scene was restored.
 - The Windows/Linux regression workflow is defined but has not run on GitHub. These fixtures are not a performance benchmark and do not close EX-13.
+
+### RN-05 follow-up · soft sunlight while the camera moves
+
+Cinematic live directional lights with a nonzero source size now use fractional
+depth comparisons across the PCSS penumbra. The blocker search, shadow map
+resolution, spotlight behavior and standard-tier path are unchanged. This targets
+quantization at a soft sun edge; it is not motion-vector anti-aliasing.
+
+**Measured:** `cinematic_soft_sun_filter_smooths_camera_motion` ran on Vulkan
+llvmpipe at 33 camera positions, with a 256×144 capture and the same 2048²
+shadow maps. The tracked edge had 6 → 14 distinct 8-bit luminance values and
+the largest adjacent brightness jump fell from 50 to 25 codes. Fully shadowed
+and lit endpoints were unchanged (27 and 154), and the standard-tier A/B
+sample series was identical. The existing 48-frame railing/slope test at
+960×540 passed after the patch: 2.08 mm peak adjacent shadow drift and no
+acne on the sampled clear receivers. The slope test was not a paired A/B.
+Neither fixture is a Classroom/Cycles comparison or a P1000 frame-rate measure.
+
+**Cost and remaining gate:** The Cinematic penumbra filter can require up to
+100 depth comparison reads instead of 25, in addition to the existing blocker
+search. Measure its frame time on the P1000 before changing the gameplay default.
+RN-05 stays open for moving foliage, thin silhouettes, specular shimmer and a
+second matched scene. See Epic's [Virtual Shadow Maps overview](https://dev.epicgames.com/documentation/en-us/unreal-engine/virtual-shadow-maps-in-unreal-engine)
+for the distinction between shadow-map quality and other temporal artifacts.

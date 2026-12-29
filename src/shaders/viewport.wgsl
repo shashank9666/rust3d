@@ -287,6 +287,8 @@ fn depth_in_metres(depth: f32, near: f32, far: f32) -> f32 {
     return near * far / max(far - depth * (far - near), 0.000001);
 }
 
+const FRACTIONAL_SOFT_SUN_PCF: bool = true;
+
 // Search a bounded footprint for blockers, then grow the filter with
 // receiver-to-blocker separation. Directional maps store linear depth;
 // perspective maps must be linearized before measuring that separation.
@@ -295,7 +297,11 @@ fn soft_visibility(map: texture_depth_2d, texel: vec2<f32>, depth: f32,
                    source: f32, near_far: vec2<f32>) -> f32 {
     let size = vec2<i32>(textureDimensions(map));
     let perspective = near_far.x > 0.0;
-    let fractional_spot = perspective && ((u32(scene.display.w) >> 3u) & 7u) >= 5u;
+    // Soft directional shadows use a separate PCSS path from ordinary sun
+    // PCF. Floor-sampled taps in this path show visible steps as a camera
+    // crosses a penumbra. Keep the extra filtered taps to the Cinematic tier.
+    let fractional = (perspective || FRACTIONAL_SOFT_SUN_PCF) &&
+        ((u32(scene.display.w) >> 3u) & 7u) >= 5u;
     let span = near_far.y;
     let receiver = select(depth * span, depth_in_metres(depth, near_far.x, span), perspective);
     let footprint_scale = select(1.0, f32(size.x) / 512.0, perspective);
@@ -325,7 +331,7 @@ fn soft_visibility(map: texture_depth_2d, texel: vec2<f32>, depth: f32,
         for (var x = -2; x <= 2; x++) {
             let delta = vec2<f32>(f32(x), f32(y)) * (radius * 0.5);
             // Fractional tap positions reduce steps in broad penumbrae.
-            if fractional_spot {
+            if fractional {
                 visible += fractional_local_compare(map, texel + delta, depth - bias, size, texel, slope);
                 continue;
             }

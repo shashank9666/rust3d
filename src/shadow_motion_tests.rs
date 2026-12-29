@@ -241,3 +241,101 @@ fn moving_slope_box_and_rail_shadows() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires native wgpu; compares a moving camera crossing a soft sun penumbra"]
+fn cinematic_soft_sun_filter_smooths_camera_motion() -> anyhow::Result<()> {
+    const SIZE: [u32; 2] = [256, 144];
+    const FRAMES: usize = 33;
+    let gpu = tests::gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+    eprintln!("Moving soft sun adapter: {:?}", gpu.adapter.get_info());
+    let shader = include_str!("shaders/viewport.wgsl");
+    let old_shader = shader.replace(
+        "const FRACTIONAL_SOFT_SUN_PCF: bool = true;",
+        "const FRACTIONAL_SOFT_SUN_PCF: bool = false;",
+    );
+    assert_ne!(shader, old_shader);
+    let mut before = Viewport::capture_with_shader(&gpu, &old_shader);
+    let mut after = Viewport::new_capture(&gpu);
+
+    let sun = SceneActor::DirectionalLight(LightSettings {
+        color: [1.; 3],
+        intensity: 1.4,
+        range: 25.,
+        cone_deg: 45.,
+        width: 1.,
+        height: 1.,
+        atmosphere_sun: false,
+        live_shadows: Some(true),
+        shadow_source_size: Some(5.8),
+        contact_shadow_length: None,
+        temperature_kelvin: None,
+        inverse_square_falloff: false,
+    });
+    let direction = Vec3::new(0.25, 0.67, 0.70).normalize();
+    let pose = Mat4::from_quat(glam::Quat::from_rotation_arc(Vec3::Z, direction));
+    let cube = after.upload(&unit_box());
+    let instances = [
+        Instance {
+            mesh: &cube,
+            selected: false,
+            transform: Mat4::from_translation(Vec3::new(0., 0., -0.025))
+                * Mat4::from_scale(Vec3::new(6., 6., 0.05)),
+        },
+        Instance {
+            mesh: &cube,
+            selected: false,
+            transform: Mat4::from_translation(direction * 1.05)
+                * Mat4::from_scale(Vec3::new(0.90, 0.70, 0.06)),
+        },
+    ];
+    let capture = |view: &mut Viewport, tier: u8, count: usize| -> anyhow::Result<Vec<u8>> {
+        view.show_grid = false;
+        view.fov_deg = 20.;
+        view.near_clip = Some(0.1);
+        view.far_clip = Some(80.);
+        view.set_scene_effects([(&sun, pose)]);
+        view.apply_editor_show_flags(false, false, false, 0, tier);
+        let mut staging = None;
+        let mut rgba = Vec::new();
+        let mut series = Vec::with_capacity(count);
+        for frame in 0..count {
+            let t = frame as f32 / (FRAMES - 1) as f32;
+            let camera = OrbitCamera {
+                target: Vec3::new(0.32 + 0.26 * t, 0., 0.),
+                distance: 4.,
+                yaw: 0.,
+                pitch: 0.,
+                roll: 0.,
+            };
+            view.render(SIZE, &camera, &instances);
+            rgba.clear();
+            view.read_rgba(SIZE, &mut staging, &mut rgba)?;
+            let i = ((SIZE[1] / 2) * SIZE[0] + SIZE[0] / 2) as usize * 4;
+            series.push(rgba[i + 1]);
+        }
+        Ok(series)
+    };
+
+    assert_eq!(capture(&mut before, 4, FRAMES)?, capture(&mut after, 4, FRAMES)?,
+        "standard live sun shadow quality must not change");
+    let old = capture(&mut before, 5, FRAMES)?;
+    let new = capture(&mut after, 5, FRAMES)?;
+    assert_eq!(before.live_sun_map_edge(), after.live_sun_map_edge());
+    assert_eq!(after.live_sun_map_edge(), 2048);
+    assert_eq!(old.first(), new.first(), "dark interior must survive");
+    assert_eq!(old.last(), new.last(), "unshadowed exterior must survive");
+    assert!(new[FRAMES - 1] > new[0] + 30, "camera must cross a genuine cast shadow");
+    let distinct = |codes: &[u8]| codes.iter().copied()
+        .collect::<std::collections::BTreeSet<_>>().len();
+    let largest_step = |codes: &[u8]| codes.windows(2)
+        .map(|w| w[0].abs_diff(w[1])).max().unwrap_or(0);
+    eprintln!("Soft sun edge scan: old {old:?}; cinematic {new:?}");
+    eprintln!(
+        "Soft sun moving sample, nonzero source: {} to {} distinct codes, largest step {} to {}",
+        distinct(&old), distinct(&new), largest_step(&old), largest_step(&new),
+    );
+    assert!(distinct(&new) > distinct(&old), "fractional edge must yield more intermediate levels");
+    assert!(largest_step(&new) < largest_step(&old), "fractional edge must reduce peak adjacent change");
+    Ok(())
+}

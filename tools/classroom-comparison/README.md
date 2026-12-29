@@ -1,0 +1,61 @@
+# Matched Classroom motion reference
+This optional Blender-side benchmarking tool writes to an external work directory. It is not an engine feature and does not require Blender to build Rust3D.
+
+1. Download [Classroom by Christophe Seux (CC0)](https://www.blender.org/download/demo-files/) from the [official mirror](https://download.blender.org/demo/test/classroom.zip). Unzip all files, leaving the linked libraries/textures next to the `classroom.blend` file.
+2. Use Blender 4.3.2 and start export from the original Classroom `classroom.blend` (the file opens in its main scene and saved render camera). Set `CLASSROOM_WORKDIR` to a scratch directory for the GLB, metadata and frames; default is your working directory. Use a fresh directory for a new render so existing frames are not reused.
+
+```sh
+CLASSROOM_WORKDIR="/absolute/scratch/class-motion" blender -b /absolute/classroom/classroom.blend \
+  -t 3 --python-exit-code 2 -P /path/to/rust3d/tools/classroom-comparison/export_shared.py
+CLASSROOM_WORKDIR="/absolute/scratch/class-motion" CYCLES_THREADS=5 CYCLES_SPP=12 \
+  blender -b -t 5 --python-exit-code 3 -P /path/to/rust3d/tools/classroom-comparison/render_cycles.py
+```
+
+Use the official Blender binary for the render (some distribution builds lack Open Image Denoise). `CYCLES_OUTPUT` changes the frame folder; `CYCLES_FRAMES` can restrict frame indexes with a comma-separated list. The default renders 480×270 PNGs, 48 frames at 16 fps, with 12 spp, fixed sampling seed and CPU OIDN using color/albedo/normals. Lens shift and motion blur are off. Stored clips are 0.05–55 m. The camera makes a parallel 0.68 m lateral truck using the original Blender camera orientation and 39.60° vertical FOV. Both renderers consume `classroom-shared.glb` and the camera/light inputs in `match.json`; Cycles does not render the original Blender-only materials separately. GLB translation realizes render-visible object and curve instances; inactive scenes and the synthetic exterior portal are stripped from the scene graph. The portable materials recover original image colors with simplified BRDF values. Original procedural layering, native glass, multiple scene lights and compositing are not preserved. This is a closely registered visual comparison, not proof of equivalent photometry, material support or temporal reconstruction.
+
+## Rust3D and the comparison
+
+With a native Vulkan adapter (software Vulkan is adequate for the benchmark),
+run from the Rust3D checkout:
+
+```sh
+export RUST3D_CLASSROOM_GLB="$CLASSROOM_WORKDIR/classroom-shared.glb"
+export RUST3D_CLASSROOM_MATCH="$CLASSROOM_WORKDIR/match.json"
+export RUST3D_CLASSROOM_OUT="$CLASSROOM_WORKDIR/rust"
+cargo test --locked native_classroom_motion_capture -- --ignored --nocapture
+python3 tools/classroom-comparison/audit_shared_glb.py "$RUST3D_CLASSROOM_GLB"
+python3 tools/classroom_motion_compare.py \
+  --match "$RUST3D_CLASSROOM_MATCH" --shared-glb "$RUST3D_CLASSROOM_GLB" \
+  --rust "$RUST3D_CLASSROOM_OUT" --cycles "$CLASSROOM_WORKDIR/cycles-oidn" \
+  --out "$CLASSROOM_WORKDIR/comparison" --cycles-label "Cycles · CPU + OIDN"
+```
+
+The camera-space test also runs without a GPU. The repository's
+`match-baseline.json` records all 48 camera samples for an auditable reference.
+The Rust3D path writes linear RGBA16F before display, uses 4× MSAA, the 1024²
+Cinematic spotlight and no AO, temporal accumulation, motion blur or tone
+mapper. It uses a relative-power spotlight, inverse-square falloff and
+constant sky fill in place of Cycles' path-traced bounce. Cone falloff, source
+normalization and indirect lighting aren't equivalent. For display only, the
+comparison script fits one fixed scale from the first-frame ceiling ROI and
+applies it to every Rust3D image. Cycles uses Standard sRGB. Do not use the
+display error as an engine-wide accuracy or motion-stability score.
+
+The shared GLB in the controlled run hashed to
+`df9d137bcac00131a4c64041d6a453e669bbd26f8fb747a5d04a7dd650f307c4`.
+The scene graph holds 607,478 instanced triangles, 114 of which have zero area.
+Rust3D imported exactly the 607,364 nonzero-area triangles and did not trim the
+room. The shared materials are a portable translation with 45 albedo maps, not
+a complete recreation of the source node graphs.
+
+The comparison script needs Pillow and NumPy, and produces 48 full views
+followed by a labeled 48-frame crop replay. Optional native silent VP9
+encoding (no FFmpeg):
+
+```sh
+python3 tools/classroom_motion_y4m.py "$CLASSROOM_WORKDIR/comparison" 16 | \
+  vpxenc --codec=vp9 --good --cpu-used=6 --threads=4 --row-mt=1 \
+  --end-usage=q --cq-level=24 --passes=1 --webm --color-space=bt709 \
+  -o "$CLASSROOM_WORKDIR/Classroom-Motion.webm" -
+vpxdec --noblit --summary "$CLASSROOM_WORKDIR/Classroom-Motion.webm"
+```

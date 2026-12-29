@@ -295,3 +295,27 @@ search. Measure its frame time on the P1000 before changing the gameplay default
 RN-05 stays open for moving foliage, thin silhouettes, specular shimmer and a
 second matched scene. See Epic's [Virtual Shadow Maps overview](https://dev.epicgames.com/documentation/en-us/unreal-engine/virtual-shadow-maps-in-unreal-engine)
 for the distinction between shadow-map quality and other temporal artifacts.
+
+### RN-05 visual follow-up · matched moving Classroom
+
+One 3-second lateral truck now runs on a shared Blender Classroom GLB in both
+Rust3D and Cycles. See [reproduction instructions](../tools/classroom-comparison/README.md).
+The Rust3D importer retained every nonzero-area triangle; both paths use the
+same 48 poses and FOV, with no lens shift or motion blur. A single first-frame
+ceiling patch sets the Rust3D comparison display multiplier, which stays fixed
+for all frames. The shared portable materials omit native procedural layering
+and normal maps. The spotlight has similar geometry but is not photometrically
+matched; Rust3D uses constant indirect fill while Cycles traces diffuse bounces.
+
+The shot's most obvious disagreement is lighting distribution: a harder and
+brighter spotlight footprint around the teacher's desk and chair legs, and less
+bounce detail on the upper back wall and chalkboard in Rust3D. After one fixed
+ceiling-patch display scale (0.408× linear), the fixed screen chalkboard crop
+averaged 7 vs. 30 median luma codes (Rust3D vs. Cycles, 0–255); the teacher's
+desk crop averaged 80 vs. 68. These are screen crops, not calibrated material
+or temporal scores. The cause is not isolated by this two-engine comparison.
+See [capture data and measurements](../tools/classroom-comparison/baseline-results.json). Next, hold the geometry and light fixed
+and run direct-only vs. indirect-light A/Bs at the same exposure; then isolate the
+spotlight cone profile. The existing broader temporal-stability gate is still
+open. Hardware frame-rate and Quadro P1000 VRAM are not measured by this
+software-rendered comparison.

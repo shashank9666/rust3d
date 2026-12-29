@@ -1,0 +1,150 @@
+//! Reproducible native capture for a shared glTF scene and sampled camera path.
+//! The asset and reference are deliberately external inputs, not embedded in the benchmark.
+use super::*;
+use crate::project::{LightSettings, SceneActor};
+use anyhow::{ensure, Context, Result};
+use serde::Deserialize;
+use std::{fs, path::PathBuf, time::Instant};
+
+#[derive(Deserialize)]
+struct Frame {
+    eye: Vec3,
+    target: Vec3,
+    up: Vec3,
+    fov_y_deg: f32,
+}
+
+#[derive(Deserialize)]
+struct Spot {
+    position: Vec3,
+    target: Vec3,
+    color: [f32; 3],
+    cone_deg: f32,
+    radius_m: f32,
+    watts: f32,
+}
+
+#[derive(Deserialize)]
+struct Match {
+    width: u32,
+    height: u32,
+    fps: f32,
+    near_clip: f32,
+    far_clip: f32,
+    frames: Vec<Frame>,
+    light: Spot,
+    world_strength: Option<f32>,
+}
+
+fn sample_camera(frame: &Frame) -> Result<OrbitCamera> {
+    let delta = frame.eye - frame.target;
+    let distance = delta.length();
+    ensure!(frame.eye.is_finite() && frame.target.is_finite() && frame.up.is_finite()
+        && distance > 0.001 && (5. ..=110.).contains(&frame.fov_y_deg), "Invalid camera path sample");
+    let back = delta / distance;
+    let yaw = back.x.atan2(back.z);
+    let pitch = back.y.clamp(-1., 1.).asin();
+    let (sy, cy) = yaw.sin_cos();
+    let level_right = Vec3::new(cy, 0., -sy);
+    let level_up = back.cross(level_right);
+    let up = (frame.up - back * frame.up.dot(back)).try_normalize()
+        .context("Camera up is parallel to the viewing axis")?;
+    let roll = (-up.dot(level_right)).atan2(up.dot(level_up));
+    Ok(OrbitCamera { target: frame.target, distance, yaw, pitch, roll })
+}
+
+#[test]
+fn matched_camera_preserves_optical_origin_and_local_up() -> Result<()> {
+    let frame = Frame { eye: Vec3::new(2., 1.5, -4.), target: Vec3::new(-1., 1., 2.),
+        up: Vec3::new(0.4, 1., 0.1), fov_y_deg: 43. };
+    let camera = sample_camera(&frame)?;
+    let (right, up, back) = camera.perspective_axes();
+    assert!(camera.eye().distance(frame.eye) < 0.0001);
+    assert!(back.distance((frame.eye - frame.target).normalize()) < 0.0001);
+    assert!(up.distance((frame.up - back * frame.up.dot(back)).normalize()) < 0.0001);
+    assert!(right.cross(up).distance(back) < 0.0001);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a shared Classroom GLB/JSON and native GPU; writes matched linear frames"]
+fn native_classroom_motion_capture() -> Result<()> {
+    let folder = |name| std::env::var_os(name).map(PathBuf::from)
+        .with_context(|| format!("Set {name} for the matched camera benchmark"));
+    let glb = folder("RUST3D_CLASSROOM_GLB")?;
+    let path = folder("RUST3D_CLASSROOM_MATCH")?;
+    let output = folder("RUST3D_CLASSROOM_OUT")?;
+    let setup: Match = serde_json::from_slice(&fs::read(path)?)?;
+    ensure!((64..=1920).contains(&setup.width) && (64..=1080).contains(&setup.height)
+        && (1. ..=60.).contains(&setup.fps) && (0.001..=10.).contains(&setup.near_clip)
+        && setup.far_clip > setup.near_clip && setup.far_clip <= 3000.
+        && (2..=120).contains(&setup.frames.len()), "Invalid render settings");
+    ensure!(setup.light.position.is_finite() && setup.light.target.is_finite()
+        && setup.light.color.iter().all(|c| (0. ..=4.).contains(c))
+        && (1. ..=89.).contains(&setup.light.cone_deg)
+        && (0. ..=1.).contains(&setup.light.radius_m)
+        && (0. ..=50000.).contains(&setup.light.watts), "Invalid spot settings");
+    let frames = setup.frames.iter().map(sample_camera).collect::<Result<Vec<_>>>()?;
+    fs::create_dir_all(&output)?;
+    let state = tests::gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+    eprintln!("Classroom motion adapter: {:?}", state.adapter.get_info());
+    let model = crate::import::load(&glb)?;
+    let bounds = model.bounds().context("Shared GLB must have rendered vertices")?;
+    eprintln!("Shared Classroom mesh: {} triangles, {} materials, bounds {:?}",
+        model.vertices.len() / 3, model.materials.len(), bounds);
+    for warning in &model.warnings { eprintln!("GLB: {warning}"); }
+
+    let mut viewport = Viewport::new_capture(&state);
+    viewport.show_grid = false;
+    viewport.outdoor = false;
+    viewport.screen_ambient_occlusion = false;
+    viewport.msaa4 = true;
+    viewport.temporal_aa = false;
+    viewport.display_grade = DisplayGrade::default();
+    viewport.near_clip = Some(setup.near_clip);
+    viewport.far_clip = Some(setup.far_clip);
+    let light_settings = LightSettings {
+        intensity: setup.light.watts / (4. * std::f32::consts::PI),
+        range: 30.,
+        color: setup.light.color,
+        cone_deg: setup.light.cone_deg,
+        width: 1., height: 1., atmosphere_sun: false, live_shadows: Some(true),
+        shadow_source_size: Some(setup.light.radius_m), contact_shadow_length: None,
+        temperature_kelvin: None, inverse_square_falloff: true,
+    };
+    let spot = SceneActor::SpotLight(light_settings);
+    let forward = (setup.light.target - setup.light.position).try_normalize().context("Spot needs orientation")?;
+    let pose = Mat4::from_rotation_translation(glam::Quat::from_rotation_arc(-Vec3::Z, forward),
+        setup.light.position);
+    let sky = SceneActor::SkyLight(LightSettings {
+        intensity: setup.world_strength.unwrap_or(0.16).clamp(0., 2.),
+        color: [1.; 3],
+        ..light_settings
+    });
+    viewport.set_scene_effects([(&spot, pose), (&sky, Mat4::IDENTITY)]);
+    viewport.apply_editor_show_flags(false, false, false, 0, 5);
+    let mesh = viewport.upload(&model);
+    let instances = [Instance { mesh: &mesh, transform: Mat4::IDENTITY, selected: false }];
+    let size = [setup.width, setup.height];
+    let mut staging = None;
+    let start = Instant::now();
+    for (index, (frame, camera)) in setup.frames.iter().zip(&frames).enumerate() {
+        viewport.fov_deg = frame.fov_y_deg;
+        viewport.render(size, camera, &instances);
+        viewport.read_linear_rgba(size, &mut staging, fs::File::create(output.join(format!("{index:04}.rgba16f")))?)?;
+        if index % 8 == 0 { eprintln!("Rust3D frame {index}/{}", frames.len()); }
+    }
+    let maps = model.materials.iter().filter(|m| m.base_color_texture.is_some()).count();
+    let normals = model.materials.iter().filter(|m| m.normal_texture.is_some()).count();
+    fs::write(output.join("render.json"), serde_json::to_vec_pretty(&serde_json::json!({
+        "frames": frames.len(), "fps": setup.fps, "width": setup.width, "height": setup.height,
+        "triangles": model.vertices.len() / 3, "materials": model.materials.len(),
+        "base_color_maps": maps, "normal_maps": normals, "adapter": state.adapter.get_info().name,
+        "capture_elapsed_s": start.elapsed().as_secs_f64(), "shadow_tier": "Cinematic",
+        "aa": "4x MSAA", "motion_blur": false, "direct_light": "spot inverse square",
+        "rust3d_relative_power": setup.light.watts / (4. * std::f32::consts::PI),
+        "rust3d_constant_fill": setup.world_strength.unwrap_or(0.16),
+        "notes": "Rust3D intensity is relative; division by 4pi is an approximation, not photometric calibration."
+    }))?)?;
+    Ok(())
+}

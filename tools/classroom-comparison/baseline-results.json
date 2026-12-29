@@ -1,0 +1,75 @@
+{
+  "shared_asset_audit": {
+    "sha256": "df9d137bcac00131a4c64041d6a453e669bbd26f8fb747a5d04a7dd650f307c4",
+    "instanced_triangles": 607478,
+    "zero_area_triangles": 114,
+    "nonzero_area_triangles": 607364
+  },
+  "native_capture": {
+    "aa": "4x MSAA",
+    "adapter": "llvmpipe (LLVM 19.1.7, 256 bits)",
+    "base_color_maps": 45,
+    "capture_elapsed_s": 78.51837441,
+    "direct_light": "spot inverse square",
+    "fps": 16.0,
+    "frames": 48,
+    "height": 270,
+    "materials": 75,
+    "motion_blur": false,
+    "normal_maps": 0,
+    "notes": "Rust3D intensity is relative; division by 4pi is an approximation, not photometric calibration.",
+    "rust3d_constant_fill": 0.1599999964237213,
+    "rust3d_relative_power": 67.6408462524414,
+    "shadow_tier": "Cinematic",
+    "triangles": 607364,
+    "width": 480
+  },
+  "matched_display_comparison": {
+    "matched_camera_samples": 48,
+    "fps": 16,
+    "comparison_frames": 96,
+    "rust_fixed_linear_display_multiplier": 0.40846729278564453,
+    "calibration_roi_xyxy": [
+      254,
+      27,
+      298,
+      51
+    ],
+    "calibration_pixels": 1056,
+    "display_rgb_mae_on_shared_shot": 0.05410477456947168,
+    "fixed_screen_regions_mean_of_per_frame_median_code_0_255": {
+      "back_chalkboard": {
+        "rust3d": 6.958550413449605,
+        "cycles": 29.519145369529724,
+        "normalized_xyxy": [
+          0.48,
+          0.39,
+          0.6,
+          0.48
+        ]
+      },
+      "right_window_bay": {
+        "rust3d": 52.97577770551046,
+        "cycles": 65.60345848401387,
+        "normalized_xyxy": [
+          0.91,
+          0.23,
+          0.97,
+          0.49
+        ]
+      },
+      "teacher_desk_area": {
+        "rust3d": 80.08756113052368,
+        "cycles": 68.1740113099416,
+        "normalized_xyxy": [
+          0.58,
+          0.56,
+          0.7,
+          0.75
+        ]
+      }
+    },
+    "metric_warning": "Not a photorealism score. Includes light/material differences, clipping and reference noise.",
+    "shared_glb_sha256": "df9d137bcac00131a4c64041d6a453e669bbd26f8fb747a5d04a7dd650f307c4"
+  }
+}

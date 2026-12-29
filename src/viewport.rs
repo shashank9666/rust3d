@@ -4960,6 +4960,10 @@ fn refresh_variant_bounds(variant: &mut GpuMesh, vertices: &[Vertex]) {
 mod shadow_motion_tests;
 
 #[cfg(test)]
+#[path = "classroom_motion_tests.rs"]
+mod classroom_motion_tests;
+
+#[cfg(test)]
 #[path = "viewport_environment_tests.rs"]
 mod environment_tests;
 

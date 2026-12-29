@@ -67,7 +67,7 @@ impl Editor {
                         Phase::Outro | Phase::Complete => &run.course.success,
                     });
                 }
-                ui.label("WASD / arrows: walk · Right-drag: look · Space: jump");
+                ui.label("WASD: walk · Shift: sprint · Right-drag: look · Space: jump");
             });
         });
         if stop {
@@ -93,7 +93,7 @@ impl Editor {
                         egui::Event::Key { key: Key::Space, pressed: true, repeat: false, .. }));
                     let can_play = play.course.as_ref().is_none_or(|run| run.phase == Phase::Playing);
                     if can_play {
-                        play.session.tick(i.stable_dt, x, z, glam::Vec2::new(delta.x, delta.y), jump);
+                        play.session.tick(i.stable_dt, x, z, glam::Vec2::new(delta.x, delta.y), jump, enabled && mods.shift);
                         if let Some(run) = &mut play.course { run.check_goal(play.session.feet()); }
                     } else if let Some(run) = &mut play.course {
                         run.update_shot(i.stable_dt, i.key_pressed(Key::Enter));

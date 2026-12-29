@@ -7,7 +7,12 @@ use rapier3d::parry::shape::{HeightFieldCellStatus, HeightFieldFlags};
 use rapier3d::prelude::*;
 
 const STEP: f32 = 1. / 120.;
-const SPEED: f32 = 4.5;
+const WALK_SPEED: f32 = 4.5;
+const SPRINT_SPEED: f32 = 7.5;
+const GROUND_ACCELERATION: f32 = 28.;
+const GROUND_BRAKING: f32 = 38.;
+const AIR_ACCELERATION: f32 = 9.;
+const JUMP_BUFFER_SECONDS: f32 = 0.12;
 const EYE_HEIGHT: f32 = 1.6;
 const HALF_HEIGHT: f32 = 0.85;
 const RADIUS: f32 = 0.28;
@@ -50,9 +55,10 @@ pub(crate) struct PlaySession {
     yaw: f32,
     pitch: f32,
     velocity_y: f32,
+    planar_velocity: Vec3,
     grounded: bool,
     accumulator: f32,
-    jump_queued: bool,
+    jump_buffer: f32,
     controller: KinematicCharacterController,
     capsule: Capsule,
     bodies: RigidBodySet,
@@ -98,7 +104,8 @@ impl PlaySession {
         queries.update(&colliders);
         let mut session = Self {
             spawn, spawn_feet, fall_limit, position: Vec3::ZERO, yaw: 0., pitch: 0., velocity_y: 0.,
-            grounded: false, accumulator: 0., jump_queued: false,
+            planar_velocity: Vec3::ZERO,
+            grounded: false, accumulator: 0., jump_buffer: 0.,
             controller: KinematicCharacterController::default(),
             capsule: Capsule::new_y(HALF_HEIGHT - RADIUS, RADIUS),
             bodies: RigidBodySet::new(), colliders, queries,
@@ -114,7 +121,8 @@ impl PlaySession {
         self.velocity_y = 0.;
         self.grounded = false;
         self.accumulator = 0.;
-        self.jump_queued = false;
+        self.jump_buffer = 0.;
+        self.planar_velocity = Vec3::ZERO;
     }
 
     pub(crate) fn feet(&self) -> Vec3 { self.position }
@@ -129,34 +137,60 @@ impl PlaySession {
 
     pub(crate) fn clear_input(&mut self) {
         self.accumulator = 0.;
-        self.jump_queued = false;
+        self.jump_buffer = 0.;
+        self.planar_velocity = Vec3::ZERO;
     }
 
-    pub(crate) fn tick(&mut self, dt: f32, right: f32, forward: f32, look: glam::Vec2, jump: bool) {
+    pub(crate) fn tick(&mut self, dt: f32, right: f32, forward: f32, look: glam::Vec2, jump: bool, sprint: bool) {
         if look.is_finite() {
             self.yaw = (self.yaw - look.x * 0.003).rem_euclid(std::f32::consts::TAU);
             self.pitch = (self.pitch + look.y * 0.003).clamp(-1.5, 1.5);
         }
         if !dt.is_finite() { return; }
-        self.jump_queued |= jump;
+        if jump { self.jump_buffer = JUMP_BUFFER_SECONDS; }
         self.accumulator += dt.clamp(0., STEP * 8.);
         let (sin, cos) = self.yaw.sin_cos();
-        let horizontal = (Vec3::new(cos, 0., -sin) * right - Vec3::new(sin, 0., cos) * forward)
-            .clamp_length_max(1.) * SPEED;
+        let direction = (Vec3::new(cos, 0., -sin) * right - Vec3::new(sin, 0., cos) * forward)
+            .clamp_length_max(1.);
+        // Sprint never increases backwards/sideways-only speed or grants an
+        // instant midair boost. Normalize diagonal input at both speeds.
+        let speed = if sprint && forward > 0. { SPRINT_SPEED } else { WALK_SPEED };
+        let desired = direction * speed;
         while self.accumulator + 1e-7 >= STEP {
             self.accumulator = (self.accumulator - STEP).max(0.);
-            if std::mem::take(&mut self.jump_queued) && self.grounded {
+            let acceleration = if self.grounded {
+                if desired == Vec3::ZERO { GROUND_BRAKING } else { GROUND_ACCELERATION }
+            } else {
+                AIR_ACCELERATION
+            };
+            let air_speed = self.planar_velocity.length().max(WALK_SPEED).min(speed);
+            let target = if self.grounded { desired } else { direction * air_speed };
+            self.planar_velocity += (target - self.planar_velocity).clamp_length_max(acceleration * STEP);
+            if self.jump_buffer > 0. && self.grounded {
+                self.jump_buffer = 0.;
                 self.velocity_y = 4.8;
                 self.grounded = false;
+            } else {
+                self.jump_buffer = (self.jump_buffer - STEP).max(0.);
             }
             self.velocity_y = (self.velocity_y - GRAVITY * STEP).max(-35.);
             let offset = self.position + Vec3::Y * HALF_HEIGHT;
-            let motion = (horizontal + Vec3::Y * self.velocity_y) * STEP;
+            let motion = (self.planar_velocity + Vec3::Y * self.velocity_y) * STEP;
+            let mut planar_velocity = self.planar_velocity;
+            let mut hit_ceiling = false;
             let result = self.controller.move_shape(
                 STEP, &self.bodies, &self.colliders, &self.queries, &self.capsule,
                 &Isometry::translation(offset.x, offset.y, offset.z),
-                Vector::new(motion.x, motion.y, motion.z), QueryFilter::default(), |_| {},
+                Vector::new(motion.x, motion.y, motion.z), QueryFilter::default(), |collision| {
+                    let normal = collision.hit.normal1;
+                    hit_ceiling |= normal.y < -0.15;
+                    if normal.y.abs() < 0.70 {
+                        let flat = Vec3::new(normal.x, 0., normal.z).normalize_or_zero();
+                        planar_velocity -= flat * planar_velocity.dot(flat).min(0.);
+                    }
+                },
             );
+            self.planar_velocity = planar_velocity;
             let moved = result.translation;
             self.position += Vec3::new(moved.x, moved.y, moved.z);
             if self.position.y < self.fall_limit {
@@ -165,7 +199,7 @@ impl PlaySession {
             }
             self.grounded = result.grounded;
             if (self.grounded && self.velocity_y < 0.)
-                || (self.velocity_y > 0. && moved.y < motion.y - 0.0001) {
+                || (self.velocity_y > 0. && hit_ceiling) {
                 self.velocity_y = 0.;
             }
         }
@@ -186,12 +220,45 @@ mod tests {
     #[test]
     fn play_walk_is_frame_rate_independent_and_resets_to_spawn() {
         let (mut a, mut b) = (session(vec![]), session(vec![]));
-        for _ in 0..60 { a.tick(1./60., 0., 1., glam::Vec2::ZERO, false); }
-        for _ in 0..120 { b.tick(STEP, 0., 1., glam::Vec2::ZERO, false); }
+        for _ in 0..60 { a.tick(1./60., 0., 1., glam::Vec2::ZERO, false, false); }
+        for _ in 0..120 { b.tick(STEP, 0., 1., glam::Vec2::ZERO, false, false); }
         assert!(a.position.distance(b.position) < 0.0001);
-        assert!((a.position.z + SPEED).abs() < 0.02, "{:?}", a.position);
+        assert!((-WALK_SPEED..-4.0).contains(&a.position.z), "{:?}", a.position);
         a.reset();
         assert!(a.camera().eye().distance(Vec3::Y * EYE_HEIGHT) < 0.0001);
+    }
+
+    #[test]
+    fn sprint_accelerates_brakes_and_does_not_boost_diagonal_input() {
+        let (mut walk, mut sprint, mut diagonal) = (session(vec![]), session(vec![]), session(vec![]));
+        sprint.tick(STEP, 0., 1., glam::Vec2::ZERO, false, true);
+        assert!(sprint.planar_velocity.length() < 0.25, "sprint must not snap to speed");
+        for _ in 0..120 {
+            walk.tick(STEP, 0., 1., glam::Vec2::ZERO, false, false);
+            sprint.tick(STEP, 0., 1., glam::Vec2::ZERO, false, true);
+            diagonal.tick(STEP, 1., 1., glam::Vec2::ZERO, false, true);
+        }
+        assert!((sprint.planar_velocity.length() - SPRINT_SPEED).abs() < 0.01);
+        assert!(sprint.position.z < walk.position.z - 2.0);
+        assert!(diagonal.planar_velocity.length() <= SPRINT_SPEED + 1e-5);
+        let before = sprint.planar_velocity.length();
+        sprint.tick(STEP, 0., 0., glam::Vec2::ZERO, false, false);
+        assert!(sprint.planar_velocity.length() < before && sprint.planar_velocity.length() > 6.);
+        for _ in 0..30 { sprint.tick(STEP, 0., 0., glam::Vec2::ZERO, false, false); }
+        assert_eq!(sprint.planar_velocity, Vec3::ZERO);
+    }
+
+    #[test]
+    fn a_jump_pressed_just_before_landing_is_buffered() {
+        let mut player = session(vec![]);
+        player.position.y = 0.12;
+        player.velocity_y = -2.;
+        player.tick(STEP, 0., 0., glam::Vec2::ZERO, true, false);
+        for _ in 0..18 { player.tick(STEP, 0., 0., glam::Vec2::ZERO, false, false); }
+        assert!(player.position.y > 0.28 && player.velocity_y > 0.);
+        player.clear_input();
+        assert_eq!(player.jump_buffer, 0.);
+        assert_eq!(player.planar_velocity, Vec3::ZERO);
     }
 
     #[test]
@@ -203,13 +270,13 @@ mod tests {
             settings: crate::physics::PhysicsSettings::default(),
         };
         let mut play = session(vec![wall]);
-        for _ in 0..90 { play.tick(STEP, 0., 1., glam::Vec2::ZERO, false); }
+        for _ in 0..90 { play.tick(STEP, 0., 1., glam::Vec2::ZERO, false, false); }
         assert!((-1.10..-0.90).contains(&play.position.z), "{:?}", play.position);
         assert!(play.grounded);
-        play.tick(STEP, 0., 0., glam::Vec2::ZERO, true);
-        for _ in 0..30 { play.tick(STEP, 0., 0., glam::Vec2::ZERO, false); }
+        play.tick(STEP, 0., 0., glam::Vec2::ZERO, true, false);
+        for _ in 0..30 { play.tick(STEP, 0., 0., glam::Vec2::ZERO, false, false); }
         assert!(play.position.y > 0.6 && !play.grounded);
-        for _ in 0..120 { play.tick(STEP, 0., 0., glam::Vec2::ZERO, false); }
+        for _ in 0..120 { play.tick(STEP, 0., 0., glam::Vec2::ZERO, false, false); }
         assert!(play.grounded && play.position.y < 0.05);
     }
 }
@@ -267,12 +334,12 @@ mod landscape_tests {
         let ground = crate::physics::GroundTransform::new(world).unwrap();
         let origin = Vec3::new(-2.5, -2.4, -0.5);
         let mut play = PlaySession::new(view_at(origin), [], Some((&terrain, world)));
-        for _ in 0..100 { play.tick(STEP, 1., 0., glam::Vec2::ZERO, false); }
+        for _ in 0..120 { play.tick(STEP, 1., 0., glam::Vec2::ZERO, false, false); }
         let h = ground.height(&terrain, play.position.x, play.position.z).unwrap();
         assert!(play.position.x > 0.8 && play.position.y < -3., "{:?}", play.position);
         assert!((play.position.y - h).abs() < 0.12, "feet: {:?}, height: {h}", play.position);
         play.position.y = play.fall_limit - 1.;
-        play.tick(STEP, 0., 0., glam::Vec2::ZERO, false);
+        play.tick(STEP, 0., 0., glam::Vec2::ZERO, false, false);
         assert_eq!(play.position, play.spawn_feet);
         assert_eq!(play.velocity_y, 0.);
     }

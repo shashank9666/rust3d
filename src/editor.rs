@@ -27,6 +27,8 @@ mod modes;
 mod model_components;
 mod placement;
 mod play_test;
+mod play_game;
+pub(crate) use play_game::StandaloneGame;
 mod project_settings;
 mod property_matrix;
 mod sequencer;

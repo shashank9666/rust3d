@@ -60,16 +60,23 @@ impl Editor {
     }
 
     pub(super) fn draw_play_test(&mut self, ctx: &egui::Context) {
+        self.draw_play_session(ctx, false);
+    }
+
+    pub(super) fn draw_play_session(&mut self, ctx: &egui::Context, standalone: bool) {
         use egui::{Key, PointerButton};
+        if self.play_test.is_none() { return; }
+        self.tick_environment_probe(ctx);
         let Some(mut play) = self.play_test.take() else { return; };
         let mut stop = ctx.input(|i| i.key_pressed(Key::Escape));
         egui::TopBottomPanel::top("play-test-toolbar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.strong("Play Test");
-                stop |= ui.button("Stop (Esc)").clicked();
+                if !standalone { ui.strong("Play Test"); }
+                stop |= ui.button(if standalone { "Quit (Esc)" } else { "Stop (Esc)" }).clicked();
                 let retry = play.course.as_ref().is_some_and(|r| r.phase == Phase::Failed)
                     && ctx.input(|i| i.focused && i.key_pressed(Key::R));
-                if retry || ui.button("Restart (R after failure)").clicked() {
+                let restart = ui.button("Restart (R after failure)").clicked();
+                if retry || restart {
                     play.session.reset();
                     if let Some(run) = &mut play.course { run.restart(); }
                 }
@@ -89,6 +96,7 @@ impl Editor {
             }
         });
         if stop {
+            if standalone { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
             self.gpu.set_view_mode(play.old_view_mode);
             ctx.request_repaint();
             return;

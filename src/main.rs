@@ -25,6 +25,7 @@ mod particles;
 mod physics;
 mod gameplay;
 mod game_course;
+mod play_package;
 mod pose_ik;
 mod pose_library;
 mod project;
@@ -44,6 +45,7 @@ fn main() -> eframe::Result {
     let mut mrq_queue = None;
     let mut resume_frames = false;
     let mut bake_room = false;
+    let mut play_package = false;
     let mut timing = false;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
@@ -51,6 +53,8 @@ fn main() -> eframe::Result {
             timing = true;
         } else if arg == "--resume-frames" {
             resume_frames = true;
+        } else if arg == "--play-package" {
+            play_package = true;
         } else if arg == "--bake-room" {
             bake_room = true;
         } else if arg == "--mrq" {
@@ -60,7 +64,7 @@ fn main() -> eframe::Result {
             };
             mrq_queue = Some(std::path::PathBuf::from(q));
         } else if arg == "--help" || arg == "-h" {
-            println!("Usage: rust3d [--startup-timing] [PROJECT_DIRECTORY_OR_SCENE_FILE]\n       rust3d --mrq <queue.mrq.json> [--resume-frames] [PROJECT_DIRECTORY_OR_SCENE_FILE]\n       rust3d --bake-room PROJECT_DIRECTORY_OR_SCENE_FILE");
+            println!("Usage: rust3d [--startup-timing] [PROJECT_DIRECTORY_OR_SCENE_FILE]\n       rust3d --mrq <queue.mrq.json> [--resume-frames] [PROJECT_DIRECTORY_OR_SCENE_FILE]\n       rust3d --bake-room PROJECT_DIRECTORY_OR_SCENE_FILE\n       rust3d --play-package PROJECT_DIRECTORY_OR_SCENE_FILE");
             return Ok(());
         } else if path.is_none() {
             path = Some(std::path::PathBuf::from(arg));
@@ -68,6 +72,30 @@ fn main() -> eframe::Result {
             eprintln!("Expected at most one project path. Use --help for usage.");
             std::process::exit(2);
         }
+    }
+    let current_exe = std::env::current_exe().ok();
+    let is_installed_game = current_exe.as_ref().and_then(|exe| exe.file_name())
+        .is_some_and(|name| name.eq_ignore_ascii_case("Play.exe"));
+    if play_package || is_installed_game {
+        if resume_frames || mrq_queue.is_some() || bake_room || (!play_package && path.is_some()) {
+            return Err(eframe::Error::AppCreation("A packaged game cannot run editor or render queue commands".into()));
+        }
+        let project_path = if play_package {
+            path
+        } else {
+            current_exe.as_deref().and_then(play_package::bundled_project_for)
+        };
+        let result = project_path.map_or_else(|| Err(eframe::Error::AppCreation(
+            "Game data was not found. Keep Play.exe beside the Rust3DGame folder, or pass a project to --play-package.".into())),
+            run_game);
+        #[cfg(windows)]
+        if is_installed_game {
+            if let Err(error) = &result {
+                rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error)
+                    .set_title("Could not start game").set_description(error.to_string()).show();
+            }
+        }
+        return result;
     }
     if resume_frames && mrq_queue.is_none() {
         eprintln!("--resume-frames requires --mrq.");
@@ -163,4 +191,31 @@ fn native_graphics() -> egui_wgpu::WgpuConfiguration {
     }
     #[cfg(not(windows))]
     egui_wgpu::WgpuConfiguration::default()
+}
+
+fn run_game(path: std::path::PathBuf) -> eframe::Result {
+    use eframe::egui;
+    let title = game_course::Course::load(project::Project::workspace_path(&path))
+        .and_then(|course| course.ok_or_else(|| anyhow::anyhow!("The game project has no play-course.json")))
+        .map_err(|error| eframe::Error::AppCreation(error.into_boxed_dyn_error()))?.title;
+    eframe::run_native(
+        &title,
+        eframe::NativeOptions {
+            renderer: eframe::Renderer::Wgpu,
+            centered: true,
+            wgpu_options: native_graphics(),
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size([1280., 720.])
+                .with_min_inner_size([640., 360.]),
+            ..Default::default()
+        },
+        Box::new(move |cc| {
+            let gpu = cc.wgpu_render_state.as_ref()
+                .ok_or("The packaged game needs a wgpu graphics adapter")?;
+            editor::theme(&cc.egui_ctx);
+            let game = editor::StandaloneGame::open(gpu, &path)
+                .map_err(|error| error.into_boxed_dyn_error())?;
+            Ok(Box::new(game))
+        }),
+    )
 }

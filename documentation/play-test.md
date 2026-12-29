@@ -7,7 +7,7 @@
 - Assign **Details → Physics → Static Collider** to the meshes you need to bump into. The controller uses the authored box, sphere, or capsule proxy, not the visible triangles. An upright, visible Landscape uses its sculpted heights and holes as collision. The Y=0 floor is used only when there is no supported Landscape, so valleys below zero and holes have no invisible floor. Falling far below the terrain respawns the player. Dynamic rigid bodies and moving platforms are not yet supported.
 - The view uses authored static actor transforms rather than playing the Sequencer. Play Test keeps its camera, input, and collisions in memory, so it cannot move authored actors or write timeline keys. Starting it pauses animation playback and stopping preserves the playhead.
 
-This is a gameplay foundation, not a standalone game player. Spawn actors, general game scripting, gamepads, runtime animation, and packaged builds are future work.
+This is the gameplay foundation shared by the editor preview and Windows player. Spawn actors, general game scripting, gamepads, and runtime animation are future work.
 
 ## Optional course and cutscenes
 
@@ -36,3 +36,24 @@ movement while sprint is held; it is not acoustic propagation or enemy AI.
 Optional `success_motion` names one visible static mesh (`actor`) and moves it
 by a world-space `offset` over `seconds` during the outro. That visual change
 is discarded on restart or exit and is not a runtime moving platform.
+
+## Export a Windows game
+
+In the **Windows build of Rust3D**, open and save the **Main** level with a
+valid `play-course.json`. Choose **File → Export Windows Game…**, then choose
+a parent directory. Rust3D creates a new `<project name> - Windows Game` folder
+with `Play.exe` and its `Rust3DGame` data folder. An existing export is not
+overwritten. Send the entire folder (or zip the folder), not just the EXE.
+On Windows, double-click **Play.exe**. The game starts without the editor;
+**Esc** quits this player instead of returning to authoring. The launcher
+name and data-folder placement must stay intact.
+
+The target is the architecture of the running Windows editor. The player uses
+the same movement, static physics, authored lights, interactions, and cutscenes
+as Play Test. The export is a portable development build, not an installer
+or a signed Store release. It does not turn editor-only systems or arbitrary
+Sequencer tracks into runtime gameplay. Room-bounce lighting cache portability is not part of this first export. Windows graphics drivers must support
+one of the engine's wgpu backends. Exporting from another host to Windows is
+not an editor feature, and Linux/macOS distribution is not yet supported.
+For developer smoke tests only, `rust3d --play-package path/to/project` can
+start the standalone player directly on a host with a matching Rust3D build.

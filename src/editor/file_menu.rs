@@ -152,9 +152,18 @@ impl Editor {
             ("PROJECT", &[Action::New, Action::Open, Action::ZipProject, Action::ProjectDirectory]),
         ] {
             let camera = section == "IMPORT/EXPORT" && m(section, "Import FBX Camera");
-            if camera || actions.iter().any(|a| m(section, a.label())) || section == "PROJECT" && m(section, "Recent Projects") {
+            let export_game = section == "IMPORT/EXPORT" && m(section, "Export Windows Game");
+            if camera || export_game || actions.iter().any(|a| m(section, a.label())) || section == "PROJECT" && m(section, "Recent Projects") {
                 menu_section(ui, section);
                 for &a in actions { if m(section, a.label()) { self.menu_action(ui, a); } }
+                if export_game {
+                    let button = ui.add_enabled(cfg!(windows), egui::Button::new("Export Windows Game…"));
+                    let button = button.on_disabled_hover_text("Open this project in the Windows build to export a Windows game.");
+                    if button.clicked() {
+                        ui.close_menu();
+                        self.choose_windows_game_export();
+                    }
+                }
                 if camera {
                     let button = ui.button("Import FBX Camera");
                     #[cfg(test)]

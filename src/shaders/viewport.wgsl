@@ -755,6 +755,7 @@ struct RoomLightProbe {
     low: vec4<f32>,
     high: vec4<f32>,
     diffuse_sh: array<vec4<f32>, 9>,
+    spatial_sh: array<array<vec4<f32>, 9>, 8>,
 };
 struct RoomLights {
     count: vec4<u32>,
@@ -792,7 +793,24 @@ fn environment_sh(n: vec3<f32>, coeff: array<vec4<f32>, 9>) -> vec3<f32> {
 fn room_diffuse(world: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
     let i = room_index(world);
     if i < 0 { return vec4<f32>(0.); }
-    return vec4<f32>(environment_sh(n, room_lights.probes[i].diffuse_sh), 1.);
+    if room_lights.probes[i].low.w < 0.5 {
+        return vec4<f32>(environment_sh(n, room_lights.probes[i].diffuse_sh), 1.);
+    }
+    let low = room_lights.probes[i].low.xyz;
+    let high = room_lights.probes[i].high.xyz;
+    // Captures are at the centers of the eight subvolumes (1/4, 3/4).
+    // Huge coordinates can collapse a thin component to one f32 value.
+    let width = max(high - low, vec3<f32>(1e-5));
+    let t = clamp(2.0 * (world - low) / width - 0.5, vec3<f32>(0.), vec3<f32>(1.));
+    var sh: array<vec4<f32>, 9>;
+    for (var j = 0u; j < 9u; j += 1u) {
+        let a = mix(room_lights.probes[i].spatial_sh[0][j], room_lights.probes[i].spatial_sh[1][j], t.x);
+        let b = mix(room_lights.probes[i].spatial_sh[2][j], room_lights.probes[i].spatial_sh[3][j], t.x);
+        let c = mix(room_lights.probes[i].spatial_sh[4][j], room_lights.probes[i].spatial_sh[5][j], t.x);
+        let d = mix(room_lights.probes[i].spatial_sh[6][j], room_lights.probes[i].spatial_sh[7][j], t.x);
+        sh[j] = mix(mix(a, b, t.y), mix(c, d, t.y), t.z);
+    }
+    return vec4<f32>(environment_sh(n, sh), 1.);
 }
 
 fn room_reflection(world: vec3<f32>, ray: vec3<f32>, roughness: f32) -> vec4<f32> {

@@ -406,3 +406,91 @@ fn room_skylight_bounces_through_opening_but_respects_external_blockers() -> Res
     assert!(sealed.probes.iter().all(is_dark));
     Ok(())
 }
+
+fn spatial_fixture() -> Result<(ProbeSet, ProbeSet)> {
+    let (shell, bounds) = shell();
+    let inputs = [MeshInput { mesh: &shell, world: Mat4::IDENTITY, tint: Vec3::ONE }];
+    let (mut light, _) = key();
+    light.intensity = 14.;
+    light.range = 3.6;
+    let pose = Mat4::from_translation(CENTRES[0] + Vec3::new(-1.3, -0.1, -1.1));
+    let local = Light::from_actor(SceneActor::PointLight(light), pose).unwrap();
+    let legacy = bake(&bounds, &inputs, &[local])?;
+    let local = Light::from_actor(SceneActor::PointLight(light), pose).unwrap();
+    let spatial = bake_spatial(&bounds, &inputs, &[local], &[], &[true, true])?;
+    Ok((legacy, spatial))
+}
+
+#[test]
+fn spatial_room_bake_varies_diffuse_without_changing_reflection_cubes() -> Result<()> {
+    let (legacy, spatial) = spatial_fixture()?;
+    let spatial_coeffs = spatial.probes[0].spatial.as_ref().unwrap();
+    let avg_x = |side: usize| (side..8).step_by(2).map(|i| spatial_coeffs[i][0][0]).sum::<f32>() / 4.;
+    eprintln!("Spatial diffuse DC near/far: {:.5} / {:.5}", avg_x(0), avg_x(1));
+    assert!(avg_x(0) > 1.2 * avg_x(1) && avg_x(0) > 0.02);
+    for (before, after) in legacy.probes.iter().zip(&spatial.probes) {
+        assert_eq!(before.sh, after.sh);
+        assert_eq!(before.mips, after.mips);
+    }
+    assert!(spatial.probes[1].spatial.as_ref().unwrap().iter()
+        .flatten().flatten().all(|v| *v == 0.));
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("spatial.re5cache");
+    spatial.save(&path, 5)?;
+    let bytes = std::fs::read(&path)?;
+    assert_eq!(&bytes[..8], b"R3DRL002");
+    let opened = ProbeSet::load(&path, 5)?.unwrap();
+    assert!(ProbeSet::load(&path, 6).is_err());
+    for (a, b) in spatial.probes.iter().zip(&opened.probes) {
+        assert_eq!(a.spatial, b.spatial);
+        assert_eq!(a.mips, b.mips);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires native wgpu to compare the same receiver with one and eight samples"]
+fn native_spatial_room_bounce_varies_smoothly_and_stays_local() -> Result<()> {
+    let gpu = crate::editor::tests::offscreen_gpu()?;
+    let (mut legacy, mut spatial) = spatial_fixture()?;
+    // Remove specular from this measurement only: production keeps the same
+    // reflection cubemap in both modes.
+    for probe in legacy.probes.iter_mut().chain(&mut spatial.probes) {
+        for (_, texels) in &mut probe.mips {
+            texels.fill(0);
+        }
+    }
+    let mut view = Viewport::new_capture(&gpu);
+    view.show_grid = false;
+    let (key, pose) = key();
+    let disabled = SceneActor::PointLight(LightSettings { intensity: 0., ..key });
+    view.set_scene_effects([(&disabled, pose)]);
+    let floor = view.upload(&Mesh {
+        vertices: quad(Vec3::new(CENTRES[0].x, 0.02, 0.), Vec3::X * 1.9,
+            -Vec3::Z, Vec3::splat(0.65)).collect(),
+        ..Default::default()
+    });
+    let camera = OrbitCamera {
+        target: Vec3::new(CENTRES[0].x, 0.02, 0.), distance: 5.8,
+        yaw: 0., pitch: 0.78, roll: 0.,
+    };
+    let samples = [-1.0, 0.0, 1.0].map(|x| Vec3::new(CENTRES[0].x + x, 0.02, 0.));
+    let mut staging = None;
+    let mut capture = |set, label| -> Result<[f32; 3]> {
+        view.set_room_lighting(Some(Arc::new(set)));
+        view.render(SIZE, &camera, &[Instance { mesh: &floor, transform: Mat4::IDENTITY, selected: false }]);
+        let mut rgba = Vec::new();
+        view.read_rgba(SIZE, &mut staging, &mut rgba)?;
+        if let Some(dir) = std::env::var_os("RUST3D_SPATIAL_PROOF") {
+            image::save_buffer(Path::new(&dir).join(label), &rgba, SIZE[0], SIZE[1], image::ColorType::Rgba8)?;
+        }
+        let clip = camera.matrix_for(SIZE[0] as f32 / SIZE[1] as f32, view.view_config());
+        Ok(samples.map(|p| region(&rgba, clip, p)[0]))
+    };
+    let before = capture(legacy, "legacy.png")?;
+    let after = capture(spatial, "spatial.png")?;
+    eprintln!("Software adapter {:?}: red receiver samples near/mid/far, one {before:?}, eight {after:?}", gpu.adapter.get_info());
+    assert!((before[0] - before[2]).abs() < 2., "single room sample should be uniform");
+    assert!(after[0] > after[1] && after[1] > after[2] && after[0] > after[2] + 10.);
+    Ok(())
+}

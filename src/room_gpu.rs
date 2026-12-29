@@ -1,4 +1,4 @@
-use super::{ProbeSet, EDGE, MAX, MIPS};
+use super::{DiffuseGrid, ProbeSet, EDGE, MAX, MIPS};
 use bytemuck::{Pod, Zeroable};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
@@ -9,6 +9,7 @@ struct ProbeUniform {
     low: [f32; 4],
     high: [f32; 4],
     diffuse_sh: [[f32; 4]; 9],
+    spatial_sh: DiffuseGrid,
 }
 
 #[repr(C)]
@@ -99,11 +100,13 @@ impl Gpu {
             data.count[0] = count;
             let texture = make_cube_array(device, EDGE, count, MIPS);
             for (slot, probe) in set.probes.iter().enumerate() {
-                data.probes[slot] = ProbeUniform {
-                    low: probe.bounds.min().extend(0.).to_array(),
-                    high: probe.bounds.max().extend(0.).to_array(),
-                    diffuse_sh: probe.sh,
-                };
+                let uniforms = &mut data.probes[slot];
+                uniforms.low = probe.bounds.min().extend(f32::from(probe.spatial.is_some())).to_array();
+                uniforms.high = probe.bounds.max().extend(0.).to_array();
+                uniforms.diffuse_sh = probe.sh;
+                if let Some(grid) = &probe.spatial {
+                    uniforms.spatial_sh = **grid;
+                }
                 for (i, (edge, rgba)) in probe.mips.iter().enumerate() {
                     queue.write_texture(
                         wgpu::TexelCopyTextureInfo {

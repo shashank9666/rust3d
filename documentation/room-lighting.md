@@ -27,3 +27,20 @@ transmission simulation. An open mesh can admit light even where it looks
 closed; alpha-blended geometry is non-occluding. One probe still serves the
 whole volume, so it cannot reproduce the exact brightness falloff from every
 window. The cache size and runtime sampling are unchanged.
+
+## Spatial diffuse bounce
+
+For one open, enclosed room, turn on **Details > Room Lighting > Spatial
+Diffuse Bounce** and rebuild. Rust3D traces eight additional diffuse samples
+at the centers of a 2×2×2 grid and blends them per shaded position. The
+existing center reflection capture remains unchanged. This works with or
+without baked skylight, in the viewport and Movie Render Queue.
+
+Use separate volumes for rooms divided by a wall. Interpolation inside one
+volume does not resolve interior partition visibility, and a sparse grid is not
+a substitute for texel lightmaps or dynamic GI. Keep the capture region out of
+dense solid geometry. Bakes take more CPU time. There are no new passes or
+reflection textures; the new spatial cache costs 1,156 bytes per room
+(including the flag in a cache containing any spatial room), and the room
+uniform is 5,328 bytes total. With the option off, the single-sample mode and
+old cache format are retained.

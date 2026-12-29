@@ -29,6 +29,7 @@ struct JobResult {
 struct Inputs<'a> {
     bounds: Vec<Bounds>,
     room_sky: Vec<Vec3>,
+    spatial_rooms: Vec<bool>,
     meshes: Vec<(usize, MeshInput<'a>)>,
     lights: Vec<Light>,
     live_key: u64,
@@ -75,7 +76,7 @@ pub(crate) fn run_headless_room_bake(project_path: &std::path::Path) -> Result<(
     let cache_key = inputs.cache_key(&editor.project.root, &editor.project.assets);
     let geometry = inputs.meshes.into_iter().map(|(_, mesh)| mesh).collect::<Vec<_>>();
     let start = std::time::Instant::now();
-    let probes = room_light::bake_with_sky(&inputs.bounds, &geometry, &inputs.lights, &inputs.room_sky)?;
+    let probes = room_light::bake_spatial(&inputs.bounds, &geometry, &inputs.lights, &inputs.room_sky, &inputs.spatial_rooms)?;
     let path = editor.project.level_cache_path("room-lighting.re5cache");
     probes.save(&path, cache_key)?;
     let adapter = state.adapter.get_info();
@@ -97,6 +98,7 @@ impl Editor {
         };
         let mut bounds = Vec::new();
         let mut use_sky = Vec::new();
+        let mut spatial_rooms = Vec::new();
         for (i, a) in self
             .project
             .actors
@@ -116,6 +118,7 @@ impl Editor {
                     a.name
                 );
                 use_sky.push(volume.room_sky);
+                spatial_rooms.push(volume.room_spatial_diffuse);
                 bounds.push(Bounds {
                     centre: a.position,
                     half: volume.size * a.effective_scale() * 0.5,
@@ -223,9 +226,16 @@ impl Editor {
                 }
             }
         }
+        if spatial_rooms.contains(&true) {
+            hash.integer(0x5350_4154_4941_4c47);
+            for &enabled in &spatial_rooms {
+                hash.integer(u64::from(enabled));
+            }
+        }
         Ok(Some(Inputs {
             bounds,
             room_sky,
+            spatial_rooms,
             meshes,
             lights,
             live_key: hash.finish(),
@@ -281,6 +291,7 @@ impl Editor {
         let path = self.project.level_cache_path("room-lighting.re5cache");
         let bounds = inputs.bounds;
         let room_sky = inputs.room_sky;
+        let spatial_rooms = inputs.spatial_rooms;
         let lights = inputs.lights;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
@@ -294,7 +305,7 @@ impl Editor {
                         tint: *tint,
                     })
                     .collect::<Vec<_>>();
-                let probes = room_light::bake_with_sky(&bounds, &geometry, &lights, &room_sky);
+                let probes = room_light::bake_spatial(&bounds, &geometry, &lights, &room_sky, &spatial_rooms);
                 let _ = tx.send(JobResult {
                     live_key,
                     cache_key,
@@ -391,7 +402,7 @@ impl Editor {
 
 #[test]
 #[ignore = "requires the native editor's Details UI and a wgpu adapter"]
-fn skylight_bake_option_reopens_and_tracks_static_sky_changes() -> Result<()> {
+fn room_bake_options_reopen_and_invalidate_cache_when_edited() -> Result<()> {
     use crate::project::SceneActorKind;
     let state = super::tests::offscreen_gpu()?;
     let dir = tempfile::tempdir()?;
@@ -401,7 +412,8 @@ fn skylight_bake_option_reopens_and_tracks_static_sky_changes() -> Result<()> {
     app.project.actors[sky].mobility = Mobility::Static;
     let Some(SceneActor::Volume(volume)) = &mut app.project.actors[room].scene else { unreachable!() };
     volume.room_lighting = true;
-    assert!(serde_json::to_value(*volume)?.get("room_sky").is_none());
+    let legacy_json = serde_json::to_value(*volume)?;
+    assert!(legacy_json.get("room_sky").is_none() && legacy_json.get("room_spatial_diffuse").is_none());
     app.selected_actor = Some(room);
     let ctx = egui::Context::default();
     let draw = |app: &mut Editor, events| {
@@ -431,12 +443,24 @@ fn skylight_bake_option_reopens_and_tracks_static_sky_changes() -> Result<()> {
     let (values, enabled) = config(&app)?;
     assert!(values[0].min_element() > 0.);
     assert_ne!(enabled, original);
+    let pos = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("test-room-spatial-diffuse")))
+        .context("Spatial room Details control must be visible")?.center();
+    for pressed in [true, false] {
+        draw(&mut app, vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE },
+        ]);
+    }
+    let spatial = config(&app)?.1;
+    assert_ne!(spatial, enabled);
+    assert_eq!(app.room_lighting_inputs()?.unwrap().spatial_rooms, [true]);
     assert!(app.save());
     let loaded = Project::open_existing(&app.project.root)?;
-    assert!(matches!(loaded.actors[room].scene, Some(SceneActor::Volume(v)) if v.room_lighting && v.room_sky));
+    assert!(matches!(loaded.actors[room].scene, Some(SceneActor::Volume(v)) if v.room_lighting && v.room_sky && v.room_spatial_diffuse));
     app.project.actors[sky].visible = false;
     assert_eq!(config(&app)?.0, [Vec3::ZERO]);
-    assert_ne!(config(&app)?.1, enabled);
+    assert_ne!(config(&app)?.1, spatial);
     app.project.actors[sky].visible = true;
     app.project.actors[sky].mobility = Mobility::Movable;
     assert_eq!(config(&app)?.0, [Vec3::ZERO]);

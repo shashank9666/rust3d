@@ -79,3 +79,7 @@ hemisphere). Capture into distinct output directories. This invokes the same
 CPU room bake as the editor. It deliberately bypasses scene authoring and cache
 serialization. Interior geometry that closes off all apertures can yield
 identical lighting; don't increase global fill to hide that outcome.
+
+For the spatial-bounce A/B, also hold `room_bake.sky_strength` fixed and vary
+only `room_bake.spatial_diffuse` (false vs true). This isolates position-dependent
+diffuse lighting from direct shadows and the unchanged reflection cube.

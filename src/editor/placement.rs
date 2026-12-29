@@ -1330,6 +1330,11 @@ impl Editor {
                     let sky_control = ui.checkbox(&mut volume.room_sky, "Bake Skylight Through Openings")
                         .on_hover_text("Uses visible Static Sky Lights. Solid geometry blocks the sky; rebuild room lighting after changes.");
                     changed |= sky_control.changed();
+                    let spatial_control = ui.checkbox(&mut volume.room_spatial_diffuse, "Spatial Diffuse Bounce")
+                        .on_hover_text("Bakes eight diffuse samples within this room. Reflections still use one capture. Rebuild after changing this option.");
+                    changed |= spatial_control.changed();
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-room-spatial-diffuse"), spatial_control.rect));
                     #[cfg(test)]
                     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-bake-room-sky"), sky_control.rect));
                 }

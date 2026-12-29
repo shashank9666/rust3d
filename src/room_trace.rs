@@ -407,13 +407,24 @@ pub(crate) fn bake(
     bake_with_sky(bounds, inputs, lights, &[])
 }
 
+#[cfg(test)]
 pub(crate) fn bake_with_sky(
     bounds: &[Bounds],
     inputs: &[MeshInput<'_>],
     lights: &[Light],
     room_sky: &[Vec3],
 ) -> Result<ProbeSet> {
-    bake_impl(bounds, inputs, lights, SECONDARY_RAYS, room_sky)
+    bake_spatial(bounds, inputs, lights, room_sky, &[])
+}
+
+pub(crate) fn bake_spatial(
+    bounds: &[Bounds],
+    inputs: &[MeshInput<'_>],
+    lights: &[Light],
+    room_sky: &[Vec3],
+    spatial_rooms: &[bool],
+) -> Result<ProbeSet> {
+    bake_impl(bounds, inputs, lights, SECONDARY_RAYS, room_sky, spatial_rooms)
 }
 
 #[cfg(test)]
@@ -423,7 +434,7 @@ pub(super) fn bake_with_secondary_rays(
     lights: &[Light],
     secondary_rays: u32,
 ) -> Result<ProbeSet> {
-    bake_impl(bounds, inputs, lights, secondary_rays, &[])
+    bake_impl(bounds, inputs, lights, secondary_rays, &[], &[])
 }
 
 fn bake_impl(
@@ -432,7 +443,10 @@ fn bake_impl(
     lights: &[Light],
     secondary_rays: u32,
     room_sky: &[Vec3],
+    spatial_rooms: &[bool],
 ) -> Result<ProbeSet> {
+    ensure!(spatial_rooms.is_empty() || spatial_rooms.len() == bounds.len(),
+        "Invalid per-room diffuse sampling flags");
     ensure!(room_sky.is_empty() || (room_sky.len() == bounds.len()
         && room_sky.iter().all(|&c| c.cmpge(Vec3::ZERO).all() && c.cmple(Vec3::splat(64.)).all())),
         "Invalid per-room skylight");
@@ -500,9 +514,9 @@ fn bake_impl(
         .enumerate()
         .map(|(i, &bounds)| {
             let sky = room_sky.get(i).copied().unwrap_or(Vec3::ZERO);
-            let cap = Cube::capture(EDGE, |ray| {
-                let Some((p, n, color, glow)) = surface_hit(&bvh, bounds, bounds.centre, ray) else {
-                    return escaped_sky(&bvh, bounds.centre, ray, sky);
+            let capture = |edge, origin| Cube::capture(edge, |ray| {
+                let Some((p, n, color, glow)) = surface_hit(&bvh, bounds, origin, ray) else {
+                    return escaped_sky(&bvh, origin, ray, sky);
                 };
                 if color == Vec3::ZERO {
                     return glow;
@@ -511,11 +525,30 @@ fn bake_impl(
                 let indirect = secondary_gather(&bvh, bounds, lights, p, n, secondary_rays, sky);
                 glow + color * (irradiance + indirect)
             });
-            Probe {
-                bounds,
-                sh: cap.diffuse(),
-                mips: cap.mips(),
-            }
+            let cap = capture(EDGE, bounds.centre);
+            let sh = cap.diffuse();
+            let spatial = spatial_rooms.get(i).copied().unwrap_or(false).then(|| {
+                Box::new(std::array::from_fn(|corner| {
+                    let offset = Vec3::new(
+                        f32::from(corner & 1 != 0) - 0.5,
+                        f32::from(corner & 2 != 0) - 0.5,
+                        f32::from(corner & 4 != 0) - 0.5,
+                    );
+                    let origin = bounds.centre + bounds.half * offset;
+                    // Very close surface hits are unstable with the trace bias.
+                    // In that case keep the room's baseline at this anchor.
+                    if [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z]
+                        .into_iter().any(|axis| bvh.trace(origin, axis, BIAS * 4., true).is_some())
+                    {
+                        sh
+                    } else {
+                        // The trilinear samples are diffuse-only; no extra
+                        // filtered reflection maps or GPU texture allocations.
+                        capture(EDGE / 2, origin).diffuse()
+                    }
+                }))
+            });
+            Probe { bounds, sh, spatial, mips: cap.mips() }
         })
         .collect();
     let set = ProbeSet { probes };

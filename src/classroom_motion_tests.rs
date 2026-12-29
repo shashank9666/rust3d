@@ -48,6 +48,8 @@ struct Match {
     light: Spot,
     world_strength: Option<f32>,
     room_bake: Option<RoomBake>,
+    #[serde(default)]
+    isolate_lighting: bool,
 }
 
 fn sample_camera(frame: &Frame) -> Result<OrbitCamera> {
@@ -137,9 +139,7 @@ fn native_classroom_motion_capture() -> Result<()> {
         spot_inner_cone_deg: None,
         ..light_settings
     });
-    viewport.set_scene_effects([(&spot, pose), (&sky, Mat4::IDENTITY)]);
-    viewport.apply_editor_show_flags(false, false, false, 0, 5);
-    if let Some(room) = &setup.room_bake {
+    let probes = if let Some(room) = &setup.room_bake {
         use crate::room_light::{bake_spatial_comparison, Bounds, Light, MeshInput};
         let start = Instant::now();
         let (probes, audit) = bake_spatial_comparison(
@@ -151,18 +151,49 @@ fn native_classroom_motion_capture() -> Result<()> {
             room.geometry_aware.unwrap_or(true),
         )?;
         eprintln!("Room bake took {:.2}s, diffuse DC {:?}, {audit:?}", start.elapsed().as_secs_f32(), probes.probes[0].sh[0]);
-        viewport.set_room_lighting(Some(std::sync::Arc::new(probes)));
-    }
+        Some(std::sync::Arc::new(probes))
+    } else { None };
     let mesh = viewport.upload(&model);
     let instances = [Instance { mesh: &mesh, transform: Mat4::IDENTITY, selected: false }];
     let size = [setup.width, setup.height];
     let mut staging = None;
     let start = Instant::now();
-    for (index, (frame, camera)) in setup.frames.iter().zip(&frames).enumerate() {
-        viewport.fov_deg = frame.fov_y_deg;
-        viewport.render(size, camera, &instances);
-        viewport.read_linear_rgba(size, &mut staging, fs::File::create(output.join(format!("{index:04}.rgba16f")))?)?;
-        if index % 8 == 0 { eprintln!("Rust3D frame {index}/{}", frames.len()); }
+    // Keep identical scene/camera/bake and disable one contribution at a time.
+    // The zero cube keeps the room reflection active (and global fallback off).
+    let mut variants = vec![("", spot, probes.clone())];
+    if setup.isolate_lighting {
+        use crate::room_light::{Probe, ProbeSet};
+        let original = probes.as_ref().context("Lighting isolation requires a room bake")?;
+        let without = |diffuse: bool| std::sync::Arc::new(ProbeSet {
+            probes: original.probes.iter().map(|p| Probe {
+                bounds: p.bounds,
+                sh: if diffuse { [[0.; 4]; 9] } else { p.sh },
+                spatial: p.spatial.as_ref().map(|s| {
+                    if diffuse { Box::new([[[0.; 4]; 9]; 8]) } else { s.clone() }
+                }),
+                mips: p.mips.iter().map(|(edge, rgba)| {
+                    (*edge, if diffuse { rgba.clone() } else { vec![0; rgba.len()] })
+                }).collect(),
+            }).collect(),
+        });
+        variants.extend([
+            ("no-spotlight", SceneActor::SpotLight(LightSettings { intensity: 0., ..light_settings }), probes.clone()),
+            ("no-baked-diffuse", spot, Some(without(true))),
+            ("no-room-reflections", spot, Some(without(false))),
+        ]);
+    }
+    for (name, live_spot, bake) in variants {
+        let folder = output.join(name);
+        fs::create_dir_all(&folder)?;
+        viewport.set_scene_effects([(&live_spot, pose), (&sky, Mat4::IDENTITY)]);
+        viewport.apply_editor_show_flags(false, false, false, 0, 5);
+        viewport.set_room_lighting(bake);
+        for (index, (frame, camera)) in setup.frames.iter().zip(&frames).enumerate() {
+            viewport.fov_deg = frame.fov_y_deg;
+            viewport.render(size, camera, &instances);
+            viewport.read_linear_rgba(size, &mut staging, fs::File::create(folder.join(format!("{index:04}.rgba16f")))?)?;
+        }
+        eprintln!("Captured {name:?} ({count} frames)", count=frames.len());
     }
     let maps = model.materials.iter().filter(|m| m.base_color_texture.is_some()).count();
     let normals = model.materials.iter().filter(|m| m.normal_texture.is_some()).count();
@@ -175,6 +206,7 @@ fn native_classroom_motion_capture() -> Result<()> {
         "rust3d_inner_cone_deg": setup.light.spot_inner_cone_deg,
         "rust3d_relative_power": setup.light.watts / (4. * std::f32::consts::PI),
         "rust3d_constant_fill": setup.world_strength.unwrap_or(0.16),
+        "isolated_lighting": setup.isolate_lighting,
         "rust3d_spatial_diffuse": setup.room_bake.as_ref().is_some_and(|r| r.spatial_diffuse),
         "rust3d_baked_room_sky_strength": setup.room_bake.as_ref().map(|r| r.sky_strength),
         "notes": "Rust3D intensity is relative; division by 4pi is an approximation, not photometric calibration."

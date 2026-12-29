@@ -138,3 +138,55 @@ fn outdoor_course_walk_sprint_brake_and_check_asset_collision() -> anyhow::Resul
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "native wgpu and the existing CC0 Sunlit Trail project; writes two matched frames"]
+fn native_outdoor_shadow_ab_for_saved_project() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use crate::project::SceneActor;
+    let root = std::env::var_os("RUST3D_OUTDOOR_EXISTING").context("Set RUST3D_OUTDOOR_EXISTING")?;
+    let dest = PathBuf::from(std::env::var_os("RUST3D_OUTDOOR_AB").context("Set RUST3D_OUTDOOR_AB")?);
+    std::fs::create_dir_all(&dest)?;
+    let state = super::tests::offscreen_gpu()?;
+    let project = Project::open_existing(&PathBuf::from(root))?;
+    let mut app = Editor::from_project(Viewport::new_capture(&state), project)?;
+    let eye = Vec3::new(4.3, 2.9, 4.4);
+    let target = Vec3::new(-0.6, 0.1, -6.);
+    let delta = eye - target;
+    let camera = OrbitCamera {
+        target, distance: delta.length(), yaw: delta.x.atan2(delta.z),
+        pitch: (delta.y / delta.length()).asin(), roll: 0.,
+    };
+    let actors = &app.project.actors;
+    let objects = actors.iter().filter(|a| a.visible && a.scene.is_none())
+        .map(|a| Instance { mesh: &app.meshes[a.asset], transform: a.transform(), selected: false })
+        .collect::<Vec<_>>();
+    assert!(objects.len() >= 3, "Expected Landscape and licensed props");
+    let size = [640, 360];
+    app.gpu.outdoor = app.project.outdoor;
+    app.gpu.show_grid = false;
+    app.gpu.msaa4 = true;
+    app.gpu.fov_deg = 51.;
+    app.gpu.display_grade = app.display_grade();
+    let mut images = Vec::new();
+    for live_shadows in [false, true] {
+        let effects = actors.iter().filter(|a| a.visible).filter_map(|a| a.scene.map(|mut scene| {
+            if let SceneActor::DirectionalLight(ref mut l) = scene { l.live_shadows = Some(live_shadows); }
+            (scene, a.transform())
+        })).collect::<Vec<_>>();
+        app.gpu.set_scene_effects(effects.iter().map(|(a, m)| (a, *m)));
+        app.gpu.apply_shadow_tier(5);
+        app.gpu.render(size, &camera, &objects);
+        let mut pixels = Vec::new();
+        app.gpu.read_rgba(size, &mut None, &mut pixels)?;
+        image::save_buffer(dest.join(if live_shadows { "sun-shadows.png" } else { "no-sun-shadows.png" }),
+            &pixels, size[0], size[1], image::ColorType::Rgba8)?;
+        images.push(pixels);
+    }
+    let darker = images[0].chunks_exact(4).zip(images[1].chunks_exact(4))
+        .filter(|(a, b)| a[1] > b[1].saturating_add(8)).count();
+    eprintln!("Sunlit Trail: {darker} pixels darkened >8 green codes with shadows; adapter {:?}",
+        state.adapter.get_info());
+    assert!(darker > 50, "Outdoor land and props must receive directional shadows");
+    Ok(())
+}

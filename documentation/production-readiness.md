@@ -603,3 +603,37 @@ RN-11 remains open: the current single-ray display blend uses scalar Fresnel,
 not separate RGB specular replacement or a stochastic rough-lobe integration;
 clearcoat, true transparent/water reflections and moving temporal stability
 remain separate work. Reference: [Epic reflection settings](https://dev.epicgames.com/documentation/unreal-engine/post-process-effects-in-unreal-engine).
+
+### RN-11 follow-up: replace only directional specular energy
+
+The optional surface pass now stores RGB directional response and exposed RGB
+single-scatter fallback separately. The display trace uses
+`color + confidence * (hitRadiance * response - fallback)` instead of mixing
+into the entire shaded pixel. The renderer shares its existing split-sum IBL
+single-scatter term and analytic fallback with the auxiliary pass, leaving
+SH diffuse, broad multiple scattering, direct highlights, emission and coat
+contribution intact. Receiver AO, base-layer coat attenuation, selection and
+fog transmission scale the replacement; exposure is not applied a second time.
+The roughness threshold rejects before expensive probe reconstruction.
+Two extra RGBA16F attachments make enabled SSR's single-sample surface/depth
+allocation 28 bytes/pixel (~55.4 MiB at 1080p); disabled SSR retains only tiny
+bindings and skips the pass. Frame-time and VRAM pressure remain unmeasured.
+
+Native P1000: 480 analytic interior reflection pixels were tested with a
+constant grey probe and two unlit cards. Equal-radiance screen hits preserved
+all 480 pixels within one display code; black hits matched a reference with
+only the cube zeroed (same diffuse SH) in all 480 pixels within two codes.
+Summed maximum-channel error against that reference: 4,198 -> 4 in preview,
+4,201 -> 4 with sampled movie export. Existing geometry, roughness mapping,
+normal and transparency checks pass. White furnace 45 cases still retain
+maximum white energy error 0.000488 in both supported probe sources.
+
+Two imported environments at 480x270, 4x MSAA and four shutter samples pass,
+including an additional matched Classroom capture with its room bake.
+Sponza's rough surfaces remain unchanged with SSR enabled. Twenty raw HDR,
+SSR-disabled and SSGI-only frames from the direct Classroom/Sponza runs are
+byte-identical to the prior revision. See [recorded measurements](../tools/environment-lighting/screen-space-specular-results.json).
+This verifies composition and regression behavior, not an engine-wide image
+accuracy score. Remaining RN-11 work: multiple rays or depth-aware rough-lobe
+reconstruction, temporal quality, offscreen dynamic reflections, coat/water
+and transparent surfaces, and integrating SSR earlier than display blur.

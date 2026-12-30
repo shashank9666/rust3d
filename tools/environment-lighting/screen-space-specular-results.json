@@ -1,0 +1,103 @@
+{
+  "adapter": "NVIDIA Quadro P1000, Vulkan 582.99",
+  "test": "Directional single-lobe SSR replacement",
+  "analytic": {
+    "pixels_checked": 480,
+    "neutral_with_matching_probe": {
+      "preview": 480,
+      "movie4": 480
+    },
+    "black_hit_matches_zero_directional_cube_same_SH": {
+      "preview": 480,
+      "movie4": 480
+    },
+    "summed_max_channel_code_error": {
+      "preview": [
+        4198,
+        4
+      ],
+      "movie4": [
+        4201,
+        4
+      ]
+    },
+    "camera_geometry": {
+      "truth": 3238,
+      "preview_true_positive": 2915,
+      "movie_true_positive": 3024
+    },
+    "notes": "Black and grey room cubes share identical diffuse SH; material is a glossy dielectric; hits chosen inside analytic card reflection. Matched brightness within 1 display code; replaced black within 2 codes. No claim of whole-scene accuracy."
+  },
+  "imported": {
+    "resolution": [
+      480,
+      270
+    ],
+    "msaa": 4,
+    "shutter_samples": 4,
+    "columns": [
+      "SSR preview",
+      "SSR export",
+      "SSGI preview",
+      "SSGI export"
+    ],
+    "changed_pixels_rgb_delta_gt_2": {
+      "classroom": [
+        [
+          15442,
+          15881,
+          110847,
+          116834
+        ],
+        [
+          14117,
+          14285,
+          110294,
+          116332
+        ]
+      ],
+      "classroom_with_room_bake": [
+        [
+          6774,
+          6013,
+          112304,
+          119722
+        ],
+        [
+          6302,
+          5968,
+          111545,
+          119433
+        ]
+      ],
+      "sponza": [
+        [
+          0,
+          0,
+          114299,
+          119916
+        ],
+        [
+          0,
+          0,
+          114556,
+          119433
+        ]
+      ]
+    },
+    "previous_commit_ssr_off_and_gi_only_and_raw_hdr_exact": 20,
+    "notes": "Direct scene holds same asset, camera and light as screen-space-material-results.json. 20 raw/SSR-off/SSGI-only frames across Classroom & Sponza were byte-identical to previous commit. Additional Classroom probe run tests real room fallback but is not a Cycles comparison."
+  },
+  "furnace": {
+    "cases": 45,
+    "max_white_error": 0.000488,
+    "max_source_discrepancy": 0.000488
+  },
+  "cost": {
+    "bytes_per_pixel": 28,
+    "full_resolution_allocation_only_when_ssr_active": true,
+    "additional_geometry_passes": 1,
+    "roughness_threshold_early_out_before_probe_query": true,
+    "performance_not_measured": true
+  }
+}

@@ -8,6 +8,8 @@ pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub(super) struct Target {
     pub(super) info: wgpu::TextureView,
     pub(super) depth: wgpu::TextureView,
+    pub(super) response: wgpu::TextureView,
+    pub(super) fallback: wgpu::TextureView,
     pub(super) size: [u32; 2],
 }
 
@@ -20,7 +22,8 @@ impl Target {
             format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats:&[],
         }).create_view(&Default::default());
-        Self { info:view("SSR surface information",FORMAT), depth:view("SSR center depth", DEPTH),size }
+        Self { info:view("SSR surface information",FORMAT), depth:view("SSR center depth", DEPTH),
+            response:view("SSR RGB directional response",FORMAT),fallback:view("SSR exposed directional fallback",FORMAT),size }
     }
 }
 
@@ -72,9 +75,9 @@ impl Pass {
                 multisample:Default::default(),
                 fragment:Some(wgpu::FragmentState {module:&shader,
                     entry_point:Some(if textured {"ssr_surface_textured"} else {"ssr_surface_plain"}),
-                    compilation_options:Default::default(),targets:&[Some(wgpu::ColorTargetState {
+                    compilation_options:Default::default(),targets:&[0,1,2].map(|_|Some(wgpu::ColorTargetState {
                         format:FORMAT,blend:None,write_mask:wgpu::ColorWrites::ALL
-                    })]}),
+                    }))}),
                 multiview:None,cache:None,
             })
         };
@@ -85,10 +88,9 @@ impl Pass {
         gate:[f32;4], camera:&wgpu::BindGroup, instances:&wgpu::Buffer, draws:&[Draw<'_>]) {
         let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label:Some("SSR surface information"),
-            color_attachments:&[Some(wgpu::RenderPassColorAttachment {
-                view:&target.info,resolve_target:None,
-                ops:wgpu::Operations {load:wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),store:wgpu::StoreOp::Store},
-            })],
+            color_attachments:&[&target.info,&target.response,&target.fallback].map(|view|Some(wgpu::RenderPassColorAttachment{
+                view,resolve_target:None,ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),store:wgpu::StoreOp::Store},
+            })),
             depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment {
                 view:&target.depth,depth_ops:Some(wgpu::Operations {load:wgpu::LoadOp::Clear(1.),store:wgpu::StoreOp::Store}),
                 stencil_ops:None,

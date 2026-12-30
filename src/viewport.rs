@@ -1044,6 +1044,8 @@ struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec
 @group(0) @binding(2) var scene_depth: texture_depth_2d;
 @group(0) @binding(3) var ssr_surface: texture_2d<f32>;
 @group(0) @binding(4) var ssr_surface_depth: texture_depth_2d;
+@group(0) @binding(5) var ssr_response: texture_2d<f32>;
+@group(0) @binding(6) var ssr_fallback: texture_2d<f32>;
 @group(1) @binding(0) var aces_lut: texture_3d<f32>;
 @group(1) @binding(1) var aces_sampler: sampler;
 @group(2) @binding(0) var bloom_pyramid: texture_2d<f32>;
@@ -1467,8 +1469,13 @@ fn ssr(pixel: vec2<i32>, color: vec3<f32>) -> vec3<f32> {
                 let edge = min(hit_uv, 1. - hit_uv);
                 let fade = smoothstep(0., 0.035, min(edge.x, edge.y));
                 let radiance = max(textureLoad(scene, hit_pixel, 0).rgb, vec3<f32>(0.));
-                let fres=info.w+(1.-info.w)*pow(1.-clamp(dot(n,v),0.,1.),5.);
-                return mix(color,radiance,fade*rough_fade*strength*clamp(fres,0.,1.));
+                let response=textureLoad(ssr_response,pixel,0).rgb;
+                let fallback=min(color,max(textureLoad(ssr_fallback,pixel,0).rgb,vec3<f32>(0.)));
+                let confidence=fade*rough_fade*strength;
+                // The scene and fallback are already exposed. Replace only
+                // the directional environment lobe; no second exposure or
+                // Fresnel multiplication on the removed probe contribution.
+                return max(color+confidence*(radiance*response-fallback),vec3<f32>(0.));
             }
         }
         previous = distance;
@@ -1938,6 +1945,8 @@ impl TemporalTarget {
                 },
                 wgpu::BindGroupEntry {binding:3,resource:wgpu::BindingResource::TextureView(&dummy.info)},
                 wgpu::BindGroupEntry {binding:4,resource:wgpu::BindingResource::TextureView(&dummy.depth)},
+                wgpu::BindGroupEntry {binding:5,resource:wgpu::BindingResource::TextureView(&dummy.response)},
+                wgpu::BindGroupEntry {binding:6,resource:wgpu::BindingResource::TextureView(&dummy.fallback)},
             ],
         });
         Self {
@@ -2020,6 +2029,8 @@ impl Target {
                 },
                 wgpu::BindGroupEntry {binding:3,resource:wgpu::BindingResource::TextureView(&surface.info)},
                 wgpu::BindGroupEntry {binding:4,resource:wgpu::BindingResource::TextureView(&surface.depth)},
+                wgpu::BindGroupEntry {binding:5,resource:wgpu::BindingResource::TextureView(&surface.response)},
+                wgpu::BindGroupEntry {binding:6,resource:wgpu::BindingResource::TextureView(&surface.fallback)},
             ],
         });
         Self {
@@ -3291,6 +3302,16 @@ impl Viewport {
                         ty:wgpu::BindingType::Texture {sample_type:wgpu::TextureSampleType::Depth,
                             view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding:6,visibility:wgpu::ShaderStages::FRAGMENT,count:None,
+                        ty:wgpu::BindingType::Texture {sample_type:wgpu::TextureSampleType::Float{filterable:false},
+                            view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding:5,visibility:wgpu::ShaderStages::FRAGMENT,count:None,
+                        ty:wgpu::BindingType::Texture {sample_type:wgpu::TextureSampleType::Float{filterable:false},
+                            view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},
+                    },
                 ],
             });
             let aces_lut_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -4439,6 +4460,8 @@ impl Viewport {
                     wgpu::BindGroupEntry {binding:2,resource:wgpu::BindingResource::TextureView(&self.target.depth_view)},
                     wgpu::BindGroupEntry {binding:3,resource:wgpu::BindingResource::TextureView(&self.target.surface.info)},
                     wgpu::BindGroupEntry {binding:4,resource:wgpu::BindingResource::TextureView(&self.target.surface.depth)},
+                wgpu::BindGroupEntry {binding:5,resource:wgpu::BindingResource::TextureView(&self.target.surface.response)},
+                wgpu::BindGroupEntry {binding:6,resource:wgpu::BindingResource::TextureView(&self.target.surface.fallback)},
                 ],
             });
         }
@@ -4534,7 +4557,7 @@ impl Viewport {
             (basis.right * aspect * basis.vertical_half)
                 .extend(self.grid_step)
                 .to_array(),
-            (basis.up * basis.vertical_half).extend(0.).to_array(),
+            (basis.up * basis.vertical_half).extend(grade.ssr_max_roughness.clamp(0.,1.)).to_array(),
             (-basis.back).extend(camera.distance).to_array(),
             [
                 u32::from(ortho) as f32,
@@ -8154,6 +8177,10 @@ mod tests {
         };
         let d=energy(&mut view,&dielectric)?;
         let m=energy(&mut view,&metal)?;
+        let direct_off=read(&mut view,&dielectric,0.,0.6,1)?;
+        let direct_on=read(&mut view,&dielectric,1.,0.6,1)?;
+        assert!(direct_off.iter().zip(&direct_on).all(|(a,b)|b>=a),
+            "a black/colored reflection must never darken unrelated diffuse without an environment lobe");
         eprintln!("SSR dielectric vs metal red energy {d} -> {m}");
         assert!(m>d*2 && d>100);
         let mut unlit_data=floor_data.clone();
@@ -8181,6 +8208,83 @@ mod tests {
         assert_eq!(capture_overlay(&mut view,&masked,1.)?,flat,"discarded cutout changed SSR");
         assert_eq!(capture_overlay(&mut view,&transparent,0.)?,capture_overlay(&mut view,&transparent,1.)?,
             "visible transparent layer should not inherit opaque SSR");
+        // The visible screen sample equal to the probe must be neutral. A
+        // black hit must match the same room with only its directional cube
+        // zeroed; the SH diffuse irradiance and multiple scatter remain.
+        use crate::room_light::{cube::Cube,Bounds,Probe,ProbeSet,EDGE};
+        let grey_cube=Cube::capture(EDGE, |_|Vec3::splat(0.5));
+        let black_cube=Cube::capture(EDGE, |_|Vec3::ZERO);
+        let make_probe=|cube:&Cube| std::sync::Arc::new(ProbeSet{probes:vec![Probe{
+            bounds:Bounds{centre:Vec3::ZERO,half:Vec3::splat(8.)},
+            sh:grey_cube.diffuse(),spatial:None,sample_origins:None,visibility:None,
+            reflection_depth:false,mips:cube.mips(),
+        }]});
+        let grey_probe=make_probe(&grey_cube);
+        let black_probe=make_probe(&black_cube);
+        let mut receiver_data=floor_data.clone();
+        for vertex in &mut receiver_data.vertices {vertex.color=[0.35;3];}
+        let receiver=view.upload(&receiver_data);
+        let mut source=quad([[-0.9,0.3,-2.],[0.9,0.3,-2.],[0.9,1.8,-2.],[-0.9,1.8,-2.]], [0.,0.,1.], [1.;3]);
+        source.uvs=vec![TexCoords::default();6];
+        source.primitives=vec![crate::mesh::Primitive{first:0,count:6,material:0}];
+        source.materials=floor_data.materials.clone();
+        source.materials[0].unlit=true;
+        source.materials[0].base_color=[0.5,0.5,0.5,1.];
+        let grey_source=view.upload(&source);
+        source.materials[0].base_color=[0.,0.,0.,1.];
+        let black_source=view.upload(&source);
+        view.unlit=false;
+        view.msaa4=false;
+        view.display_grade.ssr_max_roughness=0.6;
+        let probe_capture=|v:&mut Viewport,source:&GpuMesh,probe:std::sync::Arc<ProbeSet>,strength:f32,samples:usize|->anyhow::Result<Vec<u8>> {
+            v.set_room_lighting(Some(probe));
+            v.display_grade.ssr=strength;
+            let instances=[&receiver,source].map(|mesh|Instance{mesh,transform:Mat4::IDENTITY,selected:false});
+            if samples==1 {v.render(size,&camera,&instances);}
+            else {for i in 0..samples {v.render_movie_sample(size,&camera,&instances,Some((i,samples)));}}
+            let mut bytes=Vec::new();v.read_rgba(size,&mut None,&mut bytes)?;Ok(bytes)
+        };
+        for samples in [1,4] {
+            let grey_off=probe_capture(&mut view,&grey_source,grey_probe.clone(),0.,samples)?;
+            let grey_on=probe_capture(&mut view,&grey_source,grey_probe.clone(),1.,samples)?;
+            let black_off=probe_capture(&mut view,&black_source,grey_probe.clone(),0.,samples)?;
+            let black_on=probe_capture(&mut view,&black_source,grey_probe.clone(),1.,samples)?;
+            let expected=probe_capture(&mut view,&black_source,black_probe.clone(),0.,samples)?;
+            let aspect=size[0] as f32/size[1] as f32;
+            let clip=camera.matrix_for(aspect,view.view_config());
+            let mut count=0usize;
+            let mut neutral=0usize;
+            let mut replaced=0usize;
+            let mut err_before=0u64;
+            let mut err_after=0u64;
+            for y in 1..size[1]-1 {for x in 1..size[0]-1 {
+                let ndc=glam::Vec2::new(2.*(x as f32+0.5)/size[0] as f32-1.,1.-2.*(y as f32+0.5)/size[1] as f32);
+                let (o,d)=camera.ray_for(aspect,ndc,view.view_config());
+                let t=-o.y/d.y;
+                let p=o+d*t;
+                let r=Vec3::new(d.x,-d.y,d.z);
+                let travel=(-2.-p.z)/r.z;
+                let hit=p+r*travel;
+                let projection=clip.project_point3(hit);
+                let direct_t=(-2.-o.z)/d.z;
+                let direct=o+d*direct_t;
+                if t<=0. || travel<=0. || hit.x.abs()>0.65 || hit.y<0.55 || hit.y>1.55
+                    || projection.x.abs()>0.88 || projection.y.abs()>0.88 ||
+                    (direct_t>0. && direct_t<t && direct.x.abs()<0.9 && direct.y>0.3 && direct.y<1.8) {continue;}
+                let k=((y*size[0]+x)*4) as usize;
+                let error=|a:&[u8],b:&[u8]| (0..3).map(|i|a[k+i].abs_diff(b[k+i])).max().unwrap();
+                if error(&black_off,&expected)<3 {continue;}
+                count+=1;
+                neutral+=usize::from(error(&grey_on,&grey_off)<=1);
+                replaced+=usize::from(error(&black_on,&expected)<=2);
+                err_before+=u64::from(error(&black_off,&expected));
+                err_after+=u64::from(error(&black_on,&expected));
+            }}
+            eprintln!("SSR directional replacement {samples} sample: {count} checked, neutral {neutral}, black replacement {replaced}; error {err_before} -> {err_after}");
+            assert!(count>100 && neutral*100>=count*90 && replaced*100>=count*80 &&
+                err_after*4<err_before,"SSR must replace directionally reflected energy without removing diffuse");
+        }
+        view.set_room_lighting(None);
         Ok(())
     }
 

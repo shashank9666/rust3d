@@ -1078,6 +1078,9 @@ fn has_authored_lighting(world: vec3<f32>) -> bool {
 struct EnvironmentSpecular {
     radiance: vec3<f32>,
     diffuse_weight: vec3<f32>,
+    // Only this directional lobe is replaced by a screen-space hit.
+    single_radiance: vec3<f32>,
+    single_weight: vec3<f32>,
 };
 
 const MULTI_SCATTER_IBL: bool = true;
@@ -1098,18 +1101,19 @@ fn probe_specular(world:vec3<f32>, ray:vec3<f32>, n_dot_v:f32, roughness:f32,
             coefficient = f0*dfg.x + dfg.y;
             global = hdri_radiance(ray,roughness) * select(coefficient,vec3<f32>(1.),coat);
         }
-        return EnvironmentSpecular(mix(global, room.rgb * select(coefficient,vec3<f32>(1.),coat), room.a),
-            vec3<f32>(0.96));
+        let result=mix(global,room.rgb*select(coefficient,vec3<f32>(1.),coat),room.a);
+        return EnvironmentSpecular(result,vec3<f32>(0.96),result,coefficient);
     }
     if !has_room && !has_hdri {
-        return EnvironmentSpecular(fallback, vec3<f32>(0.96));
+        let fres=f0+(1.-f0)*pow(1.-clamp(n_dot_v,0.,1.),5.);
+        return EnvironmentSpecular(fallback,vec3<f32>(0.96),fallback,fres);
     }
     var reflected = room.rgb;
     if !has_room {
         reflected = hdri_radiance(ray, roughness);
     }
     if coat {
-        return EnvironmentSpecular(reflected, vec3<f32>(0.96));
+        return EnvironmentSpecular(reflected,vec3<f32>(0.96),reflected,vec3<f32>(1.));
     }
 
     // Fdez-Aguera (JCGT 8(1), 2019), equations 13-18. Use normalized
@@ -1123,7 +1127,15 @@ fn probe_specular(world:vec3<f32>, ray:vec3<f32>, n_dot_v:f32, roughness:f32,
     let retained = missing * average_fresnel;
     let multiple = single * retained / max(vec3<f32>(1e-6), vec3<f32>(1.0) - retained);
     let remaining = clamp(vec3<f32>(1.0) - single - multiple, vec3<f32>(0.0), vec3<f32>(1.0));
-    return EnvironmentSpecular(reflected*single + irradiance*multiple, remaining);
+    return EnvironmentSpecular(reflected*single + irradiance*multiple,remaining,reflected*single,single);
+}
+
+fn analytic_base_specular(reflection: vec3<f32>, rough: f32, f0: vec3<f32>, nv: f32) -> vec3<f32> {
+    let upper_sky = atmosphere_color(normalize(mix(
+        vec3<f32>(reflection.x,max(reflection.y,0.015),reflection.z),vec3<f32>(0.,1.,0.),rough*rough*0.72)));
+    let reflectance=f0+(1.-f0)*pow(1.-clamp(nv,0.,1.),5.);
+    return upper_sky*reflectance*scene.sky_ambient.rgb*clamp(scene.atmosphere.w,0.,1.)*
+        mix(0.82,0.24,rough)*(0.28+0.72*smoothstep(-0.20,0.25,reflection.y));
 }
 
 fn ambient_at(normal: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
@@ -1395,23 +1407,24 @@ fn spotlight_fog(ray: vec3<f32>, distance: f32) -> vec3<f32> {
     return max(sum, vec3<f32>(0.0)) * (gain * 0.07957747);
 }
 
-fn authored_fog(color: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
+fn fog_depths(world:vec3<f32>, view_dir:vec3<f32>, d:f32) -> vec2<f32> {
     let aerial_strength = scene.atmosphere.w * scene.aerial.x;
-    if scene.fog.w <= 0.0 && aerial_strength <= 0.0 { return color; }
-    let ray = world - camera.eye.xyz;
-    let d = max(length(ray), 0.0001);
-    let fog_y = scene.control.z;
-    let falloff = scene.control.w;
-    let height_depth = d * scene.fog.w
-        * height_fog_mean_density(camera.eye.y - fog_y, world.y - fog_y, falloff);
-    // Grazing rays stay in the dense lower air longer than steep rays.
-    let view_dir = ray / d;
-    let horizon_band = exp(-abs(view_dir.y) * 6.0);
-    let aerial_depth = max(d - scene.aerial.y, 0.0) * mix(0.0017, 0.0041, horizon_band) * aerial_strength;
-    let total_depth = height_depth + aerial_depth;
-    if total_depth <= 0.0 { return color; }
-    let fog_color = mix(scene.fog.rgb, atmosphere_color(view_dir), aerial_depth / total_depth);
-    return mix(fog_color, color, exp(-total_depth)) + spotlight_fog(view_dir, d);
+    if scene.fog.w <= 0.0 && aerial_strength <= 0.0 {return vec2<f32>(0.);}
+    let height_depth=d*scene.fog.w*height_fog_mean_density(camera.eye.y-scene.control.z,world.y-scene.control.z,scene.control.w);
+    let horizon_band=exp(-abs(view_dir.y)*6.);
+    let aerial_depth=max(d-scene.aerial.y,0.)*mix(0.0017,0.0041,horizon_band)*aerial_strength;
+    return vec2<f32>(height_depth,aerial_depth);
+}
+
+fn authored_fog(color: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
+    let ray=world-camera.eye.xyz;
+    let d=max(length(ray),0.0001);
+    let view_dir=ray/d;
+    let depths=fog_depths(world,view_dir,d);
+    let total_depth=depths.x+depths.y;
+    if total_depth<=0. {return color;}
+    let fog_color=mix(scene.fog.rgb,atmosphere_color(view_dir),depths.y/total_depth);
+    return mix(fog_color,color,exp(-total_depth))+spotlight_fog(view_dir,d);
 }
 
 fn viewport_mode() -> u32 { return u32(scene.display.x); }
@@ -1578,16 +1591,10 @@ fn mesh_textured(in: Projected, @builtin(front_facing) facing: bool) -> @locatio
         let rough = select(rough, sqrt(sqrt(min(1.0, rough * rough * rough * rough + surface.w))), surface.w > 0.0);
         let displacement = camera.eye.xyz - in.world;
         let view_dir = displacement * inverseSqrt(max(dot(displacement, displacement), 1e-8));
-        let fresnel = pow(1.0 - clamp(dot(n, view_dir), 0.0, 1.0), 5.0);
         let reflectance_color = clamp(base, vec3<f32>(0.0), vec3<f32>(1.0));
         let reflection = reflect(-view_dir, n);
-        let upper_sky = atmosphere_color(normalize(mix(
-            vec3<f32>(reflection.x, max(reflection.y, 0.015), reflection.z), vec3<f32>(0.0, 1.0, 0.0), rough * rough * 0.72)));
         let f0 = mix(vec3<f32>(0.04), reflectance_color, metal);
-        let reflectance = f0 + (1.0 - f0) * fresnel;
-        let analytic_sky = upper_sky * reflectance * scene.sky_ambient.rgb *
-            clamp(scene.atmosphere.w, 0.0, 1.0) * mix(0.82, 0.24, rough) *
-            (0.28 + 0.72 * smoothstep(-0.20, 0.25, reflection.y));
+        let analytic_sky=analytic_base_specular(reflection,rough,f0,dot(n,view_dir));
         let weight = coat_weight(geometry_normal, view_dir, material.clearcoat.x);
         let direct = authored_direct_pbr(reflectance_color, f0, metal, rough, n, geometry_normal, view_dir, in.world, receiver_plane,
             vec2<f32>(weight, material.clearcoat.y));
@@ -1807,22 +1814,29 @@ fn mesh_unlit(in: Projected) -> @location(0) vec4<f32> {
     return exposed(base);
 }
 
-// Optional material information pass. Pack a view-space octahedral normal,
-// perceptual roughness and achromatic F0. Negative/zero F0 is an invalid
-// receiver, including legacy non-PBR primitives and glTF unlit/translucency.
+// Optional material information pass: view-space octahedral normal,
+// perceptual roughness and receiver validity plus RGB directional response
+// and exposed fallback radiance. Legacy/unlit/translucent surfaces are invalid.
 fn ssr_encode_normal(n: vec3<f32>) -> vec2<f32> {
     let v = n / max(abs(n.x)+abs(n.y)+abs(n.z), 1e-7);
     let sign_xy = select(vec2<f32>(-1.),vec2<f32>(1.),v.xy >= vec2<f32>(0.));
     return select((1.-abs(v.yx))*sign_xy, v.xy, v.z >= 0.) * 0.5 + 0.5;
 }
 
+struct SsrSurface {
+    @location(0) info: vec4<f32>,
+    @location(1) response: vec4<f32>,
+    @location(2) fallback: vec4<f32>,
+};
+fn no_ssr_surface() -> SsrSurface {return SsrSurface(vec4<f32>(0.),vec4<f32>(0.),vec4<f32>(0.));}
 @fragment
-fn ssr_surface_plain(in: Projected) -> @location(0) vec4<f32> {
-    return vec4<f32>(0.);
+fn ssr_surface_plain(in: Projected) -> SsrSurface {
+    return no_ssr_surface();
 }
 
 @fragment
-fn ssr_surface_textured(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4<f32> {
+fn ssr_surface_textured(in: Projected, @builtin(front_facing) facing: bool) -> SsrSurface {
+    let receiver_plane=cross(dpdx(in.world),dpdy(in.world));
     let rgba = textureSample(base_map,base_sampler,in.uv_base)*material.base;
     let quality = camera.view_settings.w;
     var mr = vec4<f32>(1.);
@@ -1834,9 +1848,9 @@ fn ssr_surface_textured(in: Projected, @builtin(front_facing) facing: bool) -> @
     if material.flags.z > 0.5 {
         // Suppress opaque SSR beneath visible transparent overlays.
         if rgba.a <= 0.001 { discard; }
-        return vec4<f32>(0.);
+        return no_ssr_surface();
     }
-    if material.flags.y > 0.5 || quality > 2.5 { return vec4<f32>(0.); }
+    if material.flags.y > 0.5 || quality > 2.5 || viewport_mode()>1u { return no_ssr_surface(); }
     let wet = select(0.,ground_wetness(in.world,gn),material.flags.x < 0.);
     let base = seasonal_leaf_albedo(rgba.rgb*in.color,material.flags.x >= 0.,gn.y)*mix(1.,0.72,wet);
     let metal=clamp(material.params.x*mr.b,0.,1.);
@@ -1845,12 +1859,43 @@ fn ssr_surface_textured(in: Projected, @builtin(front_facing) facing: bool) -> @
     if has_authored_lighting(in.world) {
         rough=select(rough,sqrt(sqrt(min(1.,rough*rough*rough*rough+surface.w))),surface.w>0.);
     }
+    // Skip expensive room/HDRI reconstruction on receivers already excluded
+    // by the authored threshold. ray_y.w was previously unused.
+    var ao=1.;
+    if material.flags.w>0. && quality<2.5 {
+        ao=mix(1.,textureSample(occlusion_map,occlusion_sampler,in.uv_occlusion).r,material.flags.w);
+    }
+    if rough>=camera.ray_y.w {return no_ssr_surface();}
     let n = surface.xyz;
     let view_n=vec3<f32>(dot(n,normalize(camera.ray_x.xyz)),dot(n,normalize(camera.ray_y.xyz)),
         -dot(n,camera.ray_forward.xyz));
     let f0=mix(vec3<f32>(0.04),clamp(base,vec3<f32>(0.),vec3<f32>(1.)),metal);
-    // Keep black-metal receivers distinguishable from invalid pixels.
-    return vec4<f32>(ssr_encode_normal(view_n),rough,max(0.0001,dot(f0,vec3<f32>(0.2126,0.7152,0.0722))));
+    // Match the base (not coat) directional environment component of the
+    // beauty pass. Preserve direct highlights, diffuse, emission and the
+    // broad multiple-scattering lobe. Both textures are in RGB, not luminance.
+    let delta=camera.eye.xyz-in.world;
+    let view=delta*inverseSqrt(max(dot(delta,delta),1e-8));
+    let nv=clamp(dot(n,view),0.,1.);
+    var response=f0+(1.-f0)*pow(1.-nv,5.);
+    var fallback=vec3<f32>(0.);
+    var attenuation=1.;
+    if viewport_mode()==0u {
+        attenuation=ao*(1.-coat_weight(gn,view,material.clearcoat.x))*(1.-in.selection*0.20);
+        let depths=fog_depths(in.world,-view,max(length(delta),0.0001));
+        attenuation*=exp(-depths.x-depths.y);
+        if has_authored_lighting(in.world) {
+            let reflection=reflect(-view,n);
+            let ambient_visibility=screen_ambient_visibility(in.world,contact_plane_normal(gn,receiver_plane));
+            let irradiance=ambient_at(n,in.world)*ambient_visibility;
+            let ibl=probe_specular(in.world,reflection,nv,rough,f0,
+                analytic_base_specular(reflection,rough,f0,nv),irradiance,false);
+            fallback=ibl.single_radiance;
+            response=ibl.single_weight;
+        }
+    }
+    return SsrSurface(vec4<f32>(ssr_encode_normal(view_n),rough,1.),
+        vec4<f32>(clamp(response*attenuation,vec3<f32>(0.),vec3<f32>(1.)),1.),
+        exposed(fallback*attenuation));
 }
 
 struct SkyVarying {

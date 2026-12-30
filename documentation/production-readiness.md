@@ -1403,3 +1403,28 @@ Tests include 84 unblocked surface orientations, an exterior roof that
 keeps a sealed room dark, existing cache invalidation and native UI
 save/reopen. Thin openings and highly localized sky occlusion remain
 limited by the fixed directional pattern and low probe density.
+
+### RN-03: reduce coherent skylight error near openings
+
+The fixed projected disk improved the average but missed the same
+directions at every nearby reflector. Room lighting now interleaves 16
+deterministic disk patterns across a 4×4 probe tile. Each texel still
+traces at most 32 sky rays. The tile covers 512 radial and azimuthal
+strata, **not** 512 rays per point. This improves integration over
+smooth surfaces but nearby hits may have different visibility. It does
+not increase probe density or guarantee less noise in sharp reflections.
+Rebuild Room Lighting for nonzero baked sky. No change to direct light,
+exposure, sky-disabled cache keys, runtime shader or GPU buffers.
+
+[Two-scene check](../tools/environment-lighting/README.md#baked-sky-visibility)
+against the same 256-ray sky-only integration check, not a path tracer:
+[linear RGB measurements](../tools/environment-lighting/sky-visibility-results.json)
+on Linux software Vulkan, 320×180, two poses and an exact opening repeat.
+At fixed ray count Sponza mean absolute error fell 0.00005010 → 0.00000621
+and peak channel error fell 0.0008354 → 0.0000610. Playset's peak stayed
+0.0002441; mean error **increased** from 7.77e-9 to 4.68e-8 (122 of
+345,600 channel samples differed from the reference, previously 30).
+Absolute changes are small; no perceptual, hardware speed or FPS claim.
+Tests also cover thin screen occlusion with analytically known visibility,
+open slopes, blocked skylight, and stable 16/32/64-pixel cube addressing
+in serial and parallel capture.

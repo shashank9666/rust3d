@@ -29,7 +29,7 @@ fn face_direction(face: usize, s: f32, t: f32) -> Vec3 {
     .normalize()
 }
 
-fn from_direction(d: Vec3) -> (usize, Vec2) {
+pub(super) fn from_direction(d: Vec3) -> (usize, Vec2) {
     let a = d.abs();
     let (face, u, v, major) = if a.x >= a.y.max(a.z) {
         if d.x > 0. {

@@ -189,12 +189,12 @@ fn native_classroom_motion_capture() -> Result<()> {
         let size = [setup.width,setup.height];
         let mut staging = None;
         viewport.set_scene_effects([(&sky,Mat4::IDENTITY)]);
-        for name in ["legacy", "projected", "reference"] {
+        for name in ["interleaved", "projected", "reference", "legacy"] {
             let now = Instant::now();
-            let probes = if name == "projected" {
+            let probes = if name == "interleaved" {
                 bake_spatial(&[bounds],&inputs,&[],&[color],&[],&[],&[],&[])?
             } else {
-                sky_comparison(bounds,&inputs,color,name == "reference")?
+                sky_comparison(bounds,&inputs,color,name)?
             };
             eprintln!("{name} bake {:?}, DC {:?}", now.elapsed(), probes.probes[0].sh[0]);
             viewport.set_room_lighting(Some(std::sync::Arc::new(probes)));

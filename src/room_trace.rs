@@ -418,6 +418,8 @@ fn escaped_sky(bvh: &Bvh<'_>, origin: Vec3, ray: Vec3, sky: Vec3) -> Vec3 {
 const SKY_RAYS: usize = 32;
 #[derive(Clone, Copy)]
 enum SkyRule {
+    Interleaved,
+    #[cfg(test)]
     Projected,
     #[cfg(test)]
     Legacy,
@@ -425,21 +427,45 @@ enum SkyRule {
     Reference,
 }
 
-fn projected_sky(bvh: &Bvh<'_>, origin: Vec3, n: Vec3, sky: Vec3) -> Vec3 {
+// Interleave 16 disk orientations over each 4x4 block. Use probe texels,
+// never the viewer, world position, or traversal order, to select a phase.
+const SKY_PHASES: usize = 16;
+type SkyDisk = [(f32, f32, f32); SKY_RAYS];
+
+fn sky_phase(ray: Vec3, edge: u32) -> usize {
+    let (face, uv) = super::cube::from_direction(ray);
+    let pixel = (uv * edge as f32).as_uvec2();
+    let tile = (pixel.x & 3) + 4 * (pixel.y & 3);
+    (tile as usize + face * 5) % SKY_PHASES
+}
+
+fn sky_disk(radial: f32, angular: f32) -> SkyDisk {
+    std::array::from_fn(|i| {
+        let r = ((i as f32 + radial) / SKY_RAYS as f32).sqrt();
+        let turns = (i as u32).reverse_bits() as f32 / 4_294_967_296. + angular;
+        let (s, c) = (std::f32::consts::TAU * turns).sin_cos();
+        let x = r * c;
+        (x, r * s, (1. - x * x).max(0.).sqrt())
+    })
+}
+
+fn sky_pattern(phase: usize) -> &'static SkyDisk {
+    static DISKS: std::sync::OnceLock<[SkyDisk; SKY_PHASES]> = std::sync::OnceLock::new();
+    &DISKS.get_or_init(|| std::array::from_fn(|k| {
+        // Coprime strides permute the radial sub-bins and rotate the
+        // angular strata. Across the tile every fine bin is occupied once.
+        let radial = ((k * 7 % SKY_PHASES) as f32 + 0.5) / SKY_PHASES as f32;
+        let sub_bin = (k as f32 + 0.5) / SKY_PHASES as f32;
+        let angular = ((k * 13 % SKY_RAYS) as f32 + sub_bin) / SKY_RAYS as f32;
+        sky_disk(radial, angular)
+    }))[phase]
+}
+
+fn projected_sky(bvh: &Bvh<'_>, origin: Vec3, n: Vec3, sky: Vec3, disk: &SkyDisk) -> Vec3 {
     let fraction = (0.5 + 0.5 * n.y).clamp(0., 1.);
     if fraction == 0. || sky == Vec3::ZERO { return Vec3::ZERO; }
     let lateral = Vec3::Y.cross(n).try_normalize().unwrap_or(Vec3::X);
     let up = n.cross(lateral);
-    // Cache the same stratified disk for all probe texels. A half-bin
-    // rotation avoids placing samples exactly on a horizontal silhouette.
-    static DISK: std::sync::OnceLock<[(f32, f32, f32); SKY_RAYS]> = std::sync::OnceLock::new();
-    let disk = DISK.get_or_init(|| std::array::from_fn(|i| {
-        let r = ((i as f32 + 0.5) / SKY_RAYS as f32).sqrt();
-        let turns = (i as u32).reverse_bits() as f32 / 4_294_967_296. + 0.5 / SKY_RAYS as f32;
-        let (s,c) = (std::f32::consts::TAU * turns).sin_cos();
-        let x = r*c;
-        (x, r*s, (1.-x*x).max(0.).sqrt())
-    }));
     let mut clear = 0;
     for &(x, y, height) in disk {
         let v = height + (y - height) * fraction;
@@ -479,6 +505,7 @@ fn secondary_gather(
     sky: Vec3,
     extended: bool,
     sky_rule: SkyRule,
+    phase: usize,
 ) -> Vec3 {
     if sample_count == 0 {
         return Vec3::ZERO;
@@ -511,7 +538,13 @@ fn secondary_gather(
         }
     }
     let visible = match sky_rule {
-        SkyRule::Projected => projected_sky(bvh, origin, n, sky),
+        SkyRule::Interleaved if sky == Vec3::ZERO => Vec3::ZERO,
+        SkyRule::Interleaved => projected_sky(bvh, origin, n, sky, sky_pattern(phase)),
+        #[cfg(test)]
+        SkyRule::Projected => {
+            static FIXED: std::sync::OnceLock<SkyDisk> = std::sync::OnceLock::new();
+            projected_sky(bvh, origin, n, sky, FIXED.get_or_init(|| sky_disk(0.5, 0.5 / SKY_RAYS as f32)))
+        }
         #[cfg(test)]
         SkyRule::Legacy => Vec3::ZERO,
         #[cfg(test)]
@@ -648,7 +681,7 @@ pub(crate) fn bake_spatial(
     depth_rooms: &[bool],
     hires_rooms: &[bool],
 ) -> Result<ProbeSet> {
-    bake_impl(SkyRule::Projected, bounds, inputs, lights, SECONDARY_RAYS, room_sky, spatial_rooms, extended_rooms, depth_rooms, hires_rooms,
+    bake_impl(SkyRule::Interleaved, bounds, inputs, lights, SECONDARY_RAYS, room_sky, spatial_rooms, extended_rooms, depth_rooms, hires_rooms,
         Placement::GeometryAware, &mut PlacementAudit::default())
 }
 
@@ -669,16 +702,21 @@ pub(crate) fn bake_spatial_comparison(
     let placement = if !geometry_aware { Placement::Fixed } else if prior_spatial {
         Placement::PriorGeometryAware
     } else { Placement::GeometryAware };
-    let probes = bake_impl(SkyRule::Projected, bounds, inputs, lights, SECONDARY_RAYS, room_sky, spatial_rooms, extended_rooms, depth_rooms, hires_rooms,
+    let probes = bake_impl(SkyRule::Interleaved, bounds, inputs, lights, SECONDARY_RAYS, room_sky, spatial_rooms, extended_rooms, depth_rooms, hires_rooms,
         placement, &mut audit)?;
     Ok((probes, audit))
 }
 
 #[cfg(test)]
 pub(crate) fn sky_comparison(
-    bounds: Bounds, inputs: &[MeshInput<'_>], sky: Vec3, reference: bool,
+    bounds: Bounds, inputs: &[MeshInput<'_>], sky: Vec3, variant: &str,
 ) -> Result<ProbeSet> {
-    let rule = if reference {SkyRule::Reference} else {SkyRule::Legacy};
+    let rule = match variant {
+        "legacy" => SkyRule::Legacy,
+        "projected" => SkyRule::Projected,
+        "reference" => SkyRule::Reference,
+        _ => anyhow::bail!("unknown comparison path: {variant}"),
+    };
     bake_impl(rule, &[bounds], inputs, &[], SECONDARY_RAYS, &[sky], &[], &[], &[], &[],
         Placement::GeometryAware, &mut PlacementAudit::default())
 }
@@ -692,9 +730,68 @@ fn projected_sky_matches_open_hemisphere_for_all_slopes() {
         for phi in [0_f32, 0.5, 1.6, 2.7] {
             let h = (1.-y*y).sqrt();
             let n = Vec3::new(h*phi.cos(), y, h*phi.sin());
-            let observed = projected_sky(&bvh, Vec3::ZERO, n, sky);
-            assert!(observed.abs_diff_eq(sky*(0.5+0.5*y), 1e-5), "{n:?}: {observed:?}");
+            for phase in 0..SKY_PHASES {
+                let observed = projected_sky(&bvh, Vec3::ZERO, n, sky, sky_pattern(phase));
+                assert!(observed.abs_diff_eq(sky*(0.5+0.5*y), 1e-5), "{n:?}: {observed:?}");
+            }
         }
+    }
+}
+
+#[test]
+fn sky_phases_cover_every_probe_tile_independent_of_capture_order() {
+    for edge in [EDGE / 2, EDGE, HIGH_EDGE] {
+        let mut phases = Vec::new();
+        Cube::capture(edge, |ray| {
+            phases.push(sky_phase(ray, edge));
+            Vec3::ZERO
+        });
+        let edge = edge as usize;
+        for face in phases.chunks_exact(edge * edge) {
+            for y in (0..edge).step_by(4) {
+                for x in (0..edge).step_by(4) {
+                    let mut used = [false; SKY_PHASES];
+                    for row in y..y + 4 {
+                        for column in x..x + 4 {
+                            used[face[row * edge + column]] = true;
+                        }
+                    }
+                    assert!(used.into_iter().all(|flag| flag));
+                }
+            }
+        }
+        let (_, depth) = Cube::capture_with_distance(edge as u32, |ray| {
+            let index = sky_phase(ray, edge as u32);
+            (Vec3::ZERO, index as f32 / SKY_PHASES as f32)
+        });
+        for (index, bits) in phases.into_iter().zip(depth) {
+            assert_eq!(bits, super::cube::to_f16(index as f32 / SKY_PHASES as f32));
+        }
+    }
+}
+
+#[test]
+fn sky_tile_resolves_narrow_occluders_between_fixed_rays() {
+    // A vertical screen centred on +X subtends +/- half_width radians.
+    // With an upward normal azimuth is uniform, so blocked energy is
+    // half_width / pi. A height of 1000 exceeds every sample's crossing.
+    let screen = |p| Face {
+        p, color: [Vec3::ONE; 3], uv: [Vec2::ZERO; 3],
+        emit_uv: [Vec2::ZERO; 3], material: None,
+    };
+    for half_width in [0.04_f32, 0.15, 0.32, 0.93] {
+        let d = half_width.tan();
+        let a = Vec3::new(1., 0., -d);
+        let b = Vec3::new(1., 0., d);
+        let h = Vec3::Y * 1000.;
+        let bvh = Bvh::new(vec![screen([a, b, a + h]), screen([b, b + h, a + h])]);
+        let visibility = |disk| projected_sky(&bvh, Vec3::ZERO, Vec3::Y, Vec3::ONE, disk).x;
+        let target = 1. - half_width / std::f32::consts::PI;
+        let mean = (0..SKY_PHASES).map(|k| visibility(sky_pattern(k))).sum::<f32>()
+            / SKY_PHASES as f32;
+        assert!((mean - target).abs() <= 1. / (SKY_RAYS * SKY_PHASES) as f32);
+        let fixed = visibility(&sky_disk(0.5, 0.5 / SKY_RAYS as f32));
+        assert!((mean - target).abs() < (fixed - target).abs());
     }
 }
 
@@ -705,7 +802,7 @@ pub(super) fn bake_with_secondary_rays(
     lights: &[Light],
     secondary_rays: u32,
 ) -> Result<ProbeSet> {
-    bake_impl(SkyRule::Projected, bounds, inputs, lights, secondary_rays, &[], &[], &[], &[], &[],
+    bake_impl(SkyRule::Interleaved, bounds, inputs, lights, secondary_rays, &[], &[], &[], &[], &[],
         Placement::GeometryAware, &mut PlacementAudit::default())
 }
 
@@ -714,7 +811,7 @@ pub(super) fn bake_reflection_resolution(
     bounds: &[Bounds], inputs: &[MeshInput<'_>], edge: u32,
 ) -> Result<ProbeSet> {
     ensure!(edge == EDGE || edge == HIGH_EDGE, "Unsupported reflection resolution");
-    bake_impl(SkyRule::Projected, bounds, inputs, &[], SECONDARY_RAYS, &[], &[], &[], &vec![true; bounds.len()],
+    bake_impl(SkyRule::Interleaved, bounds, inputs, &[], SECONDARY_RAYS, &[], &[], &[], &vec![true; bounds.len()],
         &vec![edge == HIGH_EDGE; bounds.len()], Placement::GeometryAware, &mut PlacementAudit::default())
 }
 
@@ -812,7 +909,7 @@ fn bake_impl(
             let reflection_depth = depth_rooms.get(i).copied().unwrap_or(false);
             let depth_edge = if hires_rooms.get(i).copied().unwrap_or(false) { HIGH_EDGE } else { EDGE };
             let distance_scale = bounds.half.length() + 0.01;
-            let evaluate = |origin, ray| {
+            let evaluate = |origin, ray, edge| {
                 let Some((p, n, color, glow)) = surface_hit(&bvh, bounds, origin, ray) else {
                     return (escaped_sky(&bvh, origin, ray, sky), 1.);
                 };
@@ -823,20 +920,21 @@ fn bake_impl(
                     return (glow, depth);
                 }
                 let irradiance = direct(&bvh, lights, p, n);
-                let indirect = secondary_gather(&bvh, bounds, lights, p, n, secondary_rays, sky, extended, sky_rule);
+                let phase = if sky == Vec3::ZERO { 0 } else { sky_phase(ray, edge) };
+                let indirect = secondary_gather(&bvh, bounds, lights, p, n, secondary_rays, sky, extended, sky_rule, phase);
                 (glow + color * (irradiance + indirect), depth)
             };
             let (cap, distances) = if reflection_depth {
-                Cube::capture_with_distance(depth_edge, |ray| evaluate(bounds.centre, ray))
+                Cube::capture_with_distance(depth_edge, |ray| evaluate(bounds.centre, ray, depth_edge))
             } else {
-                (Cube::capture(EDGE, |ray| evaluate(bounds.centre, ray).0), Vec::new())
+                (Cube::capture(EDGE, |ray| evaluate(bounds.centre, ray, EDGE).0), Vec::new())
             };
-            let capture = |edge, origin| Cube::capture(edge, |ray| evaluate(origin, ray).0);
+            let capture = |edge, origin| Cube::capture(edge, |ray| evaluate(origin, ray, edge).0);
             // Refining the glossy cube must not silently change the room
             // irradiance sampling grid or its centre fallback. In hi-res
             // mode gather the original 32px diffuse witness separately.
             let sh = if reflection_depth && depth_edge != EDGE {
-                Cube::capture_with_distance(EDGE, |ray| evaluate(bounds.centre, ray)).0.diffuse()
+                Cube::capture_with_distance(EDGE, |ray| evaluate(bounds.centre, ray, EDGE)).0.diffuse()
             } else { cap.diffuse() };
             let mut origins = [[0.; 4]; 8];
             let spatial = spatial_rooms.get(i).copied().unwrap_or(false).then(|| {

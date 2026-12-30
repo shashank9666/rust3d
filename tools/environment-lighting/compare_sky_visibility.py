@@ -28,7 +28,11 @@ def measure(folder, setup):
 
     reference = read("reference")
     report = {}
-    for name in ["legacy", "projected"]:
+    variants = ["legacy", "projected"]
+    # Old captures lack the interleaved path; partial new ones must fail.
+    if any(folder.glob("*-interleaved.rgba16f")):
+        variants.append("interleaved")
+    for name in variants:
         error = read(name) - reference
         report[name] = {
             "mean_absolute": float(np.mean(np.abs(error))),

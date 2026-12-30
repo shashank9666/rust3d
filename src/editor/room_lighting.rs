@@ -234,10 +234,10 @@ impl Editor {
         // Legacy caches remain valid when no room opts in. Hidden or dynamic
         // sky lights don't affect the signature or a baked probe.
         if use_sky.contains(&true) {
-            // A nonzero skylight bake now uses the projected sky estimator.
+            // A nonzero skylight bake now interleaves the projected sky samples.
             // Do not invalidate projects without incoming sky energy.
             hash.integer(if room_sky.iter().any(|&v| v != Vec3::ZERO) {
-                0x534b_595f_524f_4f32
+                0x534b_595f_524f_4f33
             } else { 0x534b_595f_524f_4f4d });
             for &sky in &room_sky {
                 for channel in sky.to_array() {

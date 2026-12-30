@@ -396,7 +396,11 @@ for Playset. Set the three RUST3D_CLASSROOM paths as above.
 The fixture omits direct lights, holds materials (including emission),
 camera, probe resolution and exposure fixed, and varies only the first
 surface's skylight integration. Each path renders two poses and repeats
-the opening pose. Compare legacy sampling and projected sky against a
-separate 256-direction cosine-disk check in the same baker, **not** a
-path-traced reference. Errors shared with the reference, such as low
+the opening pose. In a fresh output directory compare three estimators:
+`legacy` (shared local rays), `projected` (one fixed 32-ray disk), and
+`interleaved` (current production, 32 rays per texel with 16 phases).
+All three are measured against `reference`, a separate 256-direction
+cosine-disk check in the same baker, **not** a path-traced reference.
+Older captures with no interleaved files still yield two rows; require
+all three rows for a new run. Errors shared with the reference, such as low
 probe density, are outside the comparison.

@@ -379,3 +379,24 @@ finite linear values, return-to-first-pose repeatability and presence of
 a positive linear increment. Single-pose Lit and 32× views are optional;
 their 800×450 channel codes are distinct from shutter data. A nonzero
 delta alone is not proof of accuracy.
+
+## Baked sky visibility
+
+Use the same external Sponza and Playset GLBs. Start with each
+spot-bounce preset. Set width to 320, height to 180, world_strength to
+0.5, compare_spot_bounce to false, and append a copy of the first camera
+after the second. Set room_bake to a single probe with sky_strength 0.5
+and spatial_diffuse false. Use centre [0, 6.2, 0] and half
+[14.93, 6.24, 9.18] for Sponza, centre [0, 0.45, 0] and half [1, 0.5, 1]
+for Playset. Set the three RUST3D_CLASSROOM paths as above.
+
+    RUST3D_SKY_VISIBILITY=1 cargo test --locked native_classroom_motion_capture -- --ignored --nocapture --test-threads=1
+    python tools/environment-lighting/compare_sky_visibility.py <capture> <match.json>
+
+The fixture omits direct lights, holds materials (including emission),
+camera, probe resolution and exposure fixed, and varies only the first
+surface's skylight integration. Each path renders two poses and repeats
+the opening pose. Compare legacy sampling and projected sky against a
+separate 256-direction cosine-disk check in the same baker, **not** a
+path-traced reference. Errors shared with the reference, such as low
+probe density, are outside the comparison.

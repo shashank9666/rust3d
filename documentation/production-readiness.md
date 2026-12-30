@@ -1377,3 +1377,29 @@ contrast-sensitive receiver reconstruction is not monotone. These are
 signal checks, not proof of visual accuracy. Don't add gain to disguise
 the small effect. Sky visibility and transport from surfaces absent in
 the spotlight map remain open. No physical GPU timing claim.
+
+### RN-03: hemisphere-aware sky visibility at the first reflector
+
+The prior estimator sampled the entire cosine disk with 16 rays shared
+with local transport. A wall could spend roughly half of those directions
+below the horizon. The new one maps 32 sky-only samples into the fraction
+above it, with analytic weight (1 + normal.y) / 2 for a unit normal.
+This is exact for unblocked uniform sky. The existing secondary sequence
+for local direct sources, emission and further bounces is unchanged. When
+sky input is zero the extra rays are skipped. Nonzero skylight requires a
+rebake; no new probe payload, material field or runtime GPU pass.
+[Sky lighting reference](https://dev.epicgames.com/documentation/en-us/unreal-engine/sky-lights-in-unreal-engine).
+
+[Matched cloud check](../tools/environment-lighting/README.md#baked-sky-visibility),
+[measurements](../tools/environment-lighting/sky-visibility-results.json):
+mean linear RGB error vs a separate 256-direction check fell on both
+poses in both scenes. Sponza 0.00010218 → 0.00005010; Playset 0.000000885
+→ 0.00000000777 (tiny to begin with). Sponza's worst individual channel
+error **increased** from 0.000458 to 0.000835. This is not an offline
+path tracer comparison and doesn't establish a visible improvement at
+normal exposure. Sponza baking took 22.6 vs 33.1 s in one concurrent
+debug run, not a release benchmark. Both opening poses reproduced exactly.
+Tests include 84 unblocked surface orientations, an exterior roof that
+keeps a sealed room dark, existing cache invalidation and native UI
+save/reopen. Thin openings and highly localized sky occlusion remain
+limited by the fixed directional pattern and low probe density.

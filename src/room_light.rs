@@ -15,7 +15,7 @@ use std::{
 };
 pub(crate) use trace::{bake_spatial, Light, MeshInput};
 #[cfg(test)]
-pub(crate) use trace::{bake_spatial_comparison, bake_with_sky};
+pub(crate) use trace::{bake_spatial_comparison, bake_with_sky, sky_comparison};
 #[cfg(test)]
 pub(crate) use trace::bake;
 

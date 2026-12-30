@@ -177,6 +177,36 @@ fn native_classroom_motion_capture() -> Result<()> {
         spot_inner_cone_deg: None,
         ..light_settings
     });
+    if std::env::var_os("RUST3D_SKY_VISIBILITY").is_some() {
+        use crate::room_light::{bake_spatial, sky_comparison, Bounds, MeshInput};
+        let room = setup.room_bake.as_ref().context("supply room bounds")?;
+        ensure!(room.sky_strength > 0. && !room.spatial_diffuse, "use a lit single probe");
+        let bounds = Bounds { centre: room.centre, half: room.half };
+        let inputs = [MeshInput { mesh:&model, world:Mat4::IDENTITY, tint:Vec3::ONE }];
+        let color = Vec3::splat(room.sky_strength);
+        let mesh = viewport.upload(&model);
+        let instances = [Instance {mesh:&mesh,transform:Mat4::IDENTITY,selected:false}];
+        let size = [setup.width,setup.height];
+        let mut staging = None;
+        viewport.set_scene_effects([(&sky,Mat4::IDENTITY)]);
+        for name in ["legacy", "projected", "reference"] {
+            let now = Instant::now();
+            let probes = if name == "projected" {
+                bake_spatial(&[bounds],&inputs,&[],&[color],&[],&[],&[],&[])?
+            } else {
+                sky_comparison(bounds,&inputs,color,name == "reference")?
+            };
+            eprintln!("{name} bake {:?}, DC {:?}", now.elapsed(), probes.probes[0].sh[0]);
+            viewport.set_room_lighting(Some(std::sync::Arc::new(probes)));
+            for (index, (frame,camera)) in setup.frames.iter().zip(&frames).enumerate() {
+                viewport.fov_deg = frame.fov_y_deg;
+                viewport.render(size,camera,&instances);
+                viewport.read_linear_rgba(size,&mut staging,fs::File::create(
+                    output.join(format!("{index:04}-{name}.rgba16f")))?)?;
+            }
+        }
+        return Ok(());
+    }
     let mut legacy_transport = None;
     let probes = if let Some(room) = &setup.room_bake {
         use crate::room_light::{bake_spatial_comparison, Bounds, Light, MeshInput};

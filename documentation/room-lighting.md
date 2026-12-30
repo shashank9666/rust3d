@@ -22,6 +22,14 @@ including objects outside the volume. Light from the sky can reflect off the
 floor or walls into the probe rather than lifting all shadows uniformly. Rooms
 with the option off keep the old bake. Moving or animated lights don't contribute.
 
+Rebuild any room with nonzero sky input after upgrading. At the first
+reflecting surface the baker now checks 32 sky directions distributed
+over the part of the diffuse lobe above the horizon. With no blockers,
+a vertical wall receives half the sky contribution of a horizontal floor.
+The additional checks increase CPU baking work, not runtime GPU passes.
+The existing local-light and extended diffuse paths keep their original
+sampling sequence.
+
 This is baked lighting, not Lumen, a dynamic sky, an HDRI bake, or a glass
 transmission simulation. An open mesh can admit light even where it looks
 closed; alpha-blended geometry is non-occluding. One probe still serves the

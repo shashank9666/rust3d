@@ -1,0 +1,45 @@
+{
+  "method": "Mean absolute RGB error vs 256-direction cosine-disk check, two distinct poses per scene, 320x180 RGBA16F. Linux llvmpipe Vulkan. No direct lights. Not a path-traced reference.",
+  "scenes": {
+    "playset": {
+      "legacy": {
+        "mean_absolute": 8.849523685596607e-07,
+        "rmse": 0.00010682923976426594,
+        "peak_absolute": 0.0625,
+        "pose_mae": [
+          6.729805911028827e-07,
+          1.0969241460164387e-06
+        ]
+      },
+      "projected": {
+        "mean_absolute": 7.770679615162036e-09,
+        "rmse": 1.0192374891841505e-06,
+        "peak_absolute": 0.000244140625,
+        "pose_mae": [
+          8.3888018572772e-09,
+          7.152557373046875e-09
+        ]
+      }
+    },
+    "sponza": {
+      "legacy": {
+        "mean_absolute": 0.00010217795010518144,
+        "rmse": 0.0001336554107468765,
+        "peak_absolute": 0.000457763671875,
+        "pose_mae": [
+          0.00010147210900430326,
+          0.00010288379120605964
+        ]
+      },
+      "projected": {
+        "mean_absolute": 5.009614431333763e-05,
+        "rmse": 8.62621289928501e-05,
+        "peak_absolute": 0.000835418701171875,
+        "pose_mae": [
+          5.064584625264009e-05,
+          4.9546442374035166e-05
+        ]
+      }
+    }
+  }
+}

@@ -55,9 +55,13 @@ The same spotlight intensity (0–1, default off) is available in camera/volume
 **Global Illumination & Reflections**. It uses one selected shadow-casting
 spotlight with light-space surface capture, so some bounce can come from
 outside the camera. It is deliberately disabled when a room lighting bake
-is active. Small opaque static occluders receive exact bounded triangle
-visibility tests; larger, masked and animated occluders use incomplete
-depth evidence. This is an experimental single-bounce approximation, not
+is active. Opaque rigid mesh primitives receive bounded software BVH segment tests
+(up to one million unique triangles and 64 instances). Masked, deformed
+and over-budget geometry still use incomplete depth evidence. The atlas
+is cached across camera changes and rigid transforms and released from GPU
+memory when disabled; CPU geometry and packed cache are retained for reuse.
+At present the feature has a substantial render-time cost on a P1000,
+so keep it off for ordinary gameplay/preview until optimization improves. This is an experimental single-bounce approximation, not
 Lumen, full-scene ray tracing, or a raw HDR effect. Leave it off when
 unwanted light leakage or excessive contribution appears.
 

@@ -1,0 +1,432 @@
+{
+  "adapter": "Quadro P1000 Vulkan 582.99",
+  "method": "Fixed-grade SDR spotlight bounce isolation, same camera and geometry. Relative contribution, not an offline-render error. Raw parity only checks disabled display effects.",
+  "controlled": {
+    "size": [
+      200,
+      128
+    ],
+    "divider_triangles": 2048,
+    "preview_no_divider_red": 79071,
+    "preview_dense_divider_red": 2,
+    "preview_moved_divider_red": 79071,
+    "movie_no_divider_red": 79078,
+    "movie_dense_divider_red": 0,
+    "movie_moved_divider_red": 79078,
+    "preview_bvh_builds_before_after_rigid_move": [
+      6,
+      6
+    ],
+    "movie_bvh_builds_before_after_rigid_move": [
+      12,
+      12
+    ],
+    "resize_retains_bvh": true,
+    "raw_linear_spot_bounce_off_on_exact": true,
+    "small_divider_red_preview_movie": [
+      0,
+      0
+    ]
+  },
+  "limits": {
+    "unique_opaque_triangles": 1000000,
+    "instances": 64,
+    "shared_node_visits_per_ray": 384,
+    "leaf_triangles": 8,
+    "endpoint_fraction": 0.01,
+    "when_node_budget_exhausted": "reject bounce, no unverified visibility"
+  },
+  "imported": {
+    "size": [
+      480,
+      270
+    ],
+    "strength": 0.25,
+    "msaa": 4,
+    "movie_samples": 4,
+    "classroom": {
+      "captures": [
+        {
+          "view": 0,
+          "mode": "preview",
+          "previous_new_abs_rgb": [
+            744327,
+            445291
+          ],
+          "changed_pixels_gt2": 23033,
+          "disabled_equals_previous": true,
+          "optimized_equals_initial_bvh": true
+        },
+        {
+          "view": 0,
+          "mode": "movie",
+          "previous_new_abs_rgb": [
+            743742,
+            446085
+          ],
+          "changed_pixels_gt2": 23174,
+          "disabled_equals_previous": true,
+          "optimized_equals_initial_bvh": true
+        },
+        {
+          "view": 1,
+          "mode": "preview",
+          "previous_new_abs_rgb": [
+            888266,
+            577332
+          ],
+          "changed_pixels_gt2": 26196,
+          "disabled_equals_previous": true,
+          "optimized_equals_initial_bvh": true
+        },
+        {
+          "view": 1,
+          "mode": "movie",
+          "previous_new_abs_rgb": [
+            894470,
+            579930
+          ],
+          "changed_pixels_gt2": 26807,
+          "disabled_equals_previous": true,
+          "optimized_equals_initial_bvh": true
+        }
+      ],
+      "timings": [
+        {
+          "view": 0,
+          "mode": "off",
+          "wall_readback_ms": 28.15,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "on",
+          "wall_readback_ms": 3078.73,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 35454976,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "off-movie",
+          "wall_readback_ms": 103.43,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "on-movie",
+          "wall_readback_ms": 513.79,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 35454976,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "off",
+          "wall_readback_ms": 29.48,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "on",
+          "wall_readback_ms": 147.05,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 35454976,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "off-movie",
+          "wall_readback_ms": 94.31,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "on-movie",
+          "wall_readback_ms": 519.83,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 35454976,
+          "builds": 1
+        }
+      ]
+    },
+    "sponza": {
+      "captures": [
+        {
+          "view": 0,
+          "mode": "preview",
+          "previous_new_abs_rgb": [
+            100753,
+            76396
+          ],
+          "changed_pixels_gt2": 1973,
+          "disabled_equals_previous": true,
+          "optimized_equals_initial_bvh": true
+        },
+        {
+          "view": 0,
+          "mode": "movie",
+          "previous_new_abs_rgb": [
+            99165,
+            74783
+          ],
+          "changed_pixels_gt2": 1632,
+          "disabled_equals_previous": true,
+          "optimized_equals_initial_bvh": true
+        },
+        {
+          "view": 1,
+          "mode": "preview",
+          "previous_new_abs_rgb": [
+            96028,
+            68785
+          ],
+          "changed_pixels_gt2": 1703,
+          "disabled_equals_previous": true,
+          "optimized_equals_initial_bvh": true
+        },
+        {
+          "view": 1,
+          "mode": "movie",
+          "previous_new_abs_rgb": [
+            94476,
+            67203
+          ],
+          "changed_pixels_gt2": 1404,
+          "disabled_equals_previous": true,
+          "optimized_equals_initial_bvh": true
+        }
+      ],
+      "timings": [
+        {
+          "view": 0,
+          "mode": "off",
+          "wall_readback_ms": 20.7,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "on",
+          "wall_readback_ms": 1693.63,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 13008896,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "off-movie",
+          "wall_readback_ms": 85.2,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "on-movie",
+          "wall_readback_ms": 282.53,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 13008896,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "off",
+          "wall_readback_ms": 23.17,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "on",
+          "wall_readback_ms": 74.16,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 13008896,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "off-movie",
+          "wall_readback_ms": 82.16,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "on-movie",
+          "wall_readback_ms": 272.34,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 13008896,
+          "builds": 1
+        }
+      ]
+    },
+    "classroom-room": {
+      "captures": [
+        {
+          "view": 0,
+          "mode": "preview",
+          "previous_new_abs_rgb": [
+            0,
+            0
+          ],
+          "changed_pixels_gt2": 0,
+          "disabled_equals_previous": true,
+          "optimized_equals_initial_bvh": true
+        },
+        {
+          "view": 0,
+          "mode": "movie",
+          "previous_new_abs_rgb": [
+            0,
+            0
+          ],
+          "changed_pixels_gt2": 0,
+          "disabled_equals_previous": true,
+          "optimized_equals_initial_bvh": true
+        },
+        {
+          "view": 1,
+          "mode": "preview",
+          "previous_new_abs_rgb": [
+            0,
+            0
+          ],
+          "changed_pixels_gt2": 0,
+          "disabled_equals_previous": true,
+          "optimized_equals_initial_bvh": true
+        },
+        {
+          "view": 1,
+          "mode": "movie",
+          "previous_new_abs_rgb": [
+            0,
+            0
+          ],
+          "changed_pixels_gt2": 0,
+          "disabled_equals_previous": true,
+          "optimized_equals_initial_bvh": true
+        }
+      ],
+      "timings": [
+        {
+          "view": 0,
+          "mode": "off",
+          "wall_readback_ms": 31.33,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "on",
+          "wall_readback_ms": 44.89,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "off-movie",
+          "wall_readback_ms": 118.9,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "on-movie",
+          "wall_readback_ms": 111.8,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 1,
+          "mode": "off",
+          "wall_readback_ms": 30.24,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 1,
+          "mode": "on",
+          "wall_readback_ms": 29.88,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 1,
+          "mode": "off-movie",
+          "wall_readback_ms": 109.72,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 1,
+          "mode": "on-movie",
+          "wall_readback_ms": 113.83,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        }
+      ]
+    },
+    "disabled_raw_byte_exact": 18,
+    "optimized_vs_initial_on_byte_exact": 12
+  },
+  "standard_regressions": {
+    "passed": 405,
+    "failed": 0,
+    "ignored": 275
+  },
+  "classroom_view_1_unoptimized_optimized_wall_readback_ms": {
+    "preview": [
+      156.78,
+      147.05
+    ],
+    "four_samples": [
+      554.11,
+      519.83
+    ],
+    "note": "one observed pair; not GPU-only timing or FPS benchmark"
+  }
+}

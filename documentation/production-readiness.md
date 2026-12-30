@@ -1061,3 +1061,56 @@ VRAM claim is justified. 404 standard tests pass plus native witnesses.
 See [measurements](../tools/environment-lighting/spot-bounce-results.json).
 References: [Epic Lumen technical details](https://dev.epicgames.com/documentation/unreal-engine/lumen-technical-details-in-unreal-engine)
 and [Reflective Shadow Maps](https://users.soe.ucsc.edu/~pang/160/s13/proposal/mijallen/proposal/media/p203-dachsbacher.pdf).
+
+### RN-03 follow-up: rigid-mesh indirect visibility accelerator
+
+Replace the previous 48-triangle list with a texture-packed, stackless
+per-mesh bounding-volume hierarchy (BVH). Opaque rigid geometry contributes
+actual local-space triangles, including opaque primitives of mixed-material
+GLBs; masked/blended primitives and deformed/rigged variants remain excluded
+from exact traversal. The CPU captures positions for individually bounded
+meshes and sorts triangle centroids into eight-triangle leaves. Preorder
+nodes store subtree escape indices, and the RGBA32F atlas is independent of
+camera/light transform. Up to 64 rigid instances share trees across
+copies; their inverse model-view matrices are updated without repacking when
+actors move. A one-million-unique-triangle budget and a 384-node-visit
+shared segment budget limit work; an exhausted visit budget rejects unknown
+bounce rather than leaking it. Depth evidence from both views remains a
+fallback for geometry excluded from exact traversal. For known depth
+blockers, the depth checks now precede tree traversal; per-instance
+reciprocals replace per-node division. Output resize preserves the light
+capture and atlas; disabling the feature releases the large GPU atlas,
+although its CPU packed cache can be reused on re-enable.
+
+Native Quadro P1000 Vulkan, same controlled camera and hidden wall as the
+previous witness. Subdividing the opaque divider into 2,048 triangles (well
+beyond 48) reduces positive red display contribution from 79,071 to 2 in
+preview and 79,078 to zero in four-sample movie. Moving that rigid divider
+away restores exactly 79,071/79,078 without a hierarchy rebuild (6->6
+preview, 12->12 movie); resizing also keeps the cache. The original
+red/green/black, low-power and small-divider checks remain valid. CPU
+preorder packing covers every triangle exactly once with contained bounds.
+
+Matched actual Classroom and Sponza assets, two camera views, 480x270,
+strength 0.25, 4x MSAA and four SDR shutter samples. Classroom traced
+578,686 opaque triangles (33.81 MiB resident atlas); Sponza 227,326 (12.41
+MiB). One geometry build each across toggles and viewpoint changes. In
+Classroom the first view's total absolute SDR bounce difference decreases
+from 744,327 to 445,291 codes; in Sponza from 100,753 to 76,396. These
+measures show less unoccluded contribution, not path-tracer error.
+All 18 disabled/raw captures remain byte-exact from the previous engine;
+baked Classroom is still byte-identical with the setting on/off. Reordering
+depth tests and changing the slab check preserves all 12 initial-BVH
+enabled captures byte-exact. Full standard suite: 405 passed.
+
+The performance cost remains significant: warm Classroom view 1 measured
+147.05 ms preview / 519.83 ms for four samples including render, readback and
+atlas re-upload on activation (initial BVH 156.78 / 554.11 ms).
+Corresponding Sponza figures are 74.16 / 272.34 ms. First Classroom
+activation includes a ~3.08 s CPU build, upload and pipeline setup.
+This mode remains opt-in, not production real-time on P1000. Next work:
+lower-resolution geometry-aware indirect gather and edge-safe upsampling,
+a broader acceleration budget, masked/deformed occluders, multi-light and
+offscreen source coverage; do not claim Lumen parity. See
+[measurements](../tools/environment-lighting/spot-bvh-results.json) and
+[Epic's software ray-tracing reference](https://dev.epicgames.com/documentation/unreal-engine/lumen-technical-details-in-unreal-engine).

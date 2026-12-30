@@ -326,7 +326,8 @@ fn native_classroom_motion_capture() -> Result<()> {
                 if samples==1{viewport.render(size,camera,&instances);}
                 else{for i in 0..samples{viewport.render_movie_sample(size,camera,&instances,Some((i,samples)));}}
                 let mut rgba=Vec::new();viewport.read_rgba(size,&mut staging,&mut rgba)?;
-                eprintln!("Spot bounce capture {index} {name}: render plus readback {:.2}ms",now.elapsed().as_secs_f64()*1000.);
+                let stats=viewport.target.spot.bvh.stats();
+                eprintln!("Spot bounce capture {index} {name}: render plus readback {:.2}ms; BVH unique meshes/triangles/resident bytes {stats:?}, builds {}",now.elapsed().as_secs_f64()*1000.,viewport.target.spot.bvh.builds);
                 fs::write(output.join(format!("{index:04}-spot-bounce-{name}.rgba8")),&rgba)?;
                 captures.push(rgba);
             }

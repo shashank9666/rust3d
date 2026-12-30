@@ -2,12 +2,12 @@
 //! of the main camera, cached by light projection and posed mesh revision.
 use super::*;
 const EDGE:u32=64;
-pub(super) const MAX_TRIANGLES:usize=48;
-const PARAM_VECS:usize=13+3*MAX_TRIANGLES;
+const PARAM_VECS:usize=13+5*viewport_spot_bvh::MAX_INSTANCES;
 pub(super) const PARAM_BYTES:u64=(PARAM_VECS*16) as u64;
 pub(super) struct SpotBounce {
     pub(super) target:viewport_surface::Target,
     pub(super) params:wgpu::Buffer,
+    pub(super) bvh:viewport_spot_bvh::Cache,
     camera:wgpu::Buffer,
     pass:Option<viewport_surface::Pass>,
     previous:Option<Mat4>,
@@ -19,15 +19,15 @@ impl SpotBounce {
         let buffer=|label,size|device.create_buffer(&wgpu::BufferDescriptor{label:Some(label),size,
             usage:wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::UNIFORM,mapped_at_creation:false});
         Self{target:viewport_surface::Target::new(device,[1,1],[EDGE,EDGE]),
-            params:buffer("spot bounce transport",PARAM_BYTES),camera:buffer("spot bounce capture projection",144),
+            params:buffer("spot bounce transport",PARAM_BYTES),bvh:viewport_spot_bvh::Cache::new(device),camera:buffer("spot bounce capture projection",144),
             pass:None,previous:None,active:false,casters:Vec::new()}
     }
     pub(super) fn prepare(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,
         encoder:&mut wgpu::CommandEncoder,projection:Option<(Mat4,PreviewLight)>,basis:&ViewBasis,
         exposure:f32,strength:f32,layout:&wgpu::BindGroupLayout,materials:&wgpu::BindGroupLayout,
-        source:&str,instance_buffer:&wgpu::Buffer,instances:&[Instance<'_>]) {
+        source:&str,instance_buffer:&wgpu::Buffer,instances:&[Instance<'_>])->bool {
         let Some((matrix,light))=projection else {
-            if std::mem::take(&mut self.active) {queue.write_buffer(&self.params,0,bytemuck::cast_slice(&[[0f32;4];PARAM_VECS]));}return;
+            if std::mem::take(&mut self.active) {queue.write_buffer(&self.params,0,bytemuck::cast_slice(&[[0f32;4];PARAM_VECS]));}return self.bvh.clear_gpu(device);
         };
         self.active=true;
         let view=Mat4::look_to_rh(basis.eye,-basis.back,basis.up);
@@ -41,26 +41,11 @@ impl SpotBounce {
             [light.color_power[0],light.color_power[1],light.color_power[2],light.shape[0]],
             [light.shadow_optics[3],light.shadow_optics[2],exposure,strength]]);
         let world_lamp=Vec3::from_array(light.position_kind[..3].try_into().unwrap());
-        let mut small=instances.iter().filter(|i|!i.mesh.bounce_triangles.is_empty() && i.mesh.skin.is_none())
-            .filter_map(|i|{
-                let b=i.mesh.draw_bounds?;
-                let centre=i.transform.transform_point3((b.min+b.max)*0.5);
-                Some((centre.distance_squared(world_lamp),i))
-            }).collect::<Vec<_>>();
-        small.sort_by(|a,b|a.0.total_cmp(&b.0));
-        let mut count=0usize;
-        for (_,i) in small{
-            if count+i.mesh.bounce_triangles.len()>MAX_TRIANGLES{continue;}
-            let transform=view*i.transform;
-            for tri in i.mesh.bounce_triangles.iter(){
-                for j in 0..3{params[13+count*3+j]=transform.transform_point3(tri[j]).extend(0.).to_array();}
-                count+=1;
-            }
-        }
+        let (count,dirty)=self.bvh.prepare(device,queue,instances,world_lamp,view.inverse(),&mut params[13..]);
         params[12][0]=count as f32;
         queue.write_buffer(&self.params,0,bytemuck::cast_slice(&params));
         let keys=||instances.iter().map(|i|(i.mesh.id,i.transform));
-        if self.previous==Some(matrix)&&self.casters.iter().copied().eq(keys()){return;}
+        if self.previous==Some(matrix)&&self.casters.iter().copied().eq(keys()){return dirty;}
         let mut uniforms=[[0f32;4];9];uniforms[..4].copy_from_slice(&matrix.to_cols_array_2d());
         queue.write_buffer(&self.camera,0,bytemuck::cast_slice(&uniforms));
         let group=device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("spot bounce capture"),
@@ -86,5 +71,6 @@ impl SpotBounce {
         }
         pass.encode(encoder,&self.target,[0.,0.,EDGE as f32,EDGE as f32],&group,instance_buffer,&draws);
         self.previous=Some(matrix);self.casters.clear();self.casters.extend(keys());
+        dirty
     }
 }

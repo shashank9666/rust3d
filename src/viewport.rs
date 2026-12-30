@@ -441,7 +441,7 @@ pub struct GpuMesh {
     count: u32,
     textured: Option<TexturedMesh>,
     skin: Option<GpuSkin>,
-    // Exact small opaque static meshes for bounded second-leg GI visibility.
+    // Bounded CPU positions for exact opaque rigid-mesh GI visibility.
     bounce_triangles: std::sync::Arc<[[Vec3;3]]>,
 }
 
@@ -1037,6 +1037,8 @@ mod viewport_bloom;
 mod viewport_msaa;
 #[path = "viewport_spot_bounce.rs"]
 mod viewport_spot_bounce;
+#[path = "viewport_spot_bvh.rs"]
+mod viewport_spot_bvh;
 #[path = "viewport_instancing.rs"]
 mod viewport_instancing;
 #[path = "viewport_velocity_blur.rs"]
@@ -1059,10 +1061,11 @@ struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec
 @group(0) @binding(8) var gi_diffuse: texture_2d<f32>;
 @group(0) @binding(9) var spot_diffuse: texture_2d<f32>;
 @group(0) @binding(10) var spot_depth: texture_depth_2d;
-struct SpotTriangle { a:vec4<f32>, b:vec4<f32>, c:vec4<f32> };
+struct SpotOccluder { view_to_local:mat4x4<f32>, address:vec4<f32> };
 struct SpotBounce { light_to_view:mat4x4<f32>, view_to_light:mat4x4<f32>, position_power:vec4<f32>, direction_range:vec4<f32>, color_outer:vec4<f32>, params:vec4<f32>,
-    occluders:vec4<f32>, triangles:array<SpotTriangle,48> };
+    occluders:vec4<f32>, meshes:array<SpotOccluder,64> };
 @group(0) @binding(11) var<uniform> spot_bounce:SpotBounce;
+@group(0) @binding(12) var spot_bvh:texture_2d<f32>;
 @group(1) @binding(0) var aces_lut: texture_3d<f32>;
 @group(1) @binding(1) var aces_sampler: sampler;
 @group(2) @binding(0) var bloom_pyramid: texture_2d<f32>;
@@ -1799,22 +1802,60 @@ fn spot_pixel(point:vec3<f32>)->vec2<i32>{
     if any(uv<vec2<f32>(0.)) || any(uv>=vec2<f32>(1.)){return vec2<i32>(-1);}
     return vec2<i32>(uv*vec2<f32>(textureDimensions(spot_depth)));
 }
-fn spot_segment_visible(center:vec3<f32>,source:vec3<f32>,footprint:f32)->bool {
-    // Exact two-sided triangle intersections for the bounded small-opaque
-    // occluder set, including dividers invisible in either depth buffer.
-    let segment=source-center;
+fn spot_bvh_texel(index:u32)->vec4<f32>{
+    let width=textureDimensions(spot_bvh).x;
+    return textureLoad(spot_bvh,vec2<i32>(i32(index%width),i32(index/width)),0);
+}
+fn spot_bvh_aabb(o:vec3<f32>,inverse:vec3<f32>,parallel:vec3<bool>,lo:vec3<f32>,hi:vec3<f32>)->bool{
+    // Parallel components are tested explicitly; reciprocals are computed
+    // once per instance rather than repeating three divisions per node.
+    if any(select(vec3<bool>(false),o<lo,parallel)) ||
+        any(select(vec3<bool>(false),o>hi,parallel)){return false;}
+    let a=(lo-o)*inverse;let b=(hi-o)*inverse;
+    let en=select(min(a,b),vec3<f32>(-1e20),parallel);
+    let ex=select(max(a,b),vec3<f32>(1e20),parallel);
+    return max(0.01,max(en.x,max(en.y,en.z)))<=min(0.99,min(ex.x,min(ex.y,ex.z)));
+}
+fn spot_bvh_triangle(o:vec3<f32>,ray:vec3<f32>,address:u32)->bool {
+    let a=spot_bvh_texel(address).xyz;let b=spot_bvh_texel(address+1u).xyz;let c=spot_bvh_texel(address+2u).xyz;
+    let e1=b-a;let e2=c-a;let h=cross(ray,e2);let det=dot(e1,h);
+    if abs(det)<=1e-8{return false;}
+    let inv=1./det;let s=o-a;let u=dot(s,h)*inv;
+    if u<0.||u>1.{return false;}
+    let q=cross(s,e1);let v=dot(ray,q)*inv;
+    if v<0.||u+v>1.{return false;}
+    let t=dot(e2,q)*inv;
+    return t>0.01&&t<0.99;
+}
+fn spot_bvh_visible(center:vec3<f32>,source:vec3<f32>)->bool{
+    // Global visit budget across instances. On exhaustion visibility is
+    // unknown, NOT permission to leak light through an opaque blocker.
+    var remaining=384u;
     for(var i=0u;i<u32(spot_bounce.occluders.x);i+=1u){
-        let tri=spot_bounce.triangles[i];
-        let e1=tri.b.xyz-tri.a.xyz;let e2=tri.c.xyz-tri.a.xyz;
-        let h=cross(segment,e2);let det=dot(e1,h);
-        if abs(det)<=1e-8{continue;}
-        let inv=1./det;let s=center-tri.a.xyz;let u=dot(s,h)*inv;
-        if u<0.||u>1.{continue;}
-        let q=cross(s,e1);let v=dot(segment,q)*inv;
-        if v<0.||u+v>1.{continue;}
-        let t=dot(e2,q)*inv;
-        if t>0.01&&t<0.99{return false;}
+        let mesh=spot_bounce.meshes[i];
+        let o=(mesh.view_to_local*vec4<f32>(center,1.)).xyz;
+        let ray=(mesh.view_to_local*vec4<f32>(source-center,0.)).xyz;
+        let parallel=abs(ray)<vec3<f32>(1e-8);
+        let inverse=1./select(ray,vec3<f32>(1.),parallel);
+        let nodes=u32(mesh.address.x);let count=u32(mesh.address.y);let triangles=u32(mesh.address.z);
+        var node=0u;
+        while node<count{
+            if remaining==0u{return false;}remaining-=1u;
+            let lo=spot_bvh_texel(nodes+2u*node);let hi=spot_bvh_texel(nodes+2u*node+1u);
+            let escape=u32(lo.w);
+            if !spot_bvh_aabb(o,inverse,parallel,lo.xyz,hi.xyz){node=escape;continue;}
+            if hi.w<0.{node+=1u;continue;}
+            let key=u32(hi.w);let first=key/16u;let len=key%16u;
+            for(var j=0u;j<len;j+=1u){
+                if spot_bvh_triangle(o,ray,triangles+3u*(first+j)){return false;}
+            }
+            node=escape;
+        }
     }
+    return true;
+}
+fn spot_segment_visible(center:vec3<f32>,source:vec3<f32>,footprint:f32)->bool {
+    // Reject supported depth blockers before the more expensive BVH.
     for(var j=1;j<=5;j+=1){
         let p=mix(center,source,f32(j)/6.);
         if p.z<0. {
@@ -1838,7 +1879,7 @@ fn spot_segment_visible(center:vec3<f32>,source:vec3<f32>,footprint:f32)->bool {
             }
         }
     }
-    return true;
+    return spot_bvh_visible(center,source);
 }
 fn spot_indirect(pixel:vec2<i32>,color:vec3<f32>)->vec3<f32>{
     if spot_bounce.params.w<=0.0001 || !inside_gate(pixel){return color;}
@@ -2314,6 +2355,7 @@ impl TemporalTarget {
                 wgpu::BindGroupEntry{binding:9,resource:wgpu::BindingResource::TextureView(&spot.target.diffuse)},
                 wgpu::BindGroupEntry{binding:10,resource:wgpu::BindingResource::TextureView(&spot.target.depth)},
                 wgpu::BindGroupEntry{binding:11,resource:spot.params.as_entire_binding()},
+                wgpu::BindGroupEntry{binding:12,resource:wgpu::BindingResource::TextureView(&spot.bvh.view)},
             ],
         });
         Self {
@@ -2338,6 +2380,26 @@ struct Target {
     size: [u32; 2],
 }
 impl Target {
+    fn rebind_grade(&mut self,device:&wgpu::Device,layout:&wgpu::BindGroupLayout,grade:&wgpu::Buffer) {
+            self.grade_group=device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label:Some("SSR display source"),layout,
+                entries:&[
+                    wgpu::BindGroupEntry {binding:0,resource:wgpu::BindingResource::TextureView(&self.hdr_view)},
+                    wgpu::BindGroupEntry {binding:1,resource:grade.as_entire_binding()},
+                    wgpu::BindGroupEntry {binding:2,resource:wgpu::BindingResource::TextureView(&self.depth_view)},
+                    wgpu::BindGroupEntry {binding:3,resource:wgpu::BindingResource::TextureView(&self.surface.info)},
+                    wgpu::BindGroupEntry {binding:4,resource:wgpu::BindingResource::TextureView(&self.surface.depth)},
+                wgpu::BindGroupEntry {binding:5,resource:wgpu::BindingResource::TextureView(&self.surface.response)},
+                wgpu::BindGroupEntry {binding:6,resource:wgpu::BindingResource::TextureView(&self.surface.fallback)},
+                wgpu::BindGroupEntry {binding:7,resource:wgpu::BindingResource::TextureView(&self.hdr_view)},
+                wgpu::BindGroupEntry{binding:8,resource:wgpu::BindingResource::TextureView(&self.surface.diffuse)},
+                wgpu::BindGroupEntry{binding:9,resource:wgpu::BindingResource::TextureView(&self.spot.target.diffuse)},
+                wgpu::BindGroupEntry{binding:10,resource:wgpu::BindingResource::TextureView(&self.spot.target.depth)},
+                wgpu::BindGroupEntry{binding:11,resource:self.spot.params.as_entire_binding()},
+                wgpu::BindGroupEntry{binding:12,resource:wgpu::BindingResource::TextureView(&self.spot.bvh.view)},
+                ],
+            });
+    }
     fn new(
         device: &wgpu::Device,
         size: [u32; 2],
@@ -2405,6 +2467,7 @@ impl Target {
                 wgpu::BindGroupEntry{binding:9,resource:wgpu::BindingResource::TextureView(&spot.target.diffuse)},
                 wgpu::BindGroupEntry{binding:10,resource:wgpu::BindingResource::TextureView(&spot.target.depth)},
                 wgpu::BindGroupEntry{binding:11,resource:spot.params.as_entire_binding()},
+                wgpu::BindGroupEntry{binding:12,resource:wgpu::BindingResource::TextureView(&spot.bvh.view)},
             ],
         });
         Self {
@@ -3707,6 +3770,8 @@ impl Viewport {
                         ty:wgpu::BindingType::Texture {sample_type:wgpu::TextureSampleType::Depth,view_dimension:wgpu::TextureViewDimension::D2,multisampled:false}},
                     wgpu::BindGroupLayoutEntry {binding:11,visibility:wgpu::ShaderStages::FRAGMENT,count:None,
                         ty:wgpu::BindingType::Buffer {ty:wgpu::BufferBindingType::Uniform,has_dynamic_offset:false,min_binding_size:wgpu::BufferSize::new(viewport_spot_bounce::PARAM_BYTES)}},
+                    wgpu::BindGroupLayoutEntry {binding:12,visibility:wgpu::ShaderStages::FRAGMENT,count:None,
+                        ty:wgpu::BindingType::Texture {sample_type:wgpu::TextureSampleType::Float{filterable:false},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false}},
                 ],
             });
             let aces_lut_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -4037,12 +4102,7 @@ impl Viewport {
         gpu.textured = self
             .materials
             .upload(&self.state.device, &self.state.queue, mesh);
-        if mesh.rig.is_none() && mesh.vertices.len()<=viewport_spot_bounce::MAX_TRIANGLES*3
-            && mesh.materials.iter().all(|m|!m.alpha_blend && m.alpha_cutoff.is_none()) {
-            gpu.bounce_triangles=mesh.vertices.chunks_exact(3).map(|t|
-                [Vec3::from_array(t[0].position),Vec3::from_array(t[1].position),Vec3::from_array(t[2].position)])
-                .filter(|t|t.iter().all(|p|p.is_finite())).collect::<Vec<_>>().into();
-        }
+        gpu.bounce_triangles=viewport_spot_bvh::opaque_triangles(mesh,gpu.textured.is_some());
         if gpu.textured.is_some() && mesh.rig.is_none() && mesh.primitives.len() > 1 {
             gpu.opaque_section_bounds = mesh.primitives.iter().map(|prim| {
                 if mesh.materials.get(prim.material)?.alpha_blend {
@@ -4088,6 +4148,8 @@ impl Viewport {
         // compare mesh ids instead of vertex contents.
         variant.id = next_mesh_id();
         variant.shadow_geometry_key = variant.id;
+        // CPU-posed geometry is not eligible for cached static BVH triangles.
+        variant.bounce_triangles=std::sync::Arc::from([]);
         self.state.queue.write_buffer(
             &variant.vertices,
             0,
@@ -4890,7 +4952,11 @@ impl Viewport {
             temporal
         };
         if size != self.target.size {
-            let target = Target::new(device, size, &self.grade_layout, &self.grade_buffer);
+            let mut target = Target::new(device, size, &self.grade_layout, &self.grade_buffer);
+            // The spotlight capture and local-mesh BVHs are independent of
+            // output dimensions. Keep their cache while resizing the viewport.
+            std::mem::swap(&mut target.spot,&mut self.target.spot);
+            target.rebind_grade(device,&self.grade_layout,&self.grade_buffer);
             if let Some(texture) = self.texture {
                 self.state
                     .renderer
@@ -4916,23 +4982,7 @@ impl Viewport {
         let gi_size=if gi_enabled { size } else { [1,1] };
         if self.target.surface.size != surface_size || self.target.surface.diffuse_size != gi_size {
             self.target.surface=viewport_surface::Target::new(device,surface_size,gi_size);
-            self.target.grade_group=device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label:Some("SSR display source"),layout:&self.grade_layout,
-                entries:&[
-                    wgpu::BindGroupEntry {binding:0,resource:wgpu::BindingResource::TextureView(&self.target.hdr_view)},
-                    wgpu::BindGroupEntry {binding:1,resource:self.grade_buffer.as_entire_binding()},
-                    wgpu::BindGroupEntry {binding:2,resource:wgpu::BindingResource::TextureView(&self.target.depth_view)},
-                    wgpu::BindGroupEntry {binding:3,resource:wgpu::BindingResource::TextureView(&self.target.surface.info)},
-                    wgpu::BindGroupEntry {binding:4,resource:wgpu::BindingResource::TextureView(&self.target.surface.depth)},
-                wgpu::BindGroupEntry {binding:5,resource:wgpu::BindingResource::TextureView(&self.target.surface.response)},
-                wgpu::BindGroupEntry {binding:6,resource:wgpu::BindingResource::TextureView(&self.target.surface.fallback)},
-                wgpu::BindGroupEntry {binding:7,resource:wgpu::BindingResource::TextureView(&self.target.hdr_view)},
-                wgpu::BindGroupEntry{binding:8,resource:wgpu::BindingResource::TextureView(&self.target.surface.diffuse)},
-                wgpu::BindGroupEntry{binding:9,resource:wgpu::BindingResource::TextureView(&self.target.spot.target.diffuse)},
-                wgpu::BindGroupEntry{binding:10,resource:wgpu::BindingResource::TextureView(&self.target.spot.target.depth)},
-                wgpu::BindGroupEntry{binding:11,resource:self.target.spot.params.as_entire_binding()},
-                ],
-            });
+            self.target.rebind_grade(device,&self.grade_layout,&self.grade_buffer);
         }
         if surface_needed && self.surface_passes[surface_index-1].is_none() {
             self.surface_passes[surface_index-1]=Some(viewport_surface::Pass::new(device,&self.lake_camera_layout,&self.materials.layout,
@@ -5114,10 +5164,11 @@ impl Viewport {
             &self.instance_buffer,
             instances,
         );
-        self.target.spot.prepare(device,queue,&mut encoder,spot_projection.filter(|_|spot_bounce_enabled)
+        let bvh_binding_changed=self.target.spot.prepare(device,queue,&mut encoder,spot_projection.filter(|_|spot_bounce_enabled)
             .map(|(slot,matrix)|(matrix,self.scene_effects.lights[slot])),&basis,exposure,grade.spot_bounce.clamp(0.,1.),
             &self.live_spot.programs.layout,&self.materials.layout,
             self.custom_scene_shader.as_deref().unwrap_or(include_str!("shaders/viewport.wgsl")),&self.instance_buffer,instances);
+        if bvh_binding_changed{self.target.rebind_grade(device,&self.grade_layout,&self.grade_buffer);}
         let shadow_tracking=reprojection && mode==ViewMode::Lit && !self.unlit && limits.max_color_attachments>=4
             && limits.max_color_attachment_bytes_per_sample>=20
             && (sun_slot.is_some()||spot_projection.is_some()||contact_enabled);
@@ -5392,6 +5443,7 @@ impl Viewport {
                 wgpu::BindGroupEntry{binding:9,resource:wgpu::BindingResource::TextureView(&self.target.spot.target.diffuse)},
                 wgpu::BindGroupEntry{binding:10,resource:wgpu::BindingResource::TextureView(&self.target.spot.target.depth)},
                 wgpu::BindGroupEntry{binding:11,resource:self.target.spot.params.as_entire_binding()},
+                wgpu::BindGroupEntry{binding:12,resource:wgpu::BindingResource::TextureView(&self.target.spot.bvh.view)},
             ]}));
         let focus = self.focus_blur.filter(|_| !ortho && !mode.diagnostic());
         let gi_strength=grade.gi.clamp(0.,1.);
@@ -8917,6 +8969,16 @@ mod tests {
         let green=v.upload(&hidden([0.,0.9,0.]));
         let black=v.upload(&hidden([0.;3]));
         let divider=v.upload(&quad([[-1.25,-1.4,0.05],[-1.25,-1.4,2.4],[-1.25,1.4,2.4],[-1.25,1.4,0.05]],[1.,0.,0.],[0.07;3]));
+        // Same physical divider, 2,048 triangles, previously excluded by the
+        // tiny exact triangle cap. Geometry stays outside the lit source cone.
+        let mut dense=Mesh::default();
+        for y in 0..32 {for z in 0..32 {
+            let y0=-1.4+2.8*y as f32/32.;let y1=-1.4+2.8*(y+1) as f32/32.;
+            let z0=0.05+2.35*z as f32/32.;let z1=0.05+2.35*(z+1) as f32/32.;
+            dense.vertices.extend(quad([[-1.25,y0,z0],[-1.25,y0,z1],[-1.25,y1,z1],[-1.25,y1,z0]],[1.,0.,0.],[0.07;3]).vertices);
+        }}
+        let dense=v.upload(&dense);
+        assert_eq!(dense.bounce_triangles.len(),2048);
         let lamp=Vec3::new(-1.5,0.,1.35);
         let pose=Mat4::from_rotation_translation(glam::Quat::from_rotation_arc(Vec3::Z,Vec3::X),lamp);
         let settings=LightSettings{color:[1.;3],intensity:8.,range:8.,cone_deg:30.,width:1.,height:1.,
@@ -8967,6 +9029,26 @@ mod tests {
             assert!(green_sum[1]>500 && green_sum[1]>green_sum[0]*4,"hidden source color not applied");
             assert!(low_sum[0]>100 && low_sum[0]<red_sum[0],"light intensity not reflected in hidden contribution");
             assert!(div_sum[0]*100<red_sum[0]*10,"small opaque divider must block hidden bounce");
+            let dense_off=capture(&mut v,&red,Some(&dense),8.,0.,samples,false)?;
+            let dense_on=capture(&mut v,&red,Some(&dense),8.,1.,samples,false)?;
+            let dense_sum=difference(&dense_off,&dense_on);
+            assert!(dense_sum[0]*100<red_sum[0]*10,"2,048-triangle divider must block hidden bounce");
+            let builds=v.target.spot.bvh.builds;
+            let light=SceneActor::SpotLight(settings);
+            v.set_scene_effects([(&light,pose)]);v.apply_shadow_tier(5);
+            let moved=[Instance{mesh:&receiver,transform:Mat4::IDENTITY,selected:false},
+                Instance{mesh:&red,transform:Mat4::IDENTITY,selected:false},
+                Instance{mesh:&dense,transform:Mat4::from_translation(Vec3::Y*5.),selected:false}];
+            if samples==1{v.render(size,&cam,&moved);}
+            else{for i in 0..samples{v.render_movie_sample(size,&cam,&moved,Some((i,samples)));}}
+            let mut bytes=Vec::new();v.read_rgba(size,&mut None,&mut bytes)?;
+            let moved_sum=difference(&off,&bytes);
+            eprintln!("Dense divider RGB {dense_sum:?}, moved out {moved_sum:?}, BVH rebuild count {builds}->{}",v.target.spot.bvh.builds);
+            assert_eq!(v.target.spot.bvh.builds,builds,"rigid transform must reuse packed mesh BVH");
+            assert!(moved_sum[0]*100>red_sum[0]*95,"moving dense divider away must restore light");
+            v.render([208,136],&cam,&moved);
+            assert_eq!(v.target.spot.bvh.builds,builds,"resizing viewport must retain camera-independent geometry cache");
+
         }
         let off=capture(&mut v,&red,None,8.,0.,4,true)?;
         let on=capture(&mut v,&red,None,8.,1.,4,true)?;

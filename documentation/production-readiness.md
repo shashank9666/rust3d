@@ -69,7 +69,7 @@ References for workflow decisions: [Epic Sequencer workflow](https://dev.epicgam
 - [ ] AN-13 Produce contact-checked idle-to-mount, turn, hop, and dismount reference shots; document what is baked.
 
 ### Lighting, materials, and render quality
-- [ ] RN-01 Validate white furnace energy conservation across roughness, tint, and IBL modes.
+- [x] RN-01 Validate white furnace energy conservation across roughness, tint, and IBL modes.
 - [ ] RN-02 Compare Cornell Box and Classroom indirect bounce against matched offline renders and perceptual error maps.
 - [ ] RN-03 Show room-probe coverage, invalidation, rebake status, and sealed-room leak checks.
 - [ ] RN-04 Stabilize contact and soft shadows under moving cameras and animated actors.
@@ -411,3 +411,45 @@ not proof of physically identical light transport. Keep the feature
 experimental because coarse probe spatial resolution and approximate
 material/light sampling remain.
 [Matched environment data](../tools/environment-lighting/extended-bounce-results.json).
+
+### RN-01 completed: shared multiple-scattering probe response
+
+The single-scatter GGX lookup dropped most rough-conductor energy at high
+roughness. Use the existing integrated scale/bias table to estimate the lost
+energy, recover the broad multiple-scatter contribution from normalized
+probe irradiance, and reserve the residual energy for diffuse reflection.
+The same 64x64 RG16F table is used by authored HDRI and local room probes,
+even with HDRI disabled. Created once per viewport on demand (16 KiB);
+no additional passes, cube textures, or cache changes. Clearcoat retains
+its existing independently weighted path; analytic sky without a probe
+and direct lighting retain their existing models.
+
+Native Quadro P1000, Vulkan 582.99, 4x MSAA, linear RGBA16F, 45 cases
+(five roughness values x three view angles x white conductor, tinted
+conductor and white dielectric), in each of two constant-radiance probe
+modes. Room precedence also checked with a zero-strength HDRI present.
+At normal incidence, white conductor:
+
+| Roughness | Previous single scatter (HDRI) | Compensated HDRI | Compensated room |
+| --- | ---: | ---: | ---: |
+| 0.08 | 1.000000 | 1.000000 | 1.000000 |
+| 0.25 | 0.999512 | 1.000000 | 1.000000 |
+| 0.50 | 0.916992 | 0.999512 | 1.000000 |
+| 0.75 | 0.628906 | 0.999512 | 1.000000 |
+| 1.00 | 0.318115 | 0.999512 | 1.000000 |
+
+Across all cases, maximum white energy error and room/HDRI discrepancy
+were 0.000488 (0.049%). Tinted conductor retained ordered absorption,
+maximum channel 0.840820; no color-to-white normalization. Shared local
+probe result did not change when the unrelated HDRI was enabled. Existing
+nonuniform two-room color bounce/red-reflection test, HDRI rotation/strength
+and restore, and direct spotlight preview/export parity passed;
+400 standard tests passed (265 native/external fixtures ignored by default).
+
+This closes the specified IBL white-furnace gate, not overall reflection
+accuracy. Nonuniform lighting is still approximated by split-sum and sparse
+probe interpolation; off-screen reflection geometry, full GGX direct-light
+multiple scattering, translucency, and clearcoat furnace validation remain
+outside this check. RN-11 remains open.
+References: [Fdez-Aguera, multiple-scattering IBL](https://jcgt.org/published/0008/01/03/),
+[Epic physically based materials](https://dev.epicgames.com/documentation/en-us/unreal-engine/physically-based-materials-in-unreal-engine).

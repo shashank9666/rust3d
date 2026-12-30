@@ -984,18 +984,58 @@ fn has_authored_lighting(world: vec3<f32>) -> bool {
     return scene.control.y > 0.5 || legacy_sun() || hdri_active() || room_index(world) >= 0;
 }
 
+// Shared split-sum response for HDRI and room probes. The remaining energy
+// after specular scattering is available to the diffuse lobe. The coat
+// caller already applies its own Fresnel weight, so keep that path separate.
+struct EnvironmentSpecular {
+    radiance: vec3<f32>,
+    diffuse_weight: vec3<f32>,
+};
+
+const MULTI_SCATTER_IBL: bool = true;
+
 fn probe_specular(world:vec3<f32>, ray:vec3<f32>, n_dot_v:f32, roughness:f32,
-                  f0:vec3<f32>, fallback:vec3<f32>, coat:bool) -> vec3<f32> {
+                  f0:vec3<f32>, fallback:vec3<f32>, irradiance:vec3<f32>,
+                  coat:bool) -> EnvironmentSpecular {
     let room = room_reflection(world, ray, roughness);
-    var global = fallback;
-    var coefficient = f0 + (max(vec3<f32>(1. - roughness),f0) - f0)*pow(1.-n_dot_v,5.);
-    if hdri_active() {
-        let dfg = textureSampleLevel(hdri_dfg, hdri_sampler, vec2<f32>(n_dot_v,roughness), 0.).rg;
-        coefficient = f0*dfg.x + dfg.y;
-        global = hdri_radiance(ray,roughness) * select(coefficient,vec3<f32>(1.),coat);
+    let has_room = room.a >= 1.0;
+    let has_hdri = hdri_active();
+
+    if !MULTI_SCATTER_IBL {
+        // Historical path retained only as a controlled native A/B witness.
+        var global = fallback;
+        var coefficient = f0 + (max(vec3<f32>(1. - roughness),f0) - f0)*pow(1.-n_dot_v,5.);
+        if has_hdri {
+            let dfg = textureSampleLevel(hdri_dfg, hdri_sampler, vec2<f32>(n_dot_v,roughness), 0.).rg;
+            coefficient = f0*dfg.x + dfg.y;
+            global = hdri_radiance(ray,roughness) * select(coefficient,vec3<f32>(1.),coat);
+        }
+        return EnvironmentSpecular(mix(global, room.rgb * select(coefficient,vec3<f32>(1.),coat), room.a),
+            vec3<f32>(0.96));
     }
-    // The caller already applies Fresnel to clearcoat. Never apply it twice.
-    return mix(global, room.rgb * select(coefficient,vec3<f32>(1.),coat), room.a);
+    if !has_room && !has_hdri {
+        return EnvironmentSpecular(fallback, vec3<f32>(0.96));
+    }
+    var reflected = room.rgb;
+    if !has_room {
+        reflected = hdri_radiance(ray, roughness);
+    }
+    if coat {
+        return EnvironmentSpecular(reflected, vec3<f32>(0.96));
+    }
+
+    // Fdez-Aguera (JCGT 8(1), 2019), equations 13-18. Use normalized
+    // cosine-convolved probe irradiance for the broad multiple-scatter lobe.
+    // Guard against slight integration overshoot in the half-float LUT.
+    let raw = textureSampleLevel(hdri_dfg, hdri_sampler, vec2<f32>(n_dot_v, roughness), 0.).rg;
+    let weights = raw / max(1.0, raw.x + raw.y);
+    let single = f0*weights.x + weights.y;
+    let missing = max(0.0, 1.0 - weights.x - weights.y);
+    let average_fresnel = f0 + (vec3<f32>(1.0) - f0) / 21.0;
+    let retained = missing * average_fresnel;
+    let multiple = single * retained / max(vec3<f32>(1e-6), vec3<f32>(1.0) - retained);
+    let remaining = clamp(vec3<f32>(1.0) - single - multiple, vec3<f32>(0.0), vec3<f32>(1.0));
+    return EnvironmentSpecular(reflected*single + irradiance*multiple, remaining);
 }
 
 fn ambient_at(normal: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
@@ -1452,7 +1492,6 @@ fn mesh_textured(in: Projected, @builtin(front_facing) facing: bool) -> @locatio
         let view_dir = displacement * inverseSqrt(max(dot(displacement, displacement), 1e-8));
         let fresnel = pow(1.0 - clamp(dot(n, view_dir), 0.0, 1.0), 5.0);
         let reflectance_color = clamp(base, vec3<f32>(0.0), vec3<f32>(1.0));
-        let diffuse = reflectance_color * ((1.0 - metal) * 0.96);
         let reflection = reflect(-view_dir, n);
         let upper_sky = atmosphere_color(normalize(mix(
             vec3<f32>(reflection.x, max(reflection.y, 0.015), reflection.z), vec3<f32>(0.0, 1.0, 0.0), rough * rough * 0.72)));
@@ -1467,8 +1506,10 @@ fn mesh_textured(in: Projected, @builtin(front_facing) facing: bool) -> @locatio
         var ambient_visibility = 1.0;
         if material.flags.z <= 0.5 { ambient_visibility = screen_ambient_visibility(in.world, contact_plane_normal(geometry_normal, receiver_plane)); }
         let nv = clamp(dot(n,view_dir),0.,1.);
-        let emissive_diffuse = (diffuse * ambient_at(n,in.world) * ambient_visibility
-            + probe_specular(in.world,reflection,nv,rough,f0,analytic_sky,false)) * ao + glow;
+        let irradiance = ambient_at(n,in.world) * ambient_visibility;
+        let ibl = probe_specular(in.world,reflection,nv,rough,f0,analytic_sky,irradiance,false);
+        let diffuse = reflectance_color * ((1.0 - metal) * ibl.diffuse_weight);
+        let emissive_diffuse = (diffuse * irradiance + ibl.radiance) * ao + glow;
         var shaded = direct + emissive_diffuse;
         if weight > 0.0 {
             let coat_ray = reflect(-view_dir, geometry_normal);
@@ -1479,7 +1520,7 @@ fn mesh_textured(in: Projected, @builtin(front_facing) facing: bool) -> @locatio
                 clamp(scene.atmosphere.w, 0.0, 1.0) * mix(0.82, 0.24, coat_rough) *
                 (0.28 + 0.72 * smoothstep(-0.20, 0.25, coat_ray.y));
             let coat_nv = clamp(dot(geometry_normal,view_dir),0.,1.);
-            let coat_environment = probe_specular(in.world,coat_ray,coat_nv,coat_rough,vec3<f32>(0.04),coat_sky,true);
+            let coat_environment = probe_specular(in.world,coat_ray,coat_nv,coat_rough,vec3<f32>(0.04),coat_sky,vec3<f32>(0.),true).radiance;
             shaded = direct + mix(emissive_diffuse, coat_environment * ao, weight);
         }
         return material_output(authored_fog(select_color(shaded, in.selection), in.world), rgba.a);
@@ -1638,8 +1679,9 @@ fn mesh(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4
             let direct = authored_direct_pbr(wet_base, vec3<f32>(0.04), 0., rough, n, n, view, in.world, receiver, vec2<f32>(0.0));
             let reflection = reflect(-view,n);
             let nv = clamp(dot(n,view),0.,1.);
-            let specular = probe_specular(in.world,reflection,nv,rough,vec3<f32>(0.04),vec3<f32>(0.),false);
-            let shaded = direct + specular + wet_base * 0.96 * ambient_at(n,in.world) * screen_ambient_visibility(in.world, n);
+            let irradiance = ambient_at(n,in.world) * screen_ambient_visibility(in.world, n);
+            let ibl = probe_specular(in.world,reflection,nv,rough,vec3<f32>(0.04),vec3<f32>(0.),irradiance,false);
+            let shaded = direct + ibl.radiance + wet_base * ibl.diffuse_weight * irradiance;
             return exposed(terrain_border(in, authored_fog(select_color(shaded, in.selection), in.world)));
         }
     }

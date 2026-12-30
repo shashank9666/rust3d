@@ -3916,7 +3916,8 @@ impl Viewport {
     }
 
     pub(crate) fn set_room_lighting(&mut self, probes: Option<std::sync::Arc<crate::room_light::ProbeSet>>) {
-        if self.room_light.set(&self.state.device, &self.state.queue, probes) {
+        let lut_changed = probes.is_some() && self.environment.ensure_lut(&self.state.device, &self.state.queue);
+        if self.room_light.set(&self.state.device, &self.state.queue, probes) || lut_changed {
             self.camera_group_dirty = true;
             self.last_view = None;
         }

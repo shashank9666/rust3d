@@ -107,3 +107,15 @@ irradiance. The static probe grid, material approximation, and light
 sampling can still over or underestimate local illumination. Leave it off
 when the simpler bake is closer to the desired physically matched result.
 Behavior reference: [Epic Lightmass bounce controls](https://dev.epicgames.com/documentation/unreal-engine/static-light-mobility-in-unreal-engine).
+
+## Consistent rough reflections
+
+Room probes and HDRI now share the integrated GGX environment response,
+including a broad multiple-scatter energy term. The shader allocates
+remaining energy to diffuse reflection to prevent a white rough conductor
+from darkening artificially, without removing real tinted-metal absorption.
+The local probe takes precedence regardless of the HDRI setting; toggling
+an unrelated HDRI no longer changes its reflection coefficient. No rebake
+or scene setting change is required for this shader correction.
+The constant-light furnace passed on Quadro P1000, but room reflection
+parallax and sparse-capture resolution still approximate the scene.

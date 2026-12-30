@@ -293,13 +293,25 @@ impl Gpu {
             self.uniform.as_entire_binding(),
             wgpu::BindingResource::TextureView(self.cube.as_ref().unwrap_or(&self.empty_cube)),
             wgpu::BindingResource::Sampler(&self.sampler),
-            wgpu::BindingResource::TextureView(if self.cube.is_some() { self.lut.as_ref().unwrap() } else { &self.empty_lut }),
+            wgpu::BindingResource::TextureView(self.lut.as_ref().unwrap_or(&self.empty_lut)),
         ]
+    }
+
+    // The integrated GGX response belongs to every probe, not just a
+    // panorama. Create it lazily when either reflection source is active.
+    pub(crate) fn ensure_lut(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        if self.lut.is_some() { return false; }
+        let lut = texture(device, "integrated specular visibility", DFG_EDGE, 1, 1,
+            wgpu::TextureFormat::Rg16Float);
+        write_tex(queue, &lut, 0, DFG_EDGE, 1, 2, dfg_table());
+        self.lut = Some(lut.create_view(&Default::default()));
+        true
     }
 
     /// Returns (uniform or view changed, view changed).
     pub(crate) fn set(&mut self, device:&wgpu::Device, queue:&wgpu::Queue, input:Option<&Resolved>) -> (bool,bool) {
         let next = input.map(|value| &value.data);
+        let lut_changed = next.is_some() && self.ensure_lut(device, queue);
         let rebind = match (&self.data,next) {
             (Some(a),Some(b)) => !Arc::ptr_eq(a,b),
             (None,None) => false,
@@ -310,11 +322,6 @@ impl Gpu {
                 let cube = texture(device,"filtered HDRI cube",data.levels[0].0,6,data.levels.len() as u32,wgpu::TextureFormat::Rgba16Float);
                 for (i,(edge,encoded)) in data.levels.iter().enumerate() {
                     write_tex(queue,&cube,i as u32,*edge,6,4,encoded);
-                }
-                if self.lut.is_none() {
-                    let lut = texture(device,"integrated specular visibility",DFG_EDGE,1,1,wgpu::TextureFormat::Rg16Float);
-                    write_tex(queue,&lut,0,DFG_EDGE,1,2,dfg_table());
-                    self.lut = Some(lut.create_view(&Default::default()));
                 }
                 cube.create_view(&wgpu::TextureViewDescriptor {
                     dimension:Some(wgpu::TextureViewDimension::Cube),..Default::default()
@@ -331,7 +338,7 @@ impl Gpu {
             queue.write_buffer(&self.uniform,0,bytemuck::bytes_of(&uniform));
             self.last = uniform;
         }
-        (changed || rebind,rebind)
+        (changed || rebind || lut_changed,rebind || lut_changed)
     }
 }
 

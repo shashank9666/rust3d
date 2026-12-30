@@ -158,3 +158,122 @@ fn matched_light_probe_native_fixture() -> Result<()> {
     }))?)?;
     Ok(())
 }
+
+#[test]
+#[ignore = "native Vulkan white furnace in HDRI and bounded room probe paths"]
+fn environment_multiscatter_white_furnace_and_tinted_energy() -> Result<()> {
+    use crate::mesh::{Mesh, Primitive, TexCoords, Vertex};
+    use crate::room_light::{cube::Cube, Bounds, Probe, ProbeSet, EDGE};
+    use std::sync::Arc;
+    let state = state()?;
+    let size = [96, 96];
+    let shader = include_str!("shaders/viewport.wgsl");
+    let legacy = shader.replace("const MULTI_SCATTER_IBL: bool = true;",
+        "const MULTI_SCATTER_IBL: bool = false;");
+    assert_ne!(legacy, shader);
+    let mut before = Viewport::capture_with_shader(&state, &legacy);
+    let mut after = Viewport::new_capture(&state);
+    for view in [&mut before, &mut after] {
+        view.show_grid = false;
+        view.outdoor = false;
+        view.msaa4 = true;
+        view.temporal_aa = false;
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("furnace.hdr");
+    image::codecs::hdr::HdrEncoder::new(fs::File::create(&path)?)
+        .encode(&vec![image::Rgb([1., 1., 1.]); 32*16], 32, 16)?;
+    let mut env = Resolved {
+        settings: Settings { asset:"furnace.hdr".into(),label:"White furnace".into(),
+            strength:1.,yaw_degrees:0.,background:false },
+        data: Data::load(&path)?,
+    };
+    let cube = Cube::capture(EDGE, |_| Vec3::ONE);
+    let room = Arc::new(ProbeSet { probes: vec![Probe {
+        bounds: Bounds { centre:Vec3::ZERO,half:Vec3::splat(5.) },
+        sh: cube.diffuse(), spatial: None, sample_origins: None, visibility: None,
+        mips: cube.mips(),
+    }] });
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/material-panels.glb");
+    let mut clean = crate::import::load(&path)?.materials.remove(0);
+    clean.base_color_texture = None;
+    clean.metal_rough_texture = None;
+    clean.normal_texture = None;
+    clean.emissive_texture = None;
+    clean.occlusion_texture = None;
+    clean.emissive = [0.; 3];
+    clean.clearcoat = [0.; 2];
+    clean.alpha_cutoff = None;
+    clean.alpha_blend = false;
+    clean.unlit = false;
+    let card = |metal: f32, roughness: f32, color: [f32;3]| {
+        let mut material = clean.clone();
+        material.metallic = metal;
+        material.roughness = roughness;
+        material.base_color = [color[0],color[1],color[2],1.];
+        Mesh {
+            vertices: [[-1.,-1.,0.],[1.,-1.,0.],[1.,1.,0.],[-1.,-1.,0.],[1.,1.,0.],[-1.,1.,0.]]
+                .map(|position| Vertex{position,normal:[0.,0.,1.],color:[1.;3]}).into(),
+            uvs: vec![TexCoords::default();6],
+            primitives: vec![Primitive{first:0,count:6,material:0}],
+            materials: vec![material],
+            ..Default::default()
+        }
+    };
+    let cam = |yaw: f32| OrbitCamera {target:Vec3::ZERO,distance:4.,yaw,pitch:0.,roll:0.};
+    let sample = |view: &mut Viewport, mesh: &GpuMesh, yaw: f32| -> Result<Vec3> {
+        let instance = Instance { mesh, transform:Mat4::IDENTITY, selected:false };
+        view.render(size, &cam(yaw), &[instance]);
+        let mut rgba=Vec::new();
+        view.read_linear_rgba(size,&mut None,&mut rgba)?;
+        Ok(read_center(&rgba,size))
+    };
+    let mut min_legacy = 1_f32;
+    let mut max_error = 0_f32;
+    let mut max_source_difference = 0_f32;
+    let mut max_tint = 0_f32;
+    let mut count = 0;
+    for rough in [0.08,0.25,0.50,0.75,1.0] {
+        for (metal,color) in [(1.,[1.;3]),(1.,[0.8,0.4,0.15]),(0.,[1.;3])] {
+            let mat = card(metal, rough, color);
+            let old_mesh = before.upload(&mat);
+            let mesh = after.upload(&mat);
+            for yaw in [0.,0.9,1.3] {
+                env.settings.strength = 1.;
+                before.set_environment(Some(&env));
+                after.set_room_lighting(None);
+                after.set_environment(Some(&env));
+                let old = sample(&mut before,&old_mesh,yaw)?;
+                let hdr = sample(&mut after,&mesh,yaw)?;
+                after.set_environment(None);
+                after.set_room_lighting(Some(room.clone()));
+                let local = sample(&mut after,&mesh,yaw)?;
+                env.settings.strength=0.;
+                after.set_environment(Some(&env));
+                let with_dark_hdri = sample(&mut after,&mesh,yaw)?;
+                assert!(local.abs_diff_eq(with_dark_hdri,0.002),
+                    "room specular changed when unrelated HDRI was enabled: {local:?} vs {with_dark_hdri:?}");
+                max_source_difference=max_source_difference.max((hdr-local).abs().max_element());
+                if color == [1.;3] {
+                    max_error=max_error.max((hdr-Vec3::ONE).abs().max_element())
+                        .max((local-Vec3::ONE).abs().max_element());
+                    if metal == 1. { min_legacy=min_legacy.min(old.min_element()); }
+                } else {
+                    assert!(hdr.x>hdr.y && hdr.y>hdr.z && hdr.min_element()>0.,
+                        "tinted conductor lost absorption/order: {hdr:?}");
+                    max_tint=max_tint.max(hdr.max_element()).max(local.max_element());
+                }
+                if yaw==0. && metal==1. && color==[1.;3] {
+                    eprintln!("Furnace roughness {rough}: single {old:?}, HDRI {hdr:?}, room {local:?}");
+                }
+                count+=1;
+            }
+        }
+    }
+    eprintln!("Furnace {count} cases: legacy white minimum {min_legacy:.6}, compensated white max error {max_error:.6}, source discrepancy {max_source_difference:.6}, max tinted channel {max_tint:.6}");
+    assert!(min_legacy<0.5,"test must exercise the historical rough-metal energy loss");
+    assert!(max_error<0.01,"white conductor/dielectric must preserve incident energy");
+    assert!(max_source_difference<0.01,"uniform room and HDRI sources must agree");
+    assert!(max_tint<1.0,"tinted metal must still absorb energy");
+    Ok(())
+}

@@ -76,6 +76,7 @@ struct Match {
     compare_spot_bounce: bool,
     #[serde(default)]
     audit_spot_linear: bool,
+    spot_bounce_reach: Option<f32>,
     expect_ssr: Option<bool>,
     #[serde(default)]
     compare_moving_taa: bool,
@@ -219,6 +220,9 @@ fn native_classroom_motion_capture() -> Result<()> {
         ensure!(probes.is_none() && setup.audit_spot_linear, "requires an unbaked spotlight audit");
         viewport.set_scene_effects([(&spot, pose), (&sky, Mat4::IDENTITY)]);
         viewport.apply_editor_show_flags(false, false, false, 0, 5);
+        let reach = setup.spot_bounce_reach.unwrap_or(8.);
+        ensure!((1. ..=32.).contains(&reach), "invalid reflected-light distance");
+        viewport.display_grade.spot_bounce_reach = reach;
         viewport.display_grade.spot_bounce = 0.25;
         viewport.display_grade.spot_bounce_dense_sources = true;
         viewport.fov_deg = setup.frames[0].fov_y_deg;
@@ -250,7 +254,7 @@ fn native_classroom_motion_capture() -> Result<()> {
             eprintln!("Matched spotlight sequence frame {index}");
         }
         fs::write(output.join("sequence.json"), serde_json::to_vec(&serde_json::json!({
-            "width": size[0], "height": size[1], "frames": frames.len(), "samples": 4
+            "width": size[0], "height": size[1], "frames": frames.len(), "samples": 4, "spot_bounce_reach": reach
         }))?)?;
         return Ok(());
     }

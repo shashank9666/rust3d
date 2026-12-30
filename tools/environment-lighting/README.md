@@ -351,3 +351,15 @@ the per-frame residual against full resolution. This subtracts motion
 shared with the reference; it does not measure aliasing shared by all
 three paths. Replaying the first pose must recover the same RGB in each
 mode. The final return frame does not enter motion scores.
+
+### Reflected-light distance
+
+In the matched camera-motion test above, set `spot_bounce_reach` at the
+top level of the JSON to 24 for the long-distance run. Omit it for the
+8 m control. Keep the first three poses and append the first again.
+With RUST3D_SPOT_PLATE present, compare lit.rgba8 (800×450 sRGB RGBA8)
+for normal exposure and bounce.rgba8 only for the 32× diagnostic. Use
+the same power in both runs. For Sponza, report ordinary RGB code means
+at x=355:445, y=135:270 for the far wall and x=343:457, y=365:436 for
+the foreground floor (zero-based, exclusive upper bounds). The small
+Playset scene should not depend on extending the cutoff past 8 m.

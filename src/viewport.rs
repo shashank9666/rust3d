@@ -966,6 +966,7 @@ pub struct DisplayGrade {
     pub gi_radius: f32,
     /// Experimental light-space single spotlight diffuse bounce.
     pub spot_bounce: f32,
+    pub spot_bounce_reach: f32,
     pub spot_bounce_full_res: bool,
     pub spot_bounce_dense_sources: bool,
     /// Auto-exposure adaptation limits in stops around the metered value.
@@ -1018,6 +1019,7 @@ impl Default for DisplayGrade {
             gi: 0.,
             gi_radius: 12.,
             spot_bounce: 0.,
+            spot_bounce_reach: 8.,
             spot_bounce_full_res:false,
             spot_bounce_dense_sources:false,
             exposure_min_ev: -2.,
@@ -1067,7 +1069,7 @@ struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec
 @group(0) @binding(10) var spot_depth: texture_depth_2d;
 struct SpotOccluder { view_to_local:mat4x4<f32>, address:vec4<f32> };
 struct SpotBounce { light_to_view:mat4x4<f32>, view_to_light:mat4x4<f32>, position_power:vec4<f32>, direction_range:vec4<f32>, color_outer:vec4<f32>, params:vec4<f32>,
-    occluders:vec4<f32>, meshes:array<SpotOccluder,64> };
+    occluders:vec4<f32>, transport:vec4<f32>, meshes:array<SpotOccluder,64> };
 @group(0) @binding(11) var<uniform> spot_bounce:SpotBounce;
 @group(0) @binding(12) var spot_bvh:texture_2d<f32>;
 @group(0) @binding(13) var spot_gather:texture_2d<f32>;
@@ -1811,7 +1813,7 @@ fn spot_bvh_texel(index:u32)->vec4<f32>{
     let width=textureDimensions(spot_bvh).x;
     return textureLoad(spot_bvh,vec2<i32>(i32(index%width),i32(index/width)),0);
 }
-fn spot_bvh_aabb(o:vec3<f32>,inverse:vec3<f32>,parallel:vec3<bool>,lo:vec3<f32>,hi:vec3<f32>)->bool{
+fn spot_bvh_aabb(o:vec3<f32>,inverse:vec3<f32>,parallel:vec3<bool>,lo:vec3<f32>,hi:vec3<f32>,margin:f32)->bool{
     // Parallel components are tested explicitly; reciprocals are computed
     // once per instance rather than repeating three divisions per node.
     if any(select(vec3<bool>(false),o<lo,parallel)) ||
@@ -1819,9 +1821,9 @@ fn spot_bvh_aabb(o:vec3<f32>,inverse:vec3<f32>,parallel:vec3<bool>,lo:vec3<f32>,
     let a=(lo-o)*inverse;let b=(hi-o)*inverse;
     let en=select(min(a,b),vec3<f32>(-1e20),parallel);
     let ex=select(max(a,b),vec3<f32>(1e20),parallel);
-    return max(0.01,max(en.x,max(en.y,en.z)))<=min(0.99,min(ex.x,min(ex.y,ex.z)));
+    return max(margin,max(en.x,max(en.y,en.z)))<=min(1.-margin,min(ex.x,min(ex.y,ex.z)));
 }
-fn spot_bvh_triangle(o:vec3<f32>,ray:vec3<f32>,address:u32)->bool {
+fn spot_bvh_triangle(o:vec3<f32>,ray:vec3<f32>,address:u32,margin:f32)->bool {
     let a=spot_bvh_texel(address).xyz;let b=spot_bvh_texel(address+1u).xyz;let c=spot_bvh_texel(address+2u).xyz;
     let e1=b-a;let e2=c-a;let h=cross(ray,e2);let det=dot(e1,h);
     if abs(det)<=1e-8{return false;}
@@ -1830,11 +1832,14 @@ fn spot_bvh_triangle(o:vec3<f32>,ray:vec3<f32>,address:u32)->bool {
     let q=cross(s,e1);let v=dot(ray,q)*inv;
     if v<0.||u+v>1.{return false;}
     let t=dot(e2,q)*inv;
-    return t>0.01&&t<0.99;
+    return t>margin&&t<1.-margin;
 }
 fn spot_bvh_visible(center:vec3<f32>,source:vec3<f32>)->bool{
     // Global visit budget across instances. On exhaustion visibility is
     // unknown, NOT permission to leak light through an opaque blocker.
+    // Preserve the original endpoint tolerance up to eight metres.
+    // Beyond that distance never discard more than 8 cm at either end.
+    let margin=0.08/max(8.,distance(center,source));
     var remaining=384u;
     for(var i=0u;i<u32(spot_bounce.occluders.x);i+=1u){
         let mesh=spot_bounce.meshes[i];
@@ -1848,11 +1853,11 @@ fn spot_bvh_visible(center:vec3<f32>,source:vec3<f32>)->bool{
             if remaining==0u{return false;}remaining-=1u;
             let lo=spot_bvh_texel(nodes+2u*node);let hi=spot_bvh_texel(nodes+2u*node+1u);
             let escape=u32(lo.w);
-            if !spot_bvh_aabb(o,inverse,parallel,lo.xyz,hi.xyz){node=escape;continue;}
+            if !spot_bvh_aabb(o,inverse,parallel,lo.xyz,hi.xyz,margin){node=escape;continue;}
             if hi.w<0.{node+=1u;continue;}
             let key=u32(hi.w);let first=key/16u;let len=key%16u;
             for(var j=0u;j<len;j+=1u){
-                if spot_bvh_triangle(o,ray,triangles+3u*(first+j)){return false;}
+                if spot_bvh_triangle(o,ray,triangles+3u*(first+j),margin){return false;}
             }
             node=escape;
         }
@@ -1904,7 +1909,7 @@ fn spot_trace(pixel:vec2<i32>)->vec4<f32>{
     if dot(normal,normal)<0.5{return vec4<f32>(0.);}
     let lamp=spot_bounce.position_power.xyz;
     let range=spot_bounce.direction_range.w;
-    let reach=min(range,8.);
+    let reach=min(range,spot_bounce.transport.x);
     let edge=vec2<i32>(textureDimensions(spot_depth));
     let grid=select(4,8,spot_bounce.occluders.y>0.5);
     let stride=edge/grid;
@@ -5362,7 +5367,7 @@ impl Viewport {
         let repair = repair && !self.legacy_spot_reconstruction;
         let bvh_binding_changed=self.target.spot.prepare(device,queue,&mut encoder,spot_projection.filter(|_|spot_bounce_enabled)
             .map(|(slot,matrix)|(matrix,self.scene_effects.lights[slot])),&basis,exposure,grade.spot_bounce.clamp(0.,1.),grade.spot_bounce_dense_sources,
-            source_phase, repair,
+            source_phase, repair, grade.spot_bounce_reach,
             &self.live_spot.programs.layout,&self.materials.layout,
             self.custom_scene_shader.as_deref().unwrap_or(include_str!("shaders/viewport.wgsl")),&self.instance_buffer,instances);
         if bvh_binding_changed{self.target.rebind_grade(device,&self.grade_layout,&self.grade_buffer);}
@@ -9335,6 +9340,41 @@ mod tests {
         assert_eq!(patch(&mut v,Some(&incomplete))?, old);
         assert!(!v.target.spot.complete_visibility);
         v.display_grade.spot_bounce_full_res=false;
+        // An illuminated red wall more than eight metres from every
+        // sampled receiver. Keep the direct light and exposure identical.
+        let distant = v.upload(&quad([[-9.45,-1.,2.5],[-9.45,-1.,4.5],
+            [-9.45,1.,4.5],[-9.45,1.,2.5]], [1.,0.,0.], [0.9,0.,0.]));
+        let wall = v.upload(&quad([[-4.,-2.,0.],[-4.,-2.,4.],[-4.,2.,4.],[-4.,2.,0.]],
+            [1.,0.,0.],[0.;3]));
+        let far = |v: &mut Viewport, reach: f32, range: f32, blocked: bool, samples: usize| -> anyhow::Result<Vec<u8>> {
+            let lamp = SceneActor::SpotLight(LightSettings { intensity: 320., range, ..settings });
+            let transform = Mat4::from_translation(Vec3::new(-7.,0.,2.15))*pose;
+            v.set_scene_effects([(&lamp,transform)]);
+            v.apply_shadow_tier(5);
+            v.display_grade.spot_bounce_reach = reach;
+            v.display_grade.spot_bounce = 1.;
+            let items = [&receiver,&distant,&wall].map(|mesh| Instance {
+                mesh, transform: Mat4::IDENTITY, selected:false
+            });
+            let items = &items[..if blocked {3} else {2}];
+            if samples == 1 { v.render(size,&cam,items); }
+            else { for i in 0..samples { v.render_movie_sample(size,&cam,items,Some((i,samples))); } }
+            let mut bytes=Vec::new();
+            v.read_rgba(size,&mut None,&mut bytes)?;
+            Ok(bytes)
+        };
+        for samples in [1,4] {
+            let original=far(&mut v,8.,30.,false,samples)?;
+            let extended=far(&mut v,24.,30.,false,samples)?;
+            let capped=far(&mut v,24.,8.,false,samples)?;
+            let behind=far(&mut v,24.,30.,true,samples)?;
+            let gain=difference(&original,&extended);
+            eprintln!("Long bounce: samples={samples}, gain={gain:?}, blocked={:?}",difference(&original,&behind));
+            assert!(gain[0]>500 && gain[1]==0 && gain[2]==0);
+            assert_eq!(difference(&original,&capped),[0;3]);
+            assert_eq!(difference(&original,&behind),[0;3]);
+        }
+        v.display_grade.spot_bounce_reach=8.;
         let mut source_sums = [0u64; 2];
         for y in [0.035, 0.055, 0.075, 0.095] {
             let strip = v.upload(&quad([

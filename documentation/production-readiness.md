@@ -1318,3 +1318,29 @@ Sponza pixels, but the ordinary Lit view changed by that amount at only
 0 and 36 pixels respectively. Inspection gain is 32×; this is local
 visibility correction, not a large global lighting change. Recheck GPU
 cost and real-world thin blockers before recommending this for gameplay.
+
+### RN-03: control how far a spotlight reflection travels
+
+The old fixed reach started fading at 5.2 m and stopped at 8 m even if
+the lamp had much more range. **Spotlight Bounce Reach (m)** now accepts
+1–32 m, still capped by the light's range. It defaults to 8 m and is
+omitted from project defaults at that setting. Camera and volume overrides
+are optional. For longer segments the BVH endpoint tolerance stops growing
+at 8 cm instead of ignoring up to 32 cm. No change to the direct pass,
+source sample count, or exposure. An extra uniform vector costs 16 bytes;
+longer visibility rays can be slower. This is still single bounce.
+
+The hidden wall test moved the reflector more than 8 m from the sampled
+patch. At 24 m reach, the summed red increment went from zero to 156,160
+in preview and 156,686 in the four-sample movie. Adding a divider or
+limiting lamp range to 8 m returned the increment to zero.
+
+[Cloud software Vulkan comparison](../tools/environment-lighting/README.md#reflected-light-distance),
+Sponza, fixed 1800 input, 0.25 strength, 800×450, 4× MSAA. Changing only
+reach from 8 to 24 m raised average far-wall RGB from 40.229 to 40.574 of
+255. The floor changed from 166.112 to 166.130. In the isolated 32× view
+the wall changed from 20.004 to 30.401. Extended reach restores a missing
+path but does not by itself make the wall look much brighter. All 26
+small-scene Playset files remained byte-identical. Broad diffuse skylight
+and additional reflected paths still need separate validation.
+The default 8 m setting also reproduced all 14 Sponza control files exactly.

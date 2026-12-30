@@ -443,6 +443,8 @@ pub struct PostProcessSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spot_bounce: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spot_bounce_reach: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spot_bounce_full_res: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spot_bounce_dense_sources: Option<bool>,
@@ -497,6 +499,7 @@ impl PostProcessSettings {
             && self.gi.is_none()
             && self.gi_radius.is_none()
             && self.spot_bounce.is_none()
+            && self.spot_bounce_reach.is_none()
             && self.spot_bounce_full_res.is_none()
             && self.spot_bounce_dense_sources.is_none()
             && self.exposure_min_ev.is_none()
@@ -544,6 +547,7 @@ impl PostProcessSettings {
             && inside(self.gi, 0. ..=1.)
             && inside(self.gi_radius, 1. ..=64.)
             && inside(self.spot_bounce, 0. ..=1.)
+            && inside(self.spot_bounce_reach, 1. ..=32.)
             && inside(self.exposure_min_ev, -8. ..=8.)
             && inside(self.exposure_max_ev, -8. ..=8.)
             && inside(self.chromatic_aberration_start, 0. ..=1.)
@@ -589,6 +593,7 @@ impl PostProcessSettings {
         if let Some(v) = self.ao_intensity { grade.ao_intensity = v; }
         if let Some(v) = self.gi { grade.gi = v; }
         if let Some(v) = self.gi_radius { grade.gi_radius = v; }
+        if let Some(v) = self.spot_bounce_reach { grade.spot_bounce_reach = v; }
         if let Some(v) = self.spot_bounce { grade.spot_bounce = v; }
         if let Some(v) = self.spot_bounce_full_res {grade.spot_bounce_full_res=v;}
         if let Some(v) = self.spot_bounce_dense_sources {grade.spot_bounce_dense_sources=v;}
@@ -651,6 +656,7 @@ impl PostProcessSettings {
         grade.ao_intensity += (target.ao_intensity - grade.ao_intensity) * t;
         grade.gi += (target.gi - grade.gi) * t;
         grade.gi_radius += (target.gi_radius - grade.gi_radius) * t;
+        grade.spot_bounce_reach += (target.spot_bounce_reach - grade.spot_bounce_reach) * t;
         grade.spot_bounce += (target.spot_bounce - grade.spot_bounce) * t;
         grade.exposure_min_ev += (target.exposure_min_ev - grade.exposure_min_ev) * t;
         grade.exposure_max_ev += (target.exposure_max_ev - grade.exposure_max_ev) * t;
@@ -4215,6 +4221,7 @@ fn film_curve_and_range_grades_apply_blend_and_validate() {
         gi_radius: Some(20.),
         spot_bounce: Some(0.6),spot_bounce_full_res:Some(true),
         spot_bounce_dense_sources:Some(true),
+        spot_bounce_reach:Some(24.),
         exposure_min_ev: Some(-3.),
         exposure_max_ev: Some(3.),
         chromatic_aberration_start: Some(0.35),
@@ -4225,9 +4232,11 @@ fn film_curve_and_range_grades_apply_blend_and_validate() {
     assert_eq!((graded.gi, graded.gi_radius), (0.4, 20.));
     assert_eq!(graded.spot_bounce,0.6);assert!(graded.spot_bounce_full_res);
     assert!(graded.spot_bounce_dense_sources);
+    assert_eq!(graded.spot_bounce_reach,24.);
     let mut blended=DisplayGrade::default();lens.blend_into(&mut blended,0.5);
     assert_eq!(blended.spot_bounce,0.3);assert!(!blended.spot_bounce_full_res);
     assert!(!blended.spot_bounce_dense_sources);
+    assert_eq!(blended.spot_bounce_reach,16.);
     lens.blend_into(&mut blended,0.75);assert!(blended.spot_bounce_full_res);
     assert!(blended.spot_bounce_dense_sources);
     assert_eq!(serde_json::from_slice::<PostProcessSettings>(&serde_json::to_vec(&lens).unwrap()).unwrap(),lens);
@@ -4237,6 +4246,8 @@ fn film_curve_and_range_grades_apply_blend_and_validate() {
     for bad in [
         PostProcessSettings { gi: Some(2.), ..Default::default() },
         PostProcessSettings { gi_radius: Some(0.), ..Default::default() },
+        PostProcessSettings { spot_bounce_reach: Some(0.), ..Default::default() },
+        PostProcessSettings { spot_bounce_reach: Some(33.), ..Default::default() },
         PostProcessSettings { spot_bounce: Some(1.5), ..Default::default() },
         PostProcessSettings { chromatic_aberration_start: Some(1.5), ..Default::default() },
     ] {

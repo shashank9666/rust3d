@@ -56,6 +56,16 @@ the default half-resolution gather reconstructs incident light using
 geometry-aware upsampling and conservative edge handling; it leaves
 material texture and the final picture full resolution. Check **Spotlight
 Bounce Full Resolution** for the original full-resolution reference path.
+**Spotlight Bounce Reach (m)** controls the distance from a lit surface
+to a receiving surface, not the direct spotlight radius. For large rooms,
+try 16–24 m, then compare against the unchanged 8 m default. Valid values
+are 1–32 m. The spotlight's own range remains an upper bound. The indirect
+contribution fades over the final 35% of that distance. This setting is
+also available in camera and volume overrides; volume weights interpolate
+the distance. Longer distances may require more visibility tests and can
+make light leaks more apparent in scenes with incomplete occluder coverage.
+This does not add extra bounces.
+
 **Spotlight Bounce Dense Sources** independently raises the number of
 light-space samples from 16 to 64, reducing misses on narrow reflectors.
 It defaults off and costs extra render time. The preview uses a fixed

@@ -1,0 +1,147 @@
+{
+  "note": "Native 64px uses stricter intersection tolerance and conservative fallback as well as resolution. Imported reference errors reuse prior fixed gains; centre diffuse coefficients retain the original 32px capture. Analytic witnesses isolate reflected geometry at linear red threshold 0.5.",
+  "witnesses": [
+    {
+      "layout": 0,
+      "camera_index": 0,
+      "32px": {
+        "mismatch": 1629,
+        "intersection": 4650,
+        "union": 6279
+      },
+      "64px": {
+        "mismatch": 750,
+        "intersection": 5000,
+        "union": 5750
+      }
+    },
+    {
+      "layout": 0,
+      "camera_index": 1,
+      "32px": {
+        "mismatch": 1742,
+        "intersection": 4644,
+        "union": 6386
+      },
+      "64px": {
+        "mismatch": 802,
+        "intersection": 5034,
+        "union": 5836
+      }
+    },
+    {
+      "layout": 0,
+      "camera_index": 2,
+      "32px": {
+        "mismatch": 1757,
+        "intersection": 4590,
+        "union": 6347
+      },
+      "64px": {
+        "mismatch": 815,
+        "intersection": 4966,
+        "union": 5781
+      }
+    },
+    {
+      "layout": 1,
+      "camera_index": 3,
+      "32px": {
+        "mismatch": 1651,
+        "intersection": 4642,
+        "union": 6293
+      },
+      "64px": {
+        "mismatch": 770,
+        "intersection": 4983,
+        "union": 5753
+      }
+    },
+    {
+      "layout": 1,
+      "camera_index": 4,
+      "32px": {
+        "mismatch": 1655,
+        "intersection": 4691,
+        "union": 6346
+      },
+      "64px": {
+        "mismatch": 755,
+        "intersection": 5042,
+        "union": 5797
+      }
+    },
+    {
+      "layout": 1,
+      "camera_index": 5,
+      "32px": {
+        "mismatch": 1774,
+        "intersection": 4586,
+        "union": 6360
+      },
+      "64px": {
+        "mismatch": 844,
+        "intersection": 4948,
+        "union": 5792
+      }
+    }
+  ],
+  "aggregate": {
+    "32px": {
+      "mismatch": 10208,
+      "iou": 0.731446160322012
+    },
+    "64px": {
+      "mismatch": 4736,
+      "iou": 0.8635512403123109
+    }
+  },
+  "cases": [
+    {
+      "scene": "Sponza",
+      "asset_sha256": "581b0eb4817fb92223412f1be15a39557c115d6555c099ce7f114885fce7f5bd",
+      "adapter": "Quadro P1000",
+      "frames": [
+        {
+          "frame": 0,
+          "changed_32_64_pixels": 126749,
+          "mean_abs_linear_rgb_difference": 0.0006254863110370934,
+          "64px_depth_vs_box_changed_pixels": 0,
+          "32px_mean_abs_rgb8": 17.117602880658435,
+          "64px_mean_abs_rgb8": 17.13343364197531
+        },
+        {
+          "frame": 1,
+          "changed_32_64_pixels": 126678,
+          "mean_abs_linear_rgb_difference": 0.0006400226266123354,
+          "64px_depth_vs_box_changed_pixels": 0,
+          "32px_mean_abs_rgb8": 17.748312757201646,
+          "64px_mean_abs_rgb8": 17.72502572016461
+        }
+      ]
+    },
+    {
+      "scene": "Classroom",
+      "asset_sha256": "624c0cd5846a21b528f337e4f833bc18f22759e2a59b10e7060434cf8a153227",
+      "adapter": "Quadro P1000",
+      "frames": [
+        {
+          "frame": 0,
+          "changed_32_64_pixels": 128873,
+          "mean_abs_linear_rgb_difference": 0.0038326052017509937,
+          "64px_depth_vs_box_changed_pixels": 11790,
+          "32px_mean_abs_rgb8": 12.881851851851852,
+          "64px_mean_abs_rgb8": 13.077250514403293
+        },
+        {
+          "frame": 1,
+          "changed_32_64_pixels": 129126,
+          "mean_abs_linear_rgb_difference": 0.005566996056586504,
+          "64px_depth_vs_box_changed_pixels": 18206,
+          "32px_mean_abs_rgb8": 13.135162037037038,
+          "64px_mean_abs_rgb8": 13.378737139917696
+        }
+      ]
+    }
+  ]
+}

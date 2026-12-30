@@ -147,3 +147,29 @@ cannot be recovered reliably; grazing/silhouette hits, very small blockers,
 and temporal motion need broader validation. Additional glossy shader
 samples have a cost; leave the option disabled when box projection is
 adequate. SSR remains a separate screen-space approximation.
+
+### Higher-detail depth capture
+
+With Depth-Corrected Reflections enabled, select **High Detail Reflection
+Capture (64px)** and rebake to capture glossy radiance and radial distance
+at 64x64 per cube face. It defaults off, preserving the original 32px mode.
+Diffuse SH
+retains the original 32x32 centre sampling grid; the existing spatial
+16x16 diffuse samples are not changed. A bounded four-worker CPU capture
+preserves ray order. Only opted-in rooms become higher resolution; a mixed
+probe array uploads ordinary 32px bakes starting at mip 1, with both
+radiance and nearest-depth addressing adjusted. The low-resolution probe
+continues to sample the same angular mip levels.
+
+The finer query uses up to 48 depth steps and six binary refinement steps
+with a tighter texel-scaled depth tolerance. If the hit is uncertain and
+the box wall lies behind a nearer captured surface, it falls back to the
+unprojected environment direction rather than projecting that foreground
+surface onto the room wall. Old 32px bakes keep their original behavior.
+Version-six derived caches store an explicit resolution for each probe;
+v1-v5 are still readable. Only high-detail rooms get a new bake fingerprint:
+choose **Build > Bake Room Lighting** to enable that quality tier. Switching
+back to 32px restores the old depth-mode cache identity (rebake as needed).
+No extra textures or passes. A four-room mixed/high-resolution cube array is bounded at about
+1 MiB of raw radiance/depth payload; extra CPU bake work and glossy
+shader queries are still real costs.

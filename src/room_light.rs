@@ -20,7 +20,7 @@ pub(crate) use trace::{bake_spatial_comparison, bake_with_sky};
 pub(crate) use trace::bake;
 
 pub(crate) const EDGE: u32 = 32;
-pub(crate) const MIPS: u32 = EDGE.ilog2() + 1;
+pub(crate) const HIGH_EDGE: u32 = 64;
 pub(crate) const MAX: usize = 4;
 const MAGIC: &[u8; 8] = b"R3DRL001";
 const SPATIAL_MAGIC: &[u8; 8] = b"R3DRL002";
@@ -28,6 +28,8 @@ const ORIGINS_MAGIC: &[u8; 8] = b"R3DRL003";
 const VISIBILITY_MAGIC: &[u8; 8] = b"R3DRL004";
 const REFLECTION_DEPTH_MAGIC: &[u8; 8] = b"R3DRL005";
 const REFLECTION_FLAG_BYTES: usize = 4;
+const REFLECTION_HIRES_MAGIC: &[u8; 8] = b"R3DRL006";
+const RESOLUTION_BYTES: usize = 4;
 // 8³ cells; one eight-bit mask per cell, four masks per u32.
 pub(crate) const VIS_EDGE: usize = 8;
 pub(crate) type VisibilityGrid = [[u32; 4]; VIS_EDGE * VIS_EDGE * VIS_EDGE / 16];
@@ -40,8 +42,12 @@ const GRID_BYTES: usize = 4 + DIFFUSE_SAMPLES * 9 * 4 * 4;
 const ORIGIN_BYTES: usize = DIFFUSE_SAMPLES * 4 * 4;
 pub(crate) type SampleOrigins = [[f32; 4]; DIFFUSE_SAMPLES];
 const EMPTY_ORIGINS: SampleOrigins = [[0.; 4]; DIFFUSE_SAMPLES];
-pub(crate) const BYTES_PER_CUBE: usize = (4 * EDGE as usize * EDGE as usize - 1) / 3 * 6 * 8;
-const PROBE_BYTES: usize = (6 + 9 * 4) * 4 + BYTES_PER_CUBE;
+const fn cube_bytes(edge: u32) -> usize {
+    (4 * edge as usize * edge as usize - 1) / 3 * 6 * 8
+}
+pub(crate) const BYTES_PER_CUBE: usize = cube_bytes(EDGE);
+const BASE_HEADER_BYTES: usize = (6 + 9 * 4) * 4;
+const MAX_PROBE_BYTES: usize = BASE_HEADER_BYTES + cube_bytes(HIGH_EDGE);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Bounds {
@@ -96,6 +102,12 @@ pub(crate) struct Probe {
     pub mips: Vec<(u32, Vec<u16>)>,
 }
 
+impl Probe {
+    pub(crate) fn edge(&self) -> u32 {
+        self.mips.first().map_or(0, |(edge, _)| *edge)
+    }
+}
+
 pub(crate) struct ProbeSet {
     pub probes: Vec<Probe>,
 }
@@ -104,8 +116,9 @@ impl ProbeSet {
     fn validate(&self) -> Result<()> {
         validate_bounds(self.probes.iter().map(|p| &p.bounds))?;
         ensure!(
-            self.probes.iter().all(|p| p
-                .sh
+            self.probes.iter().all(|p| {
+                let base_edge = p.edge();
+                (base_edge == EDGE || base_edge == HIGH_EDGE) && p.sh
                 .iter()
                 .flatten()
                 .all(|x| x.is_finite() && x.abs() <= 300_000.)
@@ -120,13 +133,13 @@ impl ProbeSet {
                 && (p.visibility.is_none() || p.sample_origins.is_some())
                 && (!p.reflection_depth || p.mips.first().is_some_and(|(_, rgba)|
                     rgba.chunks_exact(4).all(|v| v[3] > 0 && v[3] <= 0x3c00)))
-                && p.mips.len() == MIPS as usize
+                && p.mips.len() == (base_edge.ilog2() + 1) as usize
                 && p.mips
                     .iter()
                     .enumerate()
-                    .all(|(m, (edge, data))| *edge == EDGE >> m
+                    .all(|(m, (edge, data))| *edge == base_edge >> m
                         && data.len() == (*edge as usize).pow(2) * 6 * 4
-                        && data.iter().all(|&x| x <= 0x7bff))),
+                        && data.iter().all(|&x| x <= 0x7bff)) }),
             "Invalid room lighting cache data"
         );
         Ok(())
@@ -134,18 +147,21 @@ impl ProbeSet {
 
     pub(crate) fn save(&self, path: &Path, key: u64) -> Result<()> {
         self.validate()?;
-        let has_depth = self.probes.iter().any(|p| p.reflection_depth);
+        let has_hires = self.probes.iter().any(|p| p.edge() == HIGH_EDGE);
+        let has_depth = has_hires || self.probes.iter().any(|p| p.reflection_depth);
         // Version five contains the previous optional slots plus a per-room
         // depth flag. Versions one through four are written as before.
         let has_spatial = has_depth || self.probes.iter().any(|p| p.spatial.is_some());
         let has_origins = has_depth || self.probes.iter().any(|p| p.sample_origins.is_some());
         let has_visibility = has_depth || self.probes.iter().any(|p| p.visibility.is_some());
-        let probe_bytes = PROBE_BYTES + if has_spatial { GRID_BYTES } else { 0 }
+        let header_bytes = BASE_HEADER_BYTES + if has_spatial { GRID_BYTES } else { 0 }
             + if has_origins { ORIGIN_BYTES } else { 0 }
             + if has_visibility { VIS_BYTES } else { 0 }
-            + if has_depth { REFLECTION_FLAG_BYTES } else { 0 };
-        let mut bytes = Vec::with_capacity(24 + self.probes.len() * probe_bytes);
-        bytes.extend_from_slice(if has_depth { REFLECTION_DEPTH_MAGIC } else if has_visibility { VISIBILITY_MAGIC } else if has_origins { ORIGINS_MAGIC } else if has_spatial { SPATIAL_MAGIC } else { MAGIC });
+            + if has_depth { REFLECTION_FLAG_BYTES } else { 0 }
+            + if has_hires { RESOLUTION_BYTES } else { 0 };
+        let mut bytes = Vec::with_capacity(24 + self.probes.iter()
+            .map(|p| header_bytes + cube_bytes(p.edge())).sum::<usize>());
+        bytes.extend_from_slice(if has_hires { REFLECTION_HIRES_MAGIC } else if has_depth { REFLECTION_DEPTH_MAGIC } else if has_visibility { VISIBILITY_MAGIC } else if has_origins { ORIGINS_MAGIC } else if has_spatial { SPATIAL_MAGIC } else { MAGIC });
         bytes.extend_from_slice(&key.to_le_bytes());
         bytes.extend_from_slice(&(self.probes.len() as u32).to_le_bytes());
         for p in &self.probes {
@@ -177,6 +193,7 @@ impl ProbeSet {
                 }
             }
             if has_depth { bytes.extend_from_slice(&u32::from(p.reflection_depth).to_le_bytes()); }
+            if has_hires { bytes.extend_from_slice(&p.edge().to_le_bytes()); }
             for (_, data) in &p.mips {
                 for &x in data {
                     bytes.extend_from_slice(&x.to_le_bytes());
@@ -205,26 +222,28 @@ impl ProbeSet {
         );
         let mut bytes = Vec::new();
         std::fs::File::open(path)?
-            .take((25 + MAX * (PROBE_BYTES + GRID_BYTES + ORIGIN_BYTES + VIS_BYTES + REFLECTION_FLAG_BYTES)) as u64)
+            .take((25 + MAX * (MAX_PROBE_BYTES + GRID_BYTES + ORIGIN_BYTES + VIS_BYTES + REFLECTION_FLAG_BYTES + RESOLUTION_BYTES)) as u64)
             .read_to_end(&mut bytes)?;
         ensure!(
-            bytes.len() >= 24 && [MAGIC, SPATIAL_MAGIC, ORIGINS_MAGIC, VISIBILITY_MAGIC, REFLECTION_DEPTH_MAGIC].iter().any(|m| &bytes[..8] == *m),
+            bytes.len() >= 24 && [MAGIC, SPATIAL_MAGIC, ORIGINS_MAGIC, VISIBILITY_MAGIC, REFLECTION_DEPTH_MAGIC, REFLECTION_HIRES_MAGIC].iter().any(|m| &bytes[..8] == *m),
             "Unsupported room lighting cache"
         );
         let read_u32 = |i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
         let count = read_u32(16) as usize;
-        let has_depth = &bytes[..8] == REFLECTION_DEPTH_MAGIC;
+        let has_hires = &bytes[..8] == REFLECTION_HIRES_MAGIC;
+        let has_depth = has_hires || &bytes[..8] == REFLECTION_DEPTH_MAGIC;
         let has_visibility = has_depth || &bytes[..8] == VISIBILITY_MAGIC;
         let has_origins = has_visibility || &bytes[..8] == ORIGINS_MAGIC;
         let has_spatial = has_origins || &bytes[..8] == SPATIAL_MAGIC;
-        let probe_bytes = PROBE_BYTES + if has_spatial { GRID_BYTES } else { 0 }
+        let header_bytes = BASE_HEADER_BYTES + if has_spatial { GRID_BYTES } else { 0 }
             + if has_origins { ORIGIN_BYTES } else { 0 }
             + if has_visibility { VIS_BYTES } else { 0 }
-            + if has_depth { REFLECTION_FLAG_BYTES } else { 0 };
-        ensure!(
-            (1..=MAX).contains(&count) && bytes.len() == 24 + count * probe_bytes,
-            "Wrong room lighting cache size"
-        );
+            + if has_depth { REFLECTION_FLAG_BYTES } else { 0 }
+            + if has_hires { RESOLUTION_BYTES } else { 0 };
+        ensure!((1..=MAX).contains(&count), "Wrong room lighting probe count");
+        let min_bytes = 24 + count * (header_bytes + cube_bytes(EDGE));
+        let max_bytes = 24 + count * (header_bytes + cube_bytes(if has_hires { HIGH_EDGE } else { EDGE }));
+        ensure!((min_bytes..=max_bytes).contains(&bytes.len()), "Wrong room lighting cache size");
         let end = bytes.len() - 4;
         ensure!(
             read_u32(end) == crc32fast::hash(&bytes[..end]),
@@ -237,6 +256,7 @@ impl ProbeSet {
         let mut offset = 20;
         let mut probes = Vec::with_capacity(count);
         for _ in 0..count {
+            ensure!(offset + header_bytes <= end, "Truncated room lighting probe header");
             let (bounds, sh) = {
                 let mut f = || {
                     let v = f32::from_bits(read_u32(offset));
@@ -282,9 +302,16 @@ impl ProbeSet {
                 offset += REFLECTION_FLAG_BYTES;
                 mode == 1
             } else { false };
-            let mips = (0..MIPS)
+            let base_edge = if has_hires {
+                let value = read_u32(offset);
+                offset += RESOLUTION_BYTES;
+                ensure!(value == EDGE || value == HIGH_EDGE, "Invalid reflection capture resolution");
+                value
+            } else { EDGE };
+            ensure!(offset + cube_bytes(base_edge) <= end, "Truncated reflection capture");
+            let mips = (0..=base_edge.ilog2())
                 .map(|m| {
-                    let edge = EDGE >> m;
+                    let edge = base_edge >> m;
                     let n = (edge as usize).pow(2) * 6 * 8;
                     let data = bytes[offset..offset + n]
                         .chunks_exact(2)
@@ -296,6 +323,7 @@ impl ProbeSet {
                 .collect();
             probes.push(Probe { bounds, sh, spatial, sample_origins, visibility, reflection_depth, mips });
         }
+        ensure!(offset == end, "Unexpected trailing room lighting data");
         let result = Self { probes };
         result.validate()?;
         Ok(Some(result))
@@ -334,7 +362,7 @@ mod tests {
         let file = dir.path().join("derived.re5cache");
         assert!(ProbeSet::load(&file, 7)?.is_none());
         set.save(&file, 7)?;
-        assert_eq!(std::fs::metadata(&file)?.len() as usize, 24 + PROBE_BYTES);
+        assert_eq!(std::fs::metadata(&file)?.len() as usize, 24 + BASE_HEADER_BYTES + BYTES_PER_CUBE);
         let loaded = ProbeSet::load(&file, 7)?.context("cache not loaded")?;
         assert_eq!(loaded.probes[0].sh, set.probes[0].sh);
         assert_eq!(loaded.probes[0].mips, set.probes[0].mips);
@@ -375,5 +403,34 @@ fn depth_room_cache_preserves_mixed_legacy_and_depth_flags() -> Result<()> {
     set.probes[1].mips[0].1[3]=0x4000; // depth must not exceed one
     assert!(set.save(&file,19).is_err());
     assert!(ProbeSet::load(&file,19)?.unwrap().probes[1].reflection_depth);
+    Ok(())
+}
+
+#[test]
+fn room_cache_v6_mixed_resolution_and_malformed_edge() -> Result<()> {
+    let make = |edge, centre| {
+        let raw = cube::Cube::capture(edge, |_| Vec3::splat(0.25));
+        Probe { bounds:Bounds{centre,half:Vec3::ONE},sh:raw.diffuse(),
+            spatial:None,sample_origins:None,visibility:None, reflection_depth:edge==HIGH_EDGE,
+            mips:raw.mips() }
+    };
+    let set=ProbeSet{probes:vec![make(EDGE,Vec3::ZERO),make(HIGH_EDGE,Vec3::X*2.1)]};
+    let dir=tempfile::tempdir()?;
+    let file=dir.path().join("mixed-resolution.re5cache");
+    set.save(&file,23)?;
+    let original=std::fs::read(&file)?;
+    assert_eq!(&original[..8],REFLECTION_HIRES_MAGIC);
+    let read=ProbeSet::load(&file,23)?.unwrap();
+    assert_eq!(read.probes[0].edge(),EDGE);
+    assert_eq!(read.probes[1].edge(),HIGH_EDGE);
+    for (a,b) in read.probes.iter().zip(&set.probes) { assert_eq!(a.mips,b.mips); }
+    let mut malformed=original;
+    let offset=20+BASE_HEADER_BYTES+GRID_BYTES+ORIGIN_BYTES+VIS_BYTES+REFLECTION_FLAG_BYTES;
+    malformed[offset..offset+4].copy_from_slice(&128u32.to_le_bytes());
+    let end=malformed.len()-4;
+    let crc=crc32fast::hash(&malformed[..end]);
+    malformed[end..].copy_from_slice(&crc.to_le_bytes());
+    std::fs::write(&file,malformed)?;
+    assert!(ProbeSet::load(&file,23).is_err(),"unsupported resolution must not be used for allocation");
     Ok(())
 }

@@ -81,6 +81,29 @@ impl Cube {
         }
     }
 
+    /// Capture glossy radiance and radial depth together, with a bounded CPU
+    /// worker count. Each ray is independent and joining ordered chunks
+    /// preserves the serial cube face/texel layout exactly.
+    pub(crate) fn capture_with_distance(
+        edge: u32, lookup: impl Fn(Vec3) -> (Vec3, f32) + Sync,
+    ) -> (Self, Vec<u16>) {
+        let directions: Vec<_> = grid(edge).map(|(ray, _)| ray).collect();
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4);
+        let chunk = directions.len().div_ceil(workers);
+        let samples = std::thread::scope(|scope| {
+            let tasks: Vec<_> = directions.chunks(chunk).map(|rays| {
+                let lookup = &lookup;
+                scope.spawn(move || rays.iter().map(|&ray| {
+                    let (rgb, depth) = lookup(ray);
+                    (rgb.clamp(Vec3::ZERO, Vec3::splat(65504.)), to_f16(depth))
+                }).collect::<Vec<_>>())
+            }).collect();
+            tasks.into_iter().flat_map(|task| task.join().expect("room capture worker")).collect::<Vec<_>>()
+        });
+        let (values, distances) = samples.into_iter().unzip();
+        (Self { edge, values }, distances)
+    }
+
     fn sample(&self, dir: Vec3) -> Vec3 {
         let (face, uv) = from_direction(dir);
         let pixel = uv * self.edge as f32 - 0.5;
@@ -288,6 +311,15 @@ pub(crate) fn to_f16(x: f32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_depth_cube_respects_serial_face_order() {
+        let lookup = |d: Vec3| ((d+1.)*0.25,(d.z+1.)*0.4+0.1);
+        let serial = Cube::capture(16, |d|lookup(d).0);
+        let (parallel, depth) = Cube::capture_with_distance(16,lookup);
+        assert_eq!(serial.mips()[0],parallel.mips()[0]);
+        assert_eq!(depth,grid(16).map(|(d,_)|to_f16(lookup(d).1)).collect::<Vec<_>>());
+    }
 
     #[test]
     fn environment_mips_keep_mirror_and_do_not_change_uniform_energy() {

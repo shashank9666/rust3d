@@ -153,6 +153,7 @@ impl SceneActorKind {
                 room_probe_visibility: false,
                 room_extended_bounces: false,
                 room_reflection_depth: false,
+                room_reflection_high_detail: false,
                 unbound: false,
                 priority: 0.0,
                 blend_weight: 1.0,
@@ -1234,6 +1235,8 @@ pub struct VolumeSettings {
     pub(crate) room_extended_bounces: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) room_reflection_depth: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) room_reflection_high_detail: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub unbound: bool,
     #[serde(default)]

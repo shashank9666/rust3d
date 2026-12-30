@@ -1331,10 +1331,17 @@ impl Editor {
                         .on_hover_text("Uses visible Static Sky Lights. Solid geometry blocks the sky; rebuild room lighting after changes.");
                     changed |= sky_control.changed();
                     let reflection_control = ui.checkbox(&mut volume.room_reflection_depth, "Depth-Corrected Reflections (Experimental)")
-                        .on_hover_text("Records static probe hit distances for improved glossy parallax, including off-screen objects. Rebuild room lighting.");
+                        .on_hover_text("Records static radiance and hit distances for improved glossy parallax, including off-screen objects. Rebuild room lighting.");
                     changed |= reflection_control.changed();
                     #[cfg(test)]
                     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-room-reflection-depth"), reflection_control.rect));
+                    if volume.room_reflection_depth {
+                        let high = ui.checkbox(&mut volume.room_reflection_high_detail, "High Detail Reflection Capture (64px)")
+                            .on_hover_text("Sharper reflection shape with stricter depth fallback; longer bake. Leave disabled for the established 32px mode.");
+                        changed |= high.changed();
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-room-reflection-high-detail"), high.rect));
+                    }
                     let extended_control = ui.checkbox(&mut volume.room_extended_bounces, "Extended Diffuse Bounces (Experimental)")
                         .on_hover_text("Allows up to four surface reflections instead of two. Longer CPU bake; no added GPU passes. Rebuild room lighting.");
                     changed |= extended_control.changed();

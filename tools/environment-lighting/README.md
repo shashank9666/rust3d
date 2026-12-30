@@ -265,3 +265,29 @@ GPU radiance payload and uniform size are unchanged.
 Set the optional `RUST3D_DEPTH_REFLECTION_QA` environment variable to a fresh
 output directory to retain all twelve native linear RGBA16F mirror witness
 frames (240x135) for before/after visual inspection.
+
+## Reflection resolution comparison
+
+The prior reflection depth result records the original 32px depth cube
+from commit 139a0e2. New high-detail depth bakes use 64px glossy resolution
+and a separate original 32px diffuse centre capture. The
+`reflection-resolution-classroom.json` and `reflection-resolution-sponza.json`
+configs enable high detail; the old reflection-depth configs keep 32px. Use a distinct
+output directory for each asset (`classroom-reflection-depth64-diffuse32`
+and `sponza-reflection-depth64-diffuse32`). The previous capture is the
+32px baseline; within the 64px A/B, rough-only Sponza must still produce
+identical box and depth-flag variants.
+
+The optional RUST3D_DEPTH_REFLECTION_QA output now also writes the
+32px comparison frames and independent binary analytic coverage masks.
+Run the same native offscreen regression with a new output folder,
+then use `compare_reflection_resolution.py --base <capture-root>
+--witness <fresh-witness-folder> --output <report.json>`. The audit
+uses the same fixed display gains and Cycles references, and computes
+linear-red-threshold silhouette intersection/union and mismatch counts.
+No new or modified scene assets.
+
+Final high-detail comparison: 10,208 -> 4,736 mask errors. The real-scene
+overall fixed-gain reference error was mixed (Classroom 13.0085 -> 13.2280;
+Sponza 17.4330 -> 17.4292), so high detail is opt-in, not the 32px default.
+[Recorded results](reflection-resolution-results.json).

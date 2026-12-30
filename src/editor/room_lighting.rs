@@ -33,6 +33,7 @@ struct Inputs<'a> {
     visibility_rooms: Vec<bool>,
     extended_rooms: Vec<bool>,
     depth_rooms: Vec<bool>,
+    hires_rooms: Vec<bool>,
     meshes: Vec<(usize, MeshInput<'a>)>,
     lights: Vec<Light>,
     live_key: u64,
@@ -79,7 +80,7 @@ pub(crate) fn run_headless_room_bake(project_path: &std::path::Path) -> Result<(
     let cache_key = inputs.cache_key(&editor.project.root, &editor.project.assets);
     let geometry = inputs.meshes.into_iter().map(|(_, mesh)| mesh).collect::<Vec<_>>();
     let start = std::time::Instant::now();
-    let mut probes = room_light::bake_spatial(&inputs.bounds, &geometry, &inputs.lights, &inputs.room_sky, &inputs.spatial_rooms, &inputs.extended_rooms, &inputs.depth_rooms)?;
+    let mut probes = room_light::bake_spatial(&inputs.bounds, &geometry, &inputs.lights, &inputs.room_sky, &inputs.spatial_rooms, &inputs.extended_rooms, &inputs.depth_rooms, &inputs.hires_rooms)?;
     for (probe, enabled) in probes.probes.iter_mut().zip(inputs.visibility_rooms) {
         if !enabled { probe.visibility = None; }
     }
@@ -108,6 +109,7 @@ impl Editor {
         let mut visibility_rooms = Vec::new();
         let mut extended_rooms = Vec::new();
         let mut depth_rooms = Vec::new();
+        let mut hires_rooms = Vec::new();
         for (i, a) in self
             .project
             .actors
@@ -131,6 +133,7 @@ impl Editor {
                 visibility_rooms.push(volume.room_spatial_diffuse && volume.room_probe_visibility);
                 extended_rooms.push(volume.room_extended_bounces);
                 depth_rooms.push(volume.room_reflection_depth);
+                hires_rooms.push(volume.room_reflection_depth && volume.room_reflection_high_detail);
                 bounds.push(Bounds {
                     centre: a.position,
                     half: volume.size * a.effective_scale() * 0.5,
@@ -254,8 +257,12 @@ impl Editor {
             for &enabled in &extended_rooms { hash.integer(u64::from(enabled)); }
         }
         if depth_rooms.contains(&true) {
-            hash.integer(0x5245464c_44455031);
+            hash.integer(0x5245464c_44455031); // existing 32px depth mode
             for &enabled in &depth_rooms { hash.integer(u64::from(enabled)); }
+        }
+        if hires_rooms.contains(&true) {
+            hash.integer(0x5245464c_48523131);
+            for &enabled in &hires_rooms { hash.integer(u64::from(enabled)); }
         }
         Ok(Some(Inputs {
             bounds,
@@ -264,6 +271,7 @@ impl Editor {
             visibility_rooms,
             extended_rooms,
             depth_rooms,
+            hires_rooms,
             meshes,
             lights,
             live_key: hash.finish(),
@@ -323,6 +331,7 @@ impl Editor {
         let visibility_rooms = inputs.visibility_rooms;
         let extended_rooms = inputs.extended_rooms;
         let depth_rooms = inputs.depth_rooms;
+        let hires_rooms = inputs.hires_rooms;
         let lights = inputs.lights;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
@@ -336,7 +345,7 @@ impl Editor {
                         tint: *tint,
                     })
                     .collect::<Vec<_>>();
-                let probes = room_light::bake_spatial(&bounds, &geometry, &lights, &room_sky, &spatial_rooms, &extended_rooms, &depth_rooms).map(|mut set| {
+                let probes = room_light::bake_spatial(&bounds, &geometry, &lights, &room_sky, &spatial_rooms, &extended_rooms, &depth_rooms, &hires_rooms).map(|mut set| {
                     for (probe, enabled) in set.probes.iter_mut().zip(visibility_rooms) {
                         if !enabled { probe.visibility = None; }
                     }
@@ -449,7 +458,7 @@ fn room_bake_options_reopen_and_invalidate_cache_when_edited() -> Result<()> {
     let Some(SceneActor::Volume(volume)) = &mut app.project.actors[room].scene else { unreachable!() };
     volume.room_lighting = true;
     let legacy_json = serde_json::to_value(*volume)?;
-    assert!(legacy_json.get("room_sky").is_none() && legacy_json.get("room_spatial_diffuse").is_none() && legacy_json.get("room_extended_bounces").is_none() && legacy_json.get("room_reflection_depth").is_none());
+    assert!(legacy_json.get("room_sky").is_none() && legacy_json.get("room_spatial_diffuse").is_none() && legacy_json.get("room_extended_bounces").is_none() && legacy_json.get("room_reflection_depth").is_none() && legacy_json.get("room_reflection_high_detail").is_none());
     app.selected_actor = Some(room);
     let ctx = egui::Context::default();
     let draw = |app: &mut Editor, events| {
@@ -517,9 +526,25 @@ fn room_bake_options_reopen_and_invalidate_cache_when_edited() -> Result<()> {
     }
     assert_eq!(app.room_lighting_inputs()?.unwrap().depth_rooms, [true]);
     assert_ne!(config(&app)?.1, before_depth);
+    let before_hires = config(&app)?.1;
+    assert_eq!(app.room_lighting_inputs()?.unwrap().hires_rooms, [false]);
+    draw(&mut app, vec![]);
+    let pos = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("test-room-reflection-high-detail")))
+        .context("High detail reflection control must be visible")?.center();
+    for pressed in [true, false] {
+        draw(&mut app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE }]);
+    }
+    assert_eq!(app.room_lighting_inputs()?.unwrap().hires_rooms, [true]);
+    assert_ne!(config(&app)?.1, before_hires);
+    // Switching back to 32px restores the exact previous cache identity.
+    let Some(SceneActor::Volume(v)) = &mut app.project.actors[room].scene else { unreachable!() };
+    v.room_reflection_high_detail = false;
+    assert_eq!(config(&app)?.1, before_hires);
+    let Some(SceneActor::Volume(v)) = &mut app.project.actors[room].scene else { unreachable!() };
+    v.room_reflection_high_detail = true;
     assert!(app.save());
     let loaded = Project::open_existing(&app.project.root)?;
-    assert!(matches!(loaded.actors[room].scene, Some(SceneActor::Volume(v)) if v.room_lighting && v.room_sky && v.room_spatial_diffuse && v.room_probe_visibility && v.room_extended_bounces && v.room_reflection_depth));
+    assert!(matches!(loaded.actors[room].scene, Some(SceneActor::Volume(v)) if v.room_lighting && v.room_sky && v.room_spatial_diffuse && v.room_probe_visibility && v.room_extended_bounces && v.room_reflection_depth && v.room_reflection_high_detail));
     app.project.actors[sky].visible = false;
     assert_eq!(config(&app)?.0, [Vec3::ZERO]);
     assert_ne!(config(&app)?.1, spatial);

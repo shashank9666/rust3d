@@ -417,7 +417,7 @@ fn spatial_fixture() -> Result<(ProbeSet, ProbeSet)> {
     let local = Light::from_actor(SceneActor::PointLight(light), pose).unwrap();
     let legacy = bake(&bounds, &inputs, &[local])?;
     let local = Light::from_actor(SceneActor::PointLight(light), pose).unwrap();
-    let spatial = bake_spatial(&bounds, &inputs, &[local], &[], &[true, true], &[], &[])?;
+    let spatial = bake_spatial(&bounds, &inputs, &[local], &[], &[true, true], &[], &[], &[])?;
     Ok((legacy, spatial))
 }
 
@@ -591,9 +591,9 @@ fn extended_diffuse_matches_emissive_cavity_series_and_sealed_room() -> Result<(
     ];
     mesh.uvs = vec![TexCoords::default(); 72];
     let inputs = [MeshInput { mesh: &mesh, world: Mat4::IDENTITY, tint: Vec3::ONE }];
-    let legacy = bake_spatial(&bounds, &inputs, &[], &[], &[], &[], &[])?;
-    let disabled = bake_spatial(&bounds, &inputs, &[], &[], &[], &[false, false], &[])?;
-    let extended = bake_spatial(&bounds, &inputs, &[], &[], &[], &[true, true], &[])?;
+    let legacy = bake_spatial(&bounds, &inputs, &[], &[], &[], &[], &[], &[])?;
+    let disabled = bake_spatial(&bounds, &inputs, &[], &[], &[], &[false, false], &[], &[])?;
+    let extended = bake_spatial(&bounds, &inputs, &[], &[], &[], &[true, true], &[], &[])?;
     for i in 0..2 {
         assert_eq!(legacy.probes[i].sh, disabled.probes[i].sh);
         assert_eq!(legacy.probes[i].mips, disabled.probes[i].mips);
@@ -611,7 +611,7 @@ fn extended_diffuse_matches_emissive_cavity_series_and_sealed_room() -> Result<(
         assert!(set.probes[1].sh.iter().flatten().all(|&v| v == 0.));
         assert!(set.probes[1].mips.iter().flat_map(|(_,v)| v.chunks_exact(4)).all(|rgba| rgba[..3] == [0,0,0]));
     }
-    assert!(bake_spatial(&bounds, &inputs, &[], &[], &[], &[true], &[]).is_err());
+    assert!(bake_spatial(&bounds, &inputs, &[], &[], &[], &[true], &[], &[]).is_err());
     Ok(())
 }
 
@@ -670,13 +670,31 @@ fn depth_corrected_room_probe_recovers_offscreen_reflection() -> Result<()> {
     let mut max_old=0_f32;
     let mut min_new=f32::INFINITY;
     let mut count=0;
+    let mut low_counts=[0usize;2]; // intersection and union
+    let mut high_counts=[0usize;2];
+    let mut low_mismatch=0usize;
+    let mut high_mismatch=0usize;
     for layout in 0..2 {
         let world=if layout==0 { Mat4::IDENTITY } else { Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2) };
         let b=Bounds { centre:world.transform_point3(bounds.centre),
             half:if layout==0 { bounds.half } else { Vec3::new(bounds.half.y,bounds.half.x,bounds.half.z) } };
         let inputs=[MeshInput{mesh:&shell,world,tint:Vec3::ONE},MeshInput{mesh:&card,world,tint:Vec3::ONE}];
-        let mut corrected=bake_spatial(&[b],&inputs,&[],&[],&[],&[],&[true])?;
+        let mut corrected=bake_spatial(&[b],&inputs,&[],&[],&[],&[],&[true],&[true])?;
         assert!(corrected.probes[0].reflection_depth);
+        assert_eq!(corrected.probes[0].edge(),HIGH_EDGE);
+        let low=Arc::new(trace::bake_reflection_resolution(&[b],&inputs,EDGE)?);
+        assert_eq!(low.probes[0].edge(),EDGE);
+        assert_eq!(corrected.probes[0].sh,low.probes[0].sh,"high-res reflection must not change centre diffuse coefficients");
+        // Mixed 32/64 textures must retain the old probe's base level.
+        let copy = |p: &Probe, bounds| Probe {
+            bounds, sh:p.sh, spatial:p.spatial.clone(), sample_origins:p.sample_origins,
+            visibility:p.visibility.clone(), reflection_depth:p.reflection_depth,
+            mips:p.mips.clone(),
+        };
+        let mixed=Arc::new(ProbeSet{probes:vec![
+            copy(&low.probes[0],b),
+            copy(&corrected.probes[0],Bounds{centre:b.centre+Vec3::X*25.,half:Vec3::ONE}),
+        ]});
         let dir=tempfile::tempdir()?;
         let cache=dir.path().join("reflection.re5cache");
         corrected.save(&cache,53)?;
@@ -713,11 +731,57 @@ fn depth_corrected_room_probe_recovers_offscreen_reflection() -> Result<()> {
             let projected=card.vertices.iter().map(|v|clip.project_point3(world.transform_point3(Vec3::from_array(v.position)))).collect::<Vec<_>>();
             assert!([0,1].iter().any(|&axis|projected.iter().all(|p|p[axis]>1.) || projected.iter().all(|p|p[axis] < -1.)),
                 "source must be entirely offscreen: {projected:?}");
+            view.set_room_lighting(Some(low.clone()));
+            let low_pixels=capture(&mut view,&cam,&mirror_gpu,&mut staging)?;
+            if x==0.9 {
+                view.set_room_lighting(Some(mixed.clone()));
+                let mixed_pixels=capture(&mut view,&cam,&mirror_gpu,&mut staging)?;
+                let max_diff = low_pixels.chunks_exact(2).zip(mixed_pixels.chunks_exact(2))
+                    .map(|(a,b)|(half(u16::from_le_bytes(a.try_into().unwrap()))-half(u16::from_le_bytes(b.try_into().unwrap()))).abs())
+                    .fold(0_f32,f32::max);
+                eprintln!("Mixed 32/64 probe max linear change {max_diff}");
+                assert!(max_diff<0.002,"legacy 32px depth/radiance lookup shifted in mixed texture");
+            }
             view.set_room_lighting(Some(enhanced.clone()));
             let b=capture(&mut view,&cam,&mirror_gpu,&mut staging)?;
+            // Intersect each camera ray with the analytically known planar
+            // mirror and the rectangular emitter. Compare coverage at a
+            // fixed linear threshold; no reference fitted to either bake.
+            let unproject=clip.inverse();
+            let to_local=world.inverse();
+            let mut truth=Vec::with_capacity((size[0]*size[1]) as usize);
+            for row in 0..size[1] { for col in 0..size[0] {
+                let ndc=Vec3::new(2.*(col as f32+0.5)/size[0] as f32-1.,
+                    1.-2.*(row as f32+0.5)/size[1] as f32,0.5);
+                let direction=(to_local.transform_point3(unproject.project_point3(ndc))-eye).normalize();
+                let t=(0.018-eye.y)/direction.y;
+                let hit=eye+t*direction;
+                let reflected=Vec3::new(direction.x,-direction.y,direction.z);
+                let travel=(source.z-hit.z)/reflected.z;
+                let q=hit+reflected*travel;
+                truth.push(t>0. && travel>0. && (hit.x-0.9).abs()<0.58 && hit.z.abs()<0.58
+                    && (q.x-source.x).abs()<0.38 && (q.y-source.y).abs()<0.38);
+            }}
+            let stats=|data:&[u8]| {
+                let mut out=[0usize;3];
+                for (rgba,&expected) in data.chunks_exact(8).zip(&truth) {
+                    let observed=half(u16::from_le_bytes([rgba[0],rgba[1]]))>0.5;
+                    out[0]+=usize::from(observed && expected);
+                    out[1]+=usize::from(observed || expected);
+                    out[2]+=usize::from(observed != expected);
+                }
+                out
+            };
+            let low_stats=stats(&low_pixels); let high_stats=stats(&b);
+            for i in 0..2 { low_counts[i]+=low_stats[i]; high_counts[i]+=high_stats[i]; }
+            low_mismatch+=low_stats[2]; high_mismatch+=high_stats[2];
+            eprintln!("Analytic silhouette layout {layout}, camera {x}: 32px mismatch {}, 64px mismatch {}; IoU {:.4} -> {:.4}",
+                low_stats[2],high_stats[2],low_stats[0] as f32/low_stats[1] as f32,high_stats[0] as f32/high_stats[1] as f32);
             if let Some(path) = &output {
                 std::fs::write(path.join(format!("layout-{layout}-camera-{count}-box.rgba16f")), &a)?;
                 std::fs::write(path.join(format!("layout-{layout}-camera-{count}-depth.rgba16f")), &b)?;
+                std::fs::write(path.join(format!("layout-{layout}-camera-{count}-depth32.rgba16f")), &low_pixels)?;
+                std::fs::write(path.join(format!("layout-{layout}-camera-{count}-truth.mask")), truth.iter().map(|&v|u8::from(v)).collect::<Vec<_>>())?;
             }
             let a=center(&a); let b=center(&b);
             eprintln!("Offscreen layout {layout}, camera {x}: box {a:?}, depth {b:?}");
@@ -752,5 +816,8 @@ fn depth_corrected_room_probe_recovers_offscreen_reflection() -> Result<()> {
         }
     }
     eprintln!("{count} offscreen reflection witnesses, maximum box red {max_old:.4}, minimum depth red {min_new:.4}");
+    eprintln!("Aggregate analytic silhouette: 32px mismatch {low_mismatch}, 64px {high_mismatch}; IoU {:.4} -> {:.4}",
+        low_counts[0] as f32/low_counts[1] as f32, high_counts[0] as f32/high_counts[1] as f32);
+    assert!(high_mismatch < low_mismatch, "higher-resolution capture must improve analytic silhouette coverage");
     Ok(())
 }

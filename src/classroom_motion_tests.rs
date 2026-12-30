@@ -43,6 +43,8 @@ struct RoomBake {
     extended_bounces: bool,
     #[serde(default)]
     reflection_depth: bool,
+    #[serde(default)]
+    high_detail_reflections: bool,
 }
 
 #[derive(Deserialize)]
@@ -168,7 +170,7 @@ fn native_classroom_motion_capture() -> Result<()> {
             &[Vec3::splat(room.sky_strength)],
             &[room.spatial_diffuse],
             room.geometry_aware.unwrap_or(true),
-            room.prior_spatial, &[room.extended_bounces], &[room.reflection_depth],
+            room.prior_spatial, &[room.extended_bounces], &[room.reflection_depth], &[room.high_detail_reflections],
         )?;
         if room.disable_probe_visibility {
             for probe in &mut probes.probes { probe.visibility = None; }
@@ -182,7 +184,7 @@ fn native_classroom_motion_capture() -> Result<()> {
                 &[MeshInput { mesh: &model, world: Mat4::IDENTITY, tint: Vec3::ONE }],
                 &[Light::from_actor(spot, pose).context("Expected a bakeable spotlight")?],
                 &[Vec3::splat(room.sky_strength)], &[room.spatial_diffuse],
-                room.geometry_aware.unwrap_or(true), room.prior_spatial, &[false], &[room.reflection_depth],
+                room.geometry_aware.unwrap_or(true), room.prior_spatial, &[false], &[room.reflection_depth], &[room.high_detail_reflections],
             )?;
             if room.disable_probe_visibility {
                 for probe in &mut legacy.probes { probe.visibility = None; }

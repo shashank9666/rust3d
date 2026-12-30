@@ -1,4 +1,4 @@
-use super::{DiffuseGrid, ProbeSet, SampleOrigins, VisibilityGrid, EDGE, MAX, MIPS};
+use super::{DiffuseGrid, ProbeSet, SampleOrigins, VisibilityGrid, MAX};
 use bytemuck::{Pod, Zeroable};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
@@ -116,7 +116,8 @@ impl Gpu {
         let texture = if let Some(set) = &probes {
             let count = set.probes.len() as u32;
             data.count[0] = count;
-            let texture = make_cube_array(device, EDGE, count, MIPS);
+            let max_edge = set.probes.iter().map(|p| p.edge()).max().unwrap_or(1);
+            let texture = make_cube_array(device, max_edge, count, max_edge.ilog2()+1);
             for (slot, probe) in set.probes.iter().enumerate() {
                 let uniforms = &mut data.probes[slot];
                 let mode = f32::from(probe.spatial.is_some()) + f32::from(probe.sample_origins.is_some()) + f32::from(probe.visibility.is_some());
@@ -125,7 +126,11 @@ impl Gpu {
                 if let Some(origins) = probe.sample_origins {
                     uniforms.sample_origins = origins;
                 }
-                uniforms.high = probe.bounds.max().extend(f32::from(probe.reflection_depth)).to_array();
+                // A 32px probe in a 64px array starts at mip 1. Never sample
+                // its unused mip 0, including the radial depth query.
+                let mip_offset = max_edge.ilog2() - probe.edge().ilog2();
+                let reflection_mode = u32::from(probe.reflection_depth) + 2*mip_offset;
+                uniforms.high = probe.bounds.max().extend(reflection_mode as f32).to_array();
                 uniforms.diffuse_sh = probe.sh;
                 if let Some(grid) = &probe.spatial {
                     uniforms.spatial_sh = **grid;
@@ -134,7 +139,7 @@ impl Gpu {
                     queue.write_texture(
                         wgpu::TexelCopyTextureInfo {
                             texture: &texture,
-                            mip_level: i as u32,
+                            mip_level: i as u32 + mip_offset,
                             origin: wgpu::Origin3d {
                                 x: 0,
                                 y: 0,

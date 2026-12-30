@@ -496,3 +496,45 @@ GPU radiance payload and uniform size are unchanged. Previous 45-case
 white furnace and sealed-room native checks passed; 401 ordinary tests
 passed, zero failures (266 native/external fixtures ignored by default).
 [Recorded real environment result](../tools/environment-lighting/reflection-depth-results.json).
+
+### RN-11 follow-up: higher-detail reflection silhouette
+
+The optional High Detail Reflection Capture setting uses 64px radiance and
+radial-depth faces, retaining
+the 32px centre diffuse capture and existing spatial diffuse grid.
+Mixed-resolution array uploads preserve legacy mip coordinates, including
+nearest radial depth. Cache v6 carries per-probe size with strict bounds
+checks, legacy v1-v5 reads, and the enabled-only fingerprint upgrade.
+A parallel centre capture limits worker count to four without changing
+ray order. Existing 32px non-depth rooms and cached legacy modes are not
+upgraded until an opted-in bake requests it.
+
+A naive 64px-only upgrade was rejected: the 32px analytic silhouette's
+10,208 mismatched pixels became 11,173. Doubling the bounded depth steps,
+tightening the crossing tolerance with texel size and rejecting the
+foreground-as-wall fallback reduced errors to 4,736 across the same
+six native horizontal/vertical mirror views (53.6% fewer). Aggregate
+intersection-over-union rose from 0.7314 to 0.8636. Both mixed 32/64
+native witness checks saw zero difference in the 32px probe. All six
+off-screen marker centres, the roughness bypass, and SSR fallback still
+passed. The final bake path isolates the original diffuse coefficients
+so increased glossy resolution does not silently relight the scene.
+
+Reference: [Epic reflection capture resolution](https://dev.epicgames.com/documentation/unreal-engine/rendering-settings-in-the-unreal-engine-project-settings).
+RN-11 remains open for robust dynamic/SSR geometry, temporal aliasing,
+thin silhouette disocclusion and representative performance.
+
+Final imported-scene run isolated centre diffuse coefficients (identical
+to the 32px bake). With identical source assets, camera, lights and fixed
+display gains, Sponza mean reference error was essentially unchanged
+17.4330 -> 17.4292; high-detail depth/box variants were byte identical
+because every surface is rough. Classroom global mean error increased
+13.0085 -> 13.2280 (1.69%). This confirms the analytic silhouette improvement
+does not imply better whole-image fidelity across all assets. Therefore
+64px is a separate opt-in checkbox, and existing 32px depth mode keeps its
+exact cache identity. Final CPU bakes 47.54 s Sponza, 27.79 s Classroom,
+versus previous 28.51 s / 18.88 s. No GPU FPS claim. The native Details option, save/reopen and 32px key
+restoration passed. Mixed-resolution cache rejection, parallel ray order,
+sealed-room probe behavior and all 403 ordinary tests passed.
+
+[Recorded native and analytic results](../tools/environment-lighting/reflection-resolution-results.json).

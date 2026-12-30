@@ -1,4 +1,4 @@
-use super::{cube::Cube, validate_bounds, Bounds, Probe, ProbeSet, EDGE};
+use super::{cube::Cube, validate_bounds, Bounds, Probe, ProbeSet, EDGE, HIGH_EDGE};
 use crate::{
     light_bake::Fingerprint,
     mesh::{Material, Mesh, TextureMap, Wrap},
@@ -565,7 +565,7 @@ pub(crate) fn bake_with_sky(
     lights: &[Light],
     room_sky: &[Vec3],
 ) -> Result<ProbeSet> {
-    bake_spatial(bounds, inputs, lights, room_sky, &[], &[], &[])
+    bake_spatial(bounds, inputs, lights, room_sky, &[], &[], &[], &[])
 }
 
 pub(crate) fn bake_spatial(
@@ -576,8 +576,9 @@ pub(crate) fn bake_spatial(
     spatial_rooms: &[bool],
     extended_rooms: &[bool],
     depth_rooms: &[bool],
+    hires_rooms: &[bool],
 ) -> Result<ProbeSet> {
-    bake_impl(bounds, inputs, lights, SECONDARY_RAYS, room_sky, spatial_rooms, extended_rooms, depth_rooms,
+    bake_impl(bounds, inputs, lights, SECONDARY_RAYS, room_sky, spatial_rooms, extended_rooms, depth_rooms, hires_rooms,
         Placement::GeometryAware, &mut PlacementAudit::default())
 }
 
@@ -592,12 +593,13 @@ pub(crate) fn bake_spatial_comparison(
     prior_spatial: bool,
     extended_rooms: &[bool],
     depth_rooms: &[bool],
+    hires_rooms: &[bool],
 ) -> Result<(ProbeSet, PlacementAudit)> {
     let mut audit = PlacementAudit::default();
     let placement = if !geometry_aware { Placement::Fixed } else if prior_spatial {
         Placement::PriorGeometryAware
     } else { Placement::GeometryAware };
-    let probes = bake_impl(bounds, inputs, lights, SECONDARY_RAYS, room_sky, spatial_rooms, extended_rooms, depth_rooms,
+    let probes = bake_impl(bounds, inputs, lights, SECONDARY_RAYS, room_sky, spatial_rooms, extended_rooms, depth_rooms, hires_rooms,
         placement, &mut audit)?;
     Ok((probes, audit))
 }
@@ -609,8 +611,17 @@ pub(super) fn bake_with_secondary_rays(
     lights: &[Light],
     secondary_rays: u32,
 ) -> Result<ProbeSet> {
-    bake_impl(bounds, inputs, lights, secondary_rays, &[], &[], &[], &[],
+    bake_impl(bounds, inputs, lights, secondary_rays, &[], &[], &[], &[], &[],
         Placement::GeometryAware, &mut PlacementAudit::default())
+}
+
+#[cfg(test)]
+pub(super) fn bake_reflection_resolution(
+    bounds: &[Bounds], inputs: &[MeshInput<'_>], edge: u32,
+) -> Result<ProbeSet> {
+    ensure!(edge == EDGE || edge == HIGH_EDGE, "Unsupported reflection resolution");
+    bake_impl(bounds, inputs, &[], SECONDARY_RAYS, &[], &[], &[], &vec![true; bounds.len()],
+        &vec![edge == HIGH_EDGE; bounds.len()], Placement::GeometryAware, &mut PlacementAudit::default())
 }
 
 fn bake_impl(
@@ -622,9 +633,13 @@ fn bake_impl(
     spatial_rooms: &[bool],
     extended_rooms: &[bool],
     depth_rooms: &[bool],
+    hires_rooms: &[bool],
     placement: Placement,
     audit: &mut PlacementAudit,
 ) -> Result<ProbeSet> {
+    ensure!(hires_rooms.is_empty() || hires_rooms.len() == bounds.len(), "Invalid per-room reflection resolution flags");
+    ensure!(hires_rooms.iter().enumerate().all(|(i,&high)| !high || depth_rooms.get(i).copied().unwrap_or(false)),
+        "High detail reflection requires depth correction");
     ensure!(depth_rooms.is_empty() || depth_rooms.len() == bounds.len(),
         "Invalid per-room reflection depth flags");
     ensure!(extended_rooms.is_empty() || extended_rooms.len() == bounds.len(),
@@ -700,6 +715,7 @@ fn bake_impl(
             let sky = room_sky.get(i).copied().unwrap_or(Vec3::ZERO);
             let extended = extended_rooms.get(i).copied().unwrap_or(false);
             let reflection_depth = depth_rooms.get(i).copied().unwrap_or(false);
+            let depth_edge = if hires_rooms.get(i).copied().unwrap_or(false) { HIGH_EDGE } else { EDGE };
             let distance_scale = bounds.half.length() + 0.01;
             let evaluate = |origin, ray| {
                 let Some((p, n, color, glow)) = surface_hit(&bvh, bounds, origin, ray) else {
@@ -715,14 +731,18 @@ fn bake_impl(
                 let indirect = secondary_gather(&bvh, bounds, lights, p, n, secondary_rays, sky, extended);
                 (glow + color * (irradiance + indirect), depth)
             };
-            let mut distances = Vec::new();
-            let cap = Cube::capture(EDGE, |ray| {
-                let (rgb, depth) = evaluate(bounds.centre, ray);
-                if reflection_depth { distances.push(super::cube::to_f16(depth)); }
-                rgb
-            });
+            let (cap, distances) = if reflection_depth {
+                Cube::capture_with_distance(depth_edge, |ray| evaluate(bounds.centre, ray))
+            } else {
+                (Cube::capture(EDGE, |ray| evaluate(bounds.centre, ray).0), Vec::new())
+            };
             let capture = |edge, origin| Cube::capture(edge, |ray| evaluate(origin, ray).0);
-            let sh = cap.diffuse();
+            // Refining the glossy cube must not silently change the room
+            // irradiance sampling grid or its centre fallback. In hi-res
+            // mode gather the original 32px diffuse witness separately.
+            let sh = if reflection_depth && depth_edge != EDGE {
+                Cube::capture_with_distance(EDGE, |ray| evaluate(bounds.centre, ray)).0.diffuse()
+            } else { cap.diffuse() };
             let mut origins = [[0.; 4]; 8];
             let spatial = spatial_rooms.get(i).copied().unwrap_or(false).then(|| {
                 Box::new(std::array::from_fn(|corner| {

@@ -837,3 +837,53 @@ no movie export change. No frame-rate claim. More work remains on
 persistent actor IDs for moving repeated meshes, dynamic shadow and
 reflection history, character motion under moving cameras, temporal
 upscaling and GPU performance. Reference: [Epic temporal reconstruction](https://dev.epicgames.com/documentation/unreal-engine/temporal-super-resolution-in-unreal-engine).
+
+### RN-04 / RN-05 follow-up: moving-shadow reactive history
+
+The opt-in animated-object viewport TAA mode now retains a four-channel
+visibility signature from the actual lit beauty fragment (selected live
+directional, selected live spotlight, baked visibility and combined light
+visibility including contact shadows). MRT writes the signal alongside the
+HDR color without evaluating shadow maps a second time. The resolve
+reprojects it using the same depth/identity-validated taps and tracks its
+accumulated value with the color blend. Visibility disagreement reduces
+history weight between 0.035 and 0.17, so existing depth/identity matches
+cannot preserve an outdated cast shadow. Blended coverage still rejects
+history locally. Four-channel RGBA8 history and current signal add 12
+bytes/pixel, about 23.7 MiB at 1080p, only on a supported lit viewport with
+live shadow tracking; no added shadow rendering pass. Adapter texture and
+attachment limits are checked.
+
+The first version reduced shadow trail error but worsened camera-only
+shimmer on static geometry. The final version records visibility on static
+frames but applies rejection only when instance transform/mesh revisions
+change, plus an eight-render settling tail. This preserves camera-only
+AA. Ordinary capture, stationary AA, MSAA and movie export do not use
+this extra target. Existing lighting edits/camera cuts still invalidate
+history.
+
+Native Quadro P1000 Vulkan, fixed camera and 20 independently moving
+casters: compare legacy and reactive TAA against fresh unjittered 1x
+renders of identical frames. On the wall receiver, directional red-channel
+absolute error 443,116 to 40,736 (90.8% lower) and spotlight on a tilted
+receiver 760,982 to 364,781 (52.1% lower); both dark and bright trails
+improved. The first beauty frame was identical, and stopping the caster
+retained the settling tail. The prior unlit camera/rigid/disocclusion and
+deformed-model pathways retain their existing behavior.
+
+On the unchanged 606,026-triangle Classroom and 227,326-triangle Sponza
+assets, a moving geometric blocker in the original spotlight beam was
+checked against fresh per-frame reference renders at 480x270; excluding
+the entire projected blocker envelope, full RGB absolute receiver error
+fell 390,540 to 303,462 (22.3%) and 1,931,829 to 518,213 (73.2%).
+Camera-only static geometry captures: all 32 reprojected frames matched
+the preceding baseline byte-for-byte after motion gating. Four raw HDR
+frames with TAA off also matched. See [measurements](../tools/environment-lighting/shadow-taa-results.json).
+This is error relative to the same engine's fresh shading, not a
+path-traced ground truth or universal visual quality score. The change
+reduces temporal lighting trails; it does not improve raw shadow
+resolution, add a moving light's temporal history, denoise fog or add a
+ray-traced reflection. Contact-only motion, more error cases, real
+frame-time/VRAM measurement and dynamic reflection/GI history remain open.
+
+Reference: [Epic shadowing](https://dev.epicgames.com/documentation/unreal-engine/shadowing-in-unreal-engine) and [temporal reconstruction](https://dev.epicgames.com/documentation/unreal-engine/temporal-super-resolution-in-unreal-engine).

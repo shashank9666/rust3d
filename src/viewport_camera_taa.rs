@@ -12,6 +12,7 @@ struct Params {
     previous_forward:vec4f,
     gate:vec4f,
     control:vec4f, // history valid, previous world pixel size per depth / ortho, orthographic, transparent mask enabled
+    flags:vec4f, // current signature, previous signature, moving-caster rejection
 };
 @group(0) @binding(0) var<uniform> params:Params;
 @group(0) @binding(1) var current:texture_2d<f32>;
@@ -24,67 +25,74 @@ struct Params {
 struct Row { previous_from_current:mat4x4f, identity:vec4u };
 @group(0) @binding(8) var<storage,read> rows:array<Row>;
 @group(0) @binding(9) var previous_deformed:texture_2d<f32>;
+@group(0) @binding(10) var current_visibility:texture_2d<f32>;
+@group(0) @binding(11) var history_visibility:texture_2d<f32>;
 @vertex fn vs(@builtin(vertex_index) i:u32)->@builtin(position) vec4f{
     return vec4f(f32((i<<1u)&2u)*2.-1., f32(i&2u)*2.-1.,0.,1.);
 }
 struct Out {@location(0) color:vec4f,@location(1) linear_depth:f32,@location(2) identity:u32};
+struct ShadowOut {@location(0) color:vec4f,@location(1) linear_depth:f32,@location(2) identity:u32,@location(3) visibility:vec4f};
 fn inside(q:vec2i)->bool {
     let lo=vec2i(params.gate.xy);
     return all(q>=lo)&&all(q<lo+vec2i(params.gate.zw));
 }
-@fragment fn fs(@builtin(position) frag:vec4f)->Out {
+fn resolve(frag:vec4f)->ShadowOut {
     let q=vec2i(frag.xy);
     let color=textureLoad(current,q,0);
+    var visibility=vec4f(1.);
+    if params.flags.x>0.5{visibility=textureLoad(current_visibility,q,0);}
     let z=textureLoad(depth,q,0);
-    if !inside(q)||z>=1. {return Out(color,0.,0u);}
+    if !inside(q)||z>=1. {return ShadowOut(color,0.,0u,visibility);}
     // No reliable single depth exists through glass. Reject the visible
     // coverage and one neighboring pixel; depth zero also invalidates
     // subsequent frames that reveal previously translucent pixels.
     if params.control.w>0.5 {
         for(var y=-1;y<=1;y+=1){for(var x=-1;x<=1;x+=1){
             let p=q+vec2i(x,y);
-            if inside(p)&&textureLoad(transparent_mask,p,0).r>0.5{return Out(color,0.,0u);}
+            if inside(p)&&textureLoad(transparent_mask,p,0).r>0.5{return ShadowOut(color,0.,0u,visibility);}
         }}
     }
     let uv=(frag.xy-params.gate.xy)/params.gate.zw;
     let world_h=params.current_inverse*vec4f(uv.x*2.-1.,1.-uv.y*2.,z,1.);
-    if abs(world_h.w)<1e-8 {return Out(color,0.,0u);}
+    if abs(world_h.w)<1e-8 {return ShadowOut(color,0.,0u,visibility);}
     let world=world_h.xyz/world_h.w;
     let linear=dot(world-params.current_eye.xyz,params.current_forward.xyz);
     let row=textureLoad(current_id,q,0).r;
-    if row==0u||row>=arrayLength(&rows){return Out(color,0.,0u);}
+    if row==0u||row>=arrayLength(&rows){return ShadowOut(color,0.,0u,visibility);}
     let identity=rows[row].identity.x;
-    if identity==0u{return Out(color,0.,0u);}
-    if linear<=0.||params.control.x<=0.5 {return Out(color,max(linear,0.),identity);}
+    if identity==0u{return ShadowOut(color,0.,0u,visibility);}
+    if linear<=0.||params.control.x<=0.5 {return ShadowOut(color,max(linear,0.),identity,visibility);}
     var previous_world=(rows[row].previous_from_current*vec4f(world,1.)).xyz;
     // A changed deformation needs an actual previous vertex sample.
-    if rows[row].identity.y==2u{return Out(color,linear,identity);}
+    if rows[row].identity.y==2u{return ShadowOut(color,linear,identity,visibility);}
     if rows[row].identity.y==1u{
         let deformed=textureLoad(previous_deformed,q,0);
-        if u32(deformed.w)!=row{return Out(color,linear,identity);}
+        if u32(deformed.w)!=row{return ShadowOut(color,linear,identity,visibility);}
         previous_world=(rows[row].previous_from_current*vec4f(deformed.xyz,1.)).xyz;
     }
     let clip=params.previous*vec4f(previous_world,1.);
-    if clip.w<=1e-6 {return Out(color,linear,identity);}
+    if clip.w<=1e-6 {return ShadowOut(color,linear,identity,visibility);}
     let ndc=clip.xyz/clip.w;
-    if ndc.z<0.||ndc.z>=1.||any(abs(ndc.xy)>=vec2f(1.)){return Out(color,linear,identity);}
+    if ndc.z<0.||ndc.z>=1.||any(abs(ndc.xy)>=vec2f(1.)){return ShadowOut(color,linear,identity,visibility);}
     let expected=dot(previous_world-params.previous_eye.xyz,params.previous_forward.xyz);
-    if expected<=0. {return Out(color,linear,identity);}
+    if expected<=0. {return ShadowOut(color,linear,identity,visibility);}
     let hp=params.gate.xy+(vec2f(ndc.x,-ndc.y)*0.5+0.5)*params.gate.zw-0.5;
     let lo=vec2i(floor(hp));let f=fract(hp);
     // World-space depth agreement, not nonlinear hardware-depth tolerance.
     let footprint=params.control.y*select(expected,1.,params.control.z>0.5);
     let tolerance=max(0.008,expected*0.0015+footprint*0.85);
-    var old=vec3f(0.);var weight=0.;
+    var old=vec3f(0.);var old_visibility=vec4f(0.);var weight=0.;
     for(var y=0;y<2;y+=1){for(var x=0;x<2;x+=1){
         let p=lo+vec2i(x,y);
         if !inside(p){continue;}
         let pd=textureLoad(history_depth,p,0).r;
         if pd<=0.||abs(pd-expected)>tolerance||textureLoad(history_id,p,0).r!=identity{continue;}
         let w=select(1.-f.x,f.x,x==1)*select(1.-f.y,f.y,y==1);
-        old+=textureLoad(history,p,0).rgb*w;weight+=w;
+        old+=textureLoad(history,p,0).rgb*w;
+        if params.flags.y>0.5{old_visibility+=textureLoad(history_visibility,p,0)*w;}
+        weight+=w;
     }}
-    if weight<0.15{return Out(color,linear,identity);}
+    if weight<0.15{return ShadowOut(color,linear,identity,visibility);}
     old/=weight;
     // Exclude radiance outside the current 3x3 neighborhood. This rejects
     // newly exposed colors and constrains view-dependent shading changes.
@@ -97,9 +105,22 @@ fn inside(q:vec2i)->bool {
     }}
     old=clamp(old,low,high);
     let shift=length(hp-vec2f(q));
-    let blend=0.80*clamp(weight,0.,1.)*(1.-smoothstep(3.,20.,shift));
-    return Out(vec4f(mix(color.rgb,old,blend),color.a),linear,identity);
+    var blend=0.80*clamp(weight,0.,1.)*(1.-smoothstep(3.,20.,shift));
+    // Compare the accumulated visibility, not just last frame's raw shadow:
+    // a slow moving penumbra otherwise builds a long-lived lighting trail.
+    if params.flags.y>0.5 {
+        old_visibility/=weight;
+        let d=abs(old_visibility-visibility);
+        let change=max(max(d.x,d.y),max(d.z,d.w));
+        if params.flags.z>0.5{blend*=1.-smoothstep(0.035,0.17,change);}
+        visibility=mix(visibility,old_visibility,blend);
+    }
+    return ShadowOut(vec4f(mix(color.rgb,old,blend),color.a),linear,identity,visibility);
 }
+@fragment fn fs(@builtin(position) frag:vec4f)->Out {
+    let r=resolve(frag); return Out(r.color,r.linear_depth,r.identity);
+}
+@fragment fn fs_shadow(@builtin(position) frag:vec4f)->ShadowOut {return resolve(frag);}
 "#;
 
 #[derive(Clone,Copy)]
@@ -175,6 +196,7 @@ pub(super) struct History {
     deformation:Option<Deformation>,
     deformation_supported:bool,
     empty_deformation:wgpu::TextureView,
+    pub(super) shadow_track:Option<ShadowTrack>,
     pub(super) phase:usize,
     pub(super) reused:bool,
     #[cfg(test)] pub(super) deformed_rows:usize,
@@ -190,11 +212,11 @@ impl History {
         let layout=device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor{label:Some("camera TAA inputs"),
             entries:&[wgpu::BindGroupLayoutEntry{binding:0,visibility:wgpu::ShaderStages::FRAGMENT,count:None,
                 ty:wgpu::BindingType::Buffer{ty:wgpu::BufferBindingType::Uniform,has_dynamic_offset:false,
-                    min_binding_size:wgpu::BufferSize::new(14*16)}},
+                    min_binding_size:wgpu::BufferSize::new(15*16)}},
                 tex(1,float),tex(2,wgpu::TextureSampleType::Depth),tex(3,float),tex(4,float),tex(5,float),
                 tex(6,wgpu::TextureSampleType::Uint),tex(7,wgpu::TextureSampleType::Uint),
                 wgpu::BindGroupLayoutEntry{binding:8,visibility:wgpu::ShaderStages::FRAGMENT,count:None,
-                    ty:wgpu::BindingType::Buffer{ty:wgpu::BufferBindingType::Storage{read_only:true},has_dynamic_offset:false,min_binding_size:wgpu::BufferSize::new(80)}},tex(9,float)]});
+                    ty:wgpu::BindingType::Buffer{ty:wgpu::BufferBindingType::Storage{read_only:true},has_dynamic_offset:false,min_binding_size:wgpu::BufferSize::new(80)}},tex(9,float),tex(10,float),tex(11,float)]});
         let pipeline_layout=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{
             label:Some("camera TAA"),bind_group_layouts:&[&layout],push_constant_ranges:&[]});
         let pipeline=device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{
@@ -205,7 +227,7 @@ impl History {
                     format,blend:None,write_mask:wgpu::ColorWrites::ALL}))}),
             primitive:Default::default(),depth_stencil:None,multisample:Default::default(),multiview:None,cache:None});
         let uniform=device.create_buffer(&wgpu::BufferDescriptor{label:Some("camera TAA matrices"),
-            size:14*16,usage:wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
+            size:15*16,usage:wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
         let mask=device.create_texture(&wgpu::TextureDescriptor{
             label:Some("camera TAA translucent rejection mask"),size:wgpu::Extent3d{width:size[0],height:size[1],depth_or_array_layers:1},
             mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::R8Unorm,
@@ -256,9 +278,19 @@ impl History {
             current_id,identity_plain,identity_textured,rows:row_buffer(device,1),row_capacity:1,
             previous_keys:Vec::new(),deformation:None,deformation_supported,
             empty_deformation:deformation_texture(device,[1,1],wgpu::TextureFormat::Rgba16Float),
-            phase:0,reused:false,#[cfg(test)] deformed_rows:0}
+            shadow_track:None,phase:0,reused:false,#[cfg(test)] deformed_rows:0}
     }
     pub(super) fn matches(&self,size:[u32;2])->bool{self.size==size}
+    pub(super) fn prepare_shadow_track(&mut self,device:&wgpu::Device,camera:&wgpu::BindGroupLayout,material:&wgpu::BindGroupLayout,enabled:bool,valid:bool,moving:bool){
+        if enabled{
+            if self.shadow_track.is_none(){self.shadow_track=Some(ShadowTrack::new(device,self.size,camera,material,&self.layout));}
+            let s=self.shadow_track.as_mut().unwrap();
+            // Track visibility while the scene is still, but only reject on
+            // actual caster/receiver motion and its short settling tail.
+            // Camera-only sampling should continue to accumulate soft edges.
+            s.reactive_frames=if !valid{0}else if moving{8}else{s.reactive_frames.saturating_sub(1)};
+        }else{self.shadow_track=None;}
+    }
     #[cfg(test)] pub(super) fn without_deformation_snapshot(&mut self){self.deformation_supported=false;self.deformation=None;}
     pub(super) fn compatible_instances(&self,previous:&[(u64,Mat4,bool)],current:&[Instance<'_>])->bool {
         compatible_instances(previous,&self.previous_keys,current)
@@ -345,7 +377,9 @@ impl History {
         let values=[inv[0],inv[1],inv[2],inv[3],vp[0],vp[1],vp[2],vp[3],
             current.eye.extend(0.).to_array(),current.forward.extend(0.).to_array(),
             prev.eye.extend(0.).to_array(),prev.forward.extend(0.).to_array(),gate,
-            [f32::from(valid),2.*prev.vertical_half/gate[3],f32::from(prev.ortho),f32::from(translucent)]];
+            [f32::from(valid),2.*prev.vertical_half/gate[3],f32::from(prev.ortho),f32::from(translucent)],
+            [f32::from(self.shadow_track.is_some()),f32::from(valid&&self.shadow_track.as_ref().is_some_and(|s|s.valid)),
+                f32::from(self.shadow_track.as_ref().is_some_and(|s|s.reactive_frames>0)),0.]];
         queue.write_buffer(&self.uniform,0,bytemuck::cast_slice(&values));
         let src=&self.frames[self.index];
         let next=1-self.index;
@@ -361,18 +395,23 @@ impl History {
                 wgpu::BindGroupEntry{binding:6,resource:wgpu::BindingResource::TextureView(&self.current_id)},
                 wgpu::BindGroupEntry{binding:7,resource:wgpu::BindingResource::TextureView(&src.id_view)},
                 wgpu::BindGroupEntry{binding:8,resource:self.rows.as_entire_binding()},
-                wgpu::BindGroupEntry{binding:9,resource:wgpu::BindingResource::TextureView(self.deformation.as_ref().map_or(&self.empty_deformation,|d|&d.previous_local))}]});
+                wgpu::BindGroupEntry{binding:9,resource:wgpu::BindingResource::TextureView(self.deformation.as_ref().map_or(&self.empty_deformation,|d|&d.previous_local))},
+                wgpu::BindGroupEntry{binding:10,resource:wgpu::BindingResource::TextureView(self.shadow_track.as_ref().map_or(&self.empty_deformation,|s|&s.current))},
+                wgpu::BindGroupEntry{binding:11,resource:wgpu::BindingResource::TextureView(self.shadow_track.as_ref().map_or(&self.empty_deformation,|s|&s.frames[self.index]))}]});
         {
+            let mut attachments=vec![&dst.color_view,&dst.depth_view,&dst.id_view];
+            if let Some(s)=&self.shadow_track{attachments.push(&s.frames[next]);}
+            let attachments:Vec<_>=attachments.into_iter().map(|view|Some(wgpu::RenderPassColorAttachment{view,resolve_target:None,
+                ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),store:wgpu::StoreOp::Store}})).collect();
             let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{
-                label:Some("reproject camera history"),color_attachments:&[&dst.color_view,&dst.depth_view,&dst.id_view].map(|view|
-                    Some(wgpu::RenderPassColorAttachment{view,resolve_target:None,
-                        ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),store:wgpu::StoreOp::Store}})),
+                label:Some("reproject camera history"),color_attachments:&attachments,
                 depth_stencil_attachment:None,occlusion_query_set:None,timestamp_writes:None});
-            pass.set_pipeline(&self.pipeline);pass.set_bind_group(0,&group,&[]);pass.draw(0..3,0..1);
+            pass.set_pipeline(self.shadow_track.as_ref().map_or(&self.pipeline,|s|&s.resolve));pass.set_bind_group(0,&group,&[]);pass.draw(0..3,0..1);
         }
         encoder.copy_texture_to_texture(dst.color.as_image_copy(),target._hdr.as_image_copy(),
             wgpu::Extent3d{width:self.size[0],height:self.size[1],depth_or_array_layers:1});
         if let Some(deformation)=&mut self.deformation{deformation.snapshot(device,encoder,instances);}
+        if let Some(s)=&mut self.shadow_track{s.valid=true;}
         self.previous_keys.clear();self.previous_keys.extend(instances.iter().map(|item|item.mesh.deformation_key));
         self.index=next;self.previous=Some(current);self.reused=valid;
         self.phase=if valid{(self.phase+1)%8}else{1};
@@ -487,5 +526,52 @@ impl Deformation {
             encoder.copy_buffer_to_buffer(&item.mesh.vertices,0,&snapshot.buffer,0,size);
             snapshot.revision=item.mesh.id;
         }
+    }
+}
+
+
+// Actual beauty-pass light visibility, recorded with the same material and
+// coverage as the HDR color. No duplicate shadow-map evaluation is needed.
+pub(super) struct ShadowTrack {
+    pub(super) current:wgpu::TextureView,
+    pub(super) pipelines:[wgpu::RenderPipeline;4],
+    frames:[wgpu::TextureView;2],
+    resolve:wgpu::RenderPipeline,
+    valid:bool,
+    pub(super) reactive_frames:u8,
+}
+impl ShadowTrack {
+    fn new(device:&wgpu::Device,size:[u32;2],camera:&wgpu::BindGroupLayout,material:&wgpu::BindGroupLayout,resolve_layout:&wgpu::BindGroupLayout)->Self{
+        let texture=|label|device.create_texture(&wgpu::TextureDescriptor{
+            label:Some(label),size:wgpu::Extent3d{width:size[0],height:size[1],depth_or_array_layers:1},
+            mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::Rgba8Unorm,
+            usage:wgpu::TextureUsages::RENDER_ATTACHMENT|wgpu::TextureUsages::TEXTURE_BINDING,view_formats:&[],
+        }).create_view(&Default::default());
+        let scene=device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("TAA shadow visibility beauty"),
+            source:wgpu::ShaderSource::Wgsl(include_str!("shaders/viewport.wgsl").into())});
+        let layout=|label,groups:&[&wgpu::BindGroupLayout]|device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{
+            label:Some(label),bind_group_layouts:groups,push_constant_ranges:&[]});
+        let plain=layout("TAA shadow beauty plain",&[camera]);
+        let textured=layout("TAA shadow beauty textured",&[camera,material]);
+        let pipelines=[
+            ("taa_shadow_mesh",true,false,false),
+            ("taa_shadow_textured",true,false,true),
+            ("taa_shadow_textured",false,false,true),
+            ("taa_shadow_sky",false,true,false),
+        ].map(|(fragment,writes,sky,tex)|viewport_msaa::scene_pipeline_targets(device,&scene,&plain,&textured,
+            "TAA shadow visibility beauty",wgpu::PrimitiveTopology::TriangleList,fragment,writes,sky,tex,1,true));
+        let shader=device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("TAA shadow history resolve"),
+            source:wgpu::ShaderSource::Wgsl(SHADER.into())});
+        let layout=layout("TAA shadow history",&[resolve_layout]);
+        let resolve=device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{
+            label:Some("TAA visibility-aware resolve"),layout:Some(&layout),
+            vertex:wgpu::VertexState{module:&shader,entry_point:Some("vs"),compilation_options:Default::default(),buffers:&[]},
+            fragment:Some(wgpu::FragmentState{module:&shader,entry_point:Some("fs_shadow"),compilation_options:Default::default(),
+                targets:&[HDR_FORMAT,wgpu::TextureFormat::R32Float,wgpu::TextureFormat::R32Uint,wgpu::TextureFormat::Rgba8Unorm].map(|format|
+                    Some(wgpu::ColorTargetState{format,blend:None,write_mask:wgpu::ColorWrites::ALL}))}),
+            primitive:Default::default(),depth_stencil:None,multisample:Default::default(),multiview:None,cache:None});
+        Self{current:texture("TAA current shadow visibility"),
+            frames:[texture("TAA accumulated shadow visibility A"),texture("TAA accumulated shadow visibility B")],
+            pipelines,resolve,valid:false,reactive_frames:0}
     }
 }

@@ -79,6 +79,8 @@ struct Match {
     compare_rigid_taa: bool,
     #[serde(default)]
     compare_deformed_taa: bool,
+    #[serde(default)]
+    compare_shadow_taa: bool,
 }
 
 fn sample_camera(frame: &Frame) -> Result<OrbitCamera> {
@@ -140,7 +142,7 @@ fn native_classroom_motion_capture() -> Result<()> {
         model.vertices.len() / 3, model.materials.len(), bounds);
     for warning in &model.warnings { eprintln!("GLB: {warning}"); }
 
-    let mut viewport = if setup.compare_moving_taa || setup.compare_rigid_taa || setup.compare_deformed_taa {Viewport::new(&state)}else{Viewport::new_capture(&state)};
+    let mut viewport = if setup.compare_moving_taa || setup.compare_rigid_taa || setup.compare_deformed_taa || setup.compare_shadow_taa {Viewport::new(&state)}else{Viewport::new_capture(&state)};
     viewport.show_grid = false;
     viewport.outdoor = false;
     viewport.screen_ambient_occlusion = false;
@@ -411,6 +413,71 @@ fn native_classroom_motion_capture() -> Result<()> {
         ensure!(deformed[1]==if setup.compare_deformed_taa{15}else{0},"Expected previous deformed geometry path");
         viewport.temporal_aa=false;viewport.reprojected_taa=false;
     }
+    if setup.compare_shadow_taa {
+        // Move a small geometric blocker in the existing spotlight beam.
+        // Environment, lights, camera, exposure and materials are unchanged.
+        viewport.msaa4=false;viewport.display_grade=DisplayGrade::default();
+        viewport.set_room_lighting(probes.clone());
+        viewport.set_scene_effects([(&spot,pose),(&sky,Mat4::IDENTITY)]);
+        viewport.apply_editor_show_flags(false,false,false,0,5);
+        let cam=frames[0];viewport.fov_deg=setup.frames[0].fov_y_deg;
+        let (right,_,_)=cam.perspective_axes();
+        let distance=setup.light.position.distance(setup.light.target);
+        let radius=(distance*0.05).clamp(0.16,0.85);
+        let blocker=crate::mesh::Mesh{vertices:[[-radius,-radius,0.],[radius,-radius,0.],[radius,radius,0.],[-radius,-radius,0.],[radius,radius,0.],[-radius,radius,0.]]
+            .map(|position|Vertex{position,normal:[0.,0.,1.],color:[0.12;3]}).to_vec(),..Default::default()};
+        let blocker=viewport.upload(&blocker);
+        let centre=setup.light.position.lerp(setup.light.target,0.57);
+        let rotation=Mat4::from_quat(glam::Quat::from_rotation_arc(Vec3::Z,-forward));
+        let mut clips=Vec::new();
+        let mut bounds=[size[0] as i32,size[1] as i32,0,0];
+        let projection=cam.matrix_for(size[0] as f32/size[1] as f32,viewport.view_config());
+        for mode in 0..3 {
+            viewport.temporal_aa=mode!=0;viewport.reprojected_taa=mode!=0;viewport.taa_shadow_rejection=mode==2;
+            viewport.set_camera_taa_context(Some(0),Some(200+mode as u32),Some(0));
+            let mut images=Vec::new();let mut reuse=0;
+            for frame in 0..20 {
+                let shift=(frame as f32-9.)*radius*0.13;
+                let transform=Mat4::from_translation(centre+right*shift)*rotation;
+                let mut scene=instances.to_vec();
+                scene.push(Instance{mesh:&blocker,transform,selected:false});
+                if mode==0{
+                    for x in [-radius,radius]{for y in [-radius,radius]{
+                        let p=projection*transform*Vec3::new(x,y,0.).extend(1.);
+                        if p.w>0.001{
+                            let xy=p.truncate()/p.w;
+                            let px=((xy.x*0.5+0.5)*size[0] as f32).round() as i32;
+                            let py=((0.5-xy.y*0.5)*size[1] as f32).round() as i32;
+                            bounds[0]=bounds[0].min(px-3);bounds[1]=bounds[1].min(py-3);
+                            bounds[2]=bounds[2].max(px+3);bounds[3]=bounds[3].max(py+3);
+                        }
+                    }}
+                }
+                viewport.render(size,&cam,&scene);
+                if let Some(h)=&viewport.camera_history{
+                    reuse+=usize::from(h.reused);ensure!(h.shadow_track.is_some()==(mode==2),"Expected shadow signature mode");
+                }
+                let mut rgba=Vec::new();viewport.read_rgba(size,&mut staging,&mut rgba)?;
+                fs::write(output.join(format!("shadow-motion-{frame:04}-{}.rgba8",["direct","legacy","reactive"][mode])),&rgba)?;
+                images.push(rgba);
+            }
+            ensure!(reuse==if mode==0{0}else{19},"Moving cast-shadow history reuse");
+            clips.push(images);
+        }
+        // Exclude the entire blocker silhouette envelope from all frames.
+        // The remaining pixels are unchanged scene geometry and lighting.
+        ensure!(clips[0][0]==clips[2][0],"Signature beauty did not match direct first frame");
+        let mut errors=[0u64;2];let mut changed=0usize;
+        for f in 1..20{for y in 0..size[1] as i32{for x in 0..size[0] as i32{
+            if x>=bounds[0]&&x<=bounds[2]&&y>=bounds[1]&&y<=bounds[3]{continue;}
+            let k=((y*size[0] as i32+x)*4) as usize;
+            if clips[0][f][k].abs_diff(clips[0][f-1][k])>8{changed+=1;}
+            for i in 0..2{for c in 0..3{errors[i]+=u64::from(clips[0][f][k+c].abs_diff(clips[i+1][f][k+c]));}}
+        }}}
+        eprintln!("Imported cast-shadow receiver error {errors:?}; changed {changed}; excluded blocker bounds {bounds:?}");
+        ensure!(changed>100 && errors[0]>0 && errors[1]<errors[0],"Shadow history must improve unchanged receiver pixels");
+        viewport.temporal_aa=false;viewport.reprojected_taa=false;viewport.taa_shadow_rejection=true;
+    }
     if setup.compare_spot_filter || setup.compare_soft_blockers {
         ensure!(!(setup.compare_spot_filter && setup.compare_soft_blockers), "Choose one shadow A/B");
         ensure!(if setup.compare_soft_blockers { setup.light.radius_m > 0. } else { setup.light.radius_m == 0. },
@@ -471,6 +538,7 @@ fn native_classroom_motion_capture() -> Result<()> {
         "compare_moving_taa": setup.compare_moving_taa,
         "compare_rigid_taa": setup.compare_rigid_taa,
         "compare_deformed_taa": setup.compare_deformed_taa,
+        "compare_shadow_taa": setup.compare_shadow_taa,
         "probe_visibility_disabled": setup.room_bake.as_ref().is_some_and(|r| r.disable_probe_visibility),
         "rust3d_spatial_diffuse": setup.room_bake.as_ref().is_some_and(|r| r.spatial_diffuse),
         "rust3d_baked_room_sky_strength": setup.room_bake.as_ref().map(|r| r.sky_strength),

@@ -123,6 +123,13 @@ pub(super) fn scene_pipeline(
     label: &str, topology: wgpu::PrimitiveTopology, fragment: &str,
     writes_depth: bool, sky: bool, textured: bool, samples: u32,
 ) -> wgpu::RenderPipeline {
+    scene_pipeline_targets(device,shader,layout,textured_layout,label,topology,fragment,writes_depth,sky,textured,samples,false)
+}
+
+pub(super) fn scene_pipeline_targets(
+    device:&wgpu::Device,shader:&wgpu::ShaderModule,layout:&wgpu::PipelineLayout,textured_layout:&wgpu::PipelineLayout,
+    label:&str,topology:wgpu::PrimitiveTopology,fragment:&str,writes_depth:bool,sky:bool,textured:bool,samples:u32,signature:bool,
+)->wgpu::RenderPipeline {
     let mut buffers = vec![
         wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as u64,
@@ -145,6 +152,14 @@ pub(super) fn scene_pipeline(
     let grid = fragment == "grid_fs";
     if sky || grid {
         buffers.clear();
+    }
+    let mut targets=vec![Some(wgpu::ColorTargetState{
+        format:HDR_FORMAT,blend:(grid||textured&&!writes_depth).then_some(wgpu::BlendState::ALPHA_BLENDING),
+        write_mask:wgpu::ColorWrites::ALL,
+    })];
+    if signature {
+        targets.push(Some(wgpu::ColorTargetState{format:wgpu::TextureFormat::Rgba8Unorm,blend:None,
+            write_mask:if writes_depth{wgpu::ColorWrites::ALL}else{wgpu::ColorWrites::empty()}}));
     }
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
@@ -181,12 +196,7 @@ pub(super) fn scene_pipeline(
             module: shader,
             entry_point: Some(fragment),
             compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: HDR_FORMAT,
-                blend: (grid || textured && !writes_depth)
-                    .then_some(wgpu::BlendState::ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
+            targets: &targets,
         }),
         multiview: None,
         cache: None,

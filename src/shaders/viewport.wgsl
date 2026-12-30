@@ -659,6 +659,9 @@ fn contact_visibility(world: vec3<f32>, normal: vec3<f32>, light: PreviewLight) 
     return 1.0;
 }
 
+// Only the temporal shadow MRT wrappers consume this per-fragment value.
+// Record the actual sampled visibility, independently of material luminance.
+var<private> taa_light_visibility:vec4f;
 fn light_visibility(i: u32, world: vec3<f32>, normal: vec3<f32>, cosine: f32, receiver_plane: vec3<f32>) -> f32 {
     let light = scene.lights[i];
     var visibility = 1.0;
@@ -678,6 +681,10 @@ fn light_visibility(i: u32, world: vec3<f32>, normal: vec3<f32>, cosine: f32, re
         let contact_normal = select(normal, facing, plane_length > 1e-12 && facing.y > 0.65 && normal.y > 0.65);
         visibility = min(visibility, contact_visibility(world, contact_normal, light));
     }
+    if u32(live_shadow.params.x)==i+1u {taa_light_visibility.x=min(taa_light_visibility.x,visibility);}
+    if u32(spot_shadow.params.x)==i+1u {taa_light_visibility.y=min(taa_light_visibility.y,visibility);}
+    if u32(shadow.params.x)==i+1u {taa_light_visibility.z=min(taa_light_visibility.z,visibility);}
+    taa_light_visibility.w=min(taa_light_visibility.w,visibility);
     return visibility;
 }
 
@@ -1587,8 +1594,7 @@ fn seasonal_leaf_albedo(base: vec3<f32>, masked: bool, up: f32) -> vec3<f32> {
     return mix(leaves, vec3<f32>(0.64, 0.71, 0.79), frost);
 }
 
-@fragment
-fn mesh_textured(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4<f32> {
+fn mesh_textured_impl(in: Projected, facing: bool) -> vec4<f32> {
     // Directional depth taps follow the actual triangle, never the normal map.
     let receiver_plane = cross(dpdx(in.world), dpdy(in.world));
     let rgba = textureSample(base_map, base_sampler, in.uv_base) * material.base;
@@ -1791,8 +1797,7 @@ fn terrain_border(in: Projected, color: vec3<f32>) -> vec3<f32> {
     if edge_fade <= 0. { return color; }
     return mix(color, sky_radiance(direction), edge_fade);
 }
-@fragment
-fn mesh(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4<f32> {
+fn mesh_impl(in: Projected, facing: bool) -> vec4<f32> {
     // Use the triangle's geometric plane, not the smoothed lighting normal.
     let receiver = cross(dpdx(in.world), dpdy(in.world));
     let magnitude = max(length(in.normal), 0.0001);
@@ -2195,8 +2200,7 @@ fn sky_radiance(d: vec3<f32>) -> vec3<f32> {
     return light + air*transmittance;
 }
 
-@fragment
-fn sky_fs(in: SkyVarying) -> @location(0) vec4<f32> {
+fn sky_impl(in: SkyVarying) -> vec4<f32> {
     let ray = normalize(in.ray);
     let scatter = spotlight_fog(ray, 1e20);
     if scene.fog_lighting.y > 0.5 {
@@ -2205,4 +2209,37 @@ fn sky_fs(in: SkyVarying) -> @location(0) vec4<f32> {
     }
     let flash_glow = vec3<f32>(0.33, 0.42, 0.65) * scene.aerial.w * (0.5 + 0.5 * max(ray.y, 0.));
     return exposed(sky_radiance(ray) + flash_glow + scatter);
+}
+
+// Beauty entry points preserve the ordinary single-target render path.
+@fragment
+fn mesh(in:Projected,@builtin(front_facing) facing:bool)->@location(0) vec4f {
+    return mesh_impl(in,facing);
+}
+@fragment
+fn mesh_textured(in:Projected,@builtin(front_facing) facing:bool)->@location(0) vec4f {
+    return mesh_textured_impl(in,facing);
+}
+@fragment
+fn sky_fs(in:SkyVarying)->@location(0) vec4f {return sky_impl(in);}
+
+struct ShadowBeauty {
+    @location(0) color:vec4f,
+    @location(1) visibility:vec4f,
+};
+@fragment
+fn taa_shadow_mesh(in:Projected,@builtin(front_facing) facing:bool)->ShadowBeauty {
+    taa_light_visibility=vec4f(1.);
+    let color=mesh_impl(in,facing);
+    return ShadowBeauty(color,taa_light_visibility);
+}
+@fragment
+fn taa_shadow_textured(in:Projected,@builtin(front_facing) facing:bool)->ShadowBeauty {
+    taa_light_visibility=vec4f(1.);
+    let color=mesh_textured_impl(in,facing);
+    return ShadowBeauty(color,taa_light_visibility);
+}
+@fragment
+fn taa_shadow_sky(in:SkyVarying)->ShadowBeauty {
+    return ShadowBeauty(sky_impl(in),vec4f(1.));
 }

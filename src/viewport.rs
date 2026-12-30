@@ -2983,6 +2983,7 @@ pub struct Viewport {
     pub(crate) focus_blur: Option<FocusBlur>,
     pub(crate) temporal_aa: bool,
     pub(crate) reprojected_taa: bool,
+    #[cfg(test)] taa_shadow_rejection:bool,
     camera_history: Option<viewport_camera_taa::History>,
     previous_reprojected_taa: bool,
     history_context: Option<(Option<usize>,Option<u32>,Option<u32>)>,
@@ -3693,6 +3694,7 @@ impl Viewport {
             last_focus_blur: None,
             temporal_aa: false,
             reprojected_taa: false,
+            #[cfg(test)] taa_shadow_rejection:true,
             camera_history: None,
             previous_reprojected_taa: false,
             history_context:None,
@@ -4561,6 +4563,7 @@ impl Viewport {
         // Extra instancing rows are bounded by Plan::MAX_EXTRA_RECORDS.
         let row_count=instances.len().saturating_add(16_385).checked_next_power_of_two();
         let row_storage_supported=limits.max_storage_buffers_per_shader_stage>0 && limits.max_color_attachments>=3
+            && limits.max_sampled_textures_per_shader_stage>=10
             && row_count.is_some_and(|n|(n as u64).saturating_mul(80)<=u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size));
         let reprojection=temporal_enabled && self.reprojected_taa && !movie_jitter && !msaa && row_storage_supported && self.custom_scene_shader.is_none() &&
             !self.show_grid && !mode.diagnostic() && matches!(mode,ViewMode::Lit|ViewMode::Unlit) &&
@@ -4859,13 +4862,20 @@ impl Viewport {
             &self.instance_buffer,
             instances,
         );
+        let shadow_tracking=reprojection && mode==ViewMode::Lit && !self.unlit && limits.max_color_attachments>=4
+            && limits.max_color_attachment_bytes_per_sample>=20
+            && (sun_slot.is_some()||spot_projection.is_some()||contact_enabled);
+        #[cfg(test)] let shadow_tracking=shadow_tracking&&self.taa_shadow_rejection;
+        let shadow_geometry_moves=history_valid && !self.last_instances.iter().copied().eq(instances.iter().map(instance_key));
+        if let Some(history)=&mut self.camera_history{
+            history.prepare_shadow_track(device,&self.lake_camera_layout,&self.materials.layout,shadow_tracking,history_valid,shadow_geometry_moves);
+        }
+        let shadow_scene=self.camera_history.as_ref().and_then(|h|h.shadow_track.as_ref());
         let mut surface_draws=Vec::new();
         let msaa_target = self.multisampled_target.as_ref();
         let msaa_scene = self.multisampled_scene.as_ref().filter(|_| msaa);
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("viewport scene"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            let mut color_attachments=vec![Some(wgpu::RenderPassColorAttachment {
                     view: msaa_target.map_or(&self.target.hdr_view, |t| &t.color),
                     resolve_target: msaa_target.map(|_| &self.target.hdr_view),
                     ops: wgpu::Operations {
@@ -4883,7 +4893,12 @@ impl Viewport {
                         }),
                         store: wgpu::StoreOp::Store,
                     },
-                })],
+                })];
+            if let Some(s)=shadow_scene{color_attachments.push(Some(wgpu::RenderPassColorAttachment{
+                view:&s.current,resolve_target:None,ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color::WHITE),store:wgpu::StoreOp::Store}
+            }));}
+            let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{
+                label:Some("viewport scene"),color_attachments:&color_attachments,
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: msaa_target.map_or(&self.target.depth_view, |t| &t.depth),
                     depth_ops: Some(wgpu::Operations {
@@ -4906,7 +4921,7 @@ impl Viewport {
                     pass.set_pipeline(if self.unlit {
                         msaa_scene.map_or(&self.textured_unlit, |s| &s.pipelines[3])
                     } else {
-                        msaa_scene.map_or(&self.textured_meshes, |s| &s.pipelines[2])
+                        shadow_scene.map_or_else(||msaa_scene.map_or(&self.textured_meshes, |s| &s.pipelines[2]),|s|&s.pipelines[1])
                     });
                     pass.set_vertex_buffer(2, mesh.uv.slice(..));
                     pass.set_bind_group(1, &mesh.materials[material], &[]);
@@ -4914,7 +4929,7 @@ impl Viewport {
                     pass.set_pipeline(if self.unlit {
                         msaa_scene.map_or(&self.unlit_meshes, |s| &s.pipelines[1])
                     } else {
-                        msaa_scene.map_or(&self.meshes, |s| &s.pipelines[0])
+                        shadow_scene.map_or_else(||msaa_scene.map_or(&self.meshes, |s| &s.pipelines[0]),|s|&s.pipelines[0])
                     });
                 }
                 work.mesh_draw_instanced(batch.vertices.end - batch.vertices.start,
@@ -4950,7 +4965,7 @@ impl Viewport {
                     pass.set_pipeline(if self.unlit {
                         msaa_scene.map_or(&self.textured_unlit, |s| &s.pipelines[3])
                     } else {
-                        msaa_scene.map_or(&self.textured_meshes, |s| &s.pipelines[2])
+                        shadow_scene.map_or_else(||msaa_scene.map_or(&self.textured_meshes, |s| &s.pipelines[2]),|s|&s.pipelines[1])
                     });
                     pass.set_vertex_buffer(2, mesh.uv.slice(..));
                     for (section, (prim, center)) in mesh.primitives.iter().zip(&mesh.blend_centers).enumerate() {
@@ -4981,7 +4996,7 @@ impl Viewport {
                     pass.set_pipeline(if self.unlit {
                         msaa_scene.map_or(&self.unlit_meshes, |s| &s.pipelines[1])
                     } else {
-                        msaa_scene.map_or(&self.meshes, |s| &s.pipelines[0])
+                        shadow_scene.map_or_else(||msaa_scene.map_or(&self.meshes, |s| &s.pipelines[0]),|s|&s.pipelines[0])
                     });
 
                     if item.mesh.draw_sections.is_empty() {
@@ -5006,7 +5021,7 @@ impl Viewport {
                 && !mode.diagnostic()
                 && !transparent_capture && (draw_sky || draw_background_fog)
             {
-                pass.set_pipeline(msaa_scene.map_or(&self.sky, |s| &s.pipelines[6]));
+                pass.set_pipeline(shadow_scene.map_or_else(||msaa_scene.map_or(&self.sky, |s| &s.pipelines[6]),|s|&s.pipelines[3]));
                 pass.draw(0..3, 0..1);
             }
             if self.show_grid {
@@ -5018,7 +5033,7 @@ impl Viewport {
                 pass.set_pipeline(if self.unlit {
                     msaa_scene.map_or(&self.blended_unlit, |s| &s.pipelines[5])
                 } else {
-                    msaa_scene.map_or(&self.blended_meshes, |s| &s.pipelines[4])
+                    shadow_scene.map_or_else(||msaa_scene.map_or(&self.blended_meshes, |s| &s.pipelines[4]),|s|&s.pipelines[2])
                 });
                 for (_, id, item, mesh, prim) in transparent {
                     if let Some(material) = mesh.materials.get(prim.material) {
@@ -9439,6 +9454,84 @@ mod tests {
         assert_ne!(render_finish(&mut v), grain);
         v.finish_frame -= 1;
         assert_eq!(render_finish(&mut v), grain);
+    }
+
+    #[test]
+    #[ignore = "native GPU: moving cast-shadow history compared against current-frame reference"]
+    fn temporal_shadow_visibility_rejects_moving_shadow_trails() -> anyhow::Result<()> {
+        use crate::project::{LightSettings,SceneActor};
+        let state=gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        eprintln!("TAA shadow adapter: {:?}",state.adapter.get_info());
+        let mut v=Viewport::new(&state);
+        v.show_grid=false;v.fov_deg=35.;v.near_clip=Some(0.05);v.far_clip=Some(40.);
+        v.apply_shadow_tier(CINEMATIC_SHADOW_TIER);
+        let size=[256,160];let cam=OrbitCamera{target:Vec3::ZERO,distance:4.,yaw:0.,pitch:0.,roll:0.};
+        let plane=|r:f32,tint:f32|Mesh{vertices:[[-r,-r,0.],[r,-r,0.],[r,r,0.],[-r,-r,0.],[r,r,0.],[-r,r,0.]]
+            .map(|position|Vertex{position,normal:[0.,0.,1.],color:[tint;3]}).to_vec(),..Default::default()};
+        let receiver=v.upload(&plane(3.,0.65));let caster=v.upload(&plane(0.30,0.12));
+        let settings=LightSettings{color:[1.;3],intensity:1.6,range:10.,cone_deg:45.,width:1.,height:1.,
+            atmosphere_sun:false,live_shadows:Some(true),shadow_source_size:Some(0.055),contact_shadow_length:None,
+            temperature_kelvin:None,spot_inner_cone_deg:None,inverse_square_falloff:false};
+        let sun=Vec3::new(0.66,0.22,0.74).normalize();
+        let spot=Vec3::new(1.7,0.35,3.4);
+        for (case,(key,pose,origin,tilt)) in [
+            (SceneActor::DirectionalLight(settings),Mat4::from_quat(glam::Quat::from_rotation_arc(Vec3::Z,sun)),
+                sun*1.8,0.),
+            (SceneActor::SpotLight(LightSettings{intensity:6.,shadow_source_size:Some(0.25),..settings}),
+                Mat4::from_rotation_translation(glam::Quat::from_rotation_arc(Vec3::Z,spot.normalize()),spot),spot*0.45,0.18)
+        ].into_iter().enumerate(){
+            v.set_scene_effects([(&key,pose)]);
+            v.apply_shadow_tier(CINEMATIC_SHADOW_TIER);
+            let mut clips=Vec::new();
+            for mode in 0..3{
+                v.temporal_aa=mode!=0;v.reprojected_taa=mode!=0;v.taa_shadow_rejection=mode==2;
+                v.set_camera_taa_context(Some(0),Some((case*10+mode) as u32),Some(0));
+                let mut images=Vec::new();let mut reuse=0;
+                for frame in 0..20{
+                    let shift=(frame as f32-9.)*0.027;
+                    let scene=[Instance{mesh:&receiver,transform:Mat4::from_rotation_y(tilt),selected:false},
+                        Instance{mesh:&caster,transform:Mat4::from_translation(origin+Vec3::X*shift)*Mat4::from_rotation_z(0.23),selected:false}];
+                    v.render(size,&cam,&scene);
+                    if let Some(h)=&v.camera_history{
+                        reuse+=usize::from(h.reused);
+                        assert_eq!(h.shadow_track.is_some(),mode==2);
+                    }
+                    let mut rgba=Vec::new();v.read_rgba(size,&mut None,&mut rgba)?;images.push(rgba);
+                }
+                assert_eq!(reuse,if mode==0{0}else{19});
+                clips.push(images);
+            }
+            // No temporal filter is allowed to change the first sample,
+            // including the optional MRT beauty shader.
+            assert_eq!(clips[0][0],clips[2][0],"signature changed initial beauty");
+            let mut err=[0u64;2];let mut moving_pixels=0;
+            let mut dark_trails=[0u64;2];let mut bright_trails=[0u64;2];
+            for frame in 1..20{for y in 25..135{for x in 24..170{
+                let k=(y*256+x)*4;let now=clips[0][frame][k];let last=clips[0][frame-1][k];
+                // Central/left wall receiver excludes the near caster itself.
+                if now.abs_diff(last)>8{moving_pixels+=1;}
+                for i in 0..2{
+                    let delta=i32::from(clips[i+1][frame][k])-i32::from(now);
+                    err[i]+=u64::from(delta.unsigned_abs());
+                    if now>last.saturating_add(8){dark_trails[i]+=u64::from((-delta).max(0) as u32);}
+                    if last>now.saturating_add(8){bright_trails[i]+=u64::from(delta.max(0) as u32);}
+                }
+            }}}
+            eprintln!("Moving shadow case {case}: receiver error {err:?}; changed {moving_pixels}; dark trails {dark_trails:?}; bright trails {bright_trails:?}");
+            assert!(moving_pixels>100&&err[0]>1000);
+            assert!(err[1]*100<err[0]*70,"visibility rejection did not reduce shadow error");
+            assert!(dark_trails[1]<=dark_trails[0]&&bright_trails[1]<=bright_trails[0]);
+            let stopped=[Instance{mesh:&receiver,transform:Mat4::from_rotation_y(tilt),selected:false},
+                Instance{mesh:&caster,transform:Mat4::from_translation(origin+Vec3::X*(10.*0.027))*Mat4::from_rotation_z(0.23),selected:false}];
+            assert_eq!(v.camera_history.as_ref().unwrap().shadow_track.as_ref().unwrap().reactive_frames,8);
+            for _ in 0..7 {v.render(size,&cam,&stopped);}
+            assert_eq!(v.camera_history.as_ref().unwrap().shadow_track.as_ref().unwrap().reactive_frames,1);
+        }
+        // When disabled the optional targets must be released.
+        v.temporal_aa=false;
+        v.render(size,&cam,&[Instance{mesh:&receiver,transform:Mat4::IDENTITY,selected:false}]);
+        assert!(v.camera_history.is_none());
+        Ok(())
     }
 
     #[test]

@@ -1,0 +1,97 @@
+{
+  "adapter": "Quadro P1000 Vulkan 582.99",
+  "method": "Sum absolute display RGB (or red channel in controlled fixture) errors against identical fresh same-engine unjittered frames. This measures stale shadow history, not photorealism ground truth.",
+  "controlled": {
+    "size": [
+      256,
+      160
+    ],
+    "frames": 20,
+    "directional": {
+      "receiver_error": [
+        443116,
+        40736
+      ],
+      "changed_pixels": 10327,
+      "dark_trails": [
+        161350,
+        14471
+      ],
+      "bright_trails": [
+        200468,
+        10805
+      ]
+    },
+    "spotlight": {
+      "receiver_error": [
+        760982,
+        364781
+      ],
+      "changed_pixels": 60398,
+      "dark_trails": [
+        285546,
+        129999
+      ],
+      "bright_trails": [
+        278624,
+        93829
+      ]
+    },
+    "first_beauty_frame_equal": true,
+    "settling_tail_checked": true
+  },
+  "imported": {
+    "size": [
+      480,
+      270
+    ],
+    "frames": 20,
+    "classroom": {
+      "triangles": 606026,
+      "receiver_full_rgb_error": [
+        390540,
+        303462
+      ],
+      "changed_pixels": 745,
+      "excluded_bounds": [
+        185,
+        87,
+        264,
+        127
+      ],
+      "camera_only_final": [
+        78955007,
+        72731222
+      ],
+      "camera_only_first_ungated": 75413923
+    },
+    "sponza": {
+      "triangles": 227326,
+      "receiver_full_rgb_error": [
+        1931829,
+        518213
+      ],
+      "changed_pixels": 25878,
+      "excluded_bounds": [
+        173,
+        82,
+        295,
+        98
+      ],
+      "camera_only_final": [
+        38925780,
+        38459125
+      ],
+      "camera_only_first_ungated": 42123651
+    },
+    "camera_only_frames_byte_equal_to_prior": 32,
+    "raw_hdr_frames_equal_to_prior": 4
+  },
+  "extra_bytes_per_pixel": 12,
+  "motion_rejection_settle_frames": 8,
+  "visibility_change_range": [
+    0.035,
+    0.17
+  ],
+  "notes": "No extra shadow-map evaluation. Reactive rejection only during geometry motion and short settling. No viewport FPS or movie-export quality claim."
+}

@@ -1,7 +1,7 @@
 //! Native Blueprint graph window. Wiring and evaluation live in the Blueprint model.
 use super::{Editor, BG, BLUE, DIM, ERROR, LINE, PANEL, TEXT, TOOL};
 use crate::blueprint::{Blueprint, Channel, Node, NodeId, NodeKind, Wire, PLACE_LIMIT};
-use crate::blueprint::state_machine::{Comparison, DEFAULT_INPUT_NAME, Guard, MAX_FADE, MAX_NAMED_INPUTS, MAX_STATES, MAX_TIME, MIN_TIME, PARAMETER_LIMIT, Transition};
+use crate::blueprint::state_machine::{Comparison, DEFAULT_INPUT_NAME, Guard, MatchMode, NamedInput, MAX_FADE, MAX_NAMED_INPUTS, MAX_STATES, MAX_TIME, MIN_TIME, PARAMETER_LIMIT, Transition};
 use eframe::egui::{
     self, epaint::CubicBezierShape, Align2, Color32 as Color, FontId, Pos2, Rect, Sense, Stroke,
     StrokeKind, Vec2,
@@ -487,7 +487,7 @@ fn machine_inspector(
             let add = ui.add_enabled(machine.inputs.len() < usize::from(MAX_NAMED_INPUTS),
                 egui::Button::new("Add input"));
             #[cfg(test)]
-            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-blueprint-add-input"), add.rect));
+            register_blueprint_control(ui, egui::Id::new("test-blueprint-add-input"), &add);
             if add.clicked() {
                 if let Some(slot) = machine.add_input() { input = slot; }
             }
@@ -528,7 +528,7 @@ fn machine_inspector(
                 if ui.small_button("Key 0").clicked() { key = Some(0.); }
                 let one = ui.small_button("Key 1");
                 #[cfg(test)]
-                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-blueprint-parameter-key-one"), one.rect));
+                register_blueprint_control(ui, egui::Id::new("test-blueprint-parameter-key-one"), &one);
                 if one.clicked() { key = Some(1.); }
             });
             if let Some(key) = key {
@@ -547,7 +547,7 @@ fn machine_inspector(
             ui.weak(format!("{} keys; holds between keys.", machine.input_keys(input).map_or(0, |keys| keys.len())));
         });
     #[cfg(test)]
-    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-blueprint-parameter-panel"), parameter.header_response.rect));
+    register_blueprint_control(ui, egui::Id::new("test-blueprint-parameter-panel"), &parameter.header_response);
     #[cfg(not(test))]
     let _ = parameter;
     let add = ui.add_enabled(clips.is_some() && machine.states.len() < MAX_STATES, egui::Button::new("Add state"));
@@ -602,10 +602,10 @@ fn machine_inspector(
         let free = (0..labels.len()).find(|&to| to != slot && !edges.iter().any(|e| e.to == to));
         let add_edge = ui.add_enabled(free.is_some(), egui::Button::new("Add transition"));
         #[cfg(test)]
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-blueprint-add-transition"), add_edge.rect));
+        register_blueprint_control(ui, egui::Id::new("test-blueprint-add-transition"), &add_edge);
         if add_edge.clicked() {
             if let Some(to) = free {
-                edges.push(Transition { to, after: 1., fade: 0.2, guard: None });
+                edges.push(Transition { to, after: 1., fade: 0.2, guard: None, ..Transition::default() });
             }
         }
         if edges.is_empty() {
@@ -623,6 +623,16 @@ fn machine_inspector(
                 .id_salt(("state-edge", id, slot, row))
                 .default_open(row == 0)
                 .show(ui, |ui| {
+                    let open = edge.extra_guards.iter().position(Option::is_none);
+                    let add_condition = ui.add_enabled(edge.guard.is_some() && open.is_some(), egui::Button::new("Add condition"))
+                        .on_disabled_hover_text("Choose a condition first; four conditions maximum.");
+                    #[cfg(test)]
+                    register_blueprint_control(ui, egui::Id::new(("test-blueprint-add-condition", row)), &add_condition);
+                    if add_condition.clicked() {
+                        if let Some(index) = open {
+                            edge.extra_guards[index] = Some(Guard { comparison: Comparison::AtLeast, threshold: 0.5, input: 0 });
+                        }
+                    }
                     egui::ComboBox::from_id_salt(("machine-next", id, slot, row)).width(156.)
                         .selected_text(&labels[edge.to])
                         .show_ui(ui, |ui| {
@@ -646,18 +656,41 @@ fn machine_inspector(
                         input: edge.guard.map_or(0, |old| old.input),
                     });
                     if let Some(guard) = &mut edge.guard {
-                        ui.label("Transition input");
-                        egui::ComboBox::from_id_salt(("guard-input", id, slot, row)).width(156.)
-                            .selected_text(input_labels.get(&guard.input).map_or(DEFAULT_INPUT_NAME, |item| &item.name))
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut guard.input, 0, DEFAULT_INPUT_NAME);
-                                for (&input, track) in input_labels {
-                                    ui.selectable_value(&mut guard.input, input, &track.name);
-                                }
+                        guard_controls(ui, (id, slot, row, 0), input_labels, guard);
+                        if edge.extra_guards.iter().any(Option::is_some) {
+                            egui::ComboBox::from_id_salt(("match-mode", id, slot, row)).width(156.)
+                                .selected_text(edge.match_mode.label())
+                                .show_ui(ui, |ui| {
+                                    for mode in [MatchMode::All, MatchMode::Any] {
+                                        ui.selectable_value(&mut edge.match_mode, mode, mode.label());
+                                    }
+                                });
+                        }
+                        let mut remove_condition = None;
+                        for (index, item) in edge.extra_guards.iter_mut().enumerate() {
+                            let Some(rule) = item else { continue; };
+                            ui.separator();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(format!("Condition {}", index + 2));
+                                if ui.small_button("Remove").clicked() { remove_condition = Some(index); }
                             });
-                        ui.add(egui::DragValue::new(&mut guard.threshold).speed(0.05)
-                            .range(-PARAMETER_LIMIT..=PARAMETER_LIMIT).prefix("Threshold "));
+                            let key = (id, slot, row, index + 1);
+                            egui::ComboBox::from_id_salt(("extra-comparison", key)).width(156.)
+                                .selected_text(rule.comparison.label()).show_ui(ui, |ui| {
+                                    for comparison in [Comparison::AtLeast, Comparison::Below] {
+                                        ui.selectable_value(&mut rule.comparison, comparison, comparison.label());
+                                    }
+                                });
+                            guard_controls(ui, key, input_labels, rule);
+                        }
+                        if let Some(index) = remove_condition {
+                            edge.extra_guards[index..].rotate_left(1);
+                            *edge.extra_guards.last_mut().unwrap() = None;
+                        }
+                    } else {
+                        edge.extra_guards.fill(None);
                     }
+                    if edge.extra_guards.iter().all(Option::is_none) { edge.match_mode = MatchMode::All; }
                     ui.horizontal_wrapped(|ui| {
                         if ui.add_enabled(row > 0, egui::Button::new("Up")).clicked() {
                             reorder = Some((row, row - 1));
@@ -682,6 +715,40 @@ fn machine_inspector(
         Ok(()) => { edit.message = None; true }
         Err(error) => { edit.message = Some(error.to_string()); false }
     }
+}
+
+#[cfg(test)]
+fn register_blueprint_control(ui: &egui::Ui, id: egui::Id, response: &egui::Response) {
+    let reveal = ui.ctx().data_mut(|d| {
+        d.insert_temp(id, response.rect);
+        let request = egui::Id::new("test-blueprint-reveal-control");
+        if d.get_temp::<egui::Id>(request) == Some(id) {
+            d.remove::<egui::Id>(request);
+            true
+        } else {
+            false
+        }
+    });
+    if reveal { response.scroll_to_me(Some(egui::Align::Center)); }
+}
+
+fn guard_controls(
+    ui: &mut egui::Ui,
+    key: impl std::hash::Hash,
+    inputs: &std::collections::BTreeMap<u8, NamedInput>,
+    guard: &mut Guard,
+) {
+    ui.label("Transition input");
+    egui::ComboBox::from_id_salt(("guard-input", key)).width(156.)
+        .selected_text(inputs.get(&guard.input).map_or(DEFAULT_INPUT_NAME, |item| &item.name))
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut guard.input, 0, DEFAULT_INPUT_NAME);
+            for (&input, track) in inputs {
+                ui.selectable_value(&mut guard.input, input, &track.name);
+            }
+        });
+    ui.add(egui::DragValue::new(&mut guard.threshold).speed(0.05)
+        .range(-PARAMETER_LIMIT..=PARAMETER_LIMIT).prefix("Threshold "));
 }
 
 fn choose_machine_state(ui: &mut egui::Ui, id: impl std::hash::Hash, labels: &[String], selected: &mut usize) {

@@ -97,7 +97,29 @@ impl State {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) const MAX_EXTRA_GUARDS: usize = 3;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MatchMode {
+    #[default]
+    All,
+    Any,
+}
+
+impl MatchMode {
+    fn is_all(&self) -> bool { *self == Self::All }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self { Self::All => "All conditions (AND)", Self::Any => "Any condition (OR)" }
+    }
+}
+
+fn no_extra_guards(guards: &[Option<Guard>; MAX_EXTRA_GUARDS]) -> bool {
+    guards.iter().all(Option::is_none)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Transition {
     pub to: usize,
@@ -105,6 +127,16 @@ pub(crate) struct Transition {
     pub fade: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard: Option<Guard>,
+    #[serde(default, skip_serializing_if = "no_extra_guards")]
+    pub extra_guards: [Option<Guard>; MAX_EXTRA_GUARDS],
+    #[serde(default, skip_serializing_if = "MatchMode::is_all")]
+    pub match_mode: MatchMode,
+}
+
+impl Transition {
+    fn guards(self) -> impl Iterator<Item = Guard> {
+        self.guard.into_iter().chain(self.extra_guards.into_iter().flatten())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -152,7 +184,9 @@ impl StateMachine {
                     "Only one transition to each destination is supported");
                 ensure!((MIN_TIME..=MAX_TIME).contains(&edge.after), "Invalid transition time");
                 ensure!((0. ..=MAX_FADE).contains(&edge.fade), "Invalid fade duration");
-                ensure!(edge.guard.is_none_or(|guard| self.input_keys(guard.input).is_some()
+                ensure!(edge.guard.is_some() || no_extra_guards(&edge.extra_guards),
+                    "A transition with added conditions needs a first condition");
+                ensure!(edge.guards().all(|guard| self.input_keys(guard.input).is_some()
                     && (-PARAMETER_LIMIT..=PARAMETER_LIMIT).contains(&guard.threshold)),
                     "Invalid transition input or threshold");
             }
@@ -198,7 +232,7 @@ impl StateMachine {
 
     pub(crate) fn input_in_use(&self, input: u8) -> bool {
         self.states.iter().flat_map(State::transitions)
-            .any(|edge| edge.guard.is_some_and(|guard| guard.input == input))
+            .any(|edge| edge.guards().any(|guard| guard.input == input))
     }
 
     pub(crate) fn push_state(&mut self, clip: usize) -> Option<usize> {
@@ -223,9 +257,34 @@ impl StateMachine {
         }
     }
 
-    /// Evaluate from the saved timeline; a guard reads a held parameter value. If
-    /// it is false at eligibility, the next key that satisfies it is the first exit.
-    /// No hidden playback state or per-frame replay is used.
+    /// First instant at or after the minimum time when the whole rule is true.
+    /// A held value changes only at a key, so examine the union of key times.
+    fn eligible_at(&self, edge: Transition, time: f64) -> Option<f64> {
+        let Some(first) = edge.guard else { return Some(time); };
+        let mut key = time.floor() as u32;
+        if no_extra_guards(&edge.extra_guards) {
+            let keys = self.input_keys(first.input)?;
+            if first.passes(self.input_value(first.input, key)) { return Some(time); }
+            return keys.range((Excluded(key), Unbounded))
+                .find(|(_, &value)| first.passes(value)).map(|(&at, _)| f64::from(at));
+        }
+        let matches = |key| match edge.match_mode {
+            MatchMode::All => edge.guards().all(|rule| rule.passes(self.input_value(rule.input, key))),
+            MatchMode::Any => edge.guards().any(|rule| rule.passes(self.input_value(rule.input, key))),
+        };
+        if matches(key) { return Some(time); }
+        loop {
+            key = edge.guards().filter_map(|rule| {
+                self.input_keys(rule.input)?.range((Excluded(key), Unbounded))
+                    .next().map(|(&at, _)| at)
+            }).min()?;
+            // At shared key times every track has already changed. Evaluate the
+            // complete rule once, not each condition as its key is encountered.
+            if matches(key) { return Some(f64::from(key)); }
+        }
+    }
+
+    /// Evaluate from saved timeline inputs, without hidden playback state or per-frame replay.
     pub(crate) fn at_frame(&self, frame: f64, fps: u32) -> Option<PoseAt> {
         let fps = f64::from(fps.max(1));
         if self.states.iter().all(|s| s.transitions().all(|t| t.guard.is_none())) {
@@ -236,12 +295,7 @@ impl StateMachine {
             let time = entry + f64::from(edge.after) * fps;
             let exact = time.round();
             let time = if (exact - time).abs() < 1e-6 { exact } else { time };
-            let Some(guard) = edge.guard else { return Some(time); };
-            let key = time.floor() as u32;
-            let keys = self.input_keys(guard.input)?;
-            if guard.passes(self.input_value(guard.input, key)) { return Some(time); }
-            keys.range((Excluded(key), Unbounded))
-                .find(|(_, &value)| guard.passes(value)).map(|(&next, _)| f64::from(next))
+            self.eligible_at(edge, time)
         };
         let mut index = self.entry;
         let mut entry: f64 = 0.;
@@ -354,8 +408,9 @@ mod tests {
         let guarded = Transition {
             to: 1, after: 0.25, fade: 0.5,
             guard: Some(Guard { comparison: Comparison::AtLeast, threshold: 1., input: 0 }),
+            ..Transition::default()
         };
-        let fallback = Transition { to: 2, after: 0.75, fade: 0., guard: None };
+        let fallback = Transition { to: 2, after: 0.75, fade: 0., guard: None, ..Transition::default() };
         machine.states[0].replace_transitions([guarded, fallback]);
         machine.validate()?;
         assert_eq!(machine.at_frame(18., 24).unwrap().current.index, 2);
@@ -405,6 +460,7 @@ mod tests {
         m.states[0].transition.as_mut().unwrap().guard.as_mut().unwrap().input = speed;
         m.states[0].branches.push(Transition { to: 2, after: 0.25, fade: 0.2,
             guard: Some(Guard { input: cue, comparison: Comparison::AtLeast, threshold: 0.5 }),
+            ..Transition::default()
         });
         m.set_input_key(speed, 48, 3.)?;
         m.set_input_key(cue, 36, 1.)?;
@@ -428,11 +484,78 @@ mod tests {
     }
 
     #[test]
+    fn combined_conditions_use_held_values_at_the_same_instant() -> Result<()> {
+        let mut machine = StateMachine::default();
+        for clip in 0..3 { machine.push_state(clip); }
+        let cue = machine.add_input().unwrap();
+        let guarded = Transition {
+            to: 1, after: 0.25, fade: 0.25,
+            guard: Some(Guard { comparison: Comparison::AtLeast, threshold: 2., input: 0 }),
+            extra_guards: [Some(Guard { comparison: Comparison::AtLeast, threshold: 1., input: cue }), None, None],
+            ..Transition::default()
+        };
+        let fallback = Transition { to: 2, after: 1., ..Transition::default() };
+        machine.states[0].replace_transitions([guarded, fallback]);
+        machine.set_input_key(0, 5, 2.)?; // Speed passes before the minimum time.
+        machine.set_input_key(0, 12, 0.)?;
+        machine.set_input_key(cue, 12, 1.)?; // Cue rises as speed falls: no overlap.
+        machine.set_input_key(0, 18, 3.)?;
+        machine.validate()?;
+        assert_eq!(machine.at_frame(6., 24).unwrap().current.index, 0);
+        assert_eq!(machine.at_frame(12., 24).unwrap().current.index, 0);
+        assert_eq!(machine.at_frame(17.999, 24).unwrap().current.index, 0);
+        assert_eq!(machine.at_frame(18., 24).unwrap().current.index, 1);
+        let fade = machine.at_frame(20.5, 24).unwrap();
+        assert!(fade.blend_from.is_some());
+        assert_eq!(machine.at_frame(25., 24).unwrap().current.index, 1);
+        assert_eq!(machine.at_frame(20.5, 24), Some(fade));
+        assert!(machine.input_in_use(cue), "protect tracks referenced only by secondary rules");
+
+        let mut reopened: StateMachine = serde_json::from_slice(&serde_json::to_vec(&machine)?)?;
+        reopened.validate()?;
+        assert_eq!(reopened, machine);
+        reopened.parameters.remove(&18);
+        assert_eq!(reopened.at_frame(24., 24).unwrap().current.index, 2);
+        reopened.states[0].transition.as_mut().unwrap().match_mode = MatchMode::Any;
+        assert_eq!(reopened.at_frame(5.999, 24).unwrap().current.index, 0);
+        assert_eq!(reopened.at_frame(6., 24).unwrap().current.index, 1);
+        reopened.parameters.clear();
+        assert_eq!(reopened.at_frame(11.999, 24).unwrap().current.index, 0);
+        assert_eq!(reopened.at_frame(12., 24).unwrap().current.index, 1);
+        reopened.inputs.remove(&cue);
+        assert!(reopened.validate().is_err(), "secondary guard references must be validated");
+        Ok(())
+    }
+
+    #[test]
+    fn combined_rules_keep_cycle_seek_from_skipping_secondary_input_keys() -> Result<()> {
+        let mut machine = StateMachine::default();
+        machine.push_state(0);
+        machine.push_state(1);
+        let cue = machine.add_input().unwrap();
+        machine.states[0].transition = Some(Transition {
+            to: 1, after: 1., fade: 0.,
+            guard: Some(Guard { comparison: Comparison::AtLeast, threshold: 0., input: 0 }),
+            extra_guards: [Some(Guard { comparison: Comparison::AtLeast, threshold: 0., input: cue }), None, None],
+            ..Transition::default()
+        });
+        machine.states[1].transition = Some(Transition { to: 0, after: 1., ..Transition::default() });
+        machine.set_input_key(cue, 7224, -1.)?;
+        machine.set_input_key(cue, 8001, 1.)?;
+        machine.validate()?;
+        assert_eq!(machine.at_frame(8000., 24).unwrap().current.index, 0);
+        assert_eq!(machine.at_frame(8001., 24).unwrap().current.seconds, 0.);
+        assert_eq!(machine.at_frame(8001., 24).unwrap().current.index, 1);
+        assert_eq!(machine.at_frame(24., 24).unwrap().current.index, 1);
+        Ok(())
+    }
+
+    #[test]
     fn timer_only_branches_choose_the_shortest_delay() -> Result<()> {
         let mut machine = StateMachine::default();
         for clip in 0..3 { machine.push_state(clip); }
-        let late = Transition { to: 1, after: 2., fade: 0., guard: None };
-        let early = Transition { to: 2, after: 0.5, fade: 0., guard: None };
+        let late = Transition { to: 1, after: 2., fade: 0., guard: None, ..Transition::default() };
+        let early = Transition { to: 2, after: 0.5, fade: 0., guard: None, ..Transition::default() };
         machine.states[0].replace_transitions([late, early]);
         machine.validate()?;
         assert_eq!(machine.at(0.499).unwrap().current.index, 0);
@@ -447,8 +570,8 @@ mod tests {
         machine.push_state(1);
         let above = Some(Guard { comparison: Comparison::AtLeast, threshold: 0.5, input: 0 });
         let below = Some(Guard { comparison: Comparison::Below, threshold: 0.5, input: 0 });
-        machine.states[0].transition = Some(Transition { to: 1, after: 0.5, fade: 0.5, guard: above });
-        machine.states[1].transition = Some(Transition { to: 0, after: 0.25, fade: 0., guard: below });
+        machine.states[0].transition = Some(Transition { to: 1, after: 0.5, fade: 0.5, guard: above, ..Transition::default() });
+        machine.states[1].transition = Some(Transition { to: 0, after: 0.25, fade: 0., guard: below, ..Transition::default() });
         machine.set_input_key(0, 36, 1.)?;
         machine.set_input_key(0, 60, 0.)?;
         machine.validate()?;
@@ -480,8 +603,9 @@ mod tests {
         machine.push_state(1);
         machine.states[0].transition = Some(Transition {
             to: 1, after: 1., fade: 0., guard: Some(Guard { comparison: Comparison::AtLeast, threshold: 0., input: 0 }),
+            ..Transition::default()
         });
-        machine.states[1].transition = Some(Transition { to: 0, after: 1., fade: 0., guard: None });
+        machine.states[1].transition = Some(Transition { to: 0, after: 1., fade: 0., guard: None, ..Transition::default() });
         let input = machine.add_input().unwrap();
         machine.states[0].transition.as_mut().unwrap().guard.as_mut().unwrap().input = input;
         machine.set_input_key(input, 7224, -1.)?;
@@ -499,9 +623,9 @@ mod tests {
     fn transitions_keep_both_local_clocks_and_cycle_out_of_order() -> Result<()> {
         let mut m = StateMachine::default();
         for clip in 0..3 { assert_eq!(m.push_state(clip), Some(clip)); }
-        m.states[0].transition = Some(Transition { to: 1, after: 2., fade: 1., guard: None });
-        m.states[1].transition = Some(Transition { to: 2, after: 0.5, fade: 0., guard: None });
-        m.states[2].transition = Some(Transition { to: 1, after: 0.5, fade: 0., guard: None });
+        m.states[0].transition = Some(Transition { to: 1, after: 2., fade: 1., guard: None, ..Transition::default() });
+        m.states[1].transition = Some(Transition { to: 2, after: 0.5, fade: 0., guard: None, ..Transition::default() });
+        m.states[2].transition = Some(Transition { to: 1, after: 0.5, fade: 0., guard: None, ..Transition::default() });
         m.validate()?;
         assert_eq!(m.at(2.), Some(PoseAt {
             current: StateTime { index: 1, seconds: 0. },
@@ -526,7 +650,7 @@ mod tests {
         assert_eq!(m.entry, 0);
         assert!(m.states[0].transition.is_none());
         assert_eq!(m.at(43.).unwrap().current.seconds, 43.);
-        m.states[0].transition = Some(Transition { to: 0, after: 0., fade: 0., guard: None });
+        m.states[0].transition = Some(Transition { to: 0, after: 0., fade: 0., guard: None, ..Transition::default() });
         assert!(m.validate().is_err());
         Ok(())
     }

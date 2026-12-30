@@ -3399,7 +3399,10 @@ mod tests {
             }, |ctx| app.draw(ctx));
         };
         let click = |app: &mut Editor, id| {
-            for _ in 0..3 { draw(app, vec![]); }
+            let reveal = egui::Id::new("test-blueprint-reveal-control");
+            ctx.data_mut(|d| d.insert_temp(reveal, id));
+            for _ in 0..12 { draw(app, vec![]); }
+            ctx.data_mut(|d| d.remove::<egui::Id>(reveal));
             let pos = ctx.data(|d| d.get_temp::<egui::Rect>(id)).expect("missing authoring widget").center();
             for pressed in [true, false] {
                 draw(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
@@ -3418,8 +3421,13 @@ mod tests {
         config.states[2].transition = Some(Transition {
             to: 1, after: 0.25, fade: 0.5,
             guard: Some(Guard { comparison: Comparison::AtLeast, threshold: 0.5, input: 0 }),
+            ..Transition::default()
         });
         app.project.blueprint.set_state_machine(node, Some(actor), config, app.project.actors.len())?;
+        click(&mut app, egui::Id::new(("test-blueprint-add-condition", 0usize)));
+        let config = &app.project.blueprint.state_machines[&node];
+        assert_eq!(config.states[2].transition.unwrap().extra_guards[0].unwrap().input, 0,
+            "native transition inspector added a condition");
         click(&mut app, egui::Id::new("test-blueprint-add-transition"));
         let mut config = app.project.blueprint.state_machines[&node].clone();
         assert_eq!(config.states[2].branches.len(), 1, "inspector appended a second transition");
@@ -3451,6 +3459,11 @@ mod tests {
         let config = app.project.blueprint.state_machines[&node].clone();
         assert_eq!(config.inputs[&input].keys.get(&(fps * 3 / 4)), Some(&1.), "UI keyed only the selected input");
         assert!(!config.parameters.contains_key(&(fps * 3 / 4)));
+        let mut without_cue = config.clone();
+        without_cue.parameters.clear();
+        assert_eq!(without_cue.at_frame(f64::from(fps), fps).unwrap().current.index, 2,
+            "Speed alone must not open an AND transition");
+        assert_eq!(config.at_frame(f64::from(fps), fps).unwrap().current.index, 1);
         assert!(app.save());
 
         let project = Project::open_existing(&app.project.root)?;

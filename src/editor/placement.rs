@@ -1873,7 +1873,7 @@ fn post_process_fields(
     }
 
     let gi_ssr_labels = [
-        "Global Illumination & Reflections", "Screen-Space GI", "GI Radius (px)", "Spotlight Bounce (Experimental)",
+        "Global Illumination & Reflections", "Screen-Space GI", "GI Radius (px)", "Spotlight Bounce (Experimental)", "Spotlight Bounce Full Resolution",
         "SSR", "SSR Max Roughness",
     ];
     if matches(&gi_ssr_labels) {
@@ -1886,6 +1886,7 @@ fn post_process_fields(
                 changed |= optional_number(ui, "Spotlight Bounce (Experimental)", &mut post.spot_bounce, 0.25, 0. ..=1., 0.01);
                 ui.weak("One shadow-casting spotlight, diffuse bounce from light-visible surfaces. Not full GI; use with no baked room lighting.");
             }
+            if show("Spotlight Bounce Full Resolution") { changed |= optional_bool(ui, "Spotlight Bounce Full Resolution", &mut post.spot_bounce_full_res, false); }
             if show("SSR") { changed |= optional_number(ui, "SSR", &mut post.ssr, 0.5, 0. ..=1., 0.01); }
             if show("SSR Max Roughness") { changed |= optional_number(ui, "SSR Max Roughness", &mut post.ssr_max_roughness, 0.6, 0. ..=1., 0.01); }
         });

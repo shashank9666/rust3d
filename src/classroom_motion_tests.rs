@@ -320,8 +320,15 @@ fn native_classroom_motion_capture() -> Result<()> {
         for (index,(frame,camera)) in setup.frames.iter().zip(&frames).enumerate(){
             viewport.fov_deg=frame.fov_y_deg;
             let mut captures=Vec::new();
-            for (name,strength,samples) in [("off",0.,1),("on",0.25,1),("off-movie",0.,4),("on-movie",0.25,4)]{
-                viewport.display_grade.spot_bounce=strength;
+            for (name,strength,samples,full) in [("off",0.,1,false),("full",0.25,1,true),("on",0.25,1,false),
+                ("off-movie",0.,4,false),("full-movie",0.25,4,true),("on-movie",0.25,4,false)]{
+                viewport.display_grade.spot_bounce=strength;viewport.display_grade.spot_bounce_full_res=full;
+                // Warm each mode (including upload/compilation), synchronize via
+                // readback, then force another submission for wall-clock timing.
+                if samples==1{viewport.render(size,camera,&instances);}
+                else{for i in 0..samples{viewport.render_movie_sample(size,camera,&instances,Some((i,samples)));}}
+                viewport.read_rgba(size,&mut staging,&mut Vec::new())?;
+                viewport.last_grade=None;
                 let now=Instant::now();
                 if samples==1{viewport.render(size,camera,&instances);}
                 else{for i in 0..samples{viewport.render_movie_sample(size,camera,&instances,Some((i,samples)));}}
@@ -333,10 +340,26 @@ fn native_classroom_motion_capture() -> Result<()> {
             }
             let changed=|a:usize,b:usize|captures[a].chunks_exact(4).zip(captures[b].chunks_exact(4))
                 .filter(|(x,y)|x[..3].iter().zip(&y[..3]).any(|(u,v)|u.abs_diff(*v)>2)).count();
-            let counts=[changed(0,1),changed(2,3)];
-            eprintln!("Spot bounce imported changed pixels preview/movie {counts:?}");
-            if probes.is_some(){ensure!(captures[0]==captures[1]&&captures[2]==captures[3],"room bake must not double count spotlight bounce");}
+            let counts=[changed(0,1),changed(0,2),changed(3,4),changed(3,5)];
+            eprintln!("Spot bounce imported changed pixels full/half preview/full/half movie {counts:?}");
+            if probes.is_some(){ensure!(captures[0]==captures[1]&&captures[0]==captures[2]&&captures[3]==captures[4]&&captures[3]==captures[5],"room bake must not double count spotlight bounce");}
             else{ensure!(counts.iter().all(|&n|n>0),"experimental spotlight bounce absent in imported view");}
+        }
+        if probes.is_none() {
+            let first=&setup.frames[0];let last=&setup.frames[1];
+            ensure!((first.fov_y_deg-last.fov_y_deg).abs()<0.0001,"fixed FOV required for spot bounce movement test");
+            viewport.fov_deg=first.fov_y_deg;
+            for (name,strength,full) in [("off",0.,false),("full",0.25,true),("half",0.25,false)]{
+                viewport.display_grade.spot_bounce=strength;viewport.display_grade.spot_bounce_full_res=full;
+                for index in 0..12 {
+                    let t=index as f32/11.;
+                    let camera=sample_camera(&Frame{eye:first.eye.lerp(last.eye,t),target:first.target.lerp(last.target,t),
+                        up:first.up.lerp(last.up,t),fov_y_deg:first.fov_y_deg})?;
+                    viewport.render(size,&camera,&instances);
+                    let mut rgba=Vec::new();viewport.read_rgba(size,&mut staging,&mut rgba)?;
+                    fs::write(output.join(format!("motion-{index:04}-spot-{name}.rgba8")),&rgba)?;
+                }
+            }
         }
         viewport.display_grade=DisplayGrade::default();
     }

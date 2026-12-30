@@ -966,6 +966,7 @@ pub struct DisplayGrade {
     pub gi_radius: f32,
     /// Experimental light-space single spotlight diffuse bounce.
     pub spot_bounce: f32,
+    pub spot_bounce_full_res: bool,
     /// Auto-exposure adaptation limits in stops around the metered value.
     pub exposure_min_ev: f32,
     pub exposure_max_ev: f32,
@@ -1016,6 +1017,7 @@ impl Default for DisplayGrade {
             gi: 0.,
             gi_radius: 12.,
             spot_bounce: 0.,
+            spot_bounce_full_res:false,
             exposure_min_ev: -2.,
             exposure_max_ev: 2.,
             edge_aa: false,
@@ -1066,6 +1068,7 @@ struct SpotBounce { light_to_view:mat4x4<f32>, view_to_light:mat4x4<f32>, positi
     occluders:vec4<f32>, meshes:array<SpotOccluder,64> };
 @group(0) @binding(11) var<uniform> spot_bounce:SpotBounce;
 @group(0) @binding(12) var spot_bvh:texture_2d<f32>;
+@group(0) @binding(13) var spot_gather:texture_2d<f32>;
 @group(1) @binding(0) var aces_lut: texture_3d<f32>;
 @group(1) @binding(1) var aces_sampler: sampler;
 @group(2) @binding(0) var bloom_pyramid: texture_2d<f32>;
@@ -1881,18 +1884,18 @@ fn spot_segment_visible(center:vec3<f32>,source:vec3<f32>,footprint:f32)->bool {
     }
     return spot_bvh_visible(center,source);
 }
-fn spot_indirect(pixel:vec2<i32>,color:vec3<f32>)->vec3<f32>{
-    if spot_bounce.params.w<=0.0001 || !inside_gate(pixel){return color;}
+fn spot_trace(pixel:vec2<i32>)->vec4<f32>{
+    if spot_bounce.params.w<=0.0001 || !inside_gate(pixel){return vec4<f32>(0.);}
     let d=depth_at(pixel);
-    if !valid_depth(d){return color;}
+    if !valid_depth(d){return vec4<f32>(0.);}
     let center=view_pos(pixel,d);
     let response=textureLoad(gi_diffuse,pixel,0);
     let material_depth=textureLoad(ssr_surface_depth,pixel,0);
     let pixel_span=2.*display.projection.y*select(-center.z,1.,display.midtones.w>0.5)/display.gate.w;
-    if response.a<=0. || max(response.r,max(response.g,response.b))<=0. ||
-        !valid_depth(material_depth) || abs(outline_view_depth(material_depth)+center.z)>max(0.004,pixel_span*1.5){return color;}
+    if response.a<=0. ||
+        !valid_depth(material_depth) || abs(outline_view_depth(material_depth)+center.z)>max(0.004,pixel_span*1.5){return vec4<f32>(0.);}
     let normal=view_normal(pixel,center);
-    if dot(normal,normal)<0.5{return color;}
+    if dot(normal,normal)<0.5{return vec4<f32>(0.);}
     let lamp=spot_bounce.position_power.xyz;
     let range=spot_bounce.direction_range.w;
     let reach=min(range,8.);
@@ -1951,7 +1954,100 @@ fn spot_indirect(pixel:vec2<i32>,color:vec3<f32>)->vec3<f32>{
         let radiance=albedo.rgb*spot_bounce.color_outer.rgb*spot_bounce.position_power.w*atten*cone*incident*spot_bounce.params.z;
         bounce+=max(radiance,vec3<f32>(0.))*weight;support+=weight;
     }}
-    return color+response.rgb*bounce/max(1.,support)*spot_bounce.params.w;
+    return vec4<f32>(min(bounce/max(1.,support)*spot_bounce.params.w,vec3<f32>(65500.)),spot_pack_normal(normal));
+}
+
+// Eleven bits of exact integer precision in half-float alpha are enough
+// for two 5-bit octahedral components and zero reserved for invalid geometry.
+fn spot_pack_normal(n:vec3<f32>)->f32{
+    let v=n/max(abs(n.x)+abs(n.y)+abs(n.z),0.00001);
+    let sn=select(vec2<f32>(-1.),vec2<f32>(1.),v.xy>=vec2<f32>(0.));
+    let xy=select((1.-abs(v.yx))*sn,v.xy,v.z>=0.);
+    let q=vec2<u32>(round(clamp(xy*0.5+0.5,vec2<f32>(0.),vec2<f32>(1.))*31.));
+    return f32(q.x*32u+q.y+1u);
+}
+fn spot_unpack_normal(value:f32)->vec3<f32>{
+    let q=u32(value)-1u;
+    return ssr_decode_normal(vec2<f32>(f32(q/32u),f32(q%32u))/31.);
+}
+fn spot_rep(q:vec2<i32>)->vec2<i32>{
+    return min(q*2+vec2<i32>(1),vec2<i32>(textureDimensions(scene_depth))-1);
+}
+@fragment
+fn spot_half_fs(@builtin(position) p:vec4<f32>)->@location(0) vec4<f32>{
+    return spot_trace(spot_rep(vec2<i32>(p.xy)));
+}
+fn spot_support(q:vec2<i32>,center:vec3<f32>,n:vec3<f32>,footprint:f32)->vec4<f32>{
+    let sample=textureLoad(spot_gather,q,0);
+    if sample.a<1.||dot(n,spot_unpack_normal(sample.a))<0.92{return vec4<f32>(0.);}
+    let representative=spot_rep(q);
+    if !inside_gate(representative){return vec4<f32>(0.);}
+    let zd=depth_at(representative);
+    if !valid_depth(zd){return vec4<f32>(0.);}
+    let delta=view_pos(representative,zd)-center;
+    if abs(dot(delta,n))>max(0.002,footprint*0.75) ||
+        length(delta)>max(0.012,footprint*5.){return vec4<f32>(0.);}
+    return vec4<f32>(sample.rgb,1.);
+}
+fn spot_indirect(pixel:vec2<i32>,color:vec3<f32>)->vec3<f32>{
+    if spot_bounce.params.w<=0.0001 || !inside_gate(pixel){return color;}
+    let response=textureLoad(gi_diffuse,pixel,0);
+    if response.a<=0. || max(response.r,max(response.g,response.b))<=0.{return color;}
+    let d=depth_at(pixel);
+    if !valid_depth(d){return color;}
+    let center=view_pos(pixel,d);
+    let material_depth=textureLoad(ssr_surface_depth,pixel,0);
+    let footprint=2.*display.projection.y*select(-center.z,1.,display.midtones.w>0.5)/display.gate.w;
+    if !valid_depth(material_depth) || abs(outline_view_depth(material_depth)+center.z)>max(0.004,footprint*1.5){return color;}
+    let dims=vec2<i32>(textureDimensions(spot_gather));
+    if dims.x<=1 || dims.y<=1{return color+response.rgb*spot_trace(pixel).rgb;}
+    let n=view_normal(pixel,center);
+    if dot(n,n)<0.5{return color;}
+    let coord=(vec2<f32>(pixel)-1.)*0.5;
+    let base=vec2<i32>(floor(coord));
+    let frac=fract(coord);
+    var total=0.;var sum=vec3<f32>(0.);
+    var low=vec3<f32>(65500.);var high=vec3<f32>(0.);
+    var darkest=vec3<f32>(0.);var dark_luma=1e20;
+    for(var y=0;y<=1;y+=1){for(var x=0;x<=1;x+=1){
+        let weight=select(1.-frac.x,frac.x,x==1)*select(1.-frac.y,frac.y,y==1);
+        if weight<0.0001{continue;}
+        let q=clamp(base+vec2<i32>(x,y),vec2<i32>(0),dims-1);
+        let sample=spot_support(q,center,n,footprint);
+        if sample.a<1.{continue;}
+        total+=weight;sum+=sample.rgb*weight;
+        if weight>0.05{
+            low=min(low,sample.rgb);high=max(high,sample.rgb);
+            let lum=dot(sample.rgb,vec3<f32>(0.2126,0.7152,0.0722));
+            if lum<dark_luma{dark_luma=lum;darkest=sample.rgb;}
+        }
+    }}
+    // Geometry boundaries can leave partial bilinear support. Search
+    // adjacent representatives only if the first footprint has too little.
+    // Never reuse unrelated layers just to avoid a full trace.
+    if total<0.25{
+        total=0.;sum=vec3<f32>(0.);low=vec3<f32>(65500.);high=vec3<f32>(0.);dark_luma=1e20;
+        let nearest=vec2<i32>(round(coord));
+        for(var y=-1;y<=1;y+=1){for(var x=-1;x<=1;x+=1){
+            let q=clamp(nearest+vec2<i32>(x,y),vec2<i32>(0),dims-1);
+            let sample=spot_support(q,center,n,footprint);
+            if sample.a<1.{continue;}
+            let delta=vec2<f32>(q)-coord;
+            let weight=1./(1.+dot(delta,delta));
+            total+=weight;sum+=sample.rgb*weight;
+            low=min(low,sample.rgb);high=max(high,sample.rgb);
+            let lum=dot(sample.rgb,vec3<f32>(0.2126,0.7152,0.0722));
+            if lum<dark_luma{dark_luma=lum;darkest=sample.rgb;}
+        }}
+    }
+    if total<=0.0001{return color+response.rgb*spot_trace(pixel).rgb;}
+    // At abrupt same-surface visibility changes prefer the darker compatible
+    // sample: conservative one-pixel darkening is preferable to bright leaks.
+    // The full-resolution option remains the reference without this bias.
+    let spread=max(high.r-low.r,max(high.g-low.g,high.b-low.b));
+    let peak=max(high.r,max(high.g,high.b));
+    let bias=smoothstep(max(0.02,peak*0.35),max(0.04,peak*0.65),spread);
+    return color+response.rgb*mix(sum/max(total,0.0001),darkest,bias);
 }
 
 /// Average frame luminance from a fixed 4x4 stratified sample. Every pixel
@@ -2330,6 +2426,7 @@ impl TemporalTarget {
         let view = texture.create_view(&Default::default());
         let dummy=viewport_surface::Target::new(device,[1,1],[1,1]);
         let spot=viewport_spot_bounce::SpotBounce::new(device);
+        let spot_dummy=spot_gather_view(device,[1,1]);
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shutter resolve source"),
             layout,
@@ -2356,6 +2453,7 @@ impl TemporalTarget {
                 wgpu::BindGroupEntry{binding:10,resource:wgpu::BindingResource::TextureView(&spot.target.depth)},
                 wgpu::BindGroupEntry{binding:11,resource:spot.params.as_entire_binding()},
                 wgpu::BindGroupEntry{binding:12,resource:wgpu::BindingResource::TextureView(&spot.bvh.view)},
+                wgpu::BindGroupEntry{binding:13,resource:wgpu::BindingResource::TextureView(&spot_dummy)},
             ],
         });
         Self {
@@ -2367,12 +2465,21 @@ impl TemporalTarget {
     }
 }
 
+fn spot_gather_view(device:&wgpu::Device,size:[u32;2])->wgpu::TextureView{
+    device.create_texture(&wgpu::TextureDescriptor{label:Some("half-resolution spotlight irradiance"),
+        size:wgpu::Extent3d{width:size[0],height:size[1],depth_or_array_layers:1},mip_level_count:1,
+        sample_count:1,dimension:wgpu::TextureDimension::D2,format:HDR_FORMAT,
+        usage:wgpu::TextureUsages::RENDER_ATTACHMENT|wgpu::TextureUsages::TEXTURE_BINDING,view_formats:&[]})
+        .create_view(&Default::default())
+}
 struct Target {
     _hdr: wgpu::Texture,
     hdr_view: wgpu::TextureView,
     grade_group: wgpu::BindGroup,
     surface: viewport_surface::Target,
     spot: viewport_spot_bounce::SpotBounce,
+    spot_dummy:wgpu::TextureView,
+    spot_half:Option<([u32;2],wgpu::TextureView)>,
     _color: wgpu::Texture,
     color_view: wgpu::TextureView,
     _depth: wgpu::Texture,
@@ -2380,11 +2487,20 @@ struct Target {
     size: [u32; 2],
 }
 impl Target {
-    fn rebind_grade(&mut self,device:&wgpu::Device,layout:&wgpu::BindGroupLayout,grade:&wgpu::Buffer) {
-            self.grade_group=device.create_bind_group(&wgpu::BindGroupDescriptor {
+    fn half_view(&self)->&wgpu::TextureView{self.spot_half.as_ref().map_or(&self.spot_dummy,|(_,v)|v)}
+    fn configure_spot_half(&mut self,device:&wgpu::Device,enabled:bool)->bool{
+        if enabled {
+            let size=[self.size[0].div_ceil(2),self.size[1].div_ceil(2)];
+            if self.spot_half.as_ref().is_some_and(|(s,_)|*s==size){return false;}
+            self.spot_half=Some((size,spot_gather_view(device,size)));true
+        } else {self.spot_half.take().is_some()}
+    }
+    fn display_group(&self,device:&wgpu::Device,layout:&wgpu::BindGroupLayout,grade:&wgpu::Buffer,
+        beauty:&wgpu::TextureView,gather:&wgpu::TextureView)->wgpu::BindGroup{
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label:Some("SSR display source"),layout,
                 entries:&[
-                    wgpu::BindGroupEntry {binding:0,resource:wgpu::BindingResource::TextureView(&self.hdr_view)},
+                    wgpu::BindGroupEntry {binding:0,resource:wgpu::BindingResource::TextureView(beauty)},
                     wgpu::BindGroupEntry {binding:1,resource:grade.as_entire_binding()},
                     wgpu::BindGroupEntry {binding:2,resource:wgpu::BindingResource::TextureView(&self.depth_view)},
                     wgpu::BindGroupEntry {binding:3,resource:wgpu::BindingResource::TextureView(&self.surface.info)},
@@ -2397,8 +2513,12 @@ impl Target {
                 wgpu::BindGroupEntry{binding:10,resource:wgpu::BindingResource::TextureView(&self.spot.target.depth)},
                 wgpu::BindGroupEntry{binding:11,resource:self.spot.params.as_entire_binding()},
                 wgpu::BindGroupEntry{binding:12,resource:wgpu::BindingResource::TextureView(&self.spot.bvh.view)},
+                wgpu::BindGroupEntry{binding:13,resource:wgpu::BindingResource::TextureView(gather)},
                 ],
-            });
+            })
+    }
+    fn rebind_grade(&mut self,device:&wgpu::Device,layout:&wgpu::BindGroupLayout,grade:&wgpu::Buffer){
+        self.grade_group=self.display_group(device,layout,grade,&self.hdr_view,self.half_view());
     }
     fn new(
         device: &wgpu::Device,
@@ -2442,6 +2562,7 @@ impl Target {
         let depth_view = depth.create_view(&Default::default());
         let surface = viewport_surface::Target::new(device,[1,1],[1,1]);
         let spot=viewport_spot_bounce::SpotBounce::new(device);
+        let spot_dummy=spot_gather_view(device,[1,1]);
         let grade_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("display-grade source"),
             layout,
@@ -2468,11 +2589,12 @@ impl Target {
                 wgpu::BindGroupEntry{binding:10,resource:wgpu::BindingResource::TextureView(&spot.target.depth)},
                 wgpu::BindGroupEntry{binding:11,resource:spot.params.as_entire_binding()},
                 wgpu::BindGroupEntry{binding:12,resource:wgpu::BindingResource::TextureView(&spot.bvh.view)},
+                wgpu::BindGroupEntry{binding:13,resource:wgpu::BindingResource::TextureView(&spot_dummy)},
             ],
         });
         Self {
             surface,
-            spot,
+            spot,spot_dummy,spot_half:None,
             _hdr: hdr,
             hdr_view,
             grade_group,
@@ -3295,6 +3417,7 @@ pub struct Viewport {
     /// Edge size when a user .cube LUT replaced the ACES display LUT.
     custom_lut: Option<u32>,
     grade_pipeline: wgpu::RenderPipeline,
+    spot_half_pipeline:Option<wgpu::RenderPipeline>,
     bloom_filter: viewport_bloom::Bloom,
     accumulation_pipeline: wgpu::RenderPipeline,
     resolve_motion_pipeline: wgpu::RenderPipeline,
@@ -3772,6 +3895,8 @@ impl Viewport {
                         ty:wgpu::BindingType::Buffer {ty:wgpu::BufferBindingType::Uniform,has_dynamic_offset:false,min_binding_size:wgpu::BufferSize::new(viewport_spot_bounce::PARAM_BYTES)}},
                     wgpu::BindGroupLayoutEntry {binding:12,visibility:wgpu::ShaderStages::FRAGMENT,count:None,
                         ty:wgpu::BindingType::Texture {sample_type:wgpu::TextureSampleType::Float{filterable:false},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false}},
+                    wgpu::BindGroupLayoutEntry {binding:13,visibility:wgpu::ShaderStages::FRAGMENT,count:None,
+                        ty:wgpu::BindingType::Texture {sample_type:wgpu::TextureSampleType::Float{filterable:false},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false}},
                 ],
             });
             let aces_lut_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -4017,6 +4142,7 @@ impl Viewport {
             aces_lut_layout: lut_layout,
             custom_lut,
             grade_pipeline,
+            spot_half_pipeline:None,
             bloom_filter,
             accumulation_pipeline,
             resolve_motion_pipeline,
@@ -4975,6 +5101,8 @@ impl Viewport {
         let spot_bounce_enabled=grade.spot_bounce>0.0001 && !linear_capture && !self.unlit && mode==ViewMode::Lit
             && (((self.scene_effects.display[3] as u32)>>3)&7)!=1 && !self.room_light.has_probes()
             && self.scene_effects.live_spot_projection().is_some();
+        let half_spot=spot_bounce_enabled && !grade.spot_bounce_full_res;
+        if self.target.configure_spot_half(device,half_spot){self.target.rebind_grade(device,&self.grade_layout,&self.grade_buffer);}
         let gi_enabled=(grade.gi>0.0001 || spot_bounce_enabled) && !linear_capture;
         let surface_needed=surface_enabled || gi_enabled;
         let surface_index=usize::from(surface_enabled)+2*usize::from(gi_enabled);
@@ -5429,22 +5557,7 @@ impl Viewport {
                     &instance_plan.original_rows,&surface_draws,reactive_ssr);
         }
         let resolved=self.camera_history.as_ref().filter(|_|reactive_ssr).map(|h|h.resolved_view());
-        let reactive_group=resolved.map(|beauty|device.create_bind_group(&wgpu::BindGroupDescriptor{
-            label:Some("SSR current radiance with resolved beauty"),layout:&self.grade_layout,entries:&[
-                wgpu::BindGroupEntry{binding:0,resource:wgpu::BindingResource::TextureView(beauty)},
-                wgpu::BindGroupEntry{binding:1,resource:self.grade_buffer.as_entire_binding()},
-                wgpu::BindGroupEntry{binding:2,resource:wgpu::BindingResource::TextureView(&self.target.depth_view)},
-                wgpu::BindGroupEntry{binding:3,resource:wgpu::BindingResource::TextureView(&self.target.surface.info)},
-                wgpu::BindGroupEntry{binding:4,resource:wgpu::BindingResource::TextureView(&self.target.surface.depth)},
-                wgpu::BindGroupEntry{binding:5,resource:wgpu::BindingResource::TextureView(&self.target.surface.response)},
-                wgpu::BindGroupEntry{binding:6,resource:wgpu::BindingResource::TextureView(&self.target.surface.fallback)},
-                wgpu::BindGroupEntry{binding:7,resource:wgpu::BindingResource::TextureView(&self.target.hdr_view)},
-                wgpu::BindGroupEntry{binding:8,resource:wgpu::BindingResource::TextureView(&self.target.surface.diffuse)},
-                wgpu::BindGroupEntry{binding:9,resource:wgpu::BindingResource::TextureView(&self.target.spot.target.diffuse)},
-                wgpu::BindGroupEntry{binding:10,resource:wgpu::BindingResource::TextureView(&self.target.spot.target.depth)},
-                wgpu::BindGroupEntry{binding:11,resource:self.target.spot.params.as_entire_binding()},
-                wgpu::BindGroupEntry{binding:12,resource:wgpu::BindingResource::TextureView(&self.target.spot.bvh.view)},
-            ]}));
+        let reactive_group=resolved.map(|beauty|self.target.display_group(device,&self.grade_layout,&self.grade_buffer,beauty,self.target.half_view()));
         let focus = self.focus_blur.filter(|_| !ortho && !mode.diagnostic());
         let gi_strength=grade.gi.clamp(0.,1.);
         #[cfg(test)] let gi_strength=if self.legacy_ssgi {-gi_strength}else{gi_strength};
@@ -5488,6 +5601,27 @@ impl Viewport {
              2. * jitter.map_or(0., |j| j[1]) / gate[3]],
         ];
         queue.write_buffer(&self.grade_buffer, 0, bytemuck::cast_slice(&display_values));
+        if half_spot {
+            let pipeline=self.spot_half_pipeline.get_or_insert_with(|| {
+                let shader=device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("spot half irradiance"),source:wgpu::ShaderSource::Wgsl(DISPLAY_SHADER.into())});
+                let layout=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("spot half irradiance"),
+                    bind_group_layouts:&[&self.grade_layout],push_constant_ranges:&[]});
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{label:Some("spot half irradiance"),layout:Some(&layout),
+                    vertex:wgpu::VertexState{module:&shader,entry_point:Some("vs"),compilation_options:Default::default(),buffers:&[]},
+                    primitive:Default::default(),depth_stencil:None,multisample:Default::default(),
+                    fragment:Some(wgpu::FragmentState{module:&shader,entry_point:Some("spot_half_fs"),compilation_options:Default::default(),
+                        targets:&[Some(wgpu::ColorTargetState{format:HDR_FORMAT,blend:None,write_mask:wgpu::ColorWrites::ALL})]}),
+                    multiview:None,cache:None})
+            });
+            // The output must not also be bound as an input on this pass.
+            let source=self.target.display_group(device,&self.grade_layout,&self.grade_buffer,&self.target.hdr_view,&self.target.spot_dummy);
+            let (_,view)=self.target.spot_half.as_ref().unwrap();
+            let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("half-resolution spotlight bounce"),
+                color_attachments:&[Some(wgpu::RenderPassColorAttachment{view,resolve_target:None,
+                    ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),store:wgpu::StoreOp::Store}})],
+                depth_stencil_attachment:None,occlusion_query_set:None,timestamp_writes:None});
+            pass.set_pipeline(pipeline);pass.set_bind_group(0,&source,&[]);pass.draw(0..3,0..1);
+        }
         let bloom_group = self.bloom_filter.encode(
             device, &mut encoder, size, resolved.unwrap_or(&self.target.hdr_view), &self.grade_buffer,
             gate[3], work.bloom_taps,
@@ -9005,11 +9139,21 @@ mod tests {
                 let k=(y*200+x)*4;for c in 0..3{sums[c]+=u64::from(on[k+c].saturating_sub(off[k+c]));}
             }}sums
         };
-        for (msaa,samples) in [(false,1),(true,4)] {
-            v.msaa4=msaa;
+        let mut full_reference:Option<Vec<u8>>=None;
+        for (msaa,samples,full_res) in [(false,1,true),(false,1,false),(true,4,true),(true,4,false)] {
+            v.msaa4=msaa;v.display_grade.spot_bounce_full_res=full_res;
             let off=capture(&mut v,&red,None,8.,0.,samples,false)?;
             let on=capture(&mut v,&red,None,8.,1.,samples,false)?;
             let red_sum=difference(&off,&on);
+            assert_eq!(v.target.spot_half.is_none(),full_res);
+            if full_res {full_reference=Some(on.clone());}
+            else {
+                let reference=full_reference.as_ref().unwrap();
+                let abs:u64=reference.iter().zip(&on).map(|(a,b)|u64::from(a.abs_diff(*b))).sum();
+                let peak=reference.iter().zip(&on).map(|(a,b)|a.abs_diff(*b)).max().unwrap();
+                eprintln!("Half vs full spotlight RGB(A) absolute sum {abs}, peak {peak}, samples {samples}");
+                assert!(abs < (size[0]*size[1]*4) as u64*2,"half-resolution reconstruction lost excessive image fidelity");
+            }
             let green_off=capture(&mut v,&green,None,8.,0.,samples,false)?;
             let green_on=capture(&mut v,&green,None,8.,1.,samples,false)?;
             let green_sum=difference(&green_off,&green_on);
@@ -9021,7 +9165,7 @@ mod tests {
             let div_off=capture(&mut v,&red,Some(&divider),8.,0.,samples,false)?;
             let div_on=capture(&mut v,&red,Some(&divider),8.,1.,samples,false)?;
             let div_sum=difference(&div_off,&div_on);
-            eprintln!("Spot bounce RGB sums msaa={msaa} samples={samples}: red {red_sum:?}, green {green_sum:?}, low {low_sum:?}, divider {div_sum:?}");
+            eprintln!("Spot bounce RGB sums msaa={msaa} samples={samples} full={full_res}: red {red_sum:?}, green {green_sum:?}, low {low_sum:?}, divider {div_sum:?}");
             assert_eq!(off,green_off,"hidden source color must not change direct beauty");
             assert_eq!(off,black_off,"hidden source must stay outside direct beauty");
             assert_eq!(black_off,black_on,"black source must not emit reflected radiance");
@@ -9050,9 +9194,32 @@ mod tests {
             assert_eq!(v.target.spot.bvh.builds,builds,"resizing viewport must retain camera-independent geometry cache");
 
         }
+        let black_strip=v.upload(&quad([[-0.035,-0.9,0.55],[0.035,-0.9,0.55],[0.035,0.9,0.55],[-0.035,0.9,0.55]],[0.,0.,1.],[0.;3]));
+        let off=capture(&mut v,&red,Some(&black_strip),8.,0.,1,false)?;
+        let half=capture(&mut v,&red,Some(&black_strip),8.,1.,1,false)?;
+        v.display_grade.spot_bounce_full_res=true;
+        let full=capture(&mut v,&red,Some(&black_strip),8.,1.,1,false)?;
+        let mut checked=0;
+        for y in 35..93{for x in 97..103{let k=(y*200+x)*4;
+            if off[k]==0&&off[k+1]==0&&off[k+2]==0{checked+=1;assert_eq!(&half[k..k+3],&full[k..k+3],"half gather must not bleed into black foreground");}
+        }}
+        assert!(checked>50,"needs a thin foreground witness");
+        let bright_strip=v.upload(&quad([[-0.035,-0.9,0.55],[0.035,-0.9,0.55],[0.035,0.9,0.55],[-0.035,0.9,0.55]],[0.,0.,1.],[0.65;3]));
+        v.display_grade.spot_bounce_full_res=true;
+        let bright_full=capture(&mut v,&red,Some(&bright_strip),8.,1.,1,false)?;
+        v.display_grade.spot_bounce_full_res=false;
+        let bright_half=capture(&mut v,&red,Some(&bright_strip),8.,1.,1,false)?;
+        let mut edge_peak=0u8;let mut edge_sum=0u64;
+        for y in 35..93{for x in 95..105{let k=(y*200+x)*4;for c in 0..3{
+            let diff=bright_full[k+c].abs_diff(bright_half[k+c]);edge_peak=edge_peak.max(diff);edge_sum+=u64::from(diff);
+        }}}
+        eprintln!("Thin foreground depth edge: peak SDR difference {edge_peak}, sum {edge_sum}, black pixels exact {checked}");
+        assert!(edge_peak<=8,"depth-aware reconstruction must not smear indirect light across thin foreground");
+
         let off=capture(&mut v,&red,None,8.,0.,4,true)?;
         let on=capture(&mut v,&red,None,8.,1.,4,true)?;
         assert_eq!(off,on,"raw scene-linear export excludes this display effect");
+        assert!(v.target.spot_half.is_none(),"raw capture must release the half-resolution gather");
         Ok(())
     }
 

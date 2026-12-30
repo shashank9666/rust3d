@@ -1114,3 +1114,58 @@ a broader acceleration budget, masked/deformed occluders, multi-light and
 offscreen source coverage; do not claim Lumen parity. See
 [measurements](../tools/environment-lighting/spot-bvh-results.json) and
 [Epic's software ray-tracing reference](https://dev.epicgames.com/documentation/unreal-engine/lumen-technical-details-in-unreal-engine).
+
+### RN-03 follow-up: half-resolution indirect gather
+
+The expensive experimental single-spotlight BVH bounce can now trace at
+half width and height, keeping direct shading, base colors, depth, SSR and
+the final display at full resolution. A quarter-pixel-count RGBA16Float
+target stores exposed incident light (not lit surface color) and a packed
+5+5-bit octahedral geometric normal plus validity. Reconstruction matches
+the original pixel's material-depth record, geometric depth plane, nearby
+world position and normal. It uses normalized bilinear weights where
+supported, extends to a 3x3 compatible-neighbor search for thin geometry,
+and runs a full trace only when no compatible sample exists. At large
+same-surface visibility contrast, a conservative darker compatible sample
+reduces bright bleeding at the expense of some edge darkening. Receiver
+response is still evaluated at full resolution, so material transitions
+do not inherit unrelated diffuse reflectance. The half gather consumes
+approximately 2 bytes per full-resolution pixel (~3.96 MiB at 1080p)
+and is allocated only when enabled. The new **Spotlight Bounce Full
+Resolution** checkbox in project defaults and camera/volume overrides
+retains the previous exact path; half resolution is the default when
+experimental spotlight bounce is enabled. Raw HDR and room-bake exclusions
+remain in place; preview and every SDR shutter sample share the new pass.
+
+Native Quadro P1000 Vulkan fixture: full/half hidden-wall RGB(A) difference
+sums 211 preview and 251 four-sample export at 200x128, peak one code.
+The dense-divider leakage remains zero for half preview/movie; moving
+the divider away restores the light. The thin bright foreground depth-edge
+witness peaks at one display code; 232 black foreground pixels exactly
+match full resolution. The existing material-aware SSGI native check,
+405 ordinary regressions and non-test application check pass.
+
+Matched Classroom and Sponza, 480x270, strength 0.25, 4x MSAA:
+warming both modes before timing (forced render and CPU readback),
+mean preview wall times are 148.13 -> 105.69 ms Classroom (-28.65%) and
+72.04 -> 52.28 ms Sponza (-27.43%). Four-sample SDR movie means are
+511.63 -> 363.84 ms (-28.88%) and 274.98 -> 207.43 ms (-24.57%).
+These are render+readback times at this resolution, not GPU FPS or 4K
+performance. Initial conservative full-trace repairs gave only minor savings;
+compatible-neighbor reconstruction reduced those repairs. The existing SSGI material witness retains its measured contributions;
+all 30 previous spotlight off/full/raw captures match byte-identically. Baked
+Classroom is unchanged, with no half target allocated.
+
+Full-vs-half mean absolute SDR code error 0.034-0.059 Classroom and
+0.006-0.009 Sponza across fixed preview/movie captures, p95 zero; maximum
+localized difference 33 codes (Classroom) and 7 (Sponza). Twelve matched
+moving camera poses in each environment have mean 0.0515 and 0.0089 codes
+of half-vs-full difference. Temporal second-difference sums of the
+spotlight increment (subtracting off frames) are 5,495,843 -> 5,436,627
+Classroom and 1,159,223 -> 1,159,797 Sponza: no meaningful increase in
+this limited movement test, but no claim of general temporal stability.
+The exact full mode remains appropriate for inspection and final-quality
+thin features. Native P1000 full scene bounce remains costly; next steps
+are trace-free display reconstruction/adaptive repair scheduling and
+temporal reuse. See [measurements](../tools/environment-lighting/spot-half-results.json)
+and [Epic Lumen performance reference](https://dev.epicgames.com/documentation/unreal-engine/lumen-performance-guide-for-unreal-engine).

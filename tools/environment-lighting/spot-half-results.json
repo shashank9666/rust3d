@@ -1,0 +1,885 @@
+{
+  "adapter": "Quadro P1000 Vulkan 582.99",
+  "method": "Matched fixed-grade SDR; half versus full spotlight bounce, not a photorealism or offline error score. Warm mode before timing, force draw, include render + CPU readback. Raw HDR parity only checks excluded display effects.",
+  "controlled": {
+    "size": [
+      200,
+      128
+    ],
+    "hidden_source_full_half_red_preview": [
+      79071,
+      79054
+    ],
+    "hidden_source_full_half_red_movie": [
+      79078,
+      79055
+    ],
+    "hidden_source_full_half_rgba_absolute_error_preview": 211,
+    "hidden_source_full_half_rgba_absolute_error_movie": 251,
+    "hidden_source_peak_code_difference": 1,
+    "dense_divider_full_half_red_preview": [
+      2,
+      0
+    ],
+    "dense_divider_full_half_red_movie": [
+      0,
+      0
+    ],
+    "thin_foreground_depth_edge_peak_difference": 1,
+    "thin_foreground_depth_edge_abs_sum": 70,
+    "black_foreground_exact_pixels": 232,
+    "raw_export_exact": true
+  },
+  "images": {
+    "size": [
+      480,
+      270
+    ],
+    "strength": 0.25,
+    "msaa": 4,
+    "movie_samples": 4,
+    "motion_poses_per_environment": 12,
+    "classroom": {
+      "captures": [
+        {
+          "view": 0,
+          "mode": "preview",
+          "mean_abs_code": 0.044514,
+          "p95_abs_code": 0.0,
+          "peak_abs_code": 18,
+          "pixels_gt2": 518,
+          "previous_full_exact": true,
+          "disabled_exact": true
+        },
+        {
+          "view": 0,
+          "mode": "movie",
+          "mean_abs_code": 0.034162,
+          "p95_abs_code": 0.0,
+          "peak_abs_code": 12,
+          "pixels_gt2": 233,
+          "previous_full_exact": true,
+          "disabled_exact": true
+        },
+        {
+          "view": 1,
+          "mode": "preview",
+          "mean_abs_code": 0.05903,
+          "p95_abs_code": 0.0,
+          "peak_abs_code": 33,
+          "pixels_gt2": 901,
+          "previous_full_exact": true,
+          "disabled_exact": true
+        },
+        {
+          "view": 1,
+          "mode": "movie",
+          "mean_abs_code": 0.048904,
+          "p95_abs_code": 0.0,
+          "peak_abs_code": 13,
+          "pixels_gt2": 504,
+          "previous_full_exact": true,
+          "disabled_exact": true
+        }
+      ],
+      "timings": [
+        {
+          "view": 0,
+          "mode": "off",
+          "wall_readback_ms": 27.1,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "full",
+          "wall_readback_ms": 144.3,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 35454976,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "on",
+          "wall_readback_ms": 97.35,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 35454976,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "off-movie",
+          "wall_readback_ms": 94.72,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "full-movie",
+          "wall_readback_ms": 507.19,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 35454976,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "on-movie",
+          "wall_readback_ms": 357.59,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 35454976,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "off",
+          "wall_readback_ms": 24.82,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "full",
+          "wall_readback_ms": 151.96,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 35454976,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "on",
+          "wall_readback_ms": 114.03,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 35454976,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "off-movie",
+          "wall_readback_ms": 100.34,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "full-movie",
+          "wall_readback_ms": 516.06,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 35454976,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "on-movie",
+          "wall_readback_ms": 370.09,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 35454976,
+          "builds": 1
+        }
+      ],
+      "initial_conservative_half_timings": [
+        {
+          "view": 0,
+          "mode": "off",
+          "wall_readback_ms": 26.91,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "full",
+          "wall_readback_ms": 147.17,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 35454976,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "on",
+          "wall_readback_ms": 133.35,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 35454976,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "off-movie",
+          "wall_readback_ms": 97.31,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "full-movie",
+          "wall_readback_ms": 514.3,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 35454976,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "on-movie",
+          "wall_readback_ms": 502.42,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 35454976,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "off",
+          "wall_readback_ms": 26.76,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "full",
+          "wall_readback_ms": 142.41,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 35454976,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "on",
+          "wall_readback_ms": 136.6,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 35454976,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "off-movie",
+          "wall_readback_ms": 96.23,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "full-movie",
+          "wall_readback_ms": 516.22,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 35454976,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "on-movie",
+          "wall_readback_ms": 504.81,
+          "unique_meshes": 1,
+          "triangles": 578686,
+          "atlas_bytes": 35454976,
+          "builds": 1
+        }
+      ],
+      "motion": {
+        "poses": 12,
+        "mean_abs_code": 0.051498,
+        "p95_abs_code": 0.0,
+        "peak_abs_code": 33,
+        "full_half_temporal_second_difference_abs_sum": [
+          5495843,
+          5436627
+        ]
+      },
+      "mean_wall_readback_ms": {
+        "preview_full_half": [
+          148.13,
+          105.69
+        ],
+        "movie_full_half": [
+          511.625,
+          363.84
+        ]
+      }
+    },
+    "sponza": {
+      "captures": [
+        {
+          "view": 0,
+          "mode": "preview",
+          "mean_abs_code": 0.009318,
+          "p95_abs_code": 0.0,
+          "peak_abs_code": 5,
+          "pixels_gt2": 14,
+          "previous_full_exact": true,
+          "disabled_exact": true
+        },
+        {
+          "view": 0,
+          "mode": "movie",
+          "mean_abs_code": 0.007114,
+          "p95_abs_code": 0.0,
+          "peak_abs_code": 4,
+          "pixels_gt2": 5,
+          "previous_full_exact": true,
+          "disabled_exact": true
+        },
+        {
+          "view": 1,
+          "mode": "preview",
+          "mean_abs_code": 0.008117,
+          "p95_abs_code": 0.0,
+          "peak_abs_code": 7,
+          "pixels_gt2": 14,
+          "previous_full_exact": true,
+          "disabled_exact": true
+        },
+        {
+          "view": 1,
+          "mode": "movie",
+          "mean_abs_code": 0.006209,
+          "p95_abs_code": 0.0,
+          "peak_abs_code": 4,
+          "pixels_gt2": 2,
+          "previous_full_exact": true,
+          "disabled_exact": true
+        }
+      ],
+      "timings": [
+        {
+          "view": 0,
+          "mode": "off",
+          "wall_readback_ms": 29.07,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "full",
+          "wall_readback_ms": 73.0,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 13008896,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "on",
+          "wall_readback_ms": 53.29,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 13008896,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "off-movie",
+          "wall_readback_ms": 77.66,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "full-movie",
+          "wall_readback_ms": 278.33,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 13008896,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "on-movie",
+          "wall_readback_ms": 211.29,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 13008896,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "off",
+          "wall_readback_ms": 20.23,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "full",
+          "wall_readback_ms": 71.08,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 13008896,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "on",
+          "wall_readback_ms": 51.27,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 13008896,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "off-movie",
+          "wall_readback_ms": 74.12,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "full-movie",
+          "wall_readback_ms": 271.63,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 13008896,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "on-movie",
+          "wall_readback_ms": 203.57,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 13008896,
+          "builds": 1
+        }
+      ],
+      "initial_conservative_half_timings": [
+        {
+          "view": 0,
+          "mode": "off",
+          "wall_readback_ms": 20.84,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "full",
+          "wall_readback_ms": 74.95,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 13008896,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "on",
+          "wall_readback_ms": 68.89,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 13008896,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "off-movie",
+          "wall_readback_ms": 77.47,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "full-movie",
+          "wall_readback_ms": 275.22,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 13008896,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "on-movie",
+          "wall_readback_ms": 263.61,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 13008896,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "off",
+          "wall_readback_ms": 19.57,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "full",
+          "wall_readback_ms": 73.4,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 13008896,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "on",
+          "wall_readback_ms": 67.14,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 13008896,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "off-movie",
+          "wall_readback_ms": 74.86,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "full-movie",
+          "wall_readback_ms": 269.14,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 13008896,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "on-movie",
+          "wall_readback_ms": 253.81,
+          "unique_meshes": 1,
+          "triangles": 227326,
+          "atlas_bytes": 13008896,
+          "builds": 1
+        }
+      ],
+      "motion": {
+        "poses": 12,
+        "mean_abs_code": 0.008916,
+        "p95_abs_code": 0.0,
+        "peak_abs_code": 8,
+        "full_half_temporal_second_difference_abs_sum": [
+          1159223,
+          1159797
+        ]
+      },
+      "mean_wall_readback_ms": {
+        "preview_full_half": [
+          72.03999999999999,
+          52.28
+        ],
+        "movie_full_half": [
+          274.98,
+          207.43
+        ]
+      }
+    },
+    "classroom-room": {
+      "captures": [
+        {
+          "view": 0,
+          "mode": "preview",
+          "mean_abs_code": 0.0,
+          "p95_abs_code": 0.0,
+          "peak_abs_code": 0,
+          "pixels_gt2": 0,
+          "previous_full_exact": true,
+          "disabled_exact": true
+        },
+        {
+          "view": 0,
+          "mode": "movie",
+          "mean_abs_code": 0.0,
+          "p95_abs_code": 0.0,
+          "peak_abs_code": 0,
+          "pixels_gt2": 0,
+          "previous_full_exact": true,
+          "disabled_exact": true
+        },
+        {
+          "view": 1,
+          "mode": "preview",
+          "mean_abs_code": 0.0,
+          "p95_abs_code": 0.0,
+          "peak_abs_code": 0,
+          "pixels_gt2": 0,
+          "previous_full_exact": true,
+          "disabled_exact": true
+        },
+        {
+          "view": 1,
+          "mode": "movie",
+          "mean_abs_code": 0.0,
+          "p95_abs_code": 0.0,
+          "peak_abs_code": 0,
+          "pixels_gt2": 0,
+          "previous_full_exact": true,
+          "disabled_exact": true
+        }
+      ],
+      "timings": [
+        {
+          "view": 0,
+          "mode": "off",
+          "wall_readback_ms": 31.26,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "full",
+          "wall_readback_ms": 31.89,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "on",
+          "wall_readback_ms": 32.88,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "off-movie",
+          "wall_readback_ms": 115.33,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "full-movie",
+          "wall_readback_ms": 122.61,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "on-movie",
+          "wall_readback_ms": 119.8,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 1,
+          "mode": "off",
+          "wall_readback_ms": 30.31,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 1,
+          "mode": "full",
+          "wall_readback_ms": 31.48,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 1,
+          "mode": "on",
+          "wall_readback_ms": 30.77,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 1,
+          "mode": "off-movie",
+          "wall_readback_ms": 119.87,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 1,
+          "mode": "full-movie",
+          "wall_readback_ms": 119.98,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 1,
+          "mode": "on-movie",
+          "wall_readback_ms": 110.38,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        }
+      ],
+      "initial_conservative_half_timings": [
+        {
+          "view": 0,
+          "mode": "off",
+          "wall_readback_ms": 32.59,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "full",
+          "wall_readback_ms": 32.25,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "on",
+          "wall_readback_ms": 30.21,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "off-movie",
+          "wall_readback_ms": 113.28,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "full-movie",
+          "wall_readback_ms": 111.19,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "on-movie",
+          "wall_readback_ms": 113.59,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 1,
+          "mode": "off",
+          "wall_readback_ms": 29.88,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 1,
+          "mode": "full",
+          "wall_readback_ms": 30.65,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 1,
+          "mode": "on",
+          "wall_readback_ms": 32.22,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 1,
+          "mode": "off-movie",
+          "wall_readback_ms": 111.99,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 1,
+          "mode": "full-movie",
+          "wall_readback_ms": 112.17,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 1,
+          "mode": "on-movie",
+          "wall_readback_ms": 111.89,
+          "unique_meshes": 0,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        }
+      ]
+    },
+    "previous_disabled_full_raw_byte_exact": 30
+  },
+  "standard_regressions": {
+    "passed": 405,
+    "failed": 0,
+    "ignored": 275
+  },
+  "memory": {
+    "gather_bytes_per_full_pixel_approx": 2,
+    "1080p_gather_MiB": 3.955078125
+  }
+}

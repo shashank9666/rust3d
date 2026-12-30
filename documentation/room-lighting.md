@@ -84,3 +84,26 @@ The approximation does not resolve sub-cell occluders, moving objects or
 multi-bounce paths behind corners. Leave it off when a large volume has
 complex partitions; use separate room volumes or a denser future probe
 system. It is opt-in until broader scene validation and real GPU timing.
+
+## Experimental extended diffuse bounces
+
+Enable **Details > Room Lighting > Extended Diffuse Bounces (Experimental)**
+and choose **Build > Bake Room Lighting**. The existing two-surface
+diffuse path becomes a path with up to four surface interactions, including
+emissive materials and unoccluded sky. Each further cosine-weighted
+reflection multiplies the transported light by the surface diffuse albedo.
+The original 16-ray secondary gather remains the path budget; additional
+segments do not spawn a branching ray tree.
+
+The CPU bake may take significantly longer. There are no new runtime
+GPU passes, probe textures, or cache bytes. Work on saved scenes using
+the same setting in the headless bake. It is disabled by default; old
+projects and cache keys are preserved, while opting in invalidates the
+old derived cache and requires a rebake. Both viewport and export
+consume the same baked probe data.
+
+This is not dynamic GI, ray-traced reflections, translucency, or per-texel
+irradiance. The static probe grid, material approximation, and light
+sampling can still over or underestimate local illumination. Leave it off
+when the simpler bake is closer to the desired physically matched result.
+Behavior reference: [Epic Lightmass bounce controls](https://dev.epicgames.com/documentation/unreal-engine/static-light-mobility-in-unreal-engine).

@@ -151,6 +151,7 @@ impl SceneActorKind {
                 room_sky: false,
                 room_spatial_diffuse: false,
                 room_probe_visibility: false,
+                room_extended_bounces: false,
                 unbound: false,
                 priority: 0.0,
                 blend_weight: 1.0,
@@ -1227,6 +1228,9 @@ pub struct VolumeSettings {
     pub(crate) room_spatial_diffuse: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) room_probe_visibility: bool,
+    /// Opt-in longer static diffuse paths; existing room bakes remain unchanged.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) room_extended_bounces: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub unbound: bool,
     #[serde(default)]

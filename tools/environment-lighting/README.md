@@ -185,3 +185,29 @@ Lower-tier captures matched. Slope/rail test at 48 camera poses measured
 1.92 mm max adjacent centre drift and 3.67 mm max absolute centre offset.
 The imported environment data represent visible shader changes, not temporal
 error metrics or reference accuracy. No full-scene GPU FPS claim.
+
+## Extended diffuse transport A/B
+
+The two `extended-bounces-*.json` match files compare the existing
+two-surface bake and experimental four-surface path using the same
+camera, GLB, room bounds, lights, spatial placement and display settings.
+Set RUST3D_CLASSROOM_GLB, RUST3D_CLASSROOM_MATCH and RUST3D_CLASSROOM_OUT
+as in the earlier native tests; the new `compare_extended_bounces` flag
+writes `legacy-transport/` alongside the candidate. Probe visibility is
+disabled for both to isolate transport depth. For a quantitative
+finite-depth energy and leakage reference:
+
+    cargo test --locked extended_diffuse_matches_emissive_cavity_series_and_sealed_room -- --nocapture
+
+The imported environments use the same assets and hashes documented
+above. To compare to an offline reference, run the existing
+`tools/classroom-comparison/render_cycles.py` with the respective match
+config, CYCLES_LINEAR=1, CYCLES_SPP=96 and CYCLES_DIFFUSE_BOUNCES=4.
+Keep the prior Sponza display gains 0.62 (native) and 1.841397 (Cycles).
+For Classroom, use the separate no-diffuse Cycles view 0 and the matching
+direct-only native frame from the prior soft-blocker comparison.
+`compare_extended_bounces.py` uses a single direct-only shared bright-pixel
+gain for both Classroom transport depths, then measures mean absolute
+display-code error against the full reference; do not fit the two bounce
+variants independently. Both metrics remain approximate because direct
+lighting units, light source size and material models differ.

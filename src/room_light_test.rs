@@ -417,7 +417,7 @@ fn spatial_fixture() -> Result<(ProbeSet, ProbeSet)> {
     let local = Light::from_actor(SceneActor::PointLight(light), pose).unwrap();
     let legacy = bake(&bounds, &inputs, &[local])?;
     let local = Light::from_actor(SceneActor::PointLight(light), pose).unwrap();
-    let spatial = bake_spatial(&bounds, &inputs, &[local], &[], &[true, true])?;
+    let spatial = bake_spatial(&bounds, &inputs, &[local], &[], &[true, true], &[])?;
     Ok((legacy, spatial))
 }
 
@@ -566,5 +566,51 @@ fn native_probe_visibility_rejects_a_blocked_bright_sample() -> Result<()> {
     let after = capture(make(Some(grid)))?;
     eprintln!("Blocked sample proof, lit/dark red code: {before:?} -> {after:?}");
     assert!(after[0] >= before[0] && after[1] + 10. < before[1]);
+    Ok(())
+}
+
+#[test]
+fn extended_diffuse_matches_emissive_cavity_series_and_sealed_room() -> Result<()> {
+    // Two sealed rooms with the same diffuse albedo. Only the left room's
+    // walls emit. The exact finite-depth radiance is a geometric series;
+    // the right room must remain black even as paths become longer.
+    let (mut mesh, bounds) = shell();
+    mesh.vertices.truncate(72); // remove the separate red patch
+    for v in &mut mesh.vertices { v.color = [1.; 3]; }
+    let mut material = pad(Vec3::ZERO, 0., 1.)?.materials.remove(0);
+    let albedo = [0.50, 0.40, 0.25];
+    let emission = [0.10, 0.15, 0.20];
+    material.base_color = [albedo[0], albedo[1], albedo[2], 1.];
+    material.emissive = emission;
+    let mut dark = material.clone();
+    dark.emissive = [0.; 3];
+    mesh.materials = vec![material, dark];
+    mesh.primitives = vec![
+        Primitive { first: 0, count: 36, material: 0 },
+        Primitive { first: 36, count: 36, material: 1 },
+    ];
+    mesh.uvs = vec![TexCoords::default(); 72];
+    let inputs = [MeshInput { mesh: &mesh, world: Mat4::IDENTITY, tint: Vec3::ONE }];
+    let legacy = bake_spatial(&bounds, &inputs, &[], &[], &[], &[])?;
+    let disabled = bake_spatial(&bounds, &inputs, &[], &[], &[], &[false, false])?;
+    let extended = bake_spatial(&bounds, &inputs, &[], &[], &[], &[true, true])?;
+    for i in 0..2 {
+        assert_eq!(legacy.probes[i].sh, disabled.probes[i].sh);
+        assert_eq!(legacy.probes[i].mips, disabled.probes[i].mips);
+    }
+    let sqrt_sphere = (4. * std::f32::consts::PI).sqrt();
+    for (depth, set) in [(2, &legacy), (4, &extended)] {
+        let mut measured = [0.; 3];
+        for channel in 0..3 {
+            let expected = emission[channel] * (0..depth).map(|b| albedo[channel].powi(b)).sum::<f32>();
+            measured[channel] = set.probes[0].sh[0][channel] / sqrt_sphere;
+            assert!((measured[channel]-expected).abs() < 0.002,
+                "depth {depth}, channel {channel}: measured {}, expected {expected}", measured[channel]);
+        }
+        eprintln!("Emissive cavity {depth} surface radiance {measured:?}");
+        assert!(set.probes[1].sh.iter().flatten().all(|&v| v == 0.));
+        assert!(set.probes[1].mips.iter().flat_map(|(_,v)| v.chunks_exact(4)).all(|rgba| rgba[..3] == [0,0,0]));
+    }
+    assert!(bake_spatial(&bounds, &inputs, &[], &[], &[], &[true]).is_err());
     Ok(())
 }

@@ -312,6 +312,54 @@ impl<'a> Bvh<'a> {
 // Use the existing radiometric convention for direct hits. The secondary
 // gather cosine-samples the diffuse lobe, so cos(theta)/pi cancels its PDF.
 const SECONDARY_RAYS: u32 = 16;
+const EXTENDED_SECONDARY_HITS: u32 = 3;
+
+// Continue a cosine-weighted path with decorrelated deterministic dimensions.
+// Additional bounces reuse the original ray budget instead of spawning an
+// exponential tree. The path throughput is the product of diffuse albedos.
+fn continuation_direction(n: Vec3, sample: u32, bounce: u32) -> Vec3 {
+    let hash = |mut x: u32| {
+        x ^= x >> 16;
+        x = x.wrapping_mul(0x7feb352d);
+        x ^= x >> 15;
+        x = x.wrapping_mul(0x846ca68b);
+        x ^ (x >> 16)
+    };
+    let unit = |x: u32| ((x >> 9) as f32 + 0.5) * (1. / 8388608.);
+    let seed = sample.wrapping_add(bounce.wrapping_mul(0x9e3779b9));
+    let r2 = unit(hash(seed));
+    let phi = std::f32::consts::TAU * unit(hash(seed ^ 0xad90777d));
+    let reference = if n.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+    let tangent = reference.cross(n).normalize();
+    let bitangent = n.cross(tangent);
+    let (sin, cos) = phi.sin_cos();
+    (tangent * cos + bitangent * sin) * r2.sqrt() + n * (1. - r2).sqrt()
+}
+
+fn continue_diffuse(
+    bvh: &Bvh<'_>, bounds: Bounds, lights: &[Light],
+    mut p: Vec3, mut n: Vec3, mut throughput: Vec3,
+    sample: u32, sky: Vec3,
+) -> Vec3 {
+    let mut incoming = Vec3::ZERO;
+    for bounce in 1..EXTENDED_SECONDARY_HITS {
+        if throughput == Vec3::ZERO { break; }
+        let origin = p + n * BIAS;
+        let ray = continuation_direction(n, sample, bounce);
+        let Some((q, qn, color, glow)) = surface_hit(bvh, bounds, origin, ray) else {
+            incoming += throughput * escaped_sky(bvh, origin, ray, sky);
+            break;
+        };
+        incoming += throughput * glow;
+        throughput *= color;
+        if throughput != Vec3::ZERO {
+            incoming += throughput * direct(bvh, lights, q, qn);
+        }
+        p = q;
+        n = qn;
+    }
+    incoming
+}
 
 fn surface_hit(
     bvh: &Bvh<'_>,
@@ -370,6 +418,7 @@ fn secondary_gather(
     n: Vec3,
     sample_count: u32,
     sky: Vec3,
+    extended: bool,
 ) -> Vec3 {
     if sample_count == 0 {
         return Vec3::ZERO;
@@ -390,6 +439,9 @@ fn secondary_gather(
             incoming += glow;
             if color != Vec3::ZERO {
                 incoming += color * direct(bvh, lights, q, qn);
+                if extended {
+                    incoming += continue_diffuse(bvh, bounds, lights, q, qn, color, i, sky);
+                }
             }
         } else {
             incoming += escaped_sky(bvh, origin, ray, sky);
@@ -513,7 +565,7 @@ pub(crate) fn bake_with_sky(
     lights: &[Light],
     room_sky: &[Vec3],
 ) -> Result<ProbeSet> {
-    bake_spatial(bounds, inputs, lights, room_sky, &[])
+    bake_spatial(bounds, inputs, lights, room_sky, &[], &[])
 }
 
 pub(crate) fn bake_spatial(
@@ -522,8 +574,9 @@ pub(crate) fn bake_spatial(
     lights: &[Light],
     room_sky: &[Vec3],
     spatial_rooms: &[bool],
+    extended_rooms: &[bool],
 ) -> Result<ProbeSet> {
-    bake_impl(bounds, inputs, lights, SECONDARY_RAYS, room_sky, spatial_rooms,
+    bake_impl(bounds, inputs, lights, SECONDARY_RAYS, room_sky, spatial_rooms, extended_rooms,
         Placement::GeometryAware, &mut PlacementAudit::default())
 }
 
@@ -536,12 +589,13 @@ pub(crate) fn bake_spatial_comparison(
     spatial_rooms: &[bool],
     geometry_aware: bool,
     prior_spatial: bool,
+    extended_rooms: &[bool],
 ) -> Result<(ProbeSet, PlacementAudit)> {
     let mut audit = PlacementAudit::default();
     let placement = if !geometry_aware { Placement::Fixed } else if prior_spatial {
         Placement::PriorGeometryAware
     } else { Placement::GeometryAware };
-    let probes = bake_impl(bounds, inputs, lights, SECONDARY_RAYS, room_sky, spatial_rooms,
+    let probes = bake_impl(bounds, inputs, lights, SECONDARY_RAYS, room_sky, spatial_rooms, extended_rooms,
         placement, &mut audit)?;
     Ok((probes, audit))
 }
@@ -553,7 +607,7 @@ pub(super) fn bake_with_secondary_rays(
     lights: &[Light],
     secondary_rays: u32,
 ) -> Result<ProbeSet> {
-    bake_impl(bounds, inputs, lights, secondary_rays, &[], &[],
+    bake_impl(bounds, inputs, lights, secondary_rays, &[], &[], &[],
         Placement::GeometryAware, &mut PlacementAudit::default())
 }
 
@@ -564,9 +618,12 @@ fn bake_impl(
     secondary_rays: u32,
     room_sky: &[Vec3],
     spatial_rooms: &[bool],
+    extended_rooms: &[bool],
     placement: Placement,
     audit: &mut PlacementAudit,
 ) -> Result<ProbeSet> {
+    ensure!(extended_rooms.is_empty() || extended_rooms.len() == bounds.len(),
+        "Invalid per-room extended bounce flags");
     ensure!(spatial_rooms.is_empty() || spatial_rooms.len() == bounds.len(),
         "Invalid per-room diffuse sampling flags");
     ensure!(room_sky.is_empty() || (room_sky.len() == bounds.len()
@@ -636,6 +693,7 @@ fn bake_impl(
         .enumerate()
         .map(|(i, &bounds)| {
             let sky = room_sky.get(i).copied().unwrap_or(Vec3::ZERO);
+            let extended = extended_rooms.get(i).copied().unwrap_or(false);
             let capture = |edge, origin| Cube::capture(edge, |ray| {
                 let Some((p, n, color, glow)) = surface_hit(&bvh, bounds, origin, ray) else {
                     return escaped_sky(&bvh, origin, ray, sky);
@@ -644,7 +702,7 @@ fn bake_impl(
                     return glow;
                 }
                 let irradiance = direct(&bvh, lights, p, n);
-                let indirect = secondary_gather(&bvh, bounds, lights, p, n, secondary_rays, sky);
+                let indirect = secondary_gather(&bvh, bounds, lights, p, n, secondary_rays, sky, extended);
                 glow + color * (irradiance + indirect)
             });
             let cap = capture(EDGE, bounds.centre);

@@ -39,6 +39,8 @@ struct RoomBake {
     prior_spatial: bool,
     #[serde(default)]
     disable_probe_visibility: bool,
+    #[serde(default)]
+    extended_bounces: bool,
 }
 
 #[derive(Deserialize)]
@@ -60,6 +62,8 @@ struct Match {
     compare_spot_filter: bool,
     #[serde(default)]
     compare_soft_blockers: bool,
+    #[serde(default)]
+    compare_extended_bounces: bool,
 }
 
 fn sample_camera(frame: &Frame) -> Result<OrbitCamera> {
@@ -149,6 +153,7 @@ fn native_classroom_motion_capture() -> Result<()> {
         spot_inner_cone_deg: None,
         ..light_settings
     });
+    let mut legacy_transport = None;
     let probes = if let Some(room) = &setup.room_bake {
         use crate::room_light::{bake_spatial_comparison, Bounds, Light, MeshInput};
         let start = Instant::now();
@@ -159,12 +164,28 @@ fn native_classroom_motion_capture() -> Result<()> {
             &[Vec3::splat(room.sky_strength)],
             &[room.spatial_diffuse],
             room.geometry_aware.unwrap_or(true),
-            room.prior_spatial,
+            room.prior_spatial, &[room.extended_bounces],
         )?;
         if room.disable_probe_visibility {
             for probe in &mut probes.probes { probe.visibility = None; }
         }
         eprintln!("Room bake took {:.2}s, diffuse DC {:?}, {audit:?}", start.elapsed().as_secs_f32(), probes.probes[0].sh[0]);
+        if setup.compare_extended_bounces {
+            ensure!(room.extended_bounces, "Extended bounce A/B needs extended room transport");
+            let start = Instant::now();
+            let (mut legacy, _) = bake_spatial_comparison(
+                &[Bounds { centre: room.centre, half: room.half }],
+                &[MeshInput { mesh: &model, world: Mat4::IDENTITY, tint: Vec3::ONE }],
+                &[Light::from_actor(spot, pose).context("Expected a bakeable spotlight")?],
+                &[Vec3::splat(room.sky_strength)], &[room.spatial_diffuse],
+                room.geometry_aware.unwrap_or(true), room.prior_spatial, &[false],
+            )?;
+            if room.disable_probe_visibility {
+                for probe in &mut legacy.probes { probe.visibility = None; }
+            }
+            eprintln!("Legacy transport bake took {:.2}s, diffuse DC {:?}", start.elapsed().as_secs_f32(), legacy.probes[0].sh[0]);
+            legacy_transport = Some(std::sync::Arc::new(legacy));
+        }
         Some(std::sync::Arc::new(probes))
     } else { None };
     let mesh = viewport.upload(&model);
@@ -175,6 +196,9 @@ fn native_classroom_motion_capture() -> Result<()> {
     // Keep identical scene/camera/bake and disable one contribution at a time.
     // The zero cube keeps the room reflection active (and global fallback off).
     let mut variants = vec![("", spot, probes.clone())];
+    if setup.compare_extended_bounces {
+        variants.push(("legacy-transport", spot, Some(legacy_transport.context("Missing legacy room bake")?)));
+    }
     if setup.compare_visibility {
         use crate::room_light::{Probe, ProbeSet};
         let original = probes.as_ref().context("Visibility comparison requires a room bake")?;
@@ -274,6 +298,7 @@ fn native_classroom_motion_capture() -> Result<()> {
         "compare_visibility": setup.compare_visibility,
         "compare_spot_filter": setup.compare_spot_filter,
         "compare_soft_blockers": setup.compare_soft_blockers,
+        "compare_extended_bounces": setup.compare_extended_bounces,
         "probe_visibility_disabled": setup.room_bake.as_ref().is_some_and(|r| r.disable_probe_visibility),
         "rust3d_spatial_diffuse": setup.room_bake.as_ref().is_some_and(|r| r.spatial_diffuse),
         "rust3d_baked_room_sky_strength": setup.room_bake.as_ref().map(|r| r.sky_strength),

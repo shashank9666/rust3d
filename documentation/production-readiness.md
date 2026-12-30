@@ -378,3 +378,24 @@ casters, temporal foliage and glossy stability, and real workload costs are
 not yet validated. Continue with indirect light transport and reflection
 accuracy rather than calibrating scene-specific exposure.
 Behavior reference: [Epic virtual shadow maps, soft shadows](https://dev.epicgames.com/documentation/unreal-engine/virtual-shadow-maps-in-unreal-engine).
+
+### RN-02/RN-03 follow-up: bounded extended diffuse light transport
+
+An opt-in room-bake setting extends the old two-surface path to four
+surface interactions, accumulating emissive, direct-lit diffuse and sky
+contributions with albedo-weighted path throughput. Shared bake path for
+editor/headless, identical runtime probe format. Cache key changes only
+for enabled rooms. Geometry and material edits still invalidate the bake.
+
+In two sealed cavities, the analytical emitted radiance (finite geometric
+series) for RGB reflectance (0.5, 0.4, 0.25) and emissive radiance
+(0.1, 0.15, 0.2) is (0.15, 0.21, 0.25) at two surface hits, and
+(0.1875, 0.2436, 0.265625) at four. Measured four-hit
+(0.18743122, 0.24353835, 0.2655999), maximum relative error <0.04%.
+Adjacent nonemitting sealed room remains exactly zero, including reflection
+cube data. Disabled mode matches the earlier no-option bake byte-for-byte.
+Native Details click, cache-key invalidation and save/reopen passed.
+400 ordinary tests passed, zero failed.
+
+RN-02/RN-03 stay open: this is static low-resolution probe transport,
+not per-pixel GI, dynamic updates, or full offline-reference equivalence.

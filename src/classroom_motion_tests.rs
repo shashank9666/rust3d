@@ -216,6 +216,40 @@ fn native_classroom_motion_capture() -> Result<()> {
     let instances = [Instance { mesh: &mesh, transform: Mat4::IDENTITY, selected: false }];
     let size = [setup.width, setup.height];
     let mut staging = None;
+    if std::env::var_os("RUST3D_SPOT_RELAY").is_some() {
+        ensure!(setup.audit_spot_linear && probes.is_none(), "requires unbaked spotlight audit");
+        viewport.set_scene_effects([(&spot, pose), (&sky, Mat4::IDENTITY)]);
+        viewport.apply_editor_show_flags(false, false, false, 0, 5);
+        let reach=setup.spot_bounce_reach.unwrap_or(8.);
+        ensure!((1. ..=32.).contains(&reach),"invalid spot reach");
+        viewport.display_grade.spot_bounce_reach=reach;
+        viewport.display_grade.spot_bounce=0.25;
+        viewport.display_grade.spot_bounce_dense_sources=true;
+        let mut linear = None;
+        for (index, (frame, camera)) in setup.frames.iter().zip(&frames).enumerate() {
+            viewport.fov_deg=frame.fov_y_deg;
+            for (label, second) in [("one",false),("two",true)] {
+                viewport.display_grade.spot_bounce_second=second;
+                if index==0 && std::env::var_os("RUST3D_SPOT_PLATE").is_some() {
+                    for (suffix, mode) in [("lit",ViewMode::Lit),("bounce",ViewMode::SpotBounce)] {
+                        viewport.set_view_mode(mode);
+                        viewport.render([800,450],camera,&instances);
+                        viewport.read_rgba([800,450],&mut staging,fs::File::create(output.join(format!("{label}-{suffix}.rgba8")))?)?;
+                    }
+                }
+                viewport.set_view_mode(ViewMode::Lit);
+                for i in 0..4 {
+                    viewport.render_movie_sample(size,camera,&instances,Some((i,4)));
+                }
+                let accum=viewport.temporal_target.as_ref().context("missing shutter")?;
+                viewport.read_capture(size,&accum.texture,8,&mut linear,
+                    fs::File::create(output.join(format!("{index:04}-{label}.rgba16f")))?)?;
+                viewport.read_rgba(size,&mut staging,fs::File::create(output.join(format!("{index:04}-{label}.rgba8")))?)?;
+            }
+            eprintln!("Matched relay pose {index}");
+        }
+        return Ok(());
+    }
     if std::env::var_os("RUST3D_SPOT_SEQUENCE").is_some() {
         ensure!(probes.is_none() && setup.audit_spot_linear, "requires an unbaked spotlight audit");
         viewport.set_scene_effects([(&spot, pose), (&sky, Mat4::IDENTITY)]);

@@ -79,6 +79,17 @@ especially on intricate geometry. It does not allocate another render
 target or use previous frames. Both quality settings can be
 overridden on cameras and volumes.
 
+**Second Spotlight Bounce** is an optional extra diffuse reflection.
+Enable Spotlight Bounce first, then toggle this option in project defaults
+or in a camera or volume under **Global Illumination & Reflections**.
+It transfers light between two surface patches visible to the same spotlight
+before shading the receiver. Try it on corners with light-colored walls.
+Changing this switch does not change lamp power or exposure. Both paths
+share the original bounce strength. The reach limit applies per segment.
+There is no persistent history. Toggle off for a cheaper single bounce.
+This cannot find a second reflector completely hidden from the spotlight,
+and it is not multi-light or infinite-bounce GI.
+
 Open **Lit → Buffer Visualization → Spotlight Bounce (32×)** or type
 `viewmode spotbounce` to inspect the contribution to the receiver without
 direct light, tone mapping, bloom, or grading. The image is amplified
@@ -100,7 +111,7 @@ geometry. Incomplete coverage retains the conservative depth fallback. The atlas
 is cached across camera changes and rigid transforms and released from GPU
 memory when disabled; CPU geometry and packed cache are retained for reuse.
 At present the feature has a substantial render-time cost on a P1000,
-so keep it off for ordinary gameplay/preview until optimization improves. This is an experimental single-bounce approximation, not
+so keep it off for ordinary gameplay/preview until optimization improves. This is an experimental one- or two-bounce approximation, not
 Lumen, full-scene ray tracing, or a raw HDR effect. Leave it off when
 unwanted light leakage or excessive contribution appears.
 

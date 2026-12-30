@@ -363,3 +363,19 @@ the same power in both runs. For Sponza, report ordinary RGB code means
 at x=355:445, y=135:270 for the far wall and x=343:457, y=365:436 for
 the foreground floor (zero-based, exclusive upper bounds). The small
 Playset scene should not depend on extending the cutoff past 8 m.
+
+## Secondary spotlight transport
+
+Use the reflected-distance setup above at 24 m reach with the same four
+poses (0/7, 1/7, 2/7 and 0/7). Use 160×90, 4× MSAA, 4 movie samples,
+0.25 strength, dense sources and half-resolution receivers. Set the three
+RUST3D_CLASSROOM paths as above, and leave RUST3D_SPOT_SEQUENCE unset.
+
+    RUST3D_SPOT_RELAY=1 RUST3D_SPOT_PLATE=1 cargo test --locked native_classroom_motion_capture -- --ignored --nocapture --test-threads=1
+    python tools/environment-lighting/compare_spot_relay.py <capture> <match.json>
+
+Compare one and two bounces under identical lighting. The script checks
+finite linear values, return-to-first-pose repeatability and presence of
+a positive linear increment. Single-pose Lit and 32× views are optional;
+their 800×450 channel codes are distinct from shutter data. A nonzero
+delta alone is not proof of accuracy.

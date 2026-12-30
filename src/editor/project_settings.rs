@@ -70,6 +70,8 @@ struct Defaults {
     spot_bounce_full_res: bool,
     #[serde(default, skip_serializing_if = "disabled")]
     spot_bounce_dense_sources: bool,
+    #[serde(default, skip_serializing_if = "disabled")]
+    spot_bounce_second: bool,
     #[serde(default)]
     lens_dirt: f32,
     #[serde(default)]
@@ -127,6 +129,7 @@ impl Default for Defaults {
             ssr_max_roughness: 0.6,
             gi:0.,gi_radius:default_gi_radius(),spot_bounce:0.,spot_bounce_full_res:false,
             spot_bounce_dense_sources:false,
+            spot_bounce_second:false,
             spot_bounce_reach:default_spot_reach(),
             lens_dirt: 0.,
             outline: 0.,
@@ -155,6 +158,7 @@ impl Defaults {
             ssr_max_roughness: self.ssr_max_roughness,
             gi:self.gi,gi_radius:self.gi_radius,spot_bounce:self.spot_bounce,spot_bounce_full_res:self.spot_bounce_full_res,
             spot_bounce_dense_sources:self.spot_bounce_dense_sources,
+            spot_bounce_second:self.spot_bounce_second,
             spot_bounce_reach:self.spot_bounce_reach,
             lens_dirt: self.lens_dirt,
             outline: self.outline,
@@ -1021,6 +1025,9 @@ fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
                     field!(ui, "Default Postprocessing", "Spotlight Bounce Reach (m)", "spot_bounce_reach",
                         |ui:&mut egui::Ui|{ui.add(egui::DragValue::new(&mut v.spot_bounce_reach).range(1. ..=32.).speed(0.1))
                             .on_hover_text("Maximum reflected-light distance, limited by the spotlight range. Longer paths can cost more. Does not change direct light.");});
+                    field!(ui, "Default Postprocessing", "Second Spotlight Bounce", "spot_bounce_second",
+                        |ui:&mut egui::Ui|{ui.checkbox(&mut v.spot_bounce_second,"")
+                            .on_hover_text("Relay diffuse light between spotlight-visible surfaces before it reaches the receiver. Requires Spotlight Bounce and no room bake.");});
                     field!(ui, "Default Postprocessing", "Spotlight Bounce Dense Sources", "spot_bounce_dense_sources",
                         |ui:&mut egui::Ui|{ui.checkbox(&mut v.spot_bounce_dense_sources,"")
                             .on_hover_text("Samples 64 instead of 16 light patches. Costs more GPU time. For cinematic SDR export use 4, 8 or 16 samples.");});
@@ -1168,6 +1175,7 @@ fn post_project_defaults_round_trip_and_allow_camera_overrides() -> Result<()> {
         ssr: 0.5, ssr_max_roughness: 0.4, lens_dirt: 0.75, outline: 0.25,
         gi:0.4,gi_radius:24.,spot_bounce:0.35,spot_bounce_full_res:true,
         spot_bounce_dense_sources:true,
+        spot_bounce_second:true,
         spot_bounce_reach:24.,
         ..Defaults::default()
     };
@@ -1178,19 +1186,22 @@ fn post_project_defaults_round_trip_and_allow_camera_overrides() -> Result<()> {
     assert_eq!((grade.ssr, grade.ssr_max_roughness, grade.lens_dirt, grade.outline), (0.5, 0.4, 0.75, 0.25));
     assert_eq!((grade.gi,grade.gi_radius,grade.spot_bounce),(0.4,24.,0.35));assert!(grade.spot_bounce_full_res);
     assert!(grade.spot_bounce_dense_sources);
+    assert!(grade.spot_bounce_second);
     assert_eq!(grade.spot_bounce_reach,24.);
     let legacy=serde_json::to_value(Defaults::default())?;
     assert!(legacy.get("spot_bounce").is_none() && legacy.get("gi").is_none() && legacy.get("spot_bounce_full_res").is_none());
     assert!(legacy.get("spot_bounce_dense_sources").is_none());
+    assert!(legacy.get("spot_bounce_second").is_none());
     assert!(legacy.get("spot_bounce_reach").is_none());
     assert_eq!(serde_json::from_value::<Defaults>(legacy.clone())?.display_grade().spot_bounce_reach,8.);
     values.spot_bounce_reach = 33.;
     assert!(values.validate().is_err());
     values.spot_bounce_reach = 24.;
     assert_eq!(serde_json::from_value::<Defaults>(legacy)?.display_grade().spot_bounce,0.);
-    let camera = crate::project::PostProcessSettings { ssr: Some(0.),spot_bounce:Some(0.),spot_bounce_dense_sources:Some(false), ..Default::default() };
+    let camera = crate::project::PostProcessSettings { ssr: Some(0.),spot_bounce:Some(0.),spot_bounce_dense_sources:Some(false),spot_bounce_second:Some(false), ..Default::default() };
     let overridden = camera.apply(grade);
     assert!(!overridden.spot_bounce_dense_sources && overridden.spot_bounce_full_res);
+    assert!(!overridden.spot_bounce_second && overridden.spot_bounce_full_res);
     assert_eq!((overridden.ssr, overridden.lens_dirt), (0., 0.75));
     assert_eq!(overridden.spot_bounce,0.);
     values.exposure_min_ev = 4.;

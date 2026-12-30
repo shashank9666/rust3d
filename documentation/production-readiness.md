@@ -1344,3 +1344,36 @@ path but does not by itself make the wall look much brighter. All 26
 small-scene Playset files remained byte-identical. Broad diffuse skylight
 and additional reflected paths still need separate validation.
 The default 8 m setting also reproduced all 14 Sponza control files exactly.
+
+### RN-03: optional second diffuse bounce for spotlights
+
+A small light-space pass evaluates incident light at each source patch,
+using the same phased sample positions, surface normals, attenuation,
+solid-angle weights and visibility checks as the main gather. The final
+receiver adds this incident term through the second patch's diffuse
+response. No loop over pairs per screen pixel, no history and no extra
+exposure or strength multiplier. The relay target is 4×4 or 8×8 RGBA16F
+(128 or 512 bytes of texel data before allocation overhead). The extra
+pass visits at most 256 or 4,096 source pairs per sample. It is disabled
+by default, including for old projects, and released when disabled, baked
+or capturing raw linear output. This is bounded transport within one
+spotlight's surface capture, not arbitrary hidden-surface GI or Lumen.
+[Related UE reference](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-global-illumination-and-reflections-in-unreal-engine).
+
+Cloud software Vulkan, Mesa llvmpipe 25.0.7. In a red/white corner the
+extra patch contribution summed to [6021,0,0] preview and [5228,0,0]
+four-sample SDR codes. Blackening the relay erased the difference.
+Repeated captures and toggling back to one bounce matched. A 16-source
+pass used a 4×4 target; turning off bounce and rendering raw released it.
+
+[Matched test](../tools/environment-lighting/README.md#secondary-spotlight-transport):
+160×90 moving shutters, three poses plus exact repeated start in both
+environments. First-pose linear increases appeared at 10,464 Sponza and
+407 Playset pixels, but only 625 and 23 pixels brightened in SDR.
+At 800×450, the largest Lit change was one display code in both scenes.
+The Sponza far-wall mean moved only 40.5743 → 40.5795. A small number
+of pixels decreased (177 Sponza and 76 Playset in Lit); the existing
+contrast-sensitive receiver reconstruction is not monotone. These are
+signal checks, not proof of visual accuracy. Don't add gain to disguise
+the small effect. Sky visibility and transport from surfaces absent in
+the spotlight map remain open. No physical GPU timing claim.

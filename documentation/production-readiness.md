@@ -319,3 +319,25 @@ and run direct-only vs. indirect-light A/Bs at the same exposure; then isolate t
 spotlight cone profile. The existing broader temporal-stability gate is still
 open. Hardware frame-rate and Quadro P1000 VRAM are not measured by this
 software-rendered comparison.
+
+### RN-04/RN-05 follow-up: fractional hard-spotlight shadows
+
+Epic/Cinematic zero-source-radius spotlight shadows interpolate projected
+coverage with a 16-tap receiver-plane-corrected PCF rather than snapping a
+nine-tap kernel to integer texels. Lower tiers retain nine taps; source-radius
+PCSS remains unchanged. No new map, hardware ray tracing or scene-specific
+materials. A/B custom shader selection also now propagates to the lazy 4x
+MSAA pipeline: without this, test captures with an alternate shader could be
+silently identical when MSAA was active.
+
+On Windows/Quadro P1000 Vulkan (582.99), the controlled wall and tilted receiver
+fixtures measured 8 -> 95 partial visibility bins in both cases. Shadow-core
+area stayed within 3.1% (Epic 1x and Cinematic 4x). Two real mesh environments at
+480x270, 4x MSAA and Cinematic confirmed the filter affects visible lighting
+without scene edits: Classroom 7,622 / 7,379 changed pixels, Sponza 15,482 /
+14,353 of 129,600 pixels across two views. These are difference counts, not
+reference accuracy or performance improvements. The source assets, configs,
+and exact reproduction steps are in [the benchmark README](../tools/environment-lighting/README.md).
+Keep RN-04/RN-05 open: full moving-camera and soft-source blocker-search
+stability, sun/spot costs, and reference alignment remain unverified.
+Reference: [Epic shadowing properties](https://dev.epicgames.com/documentation/en-us/unreal-engine/shadowing-in-unreal-engine).

@@ -2701,6 +2701,9 @@ pub struct Viewport {
     msaa4_supported: bool,
     previous_msaa4: bool,
     multisampled_scene: Option<viewport_msaa::Scene>,
+    // Keep a custom scene shader for lazy 4x pipeline creation. Production
+    // captures use the embedded default without allocating a second source.
+    custom_scene_shader: Option<Box<str>>,
     multisampled_target: Option<viewport_msaa::Target>,
     pub(crate) occlusion_enabled: bool,
     gpu_instancing: bool,
@@ -3382,6 +3385,8 @@ impl Viewport {
             msaa4_supported: viewport_msaa::supported(&state.adapter),
             previous_msaa4: false,
             multisampled_scene: None,
+            custom_scene_shader: (scene_shader != include_str!("shaders/viewport.wgsl"))
+                .then(|| scene_shader.into()),
             multisampled_target: None,
             occlusion_enabled: false,
             gpu_instancing: false,
@@ -4263,7 +4268,8 @@ impl Viewport {
         self.previous_msaa4 = msaa;
         if msaa {
             let scene = self.multisampled_scene.get_or_insert_with(|| {
-                viewport_msaa::Scene::new(device, &self.lake_camera_layout, &self.materials.layout)
+                viewport_msaa::Scene::new(device, &self.lake_camera_layout, &self.materials.layout,
+                    self.custom_scene_shader.as_deref().unwrap_or(include_str!("shaders/viewport.wgsl")))
             });
             if self.multisampled_target.as_ref().is_none_or(|t| t.size != size) {
                 self.multisampled_target = Some(viewport_msaa::Target::new(device, size, &scene.depth_layout));
@@ -8862,6 +8868,89 @@ mod tests {
             "the beam must not show through a nearer opaque receiver");
         assert_eq!(shadowed, capture_shadow);
         assert_eq!(unshadowed, capture_unshadowed);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires GPU linear readback; compares fractional spotlight shadow coverage"]
+    fn fractional_spot_filter_smooths_wall_and_sloped_receiver_shadows() -> anyhow::Result<()> {
+        use crate::project::{LightSettings, SceneActor};
+        let state = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        eprintln!("Spot filter adapter: {:?}", state.adapter.get_info());
+        let shader = include_str!("shaders/viewport.wgsl");
+        let old_shader = shader.replace("const FRACTIONAL_SPOT_PCF: bool = true;",
+            "const FRACTIONAL_SPOT_PCF: bool = false;");
+        assert_ne!(old_shader, shader);
+        let mut old = Viewport::capture_with_shader(&state, &old_shader);
+        let mut current = Viewport::new_capture(&state);
+        let plane = |r: f32| Mesh {
+            vertices: [[-r,-r,0.],[r,-r,0.],[r,r,0.],[-r,-r,0.],[r,r,0.],[-r,r,0.]]
+                .into_iter().map(|position| Vertex { position, normal: [0.,0.,1.], color: [0.55;3] })
+                .collect(), ..Mesh::default()
+        };
+        let receiver = current.upload(&plane(3.));
+        let caster = current.upload(&plane(0.23));
+        let key = LightSettings {
+            color: [1.;3], intensity: 6., range: 10., cone_deg: 45., width: 1., height: 1.,
+            atmosphere_sun: false, live_shadows: Some(true), shadow_source_size: None,
+            contact_shadow_length: None, temperature_kelvin: None,
+            spot_inner_cone_deg: None, inverse_square_falloff: false,
+        };
+        let size = [640, 360];
+        for (case, (light, tilt, tier)) in [(Vec3::new(1.7, 0.2, 3.4), 0., 4),
+            (Vec3::new(-1.7, 0.35, 3.4), 0.25, 5)].into_iter().enumerate() {
+            let pose = Mat4::from_rotation_translation(
+                glam::Quat::from_rotation_arc(Vec3::Z, light.normalize()), light);
+            let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0., roll: 0. };
+            let instances = [
+                Instance { mesh: &receiver, transform: Mat4::from_rotation_y(tilt), selected: false },
+                Instance { mesh: &caster, transform: Mat4::from_translation(light * 0.45)
+                    * Mat4::from_rotation_z(0.31), selected: false },
+            ];
+            let render = |view: &mut Viewport, shadows: bool, power: f32| -> anyhow::Result<Vec<f32>> {
+                view.show_grid = false;
+                view.fov_deg = 20.;
+                view.msaa4 = case == 1;
+                view.set_scene_effects([(&SceneActor::SpotLight(LightSettings {
+                    live_shadows: Some(shadows), intensity: power, ..key
+                }), pose)]);
+                view.apply_shadow_tier(tier);
+                view.render(size, &camera, &instances);
+                let mut rgba = Vec::new();
+                view.read_linear_rgba(size, &mut None, &mut rgba)?;
+                Ok(rgba.chunks_exact(8).map(|p|
+                    crate::exr::f16_to_f32(u16::from_le_bytes([p[0], p[1]]))).collect())
+            };
+            let ambient = render(&mut current, false, 0.)?;
+            let lit = render(&mut current, false, key.intensity)?;
+            let before = render(&mut old, true, key.intensity)?;
+            let after = render(&mut current, true, key.intensity)?;
+            let coverage = |image: &[f32]| {
+                let mut levels = std::collections::BTreeSet::new();
+                let mut dark = 0;
+                let mut bright = 0;
+                for y in 40..320 {
+                    for x in 160..480 {
+                        let i = y * 640 + x;
+                        let direct = lit[i] - ambient[i];
+                        if direct <= 0.05 { continue; }
+                        let light = ((image[i] - ambient[i]) / direct).clamp(0., 1.);
+                        if light < 0.025 { dark += 1; }
+                        else if light > 0.975 { bright += 1; }
+                        else { levels.insert((light * 100.).round() as u32); }
+                    }
+                }
+                (levels.len(), dark, bright)
+            };
+            let a = coverage(&before);
+            let b = coverage(&after);
+            eprintln!("case {case} coverage levels/dark/lit: {a:?} -> {b:?}");
+            assert!(a.1 > 100 && a.2 > 100 && b.1 > 100 && b.2 > 100,
+                "both shadow core and lit receiver must remain visible");
+            assert!(b.0 > a.0 + 12, "more fractional visibility levels required: {a:?} -> {b:?}");
+            assert!((a.1 as f32 - b.1 as f32).abs() < a.1 as f32 * 0.1,
+                "shadow core area must remain stable");
+        }
         Ok(())
     }
 

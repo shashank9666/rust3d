@@ -437,6 +437,8 @@ fn legacy_sun() -> bool {
     return !hdri_active() && scene.display.y > 0.5 && scene.display.z < 0.5 && scene.sun.w < 0.5;
 }
 
+const FRACTIONAL_SPOT_PCF: bool = true;
+
 // Perspective local map: bias the receiver in metres toward the light
 // before projection instead of applying the directional map's NDC bias.
 fn spot_visibility(world: vec3<f32>, normal: vec3<f32>, cosine: f32,
@@ -474,6 +476,25 @@ fn spot_visibility(world: vec3<f32>, normal: vec3<f32>, cosine: f32,
         let px_per_m = c * inverseSqrt(max(1.0 - c * c, 0.00001)) * f32(size.x) * 0.5 / clip.w;
         return soft_visibility(spot_shadow_map, texel, p.z, 0.0,
                                slope, px_per_m, light.shadow_optics.x, vec2<f32>(near, far));
+    }
+    let tier = (u32(scene.display.w) >> 3u) & 7u;
+    if FRACTIONAL_SPOT_PCF && tier >= 4u {
+        // Combine four translated 3x3 comparison kernels into 16 taps.
+        // Preserve the receiver-plane comparison and interpolate coverage,
+        // not depth. The inexpensive 9-tap path stays for lower tiers.
+        let grid = texel - 0.5;
+        let base = vec2<i32>(floor(grid));
+        let f = fract(grid);
+        var sum = 0.0;
+        for (var y = -1; y <= 2; y += 1) {
+            let wy = select(select(1.0, f.y, y == 2), 1.0 - f.y, y == -1);
+            for (var x = -1; x <= 2; x += 1) {
+                let wx = select(select(1.0, f.x, x == 2), 1.0 - f.x, x == -1);
+                sum += wx * wy * local_depth_pass(spot_shadow_map,
+                    base + vec2<i32>(x, y), size, texel, p.z, slope);
+            }
+        }
+        return sum / 9.0;
     }
     let pixel = vec2<i32>(texel);
     var sum = 0.0;

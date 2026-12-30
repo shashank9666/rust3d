@@ -56,6 +56,8 @@ struct Match {
     isolate_lighting: bool,
     #[serde(default)]
     compare_visibility: bool,
+    #[serde(default)]
+    compare_spot_filter: bool,
 }
 
 fn sample_camera(frame: &Frame) -> Result<OrbitCamera> {
@@ -216,6 +218,39 @@ fn native_classroom_motion_capture() -> Result<()> {
         }
         eprintln!("Captured {name:?} ({count} frames)", count=frames.len());
     }
+    if setup.compare_spot_filter {
+        ensure!(setup.light.radius_m == 0., "Hard spotlight A/B requires zero source radius");
+        let shader = include_str!("shaders/viewport.wgsl");
+        let old = shader.replace("const FRACTIONAL_SPOT_PCF: bool = true;",
+            "const FRACTIONAL_SPOT_PCF: bool = false;");
+        ensure!(old != shader, "Missing spotlight filter toggle");
+        // Drop current GPU resources before loading the identical scene again
+        // so large imported scenes stay within the same memory budget.
+        drop(mesh);
+        drop(viewport);
+        let mut viewport = Viewport::capture_with_shader(&state, &old);
+        viewport.show_grid = false;
+        viewport.outdoor = false;
+        viewport.screen_ambient_occlusion = false;
+        viewport.msaa4 = true;
+        viewport.temporal_aa = false;
+        viewport.display_grade = DisplayGrade::default();
+        viewport.near_clip = Some(setup.near_clip);
+        viewport.far_clip = Some(setup.far_clip);
+        viewport.set_scene_effects([(&spot, pose), (&sky, Mat4::IDENTITY)]);
+        viewport.apply_editor_show_flags(false, false, false, 0, 5);
+        viewport.set_room_lighting(probes);
+        let mesh = viewport.upload(&model);
+        let instances = [Instance { mesh: &mesh, transform: Mat4::IDENTITY, selected: false }];
+        let folder = output.join("legacy-spot-filter");
+        fs::create_dir_all(&folder)?;
+        for (index, (frame, camera)) in setup.frames.iter().zip(&frames).enumerate() {
+            viewport.fov_deg = frame.fov_y_deg;
+            viewport.render(size, camera, &instances);
+            viewport.read_linear_rgba(size, &mut staging, fs::File::create(folder.join(format!("{index:04}.rgba16f")))?)?;
+        }
+        eprintln!("Captured legacy spot filter ({} frames)", frames.len());
+    }
     let maps = model.materials.iter().filter(|m| m.base_color_texture.is_some()).count();
     let normals = model.materials.iter().filter(|m| m.normal_texture.is_some()).count();
     fs::write(output.join("render.json"), serde_json::to_vec_pretty(&serde_json::json!({
@@ -229,6 +264,7 @@ fn native_classroom_motion_capture() -> Result<()> {
         "rust3d_constant_fill": setup.world_strength.unwrap_or(0.16),
         "isolated_lighting": setup.isolate_lighting,
         "compare_visibility": setup.compare_visibility,
+        "compare_spot_filter": setup.compare_spot_filter,
         "probe_visibility_disabled": setup.room_bake.as_ref().is_some_and(|r| r.disable_probe_visibility),
         "rust3d_spatial_diffuse": setup.room_bake.as_ref().is_some_and(|r| r.spatial_diffuse),
         "rust3d_baked_room_sky_strength": setup.room_bake.as_ref().map(|r| r.sky_strength),

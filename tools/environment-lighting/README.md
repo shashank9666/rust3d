@@ -126,3 +126,39 @@ off. Coarse cells cannot replace higher-resolution visibility, local
 lightmap transport or dynamic GI. No P1000 performance measurement was made.
 398 standard tests passed, plus the targeted native visibility, smooth
 spatial blend and UI save/reopen checks.
+
+## Hard spotlight filter A/B (Windows/P1000)
+
+Run the existing native import/capture test with the two
+spot-filter configuration JSON files in this folder. It captures both current
+and legacy shadow-filter shader variants with identical illumination, geometry,
+camera and 4x MSAA. The optional comparison rejects nonzero source radius.
+
+- **Classroom:** Christophe Seux's CC0 official [Blender demo](https://www.blender.org/download/demo-files/),
+  earlier portable GLB from the Classroom lookdev project: 606,026 triangles,
+  76 materials, 42 base-color maps, no normal maps. The exact local witness
+  GLB SHA-256 is 624c0cd5846a21b528f337e4f833bc18f22759e2a59b10e7060434cf8a153227.
+- **Sponza:** [Radiance conversion](https://radiance.typeshade.dev/examples/sponza/),
+  [pinned GLB](https://raw.githubusercontent.com/typeshade/radiance/e2ab19e74fe90418cfec2ad414a3b2caa202d0d6/site/public/assets/sponza.glb),
+  credit Marko Dabrovic / Frank Meinl / Crytek, CC BY 3.0 per
+  [source license](https://raw.githubusercontent.com/typeshade/radiance/e2ab19e74fe90418cfec2ad414a3b2caa202d0d6/site/public/assets/LICENSES.md).
+  SHA-256 581b0eb4817fb92223412f1be15a39557c115d6555c099ce7f114885fce7f5bd.
+  227,326 triangles, 22 materials; simplified untextured variant.
+
+For each case set RUST3D_CLASSROOM_GLB to the external asset, RUST3D_CLASSROOM_MATCH
+to the appropriate spot-filter JSON configuration, and RUST3D_CLASSROOM_OUT to
+a fresh output directory. Run:
+
+    cargo test --locked native_classroom_motion_capture -- --ignored --nocapture
+
+Then run (NumPy required):
+
+    python tools/environment-lighting/compare_spot_filter.py --case Classroom <classroom-output> --case Sponza <sponza-output>
+
+The controlled linear-coverage regression is:
+
+    cargo test --locked fractional_spot_filter_smooths_wall_and_sloped_receiver_shadows -- --ignored --nocapture
+
+Recorded data: [spot-filter-results.json](spot-filter-results.json).
+This is a matched shader A/B, not a Cycles ground-truth test, scene-wide accuracy
+score, or hardware frame-rate claim.

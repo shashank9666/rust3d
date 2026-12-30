@@ -44,9 +44,9 @@ pub(super) struct Scene {
 }
 
 impl Scene {
-    pub(super) fn new(device: &wgpu::Device, camera: &wgpu::BindGroupLayout, material: &wgpu::BindGroupLayout) -> Self {
+    pub(super) fn new(device: &wgpu::Device, camera: &wgpu::BindGroupLayout, material: &wgpu::BindGroupLayout, scene_shader: &str) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("4x MSAA scene shader"), source: wgpu::ShaderSource::Wgsl(include_str!("shaders/viewport.wgsl").into()),
+            label: Some("4x MSAA scene shader"), source: wgpu::ShaderSource::Wgsl(scene_shader.into()),
         });
         let layout = |name: &str, bind_group_layouts: &[&wgpu::BindGroupLayout]| device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(name), bind_group_layouts, push_constant_ranges: &[],

@@ -1,0 +1,99 @@
+{
+  "note": "A/B linear RGB difference, not a ground-truth error score.",
+  "cases": [
+    {
+      "case": "Classroom",
+      "render": {
+        "aa": "4x MSAA",
+        "adapter": "Quadro P1000",
+        "base_color_maps": 42,
+        "capture_elapsed_s": 11.6012778,
+        "compare_spot_filter": true,
+        "compare_visibility": false,
+        "direct_light": "spot inverse square",
+        "fps": 16.0,
+        "frames": 2,
+        "height": 270,
+        "isolated_lighting": false,
+        "materials": 76,
+        "motion_blur": false,
+        "normal_maps": 0,
+        "notes": "Rust3D intensity is relative; division by 4pi is an approximation, not photometric calibration.",
+        "probe_visibility_disabled": false,
+        "rust3d_baked_room_sky_strength": null,
+        "rust3d_constant_fill": 0.1599999964237213,
+        "rust3d_inner_cone_deg": null,
+        "rust3d_relative_power": 67.6408462524414,
+        "rust3d_spatial_diffuse": false,
+        "shadow_tier": "Cinematic",
+        "triangles": 606026,
+        "width": 480
+      },
+      "frames": [
+        {
+          "frame": 0,
+          "pixels": 129600,
+          "changed_pixels": 7622,
+          "changed_over_0_001_linear": 6942,
+          "mean_absolute_linear_difference": 0.0012352399062365294,
+          "maximum_linear_difference": 1.46484375
+        },
+        {
+          "frame": 1,
+          "pixels": 129600,
+          "changed_pixels": 7379,
+          "changed_over_0_001_linear": 6665,
+          "mean_absolute_linear_difference": 0.00112304522190243,
+          "maximum_linear_difference": 1.63671875
+        }
+      ]
+    },
+    {
+      "case": "Sponza",
+      "render": {
+        "aa": "4x MSAA",
+        "adapter": "Quadro P1000",
+        "base_color_maps": 0,
+        "capture_elapsed_s": 3.7507482,
+        "compare_spot_filter": true,
+        "compare_visibility": false,
+        "direct_light": "spot inverse square",
+        "fps": 16.0,
+        "frames": 2,
+        "height": 270,
+        "isolated_lighting": false,
+        "materials": 22,
+        "motion_blur": false,
+        "normal_maps": 0,
+        "notes": "Rust3D intensity is relative; division by 4pi is an approximation, not photometric calibration.",
+        "probe_visibility_disabled": false,
+        "rust3d_baked_room_sky_strength": null,
+        "rust3d_constant_fill": 0.10999999940395355,
+        "rust3d_inner_cone_deg": 15.0,
+        "rust3d_relative_power": 437.67608642578125,
+        "rust3d_spatial_diffuse": false,
+        "shadow_tier": "Cinematic",
+        "triangles": 227326,
+        "width": 480
+      },
+      "frames": [
+        {
+          "frame": 0,
+          "pixels": 129600,
+          "changed_pixels": 15482,
+          "changed_over_0_001_linear": 11559,
+          "mean_absolute_linear_difference": 0.0013553870376199484,
+          "maximum_linear_difference": 0.310455322265625
+        },
+        {
+          "frame": 1,
+          "pixels": 129600,
+          "changed_pixels": 14353,
+          "changed_over_0_001_linear": 11053,
+          "mean_absolute_linear_difference": 0.0013117112684994936,
+          "maximum_linear_difference": 0.30517578125
+        }
+      ]
+    }
+  ]
+}

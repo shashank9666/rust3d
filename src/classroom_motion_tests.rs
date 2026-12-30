@@ -75,6 +75,8 @@ struct Match {
     expect_ssr: Option<bool>,
     #[serde(default)]
     compare_moving_taa: bool,
+    #[serde(default)]
+    compare_rigid_taa: bool,
 }
 
 fn sample_camera(frame: &Frame) -> Result<OrbitCamera> {
@@ -136,7 +138,7 @@ fn native_classroom_motion_capture() -> Result<()> {
         model.vertices.len() / 3, model.materials.len(), bounds);
     for warning in &model.warnings { eprintln!("GLB: {warning}"); }
 
-    let mut viewport = if setup.compare_moving_taa {Viewport::new(&state)}else{Viewport::new_capture(&state)};
+    let mut viewport = if setup.compare_moving_taa || setup.compare_rigid_taa {Viewport::new(&state)}else{Viewport::new_capture(&state)};
     viewport.show_grid = false;
     viewport.outdoor = false;
     viewport.screen_ambient_occlusion = false;
@@ -341,6 +343,57 @@ fn native_classroom_motion_capture() -> Result<()> {
         viewport.temporal_aa=false;
         viewport.reprojected_taa=false;
     }
+    if setup.compare_rigid_taa {
+        // Independent moving geometric test card in front of the unchanged
+        // imported environment. No artistic or lighting settings are refitted.
+        viewport.msaa4=false;viewport.temporal_aa=true;
+        viewport.display_grade=DisplayGrade::default();
+        viewport.set_room_lighting(probes.clone());
+        viewport.set_scene_effects([(&spot,pose),(&sky,Mat4::IDENTITY)]);
+        viewport.apply_editor_show_flags(false,false,false,0,5);
+        let cam=frames[0];viewport.fov_deg=setup.frames[0].fov_y_deg;
+        let (right,up,back)=cam.perspective_axes();
+        let mut card=crate::mesh::Mesh::default();
+        for i in 0..120 {
+            let x=-0.26+i as f32*0.52/120.;
+            let w=x+0.52/120.;
+            let color=if i%2==0{[0.85;3]}else{[0.05;3]};
+            card.vertices.extend([[x,-0.18,0.],[w,-0.18,0.],[w,0.18,0.],[x,-0.18,0.],[w,0.18,0.],[x,0.18,0.]]
+                .map(|position|Vertex{position,normal:[0.,0.,1.],color}));
+        }
+        let card=viewport.upload(&card);
+        let basis=Mat4::from_cols(right.extend(0.),up.extend(0.),back.extend(0.),(cam.eye()-back*1.2).extend(1.));
+        let mut metrics=[0u64;2];let mut central=[0u64;2];let mut reuse=[0usize;2];
+        for (i,moving) in [false,true].into_iter().enumerate(){
+            viewport.reprojected_taa=moving;
+            viewport.set_camera_taa_context(Some(0),Some(100+i as u32),Some(100));
+            let mut images=Vec::new();
+            for frame in 0..16{
+                let shift=(frame as f32-8.)*0.002;
+                let mut scene=instances.to_vec();
+                scene.push(Instance{mesh:&card,transform:basis*Mat4::from_translation(Vec3::X*shift)
+                    *Mat4::from_rotation_z(frame as f32*0.001),selected:false});
+                viewport.render(size,&cam,&scene);
+                reuse[i]+=usize::from(viewport.camera_history.as_ref().is_some_and(|h|h.reused));
+                let mut rgba=Vec::new();viewport.read_rgba(size,&mut staging,&mut rgba)?;
+                fs::write(output.join(format!("rigid-{frame:04}-{}.rgba8",if moving{"reprojected"}else{"stationary"})),&rgba)?;
+                images.push(rgba);
+            }
+            for j in 4..images.len()-1{
+                for (k,((&a,&b),&c)) in images[j-1].iter().zip(&images[j]).zip(&images[j+1]).enumerate(){
+                    if k%4==3{continue;}
+                    let d=(i32::from(a)-2*i32::from(b)+i32::from(c)).unsigned_abs() as u64;
+                    metrics[i]+=d;
+                    let x=(k/4)%size[0] as usize;let y=k/4/size[0] as usize;
+                    if x>size[0] as usize*2/5 && x<size[0] as usize*3/5 && y>size[1] as usize*2/5 && y<size[1] as usize*3/5 {central[i]+=d;}
+                }
+            }
+        }
+        eprintln!("Imported rigid TAA full RGB second differences {metrics:?}, center {central:?}; reused {reuse:?}");
+        ensure!(reuse[1]==15 && central[0]>0 && central[1]<central[0] && metrics[1]<metrics[0],
+            "Rigid imported scene temporal test must improve both card and full frame");
+        viewport.temporal_aa=false;viewport.reprojected_taa=false;
+    }
     if setup.compare_spot_filter || setup.compare_soft_blockers {
         ensure!(!(setup.compare_spot_filter && setup.compare_soft_blockers), "Choose one shadow A/B");
         ensure!(if setup.compare_soft_blockers { setup.light.radius_m > 0. } else { setup.light.radius_m == 0. },
@@ -399,6 +452,7 @@ fn native_classroom_motion_capture() -> Result<()> {
         "compare_reflection_depth": setup.compare_reflection_depth,
         "compare_screen_space": setup.compare_screen_space,
         "compare_moving_taa": setup.compare_moving_taa,
+        "compare_rigid_taa": setup.compare_rigid_taa,
         "probe_visibility_disabled": setup.room_bake.as_ref().is_some_and(|r| r.disable_probe_visibility),
         "rust3d_spatial_diffuse": setup.room_bake.as_ref().is_some_and(|r| r.spatial_diffuse),
         "rust3d_baked_room_sky_strength": setup.room_bake.as_ref().map(|r| r.sky_strength),

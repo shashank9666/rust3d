@@ -4553,9 +4553,13 @@ impl Viewport {
             });
         let motion = motion.filter(|_| temporal.is_none() && !mode.diagnostic());
         let temporal_enabled=motion.is_none() && self.temporal_aa && self.texture.is_some() && temporal.is_none();
-        // A camera-only reprojector must never pretend animated or blended
-        // geometry has static world positions. Fall back to stationary AA.
-        let reprojection=temporal_enabled && self.reprojected_taa && !movie_jitter && !msaa &&
+        // Skinned geometry does not provide previous deformed vertices yet.
+        let limits=device.limits();
+        // Extra instancing rows are bounded by Plan::MAX_EXTRA_RECORDS.
+        let row_count=instances.len().saturating_add(16_385).checked_next_power_of_two();
+        let row_storage_supported=limits.max_storage_buffers_per_shader_stage>0 && limits.max_color_attachments>=3
+            && row_count.is_some_and(|n|(n as u64).saturating_mul(80)<=u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size));
+        let reprojection=temporal_enabled && self.reprojected_taa && !movie_jitter && !msaa && row_storage_supported && self.custom_scene_shader.is_none() &&
             !self.show_grid && !mode.diagnostic() && matches!(mode,ViewMode::Lit|ViewMode::Unlit) &&
             lake_count==0 && self.particle_meshes.is_empty() && self.rain_mesh.is_none() &&
             instances.iter().all(|item|item.mesh.skin.is_none());
@@ -4572,7 +4576,7 @@ impl Viewport {
             camera_compatible && self.last_grade==Some(grade) && self.last_lut_revision==self.lut_revision &&
             self.last_focus_blur==self.focus_blur && self.last_scene_effects==Some(self.scene_effects) &&
             self.last_draw_distance==self.draw_distance &&
-            self.last_instances.iter().copied().eq(instances.iter().map(instance_key)) &&
+            viewport_camera_taa::compatible_instances(&self.last_instances,instances) &&
             self.camera_history.as_ref().is_some_and(|h|h.matches(size));
         let use_occlusion = self.occlusion_enabled
             && !temporal_enabled
@@ -4619,7 +4623,7 @@ impl Viewport {
         self.previous_reprojected_taa=reprojection;
         if reprojection {
             if self.camera_history.as_ref().is_none_or(|h|!h.matches(size)) {
-                self.camera_history=Some(viewport_camera_taa::History::new(device,size,&self.lake_camera_layout));
+                self.camera_history=Some(viewport_camera_taa::History::new(device,size,&self.lake_camera_layout,&self.materials.layout));
             }
         } else {self.camera_history=None;}
         self.previous_msaa4 = msaa;
@@ -4709,8 +4713,13 @@ impl Viewport {
         let basis = camera.basis(config);
         let ortho = config.projection.is_orthographic();
         let mut view_projection = basis.view_projection(aspect, config);
+        // With a stationary camera, an independent moving actor supplies
+        // fractional coverage through object motion itself. Jittering the
+        // entire unchanged background can instead introduce visible shimmer.
+        let rigid_moves=history_valid && self.last_view.is_some_and(|old|old.0==*camera)
+            && self.last_instances.iter().zip(instances).any(|(old,item)|old.1!=item.transform);
         let jitter = if reprojection {
-            if history_valid {
+            if history_valid && !rigid_moves {
                 export_pixel_offset(self.camera_history.as_ref().unwrap().phase,8)
             } else {Some([0.,0.])}
         } else if taa {
@@ -4907,7 +4916,7 @@ impl Viewport {
                 }
                 work.mesh_draw_instanced(batch.vertices.end - batch.vertices.start,
                     batch.instances.end - batch.instances.start);
-                if surface_enabled {surface_draws.push(viewport_surface::Draw {mesh:batch.mesh,material:batch.material,
+                if surface_enabled || reprojection {surface_draws.push(viewport_surface::Draw {mesh:batch.mesh,material:batch.material,
                     vertices:batch.vertices.clone(),instances:batch.instances.clone(),translucent:false});}
                 pass.draw(batch.vertices.clone(), batch.instances.clone());
             }
@@ -4960,7 +4969,7 @@ impl Viewport {
                                 prim.first..prim.first + prim.count,
                                 instance_id..instance_id + 1,
                             );
-                            if surface_enabled {surface_draws.push(viewport_surface::Draw {mesh:item.mesh,material:Some(prim.material),
+                            if surface_enabled || reprojection {surface_draws.push(viewport_surface::Draw {mesh:item.mesh,material:Some(prim.material),
                                 vertices:prim.first..prim.first+prim.count,instances:instance_id..instance_id+1,translucent:false});}
                             work.mesh_draw(prim.count);
                         }
@@ -4973,14 +4982,14 @@ impl Viewport {
                     });
 
                     if item.mesh.draw_sections.is_empty() {
-                        if surface_enabled {surface_draws.push(viewport_surface::Draw {mesh:item.mesh,material:None,
+                        if surface_enabled || reprojection {surface_draws.push(viewport_surface::Draw {mesh:item.mesh,material:None,
                             vertices:0..item.mesh.count,instances:instance_id..instance_id+1,translucent:false});}
                         pass.draw(0..item.mesh.count, instance_id..instance_id + 1);
                         work.mesh_draw(item.mesh.count);
                     } else {
                         for (range, bounds) in &item.mesh.draw_sections {
                             if visible(*bounds) {
-                                if surface_enabled {surface_draws.push(viewport_surface::Draw {mesh:item.mesh,material:None,
+                                if surface_enabled || reprojection {surface_draws.push(viewport_surface::Draw {mesh:item.mesh,material:None,
                                     vertices:range.clone(),instances:instance_id..instance_id+1,translucent:false});}
                                 pass.draw(range.clone(), instance_id..instance_id + 1);
                                 work.mesh_draw(range.end - range.start);
@@ -5013,7 +5022,7 @@ impl Viewport {
                         pass.set_vertex_buffer(0, item.mesh.vertices.slice(..));
                         pass.set_vertex_buffer(2, mesh.uv.slice(..));
                         pass.set_bind_group(1, material, &[]);
-                        if surface_enabled {surface_draws.push(viewport_surface::Draw {mesh:item.mesh,material:Some(prim.material),
+                        if surface_enabled || reprojection {surface_draws.push(viewport_surface::Draw {mesh:item.mesh,material:Some(prim.material),
                             vertices:prim.first..prim.first+prim.count,instances:id..id+1,translucent:true});}
                         pass.draw(prim.first..prim.first + prim.count, id..id + 1);
                         work.mesh_draw(prim.count);
@@ -5081,7 +5090,8 @@ impl Viewport {
             self.camera_history.as_mut().unwrap().encode(device,queue,&mut encoder,&self.target,
                 viewport_camera_taa::Camera{vp:view_projection,eye:basis.eye,forward:-basis.back,
                     vertical_half:basis.vertical_half,ortho},gate,history_valid,
-                    &self.camera_group,&self.instance_buffer,instances);
+                    &self.camera_group,&self.instance_buffer,instances,&self.last_instances,
+                    &instance_plan.original_rows,&surface_draws);
         }
         let focus = self.focus_blur.filter(|_| !ortho && !mode.diagnostic());
         let display_values: DisplayValues = [
@@ -8049,7 +8059,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires native GPU; camera-only history, disocclusion, cut and actor change"]
+    #[ignore = "requires native GPU; camera and rigid history, disocclusion, cut, masking and batching"]
     fn moving_camera_taa_reprojects_static_geometry_and_rejects_changes() -> anyhow::Result<()> {
         let state=gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
         eprintln!("Camera TAA adapter: {:?}",state.adapter.get_info());
@@ -8113,11 +8123,36 @@ mod tests {
         let direct=capture(&mut view,&cut,&stripe_inst)?;
         assert_eq!(after_cut,direct,"cut inherited old pixels");
         assert!(view.camera_history.is_none(),"disabled camera TAA must release history");
-        // A changed instance transform invalidates camera-only history.
-        view.temporal_aa=true;
-        let _=capture(&mut view,&camera,&stripe_inst)?;
-        let _=capture(&mut view,&OrbitCamera{target:Vec3::X*0.01,..camera},&stripe_inst)?;
-        let moved=[Instance{mesh:&stripes,transform:Mat4::from_translation(Vec3::X*0.2),selected:false}];
+        // Smooth rigid translation/rotation at a stationary camera. Unlike
+        // camera-only TAA, this can use the prior object-local surface.
+        let mut rigid_metric=[0u64;2];
+        for (i, enabled) in [false,true].into_iter().enumerate() {
+            view.temporal_aa=true;view.reprojected_taa=enabled;
+            view.set_camera_taa_context(Some(0),Some(20+i as u32),Some(20));
+            let mut frames=Vec::new();let mut reused=0;
+            for frame in 0..20 {
+                let transform=Mat4::from_translation(Vec3::X*(frame as f32*0.006-0.06))
+                    *Mat4::from_rotation_z(frame as f32*0.001);
+                frames.push(capture(&mut view,&camera,&[Instance{mesh:&stripes,transform,selected:false}])?);
+                reused+=usize::from(view.camera_history.as_ref().is_some_and(|h|h.reused));
+            }
+            assert_eq!(reused,if enabled{19}else{0});
+            for y in 24..72 {for x in 24..104 {
+                let k=(y*size[0] as usize+x)*4;
+                for j in 5..frames.len()-1 {
+                    rigid_metric[i]+=(i32::from(frames[j-1][k])-2*i32::from(frames[j][k])+i32::from(frames[j+1][k])).unsigned_abs() as u64;
+                }
+            }}
+        }
+        eprintln!("Rigid TAA temporal second difference old/new {rigid_metric:?}");
+        assert!(rigid_metric[0]>1000 && rigid_metric[1]*100<rigid_metric[0]*85);
+        // Two instances of the same mesh have no persistent actor identity.
+        // The changed transform is ambiguous and must invalidate history.
+        let duplicates=[Instance{mesh:&stripes,transform:Mat4::IDENTITY,selected:false},
+            Instance{mesh:&stripes,transform:Mat4::from_translation(Vec3::X*4.),selected:false}];
+        let _=capture(&mut view,&camera,&duplicates)?;
+        let mut moved=duplicates;
+        moved[0].transform=Mat4::from_translation(Vec3::X*0.2);
         let after_move=capture(&mut view,&camera,&moved)?;
         assert!(!view.camera_history.as_ref().unwrap().reused);
         view.temporal_aa=false;
@@ -8154,6 +8189,66 @@ mod tests {
         }}
         eprintln!("Camera TAA disocclusion {count} pixels, red contamination {contaminated}");
         assert!(count>30 && contaminated==0);
+        // Moving foreground geometry reveals the background while the camera
+        // stays fixed; the old identity and depth must reject its old color.
+        view.temporal_aa=true;
+        let _=capture(&mut view,&camera,&layers)?;
+        let moving_layers=[layers[0],Instance{transform:Mat4::from_translation(Vec3::X*0.10),..layers[1]}];
+        let moved_on=capture(&mut view,&camera,&moving_layers)?;
+        assert!(view.camera_history.as_ref().unwrap().reused);
+        view.temporal_aa=false;
+        let moved_direct=capture(&mut view,&camera,&moving_layers)?;
+        let mut moved_count=0;let mut moved_ghost=0;
+        for y in 20..76 {for x in 2..size[0]-2 {
+            let k=((y*size[0]+x)*4) as usize;
+            if prior[k]>180 && (k-8..=k+8).step_by(4).all(|p|moved_direct[p]<3 && moved_direct[p+1]>180) {
+                moved_count+=1;moved_ghost+=usize::from(moved_on[k]>3);
+            }
+        }}
+        eprintln!("Rigid TAA disocclusion {moved_count} pixels, red contamination {moved_ghost}");
+        assert!(moved_count>30 && moved_ghost==0);
+        // Near-coplanar disocclusion: depth tolerance alone cannot identify
+        // the object, and the current 3x3 clamp includes both red and green.
+        let shallow=view.upload(&square(0.003,0.35,[0.9,0.,0.]));
+        let shallow_old=[layers[0],Instance{mesh:&shallow,transform:Mat4::IDENTITY,selected:false}];
+        let shallow_new=[shallow_old[0],Instance{transform:Mat4::from_translation(Vec3::X*0.12),..shallow_old[1]}];
+        view.temporal_aa=true;
+        let shallow_prior=capture(&mut view,&camera,&shallow_old)?;
+        // Force an unjittered sample for the exact edge witness only.
+        view.camera_history.as_mut().unwrap().phase=8;
+        let shallow_on=capture(&mut view,&camera,&shallow_new)?;
+        assert!(view.camera_history.as_ref().unwrap().reused);
+        view.temporal_aa=false;
+        let shallow_direct=capture(&mut view,&camera,&shallow_new)?;
+        let mut close_count=0;let mut close_ghost=0;
+        for y in 20..76 {for x in 2..size[0]-2 {
+            let k=((y*size[0]+x)*4) as usize;
+            if shallow_prior[k]>180 && shallow_direct[k]<3 && shallow_direct[k+1]>180
+                && (shallow_direct[k-4]>180||shallow_direct[k+4]>180) {
+                close_count+=1;close_ghost+=usize::from(shallow_on[k]>3);
+            }
+        }}
+        eprintln!("Near-coplanar identity rejection {close_count} edge pixels, red contamination {close_ghost}");
+        assert!(close_count>30 && close_ghost==0);
+        // Static repeated instances share a beauty draw but must retain
+        // distinct canonical history IDs when an independent object moves.
+        let small=Mat4::from_scale(Vec3::splat(0.35));
+        let repeated=[Instance{mesh:&stripes,transform:Mat4::from_translation(Vec3::X*-1.1)*small,selected:false},
+            Instance{mesh:&stripes,transform:Mat4::from_translation(Vec3::X*1.1)*small,selected:false}];
+        let mut batched=Vec::new();
+        for enabled in [false,true] {
+            view.gpu_instancing=enabled;view.temporal_aa=true;
+            view.set_camera_taa_context(Some(0),Some(100+u32::from(enabled)),Some(100));
+            let mut captures=Vec::new();
+            for frame in 0..6 {
+                let moving=Instance{mesh:&shallow,transform:Mat4::from_translation(Vec3::X*frame as f32*0.01),selected:false};
+                captures.push(capture(&mut view,&camera,&[repeated[0],repeated[1],moving])?);
+            }
+            assert!(view.camera_history.as_ref().unwrap().reused);
+            assert_eq!(view.work.mesh_draws,if enabled{2}else{3});
+            if enabled{assert_eq!(captures,batched,"batch identity mapping changed temporal result");}else{batched=captures;}
+        }
+        view.gpu_instancing=false;view.temporal_aa=false;
         // Transparent pixels have no reliable single depth. On a static
         // glass layer the scene should still reuse opaque history, while
         // newly uncovered background does not inherit glass tint.
@@ -8165,6 +8260,29 @@ mod tests {
             normal_texture:None,normal_scale:1.,uv_tiling:[1.;2],alpha_cutoff:None,alpha_blend:true,
             emissive:[0.;3],emissive_texture:None,occlusion_strength:0.,occlusion_texture:None,unlit:true}];
         let glass=view.upload(&glass_data);
+        let mut invisible_data=glass_data.clone();
+        for vertex in &mut invisible_data.vertices{vertex.position[2]=0.;}
+        invisible_data.materials[0].base_color[3]=0.;
+        invisible_data.materials[0].alpha_blend=false;
+        invisible_data.materials[0].alpha_cutoff=Some(0.5);
+        let invisible=view.upload(&invisible_data);
+        // A fully masked coplanar triangle must not overwrite another
+        // object's identity despite passing the equal hardware-depth test.
+        let mut alpha_baseline=Vec::new();
+        for with_mask in [false,true] {
+            view.temporal_aa=true;
+            view.set_camera_taa_context(Some(0),Some(150+u32::from(with_mask)),Some(150));
+            let mut captures=Vec::new();
+            let mut scene=stripe_inst.to_vec();
+            if with_mask {scene.push(Instance{mesh:&invisible,transform:Mat4::IDENTITY,selected:false});}
+            for frame in 0..8 {
+                let cam=OrbitCamera{target:Vec3::X*(frame as f32*0.006),..camera};
+                captures.push(capture(&mut view,&cam,&scene)?);
+            }
+            if with_mask{assert_eq!(captures,alpha_baseline,"masked coplanar surface corrupted history");}else{alpha_baseline=captures;}
+        }
+        view.temporal_aa=false;
+        let _=capture(&mut view,&camera,&stripe_inst)?;
         let transparent_layers=[&back,&glass].map(|mesh|Instance{mesh,transform:Mat4::IDENTITY,selected:false});
         view.temporal_aa=true;
         let _=capture(&mut view,&camera,&transparent_layers)?;

@@ -1000,8 +1000,8 @@ impl Editor {
                 ui.checkbox(&mut settings.temporal_aa, "Temporal AA (stationary)");
                 ui.weak("Accumulates four jittered samples while the view is still.");
                 ui.add_enabled(settings.temporal_aa && !settings.msaa4,
-                    egui::Checkbox::new(&mut settings.reprojected_taa,"Moving-camera TAA (experimental)"))
-                    .on_hover_text("Camera reprojection on static meshes; hide the editor grid. Transparent surfaces reject history; skinned and unsupported scenes fall back to stationary AA.");
+                    egui::Checkbox::new(&mut settings.reprojected_taa,"Camera + rigid-object TAA (experimental)"))
+                    .on_hover_text("Reprojects camera motion and unique rigid mesh transforms; hide the grid. Blended surfaces reject history; skinned meshes fall back to stationary AA.");
                 settings.draw_msaa_toggle(ui, true);
                 ui.add_enabled_ui(!settings.msaa4, |ui| {
                     spatial_aa_picker(ui, &mut settings.edge_aa, &mut settings.fxaa);

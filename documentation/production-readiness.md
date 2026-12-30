@@ -707,7 +707,7 @@ remaining quality work is true temporal reprojection with rejection,
 physically sampled rough directions, dynamic offscreen coverage, and
 higher-density GI. Reference: [Epic anti-aliasing documentation](https://dev.epicgames.com/documentation/unreal-engine/anti-aliasing-and-upscaling-in-unreal-engine).
 
-### RN-05 / RN-11 follow-up: opt-in moving-camera TAA
+### RN-05 / RN-11 baseline: opt-in camera-only TAA (superseded below)
 
 **Project Settings → Rendering → Default Viewport → Anti-Aliasing Method →
 Temporal AA (moving camera, experimental)**, or enable Temporal AA and its
@@ -748,4 +748,48 @@ and the two `moving-taa-*.json` native capture inputs. 404 regressions passed.
 Remaining work includes per-object and skinned motion vectors, confidence
 for view-dependent shading, real performance measurement, camera cut tests
 through more interactive editor paths and production temporal filtering.
+Reference: [Epic temporal reconstruction](https://dev.epicgames.com/documentation/unreal-engine/temporal-super-resolution-in-unreal-engine).
+
+### RN-05 follow-up: rigid-object temporal reprojection
+
+The existing experimental viewport mode now uses previous rigid transforms,
+not camera motion alone. The depth-equal identity pass replays exactly the
+visible opaque beauty draw list, including texture alpha tests. Batched
+draw rows map back to original instance indices. Each current surface point
+is mapped into its previous rigid transform, then previous camera space;
+each history tap must match both linear depth and canonical identity.
+Visible blended coverage still rejects history. A fixed camera avoids
+whole-scene jitter while rigid actors move, preventing static background
+shimmer observed in the first Sponza run. Camera motion and stationary
+settling retain jitter. The experimental mode is still opt-in, with no
+movie export change.
+
+Native P1000 Vulkan: the 20-frame translating/rotating stripe witness
+reduced temporal second differences from 4,485,894 to 598,357 (86.7%).
+No red contamination in 336 moving-object disocclusions or 56 near-coplanar
+edge pixels. Six frames with two static instanced copies and an independent
+mover were byte-identical with or without batching (2 vs 3 beauty draws);
+an invisible coplanar alpha-cutout did not overwrite identity.
+Camera-only stripe/glass/cut results remain valid.
+
+With a fixed camera and an independently moving striped test card placed
+in the unchanged imported Classroom and Sponza environments, respectively,
+the 16-frame full-image RGB temporal second differences improved
+40,826,520 to 9,573,016 (76.6%) and 16,097,372 to 2,501,263 (84.5%).
+Central test-card regions improved 77.7% and 85.8%. Each reused history on
+15/16 frames. This is a temporal-change proxy, not a photorealism or
+ground-truth accuracy score. The original moving-camera paths retain their
+previous measured totals; four raw captures with the option off match the
+published build exactly. See [measurements](../tools/environment-lighting/rigid-taa-results.json).
+
+Additional R32Uint identity targets cost 12 bytes/pixel (37 total, about
+73 MiB at 1080p) plus an 80-byte row per current draw-instance record and
+one depth-equal pass. Adapter storage/attachment limits are guarded.
+Repeated mesh movement still resets history because persistent actor
+identities are not yet supplied by the renderer; distinct rigid meshes
+can move. Skinned/deforming geometry, moving reflections and shadow
+transport, fast disocclusion, camera plus actor motion across more dynamic
+scenes, and measured viewport frame time/VRAM remain open. No temporal
+upscaling or UE5 parity claim.
+
 Reference: [Epic temporal reconstruction](https://dev.epicgames.com/documentation/unreal-engine/temporal-super-resolution-in-unreal-engine).

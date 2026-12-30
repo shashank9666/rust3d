@@ -17,6 +17,7 @@ pub(super) struct Batch<'a> {
 pub(super) struct Plan<'a> {
     pub(super) groups: Vec<Batch<'a>>,
     handled: Vec<bool>,
+    pub(super) original_rows: Vec<u32>,
 }
 
 impl<'a> Plan<'a> {
@@ -54,6 +55,7 @@ impl<'a> Plan<'a> {
         let mut plan = Self {
             groups: Vec::new(),
             handled: vec![false; instances.len()],
+            original_rows: Vec::new(),
         };
         let original_len = payload.len();
         for group in mesh_groups.iter().filter(|g| g.len() > 1) {
@@ -93,6 +95,7 @@ impl<'a> Plan<'a> {
                         .is_none_or(|bounds| bounds.visible(planes))
                     {
                         payload.push(payload[*index + 1]);
+                        plan.original_rows.push(*index as u32 + 1);
                     }
                 }
                 let end = payload.len() as u32;

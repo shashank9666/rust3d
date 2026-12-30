@@ -1,5 +1,5 @@
-//! Camera-only temporal anti-aliasing for static editor geometry, with a translucent rejection mask.
-//! History lives before display effects and never crosses an authored scene edit.
+//! Camera and rigid-object temporal AA with depth, identity and translucent rejection.
+//! Ambiguous topology/identity edits invalidate history.
 use super::*;
 
 const SHADER:&str=r#"
@@ -19,10 +19,14 @@ struct Params {
 @group(0) @binding(3) var history:texture_2d<f32>;
 @group(0) @binding(4) var history_depth:texture_2d<f32>;
 @group(0) @binding(5) var transparent_mask:texture_2d<f32>;
+@group(0) @binding(6) var current_id:texture_2d<u32>;
+@group(0) @binding(7) var history_id:texture_2d<u32>;
+struct Row { previous_from_current:mat4x4f, identity:vec4u };
+@group(0) @binding(8) var<storage,read> rows:array<Row>;
 @vertex fn vs(@builtin(vertex_index) i:u32)->@builtin(position) vec4f{
     return vec4f(f32((i<<1u)&2u)*2.-1., f32(i&2u)*2.-1.,0.,1.);
 }
-struct Out {@location(0) color:vec4f,@location(1) linear_depth:f32};
+struct Out {@location(0) color:vec4f,@location(1) linear_depth:f32,@location(2) identity:u32};
 fn inside(q:vec2i)->bool {
     let lo=vec2i(params.gate.xy);
     return all(q>=lo)&&all(q<lo+vec2i(params.gate.zw));
@@ -31,28 +35,33 @@ fn inside(q:vec2i)->bool {
     let q=vec2i(frag.xy);
     let color=textureLoad(current,q,0);
     let z=textureLoad(depth,q,0);
-    if !inside(q)||z>=1. {return Out(color,0.);}
+    if !inside(q)||z>=1. {return Out(color,0.,0u);}
     // No reliable single depth exists through glass. Reject the visible
     // coverage and one neighboring pixel; depth zero also invalidates
     // subsequent frames that reveal previously translucent pixels.
     if params.control.w>0.5 {
         for(var y=-1;y<=1;y+=1){for(var x=-1;x<=1;x+=1){
             let p=q+vec2i(x,y);
-            if inside(p)&&textureLoad(transparent_mask,p,0).r>0.5{return Out(color,0.);}
+            if inside(p)&&textureLoad(transparent_mask,p,0).r>0.5{return Out(color,0.,0u);}
         }}
     }
     let uv=(frag.xy-params.gate.xy)/params.gate.zw;
     let world_h=params.current_inverse*vec4f(uv.x*2.-1.,1.-uv.y*2.,z,1.);
-    if abs(world_h.w)<1e-8 {return Out(color,0.);}
+    if abs(world_h.w)<1e-8 {return Out(color,0.,0u);}
     let world=world_h.xyz/world_h.w;
     let linear=dot(world-params.current_eye.xyz,params.current_forward.xyz);
-    if linear<=0.||params.control.x<=0.5 {return Out(color,max(linear,0.));}
-    let clip=params.previous*vec4f(world,1.);
-    if clip.w<=1e-6 {return Out(color,linear);}
+    let row=textureLoad(current_id,q,0).r;
+    if row==0u||row>=arrayLength(&rows){return Out(color,0.,0u);}
+    let identity=rows[row].identity.x;
+    if identity==0u{return Out(color,0.,0u);}
+    if linear<=0.||params.control.x<=0.5 {return Out(color,max(linear,0.),identity);}
+    let previous_world=(rows[row].previous_from_current*vec4f(world,1.)).xyz;
+    let clip=params.previous*vec4f(previous_world,1.);
+    if clip.w<=1e-6 {return Out(color,linear,identity);}
     let ndc=clip.xyz/clip.w;
-    if ndc.z<0.||ndc.z>=1.||any(abs(ndc.xy)>=vec2f(1.)){return Out(color,linear);}
-    let expected=dot(world-params.previous_eye.xyz,params.previous_forward.xyz);
-    if expected<=0. {return Out(color,linear);}
+    if ndc.z<0.||ndc.z>=1.||any(abs(ndc.xy)>=vec2f(1.)){return Out(color,linear,identity);}
+    let expected=dot(previous_world-params.previous_eye.xyz,params.previous_forward.xyz);
+    if expected<=0. {return Out(color,linear,identity);}
     let hp=params.gate.xy+(vec2f(ndc.x,-ndc.y)*0.5+0.5)*params.gate.zw-0.5;
     let lo=vec2i(floor(hp));let f=fract(hp);
     // World-space depth agreement, not nonlinear hardware-depth tolerance.
@@ -63,11 +72,11 @@ fn inside(q:vec2i)->bool {
         let p=lo+vec2i(x,y);
         if !inside(p){continue;}
         let pd=textureLoad(history_depth,p,0).r;
-        if pd<=0.||abs(pd-expected)>tolerance{continue;}
+        if pd<=0.||abs(pd-expected)>tolerance||textureLoad(history_id,p,0).r!=identity{continue;}
         let w=select(1.-f.x,f.x,x==1)*select(1.-f.y,f.y,y==1);
         old+=textureLoad(history,p,0).rgb*w;weight+=w;
     }}
-    if weight<0.15{return Out(color,linear);}
+    if weight<0.15{return Out(color,linear,identity);}
     old/=weight;
     // Exclude radiance outside the current 3x3 neighborhood. This rejects
     // newly exposed colors and constrains view-dependent shading changes.
@@ -81,7 +90,7 @@ fn inside(q:vec2i)->bool {
     old=clamp(old,low,high);
     let shift=length(hp-vec2f(q));
     let blend=0.80*clamp(weight,0.,1.)*(1.-smoothstep(3.,20.,shift));
-    return Out(vec4f(mix(color.rgb,old,blend),color.a),linear);
+    return Out(vec4f(mix(color.rgb,old,blend),color.a),linear,identity);
 }
 "#;
 
@@ -98,6 +107,7 @@ struct Frame {
     color:wgpu::Texture,
     color_view:wgpu::TextureView,
     depth_view:wgpu::TextureView,
+    id_view:wgpu::TextureView,
 }
 impl Frame {
     fn new(device:&wgpu::Device,size:[u32;2])->Self {
@@ -108,9 +118,34 @@ impl Frame {
         });
         let color=tex("camera TAA HDR history",HDR_FORMAT,wgpu::TextureUsages::COPY_SRC);
         let depth=tex("camera TAA linear depth",wgpu::TextureFormat::R32Float,wgpu::TextureUsages::empty());
-        Self{color_view:color.create_view(&Default::default()),depth_view:depth.create_view(&Default::default()),color}
+        let ids=tex("TAA canonical identity history",wgpu::TextureFormat::R32Uint,wgpu::TextureUsages::empty());
+        Self{color_view:color.create_view(&Default::default()),depth_view:depth.create_view(&Default::default()),id_view:ids.create_view(&Default::default()),color}
     }
 }
+/// Repeated mesh transforms are ambiguous without persistent actor IDs.
+pub(super) fn compatible_instances(previous:&[(u64,Mat4,bool)],current:&[Instance<'_>])->bool {
+    if previous.len()!=current.len(){return false;}
+    if previous.iter().copied().eq(current.iter().map(instance_key)){return true;}
+    let mut counts=std::collections::HashMap::new();
+    for item in current {*counts.entry(item.mesh.id).or_insert(0usize)+=1;}
+    previous.iter().zip(current).all(|(&(id,old,selected),item)| {
+        if id!=item.mesh.id||selected!=item.selected{return false;}
+        old==item.transform || (counts[&id]==1 && old.is_finite() && item.transform.is_finite()
+            && item.transform.determinant().abs()>1e-8 && old.determinant().abs()>1e-8
+            && (old*item.transform.inverse()).is_finite())
+    })
+}
+
+#[repr(C)]
+#[derive(Clone,Copy,bytemuck::Pod,bytemuck::Zeroable)]
+struct Row { previous_from_current:[[f32;4];4],identity:[u32;4] }
+
+fn row_buffer(device:&wgpu::Device,count:usize)->wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor{label:Some("TAA rigid reprojection rows"),
+        size:(count*std::mem::size_of::<Row>()) as u64,
+        usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false})
+}
+
 pub(super) struct History {
     size:[u32;2],
     frames:[Frame;2],
@@ -121,11 +156,16 @@ pub(super) struct History {
     uniform:wgpu::Buffer,
     mask:wgpu::TextureView,
     mask_pipeline:wgpu::RenderPipeline,
+    current_id:wgpu::TextureView,
+    identity_plain:wgpu::RenderPipeline,
+    identity_textured:wgpu::RenderPipeline,
+    rows:wgpu::Buffer,
+    row_capacity:usize,
     pub(super) phase:usize,
     pub(super) reused:bool,
 }
 impl History {
-    pub(super) fn new(device:&wgpu::Device,size:[u32;2],camera_layout:&wgpu::BindGroupLayout)->Self{
+    pub(super) fn new(device:&wgpu::Device,size:[u32;2],camera_layout:&wgpu::BindGroupLayout,material_layout:&wgpu::BindGroupLayout)->Self{
         let shader=device.create_shader_module(wgpu::ShaderModuleDescriptor{
             label:Some("camera TAA shader"),source:wgpu::ShaderSource::Wgsl(SHADER.into())
         });
@@ -136,14 +176,17 @@ impl History {
             entries:&[wgpu::BindGroupLayoutEntry{binding:0,visibility:wgpu::ShaderStages::FRAGMENT,count:None,
                 ty:wgpu::BindingType::Buffer{ty:wgpu::BufferBindingType::Uniform,has_dynamic_offset:false,
                     min_binding_size:wgpu::BufferSize::new(14*16)}},
-                tex(1,float),tex(2,wgpu::TextureSampleType::Depth),tex(3,float),tex(4,float),tex(5,float)]});
+                tex(1,float),tex(2,wgpu::TextureSampleType::Depth),tex(3,float),tex(4,float),tex(5,float),
+                tex(6,wgpu::TextureSampleType::Uint),tex(7,wgpu::TextureSampleType::Uint),
+                wgpu::BindGroupLayoutEntry{binding:8,visibility:wgpu::ShaderStages::FRAGMENT,count:None,
+                    ty:wgpu::BindingType::Buffer{ty:wgpu::BufferBindingType::Storage{read_only:true},has_dynamic_offset:false,min_binding_size:wgpu::BufferSize::new(80)}}]});
         let pipeline_layout=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{
             label:Some("camera TAA"),bind_group_layouts:&[&layout],push_constant_ranges:&[]});
         let pipeline=device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{
             label:Some("camera TAA resolve"),layout:Some(&pipeline_layout),
             vertex:wgpu::VertexState{module:&shader,entry_point:Some("vs"),compilation_options:Default::default(),buffers:&[]},
             fragment:Some(wgpu::FragmentState{module:&shader,entry_point:Some("fs"),compilation_options:Default::default(),
-                targets:&[HDR_FORMAT,wgpu::TextureFormat::R32Float].map(|format|Some(wgpu::ColorTargetState{
+                targets:&[HDR_FORMAT,wgpu::TextureFormat::R32Float,wgpu::TextureFormat::R32Uint].map(|format|Some(wgpu::ColorTargetState{
                     format,blend:None,write_mask:wgpu::ColorWrites::ALL}))}),
             primitive:Default::default(),depth_stencil:None,multisample:Default::default(),multiview:None,cache:None});
         let uniform=device.create_buffer(&wgpu::BufferDescriptor{label:Some("camera TAA matrices"),
@@ -171,12 +214,67 @@ impl History {
             primitive:Default::default(),depth_stencil:Some(wgpu::DepthStencilState{format:DEPTH,depth_write_enabled:false,
                 depth_compare:wgpu::CompareFunction::LessEqual,stencil:Default::default(),bias:Default::default()}),
             multisample:Default::default(),multiview:None,cache:None});
-        Self{size,frames:[Frame::new(device,size),Frame::new(device,size)],index:0,previous:None,pipeline,layout,uniform,mask,mask_pipeline,phase:0,reused:false}
+        let current_id=device.create_texture(&wgpu::TextureDescriptor{
+            label:Some("TAA current raw instance identity"),size:wgpu::Extent3d{width:size[0],height:size[1],depth_or_array_layers:1},
+            mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::R32Uint,
+            usage:wgpu::TextureUsages::RENDER_ATTACHMENT|wgpu::TextureUsages::TEXTURE_BINDING,view_formats:&[],
+        }).create_view(&Default::default());
+        let identity_pipeline=|textured:bool|{
+            let mut layouts=vec![camera_layout];
+            let mut buffers=vec![
+                wgpu::VertexBufferLayout{array_stride:std::mem::size_of::<Vertex>() as u64,step_mode:wgpu::VertexStepMode::Vertex,attributes:&MESH_ATTRIBUTES},
+                wgpu::VertexBufferLayout{array_stride:std::mem::size_of::<InstanceData>() as u64,step_mode:wgpu::VertexStepMode::Instance,attributes:&INSTANCE_ATTRIBUTES}];
+            if textured{layouts.push(material_layout);buffers.push(wgpu::VertexBufferLayout{
+                array_stride:std::mem::size_of::<TexCoords>() as u64,step_mode:wgpu::VertexStepMode::Vertex,attributes:&UV_ATTRIBUTES});}
+            let layout=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("TAA object identity"),bind_group_layouts:&layouts,push_constant_ranges:&[]});
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{
+                label:Some("TAA visible identity"),layout:Some(&layout),
+                vertex:wgpu::VertexState{module:&mask_shader,entry_point:Some(if textured{"vs_textured"}else{"vs"}),compilation_options:Default::default(),buffers:&buffers},
+                fragment:Some(wgpu::FragmentState{module:&mask_shader,entry_point:Some(if textured{"taa_identity_textured"}else{"taa_identity_plain"}),compilation_options:Default::default(),
+                    targets:&[Some(wgpu::TextureFormat::R32Uint.into())]}),
+                primitive:Default::default(),depth_stencil:Some(wgpu::DepthStencilState{format:DEPTH,depth_write_enabled:false,
+                    depth_compare:wgpu::CompareFunction::Equal,stencil:Default::default(),bias:Default::default()}),
+                multisample:Default::default(),multiview:None,cache:None})
+        };
+        let identity_plain=identity_pipeline(false);let identity_textured=identity_pipeline(true);
+        Self{size,frames:[Frame::new(device,size),Frame::new(device,size)],index:0,previous:None,pipeline,layout,uniform,mask,mask_pipeline,
+            current_id,identity_plain,identity_textured,rows:row_buffer(device,1),row_capacity:1,phase:0,reused:false}
     }
     pub(super) fn matches(&self,size:[u32;2])->bool{self.size==size}
     pub(super) fn encode(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,encoder:&mut wgpu::CommandEncoder,
                         target:&Target,current:Camera,gate:[f32;4],valid:bool,
-                        camera_group:&wgpu::BindGroup,instance_buffer:&wgpu::Buffer,instances:&[Instance<'_>]){
+                        camera_group:&wgpu::BindGroup,instance_buffer:&wgpu::Buffer,instances:&[Instance<'_>],
+                        previous:&[(u64,Mat4,bool)],appended:&[u32],draws:&[viewport_surface::Draw<'_>]){
+        let mut rows=vec![Row{previous_from_current:Mat4::IDENTITY.to_cols_array_2d(),identity:[0;4]}];
+        for (i,item) in instances.iter().enumerate(){
+            let matrix=if valid && previous[i].1!=item.transform {previous[i].1*item.transform.inverse()} else {Mat4::IDENTITY};
+            rows.push(Row{previous_from_current:matrix.to_cols_array_2d(),identity:[i as u32+1,0,0,0]});
+        }
+        for &id in appended {rows.push(rows[id as usize]);}
+        if rows.len()>self.row_capacity {
+            self.row_capacity=rows.len().next_power_of_two();
+            self.rows=row_buffer(device,self.row_capacity);
+        }
+        queue.write_buffer(&self.rows,0,bytemuck::cast_slice(&rows));
+        {
+            let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{
+                label:Some("TAA depth-equal object identities"),
+                color_attachments:&[Some(wgpu::RenderPassColorAttachment{view:&self.current_id,resolve_target:None,
+                    ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),store:wgpu::StoreOp::Store}})],
+                depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment{view:&target.depth_view,depth_ops:None,stencil_ops:None}),
+                timestamp_writes:None,occlusion_query_set:None});
+            pass.set_viewport(gate[0],gate[1],gate[2],gate[3],0.,1.);
+            pass.set_bind_group(0,camera_group,&[]);
+            pass.set_vertex_buffer(1,instance_buffer.slice(..));
+            for draw in draws.iter().filter(|d|!d.translucent){
+                pass.set_vertex_buffer(0,draw.mesh.vertices.slice(..));
+                if let (Some(mesh),Some(material))=(&draw.mesh.textured,draw.material){
+                    pass.set_pipeline(&self.identity_textured);pass.set_vertex_buffer(2,mesh.uv.slice(..));
+                    pass.set_bind_group(1,&mesh.materials[material],&[]);
+                }else{pass.set_pipeline(&self.identity_plain);}
+                pass.draw(draw.vertices.clone(),draw.instances.clone());
+            }
+        }
         let translucent=instances.iter().any(|item|item.mesh.textured.as_ref().is_some_and(|m|m.blend_centers.iter().any(Option::is_some)));
         if translucent {
             let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{
@@ -218,10 +316,13 @@ impl History {
                 wgpu::BindGroupEntry{binding:2,resource:wgpu::BindingResource::TextureView(&target.depth_view)},
                 wgpu::BindGroupEntry{binding:3,resource:wgpu::BindingResource::TextureView(&src.color_view)},
                 wgpu::BindGroupEntry{binding:4,resource:wgpu::BindingResource::TextureView(&src.depth_view)},
-                wgpu::BindGroupEntry{binding:5,resource:wgpu::BindingResource::TextureView(&self.mask)}]});
+                wgpu::BindGroupEntry{binding:5,resource:wgpu::BindingResource::TextureView(&self.mask)},
+                wgpu::BindGroupEntry{binding:6,resource:wgpu::BindingResource::TextureView(&self.current_id)},
+                wgpu::BindGroupEntry{binding:7,resource:wgpu::BindingResource::TextureView(&src.id_view)},
+                wgpu::BindGroupEntry{binding:8,resource:self.rows.as_entire_binding()}]});
         {
             let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{
-                label:Some("reproject camera history"),color_attachments:&[&dst.color_view,&dst.depth_view].map(|view|
+                label:Some("reproject camera history"),color_attachments:&[&dst.color_view,&dst.depth_view,&dst.id_view].map(|view|
                     Some(wgpu::RenderPassColorAttachment{view,resolve_target:None,
                         ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),store:wgpu::StoreOp::Store}})),
                 depth_stencil_attachment:None,occlusion_query_set:None,timestamp_writes:None});

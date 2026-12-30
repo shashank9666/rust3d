@@ -1,0 +1,81 @@
+{
+  "adapter": "NVIDIA Quadro P1000 Vulkan 582.99",
+  "method": "Sum absolute temporal second differences; lower is less abrupt RGB variation, not accuracy. Fixed camera with moving rigid test geometry; imported backgrounds unchanged. 1x samples; stationary vs experimental camera+rigid temporal resolve.",
+  "synthetic": {
+    "frames": 20,
+    "size": [
+      128,
+      96
+    ],
+    "stationary": 4485894,
+    "reprojected": 598357,
+    "history_reuse": 19,
+    "moving_disocclusion_checked": 336,
+    "red_contamination": 0,
+    "near_coplanar_edge_pixels": 56,
+    "near_coplanar_red_contamination": 0,
+    "instanced_vs_plain_frames_equal": 6,
+    "beauty_draws": [
+      3,
+      2
+    ],
+    "coplanar_alpha_cutout_frames_equal": 8
+  },
+  "camera_test": {
+    "stationary": 4468320,
+    "reprojected": 1585296,
+    "opaque_disocclusions": 336,
+    "glass_disocclusions": 336,
+    "contaminated": 0
+  },
+  "imported": {
+    "classroom": {
+      "asset_sha256": "624c0cd5846a21b528f337e4f833bc18f22759e2a59b10e7060434cf8a153227",
+      "triangles": 606026,
+      "full": [
+        40826520,
+        9573016
+      ],
+      "central": [
+        11195499,
+        2500041
+      ],
+      "initial_rigid_jitter_full": [
+        40826520,
+        39015190
+      ],
+      "moving_camera": [
+        78955007,
+        72731222
+      ]
+    },
+    "sponza": {
+      "asset_sha256": "581b0eb4817fb92223412f1be15a39557c115d6555c099ce7f114885fce7f5bd",
+      "triangles": 227326,
+      "full": [
+        16097372,
+        2501263
+      ],
+      "central": [
+        10440108,
+        1482302
+      ],
+      "initial_rigid_jitter_full": [
+        16097372,
+        27785837
+      ],
+      "moving_camera": [
+        38925780,
+        38459125
+      ]
+    }
+  },
+  "imported_size": [
+    480,
+    270
+  ],
+  "frames_per_variant": 16,
+  "history_reused": 15,
+  "raw_prior_frames_equal": 4,
+  "notes": "Initial Sponza full-frame shimmer increased under whole-scene jitter; suppressing jitter during stationary-camera rigid animation corrected it. Skinned meshes and ambiguous repeated mesh movement remain unsupported. No live frame-rate claim."
+}

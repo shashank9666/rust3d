@@ -173,6 +173,17 @@ fn selection_vs_textured(in: Inputs, @location(8) uv: vec2<f32>) -> DepthMask {
     return DepthMask(camera.view_projection * world, uv);
 }
 
+// Replay beauty coverage at equal depth, with the original alpha test.
+@fragment
+fn taa_identity_plain(in: Projected) -> @location(0) u32 { return in.actor_id; }
+
+@fragment
+fn taa_identity_textured(in: Projected) -> @location(0) u32 {
+    let alpha = textureSample(base_map, base_sampler, in.uv_base).a * material.base.a;
+    if material.flags.x >= 0.0 && alpha < material.flags.x { discard; }
+    return in.actor_id;
+}
+
 @fragment
 fn selection_solid() -> @location(0) f32 { return 1.0; }
 

@@ -1,0 +1,201 @@
+{
+  "adapter": "NVIDIA Quadro P1000, Vulkan 582.99",
+  "fixture": {
+    "resolution": [
+      200,
+      120
+    ],
+    "frames": 12,
+    "mask_pixels": 797,
+    "roughness": [
+      0.07,
+      0.45
+    ],
+    "columns": [
+      "mask pixels",
+      "spatial variation",
+      "SDR red code sum",
+      "temporal second difference"
+    ],
+    "before": {
+      "mirror": [
+        797,
+        305576,
+        326064,
+        107654
+      ],
+      "rough": [
+        797,
+        17580,
+        448918,
+        61526
+      ]
+    },
+    "after": {
+      "mirror": [
+        797,
+        277479,
+        381035,
+        102838
+      ],
+      "rough": [
+        797,
+        17683,
+        448917,
+        61666
+      ]
+    },
+    "linear_red_sum_before": [
+      275.9597381479304,
+      274.0936745592263
+    ],
+    "linear_red_sum_after": [
+      275.30988941700804,
+      274.1005989533421
+    ],
+    "moving_source": {
+      "columns": [
+        "first frame spatial variation",
+        "temporal second difference"
+      ],
+      "before": {
+        "single": [
+          25165,
+          107668
+        ],
+        "msaa4": [
+          24399,
+          53994
+        ]
+      },
+      "after": {
+        "single": [
+          23565,
+          102857
+        ],
+        "msaa4": [
+          20499,
+          33410
+        ]
+      },
+      "cut_and_seek_exact_both": true
+    },
+    "depth_edges": {
+      "columns": [
+        "mask pixels",
+        "red sum",
+        "green sum",
+        "green polluted pixels"
+      ],
+      "mirror": {
+        "preview": [
+          231,
+          15663,
+          0,
+          0
+        ],
+        "movie4_msaa": [
+          231,
+          15617,
+          0,
+          0
+        ]
+      },
+      "rough": {
+        "preview": [
+          231,
+          15135,
+          0,
+          0
+        ],
+        "movie4_msaa": [
+          231,
+          14840,
+          0,
+          0
+        ]
+      }
+    }
+  },
+  "prior_projection": {
+    "unchanged_analytic_truth_coverage": true,
+    "matched_probe_pixels_preview": 480,
+    "matched_probe_pixels_movie": 480,
+    "offscreen_probe_fallback_unchanged": true
+  },
+  "imported": {
+    "resolution": [
+      480,
+      270
+    ],
+    "msaa": 4,
+    "shutter_samples": 4,
+    "columns": [
+      "SSR preview",
+      "SSR export",
+      "SSGI preview",
+      "SSGI export"
+    ],
+    "changed_pixels_rgb_delta_gt_2": {
+      "classroom": [
+        [
+          7739,
+          7594,
+          110847,
+          116834
+        ],
+        [
+          7453,
+          7247,
+          110294,
+          116332
+        ]
+      ],
+      "classroom_with_room_bake": [
+        [
+          3202,
+          2949,
+          112304,
+          119722
+        ],
+        [
+          3918,
+          3833,
+          111545,
+          119433
+        ]
+      ],
+      "sponza": [
+        [
+          0,
+          0,
+          114299,
+          119916
+        ],
+        [
+          0,
+          0,
+          114556,
+          119433
+        ]
+      ]
+    },
+    "exact_unaffected_frames": 30,
+    "capture_elapsed_seconds_before_after": {
+      "classroom": [
+        3.3127438,
+        3.1530468
+      ],
+      "classroom_room": [
+        3.3579867,
+        3.5736613
+      ],
+      "sponza": [
+        2.7945636,
+        2.6878048
+      ]
+    },
+    "notes": "Aggregate single capture run including all variants and readbacks, not isolated GPU time or FPS. Scene assets, exposure and camera unchanged."
+  },
+  "limits": "History-free local plane refinement and 2x2 projected footprint; no temporal reprojection, skeletal motion or offscreen dynamic ray tracing. One synthetic moving rigid reflector source, two imported environments."
+}

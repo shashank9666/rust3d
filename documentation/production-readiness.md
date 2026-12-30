@@ -672,3 +672,37 @@ performance. Existing projection and specular isolation checks pass.
 Remaining RN-11: actual multisample rough-direction integration and temporal
 reprojection/history rejection, dynamic offscreen coverage, robust thin
 transparency/clearcoat/water, and proper pre-lens composition.
+
+### RN-11 follow-up: subpixel mirror motion stability
+
+The refined raster depth crossing is now corrected to its local hit plane,
+only when the correction is bounded to 1.5 projected pixels and the new
+sample agrees with the original depth plane. Near-mirror hits use
+fractional, depth-checked bilinear reconstruction instead of integer texel
+loads. Two local reflected-ray differentials (camera ray -> receiver plane
+-> reflected ray -> hit plane) estimate the actual pixel footprint. For
+minified sharp reflections, a bounded 2x2 sample footprint reduces aliasing
+without applying the rough-material cone to a mirror. Directional probe
+replacement retains sample coverage so rejected depth layers fall back.
+No history buffer, additional full-resolution target or pass was added.
+
+Native P1000, 797 pixels and 12 poses: mirror stripe spatial variation
+305,576 -> 277,479; camera-motion second-difference sum 107,654 -> 102,838
+(4.5% lower). For a stationary camera and moving rigid striped source,
+107,668 -> 102,857 (4.5%) at 1x, and 53,994 -> 33,410 (38.1%) at 4x MSAA.
+Both moving-source paths reproduce the exact original frame after a cut
+and seek. Near-mirror linear red sum changes by 0.24%; rough reconstruction
+is essentially unchanged (temporal 61,526 -> 61,666). The depth-edge test has
+zero green pollution in 231 tested pixels, for both mirror and rough
+surfaces in 1x preview and sampled 4x MSAA export. The five projection
+witnesses preserve coverage exactly and all 480 specular-isolation pixels
+still pass in preview and export; offscreen probe witnesses unchanged.
+
+Classroom, baked Classroom and Sponza at 480x270, 4x MSAA and four shutter
+samples pass; all 30 raw / SSR-off / SSGI-only captures remain identical to
+the preceding build. See [results](../tools/environment-lighting/screen-space-subpixel-results.json).
+This is limited spatial reconstruction measured over motion, not general
+history-based TAA, character-motion validation or UE5 parity. The larger
+remaining quality work is true temporal reprojection with rejection,
+physically sampled rough directions, dynamic offscreen coverage, and
+higher-density GI. Reference: [Epic anti-aliasing documentation](https://dev.epicgames.com/documentation/unreal-engine/anti-aliasing-and-upscaling-in-unreal-engine).

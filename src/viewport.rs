@@ -1452,19 +1452,61 @@ fn ssr_plane_bilinear(pos:vec2<f32>,center:vec3<f32>,normal:vec3<f32>,
     return result;
 }
 
+// Estimate the receiver pixel's projected reflection footprint on the same
+// accepted hit plane. Two local differentials avoid tracing additional full
+// screen rays. Clamp their extent; unmatched taps use probe radiance.
+fn ssr_hit_differential(offset:vec2<f32>,p:vec3<f32>,geometric:vec3<f32>,n:vec3<f32>,
+                        hit_center:vec3<f32>,hit_normal:vec3<f32>,bias:f32,
+                        center_uv:vec2<f32>) -> vec2<f32> {
+    let ortho=display.midtones.w>0.5;
+    let delta=vec2<f32>(2.,-2.)*display.projection.xy*offset/display.gate.zw;
+    let eye=select(vec3<f32>(0.),vec3<f32>(p.xy+delta,0.),ortho);
+    let dir=select(normalize(p+vec3<f32>(delta*(-p.z),0.)),vec3<f32>(0.,0.,-1.),ortho);
+    let denom=dot(dir,geometric);
+    if abs(denom)<0.05 {return vec2<f32>(0.);}
+    let t=dot(p-eye,geometric)/denom;
+    if t<=0. {return vec2<f32>(0.);}
+    let origin=eye+dir*t+geometric*bias;
+    let reflected=reflect(dir,n);
+    let hit_denom=dot(reflected,hit_normal);
+    if abs(hit_denom)<0.05 {return vec2<f32>(0.);}
+    let travel=dot(hit_center-origin,hit_normal)/hit_denom;
+    if travel<=0. {return vec2<f32>(0.);}
+    let hit=origin+reflected*travel;
+    if -hit.z<=display.lens.x {return vec2<f32>(0.);}
+    let delta_screen=(project_uv(hit)-center_uv)*display.gate.zw;
+    return delta_screen*min(1.,4./max(length(delta_screen),0.0001));
+}
+
 fn ssr_rough_radiance(hit_pixel:vec2<i32>,hit_uv:vec2<f32>,roughness:f32,
-                      travel:f32,footprint:f32) -> vec4<f32> {
+                      travel:f32,footprint:f32,dx:vec2<f32>,dy:vec2<f32>) -> vec4<f32> {
     let sharp=max(textureLoad(scene,hit_pixel,0).rgb,vec3<f32>(0.));
     // Roughness is perceptual; GGX alpha = roughness squared. Convert a
     // compact angular footprint into screen pixels at the actual hit depth.
     let radius=clamp(0.45*roughness*roughness*travel/max(footprint,0.0001),0.,12.);
     let blend=smoothstep(0.10,0.20,roughness)*smoothstep(0.65,1.5,radius);
-    if blend<=0.0001 {return vec4<f32>(sharp,1.);}
     let center=view_pos(hit_pixel,depth_at(hit_pixel));
     let normal=view_normal(hit_pixel,center);
     if dot(normal,normal)<0.5 {return vec4<f32>(sharp,1.);}
     let tolerance=max(0.006,footprint*0.6);
     let pos=display.gate.xy+hit_uv*display.gate.zw-0.5;
+    // Interpolate at the actual fractional hit, even on a mirror. Retain
+    // only depth-compatible bilinear taps and keep their coverage, so
+    // disoccluded parts fade to the existing reflection environment.
+    var central=ssr_plane_bilinear(pos,center,normal,tolerance);
+    let minification=smoothstep(0.75,1.5,max(length(dx),length(dy)));
+    if minification>0.0001 && blend<0.999 {
+        var aa=vec4<f32>(0.);
+        for (var y=-1; y<=1; y+=2) {
+            for (var x=-1; x<=1; x+=2) {
+                aa+=ssr_plane_bilinear(pos+(dx*f32(x)+dy*f32(y))*0.25,center,normal,tolerance);
+            }
+        }
+        central=mix(central,aa*0.25,minification);
+    }
+    if blend<=0.0001 {
+        return vec4<f32>(central.rgb/max(central.w,0.0001),central.w);
+    }
     // Fixed concentric kernel; unlike per-frame stochastic rotation this
     // has no random flicker. Nine inner taps and four outer taps.
     let offsets=array<vec2<f32>,13>(
@@ -1483,9 +1525,9 @@ fn ssr_rough_radiance(hit_pixel:vec2<i32>,hit_uv:vec2<f32>,roughness:f32,
         total+=weight;
     }
     let support=clamp(gathered.w/max(total,0.0001),0.,1.);
-    let confidence=mix(1.,support,blend);
+    let confidence=mix(central.w,support,blend);
     // Interpolate covered radiance, not two independently normalized values.
-    let covered=mix(sharp,gathered.rgb/max(total,0.0001),blend);
+    let covered=mix(central.rgb,gathered.rgb/max(total,0.0001),blend);
     return vec4<f32>(covered/max(confidence,0.0001),confidence);
 }
 
@@ -1544,9 +1586,42 @@ fn ssr(pixel: vec2<i32>, color: vec3<f32>) -> vec3<f32> {
             let thickness = max(0.015, hit_footprint * 1.5);
             if hit_gap >= 0. && hit_gap <= thickness && inside_gate(hit_pixel)
                 && any(hit_pixel != pixel) && high > footprint {
-                let edge = min(hit_uv, 1. - hit_uv);
+                // The depth march brackets a raster depth sample. Intersect
+                // the local hit plane to remove that sample-center staircase.
+                // Keep the correction bounded and reject a different depth layer.
+                var sample_uv=hit_uv;
+                var sample_pixel=hit_pixel;
+                var sample_travel=high;
+                var dx=vec2<f32>(0.);
+                var dy=vec2<f32>(0.);
+                let center=view_pos(hit_pixel,depth_at(hit_pixel));
+                let plane=view_normal(hit_pixel,center);
+                let denom=dot(r,plane);
+                if dot(plane,plane)>0.5 && abs(denom)>0.05 {
+                    let t=dot(center-origin,plane)/denom;
+                    let max_correction=2.*hit_footprint/max(abs(denom),0.15);
+                    if t>footprint && abs(t-high)<=max_correction {
+                        let refined=origin+r*t;
+                        let uv2=project_uv(refined);
+                        if all(uv2>=vec2<f32>(0.)) && all(uv2<vec2<f32>(1.)) &&
+                           length((uv2-hit_uv)*display.gate.zw)<=1.5 {
+                            let q=vec2<i32>(display.gate.xy+uv2*display.gate.zw);
+                            if any(q!=pixel) && ssr_plane_weight(q,center,plane,max(0.006,hit_footprint*0.6))>0.5 {
+                                sample_uv=uv2;
+                                sample_pixel=q;
+                                sample_travel=t;
+                                if info.z<0.2 {
+                                    let bias=max(0.001,footprint*0.2);
+                                    dx=ssr_hit_differential(vec2<f32>(1.,0.),p,geometric,n,center,plane,bias,uv2);
+                                    dy=ssr_hit_differential(vec2<f32>(0.,1.),p,geometric,n,center,plane,bias,uv2);
+                                }
+                            }
+                        }
+                    }
+                }
+                let edge = min(sample_uv, 1. - sample_uv);
                 let fade = smoothstep(0., 0.035, min(edge.x, edge.y));
-                let filtered=ssr_rough_radiance(hit_pixel,hit_uv,info.z,high,hit_footprint);
+                let filtered=ssr_rough_radiance(sample_pixel,sample_uv,info.z,sample_travel,hit_footprint,dx,dy);
                 let radiance=filtered.rgb;
                 let response=textureLoad(ssr_response,pixel,0).rgb;
                 let fallback=min(color,max(textureLoad(ssr_fallback,pixel,0).rgb,vec3<f32>(0.)));
@@ -8141,8 +8216,8 @@ mod tests {
             !(direct_t>0. && direct_t<t && direct.x.abs()<1.6 && direct.y>0.3 && direct.y<1.8) &&
             if edge { hit.x.abs()>0.65 && hit.x.abs()<0.86 } else { hit.x.abs()<0.75 }
         };
-        let capture=|v:&mut Viewport,cam:&OrbitCamera,receiver:&GpuMesh,source:&GpuMesh,behind:Option<&GpuMesh>,strength:f32,samples:usize|->anyhow::Result<Vec<u8>>{
-            let mut instances=vec![Instance{mesh:receiver,transform:Mat4::IDENTITY,selected:false},Instance{mesh:source,transform:Mat4::IDENTITY,selected:false}];
+        let capture=|v:&mut Viewport,cam:&OrbitCamera,receiver:&GpuMesh,source:&GpuMesh,behind:Option<&GpuMesh>,strength:f32,samples:usize,shift:f32|->anyhow::Result<Vec<u8>>{
+            let mut instances=vec![Instance{mesh:receiver,transform:Mat4::IDENTITY,selected:false},Instance{mesh:source,transform:Mat4::from_translation(Vec3::X*shift),selected:false}];
             if let Some(mesh)=behind {instances.push(Instance{mesh,transform:Mat4::IDENTITY,selected:false});}
             v.display_grade.ssr=strength;
             if samples==1 {v.render(size,cam,&instances);}
@@ -8157,7 +8232,7 @@ mod tests {
             let mut frames=Vec::new();
             for frame in 0..12 {
                 let cam=OrbitCamera{target:camera.target+Vec3::X*((frame as f32-5.5)*0.008),..camera};
-                frames.push(capture(&mut view,&cam,receiver,&stripe_gpu,None,1.,1)?);
+                frames.push(capture(&mut view,&cam,receiver,&stripe_gpu,None,1.,1,0.)?);
             }
             if let Some(folder)=&evidence {
                 image::save_buffer(folder.join(if i==0 {"mirror.png"}else{"rough.png"}),&frames[6],
@@ -8181,13 +8256,46 @@ mod tests {
         eprintln!("SSR stripe count/spatial variation/red sum/temporal second difference mirror {:?}, rough {:?}",stats[0],stats[1]);
         assert!(stats[0][0]>100 && stats[1][0]==stats[0][0] && stats[1][2]>1000);
         eprintln!("SSR stripe linear red sum {linear_red:?}");
+        // Recorded nearest-pixel P1000 baseline for this exact 797-pixel scan:
+        // 107654 temporal second difference. Keep the improvement bounded
+        // while preserving the measured linear light below.
+        assert!(stats[0][3]<105500,"sharp mirror subpixel camera motion regressed");
         assert!(stats[1][1]*100 < stats[0][1]*40,"rough surface still has mirror-like detail");
         assert!(stats[1][3]*100 < stats[0][3]*85,"rough reflection did not reduce abrupt motion change");
         assert!((0.75..=1.25).contains(&(linear_red[1]/linear_red[0])),
             "filter lost/gained excessive linear light");
-        let compare_edge=|v:&mut Viewport,samples|->anyhow::Result<[u64;4]> {
-            let off=capture(v,&camera,&rough,&red_gpu,Some(&green_gpu),0.,samples)?;
-            let on=capture(v,&camera,&rough,&red_gpu,Some(&green_gpu),1.,samples)?;
+        // A moving reflected source with a stationary camera catches the
+        // separate raster/sample instability that a camera-only scan misses.
+        for msaa in [false,true] {
+            view.msaa4=msaa;
+            let mut frames=Vec::new();
+            for frame in 0..12 {
+                frames.push(capture(&mut view,&camera,&mirror,&stripe_gpu,None,1.,1,(frame as f32-5.5)*0.008)?);
+            }
+            let mut motion=[0u64;2]; // spatial first frame and temporal second differences
+            for y in 1..size[1]-1 {for x in 1..size[0]-1 {
+                if !mask(camera,x,y,false) || !mask(camera,x+1,y,false) {continue;}
+                let k=((y*size[0]+x)*4) as usize;
+                motion[0]+=u64::from(frames[0][k].abs_diff(frames[0][k+4]));
+                for j in 1..frames.len()-1 {
+                    motion[1]+=(i32::from(frames[j-1][k])-2*i32::from(frames[j][k])+i32::from(frames[j+1][k])).unsigned_abs() as u64;
+                }
+            }}
+            eprintln!("SSR moving reflected source MSAA {msaa}: spatial/temporal {motion:?}");
+            assert!(motion[0]>100 && motion[1]>100);
+            // Nearest-pixel baseline: 107668 (1x), 53994 (4x).
+            assert!(motion[1] < if msaa {43000} else {105500},
+                "moving reflected source lost the subpixel stability improvement");
+            // A camera cut followed by seeking back must reproduce the frame,
+            // not leave old reflected source pixels in a history buffer.
+            let cut=OrbitCamera{yaw:camera.yaw+0.7,..camera};
+            let _=capture(&mut view,&cut,&mirror,&stripe_gpu,None,1.,1,0.9)?;
+            assert_eq!(frames[0],capture(&mut view,&camera,&mirror,&stripe_gpu,None,1.,1,-5.5*0.008)?);
+        }
+        view.msaa4=false;
+        let compare_edge=|v:&mut Viewport,receiver:&GpuMesh,samples|->anyhow::Result<[u64;4]> {
+            let off=capture(v,&camera,receiver,&red_gpu,Some(&green_gpu),0.,samples,0.)?;
+            let on=capture(v,&camera,receiver,&red_gpu,Some(&green_gpu),1.,samples,0.)?;
             let mut stat=[0u64;4]; // count, red contribution, green contamination, green polluted pixels
             for y in 1..size[1]-1 {for x in 1..size[0]-1 {
                 if !mask(camera,x,y,true) {continue;}
@@ -8200,12 +8308,15 @@ mod tests {
             }}
             Ok(stat)
         };
-        let edge=compare_edge(&mut view,1)?;
-        view.msaa4=true;
-        let movie=compare_edge(&mut view,4)?;
-        eprintln!("SSR different-depth edge count/red sum/green sum/polluted pixels preview {edge:?}, movie {movie:?}");
-        assert!(edge[0]>30 && edge[1]>100 && movie[1]>100);
-        assert_eq!((edge[3],movie[3]),(0,0),"unrelated depth layer polluted a rough reflection");
+        for (name,receiver) in [("mirror",&mirror),("rough",&rough)] {
+            view.msaa4=false;
+            let edge=compare_edge(&mut view,receiver,1)?;
+            view.msaa4=true;
+            let movie=compare_edge(&mut view,receiver,4)?;
+            eprintln!("SSR {name} different-depth edge count/red sum/green sum/polluted pixels preview {edge:?}, movie {movie:?}");
+            assert!(edge[0]>30 && edge[1]>100 && movie[1]>100);
+            assert_eq!((edge[3],movie[3]),(0,0),"unrelated depth layer polluted a reflection");
+        }
         Ok(())
     }
 

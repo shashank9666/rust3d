@@ -58,6 +58,12 @@ struct Defaults {
     ssr: f32,
     #[serde(default = "default_ssr_max_roughness")]
     ssr_max_roughness: f32,
+    #[serde(default, skip_serializing_if = "zero")]
+    gi: f32,
+    #[serde(default = "default_gi_radius", skip_serializing_if = "is_default_gi_radius")]
+    gi_radius: f32,
+    #[serde(default, skip_serializing_if = "zero")]
+    spot_bounce: f32,
     #[serde(default)]
     lens_dirt: f32,
     #[serde(default)]
@@ -77,6 +83,9 @@ fn default_exposure_min_ev() -> f32 { -2. }
 fn default_exposure_max_ev() -> f32 { 2. }
 
 fn default_ssr_max_roughness() -> f32 { 0.6 }
+fn zero(v:&f32)->bool {*v==0.}
+fn default_gi_radius()->f32 {12.}
+fn is_default_gi_radius(v:&f32)->bool {*v==default_gi_radius()}
 
 impl Default for Defaults {
     fn default() -> Self {
@@ -108,6 +117,7 @@ impl Default for Defaults {
             exposure_max_ev: 2.,
             ssr: 0.,
             ssr_max_roughness: 0.6,
+            gi:0.,gi_radius:default_gi_radius(),spot_bounce:0.,
             lens_dirt: 0.,
             outline: 0.,
             color_lut: None,
@@ -133,6 +143,7 @@ impl Defaults {
             exposure_max_ev: self.exposure_max_ev,
             ssr: self.ssr,
             ssr_max_roughness: self.ssr_max_roughness,
+            gi:self.gi,gi_radius:self.gi_radius,spot_bounce:self.spot_bounce,
             lens_dirt: self.lens_dirt,
             outline: self.outline,
             ..Default::default()
@@ -177,6 +188,9 @@ impl Defaults {
                 && (-8. ..=8.).contains(&self.exposure_max_ev)
                 && (0. ..=1.).contains(&self.ssr)
                 && (0. ..=1.).contains(&self.ssr_max_roughness)
+                && (0. ..=1.).contains(&self.gi)
+                && (1. ..=64.).contains(&self.gi_radius)
+                && (0. ..=1.).contains(&self.spot_bounce)
                 && (0. ..=2.).contains(&self.lens_dirt)
                 && (0. ..=1.).contains(&self.outline)
                 && self.exposure_min_ev <= self.exposure_max_ev,
@@ -910,6 +924,9 @@ fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
                     "Auto Exposure Max EV",
                     "Screen Space Reflections",
                     "SSR Max Roughness",
+                    "Screen Space GI",
+                    "GI Radius (px)",
+                    "Spotlight Bounce (Experimental)",
                     "Lens Dirt (uses bloom)",
                     "Outline Intensity",
                     "Color LUT (.cube)"
@@ -980,6 +997,13 @@ fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
                             ui.add(egui::DragValue::new(&mut v.ssr_max_roughness).range(0. ..=1.).speed(0.01));
                         }
                     );
+                    field!(ui, "Default Postprocessing", "Screen Space GI", "gi",
+                        |ui:&mut egui::Ui|{ui.add(egui::DragValue::new(&mut v.gi).range(0. ..=1.).speed(0.01));});
+                    field!(ui, "Default Postprocessing", "GI Radius (px)", "gi_radius",
+                        |ui:&mut egui::Ui|{ui.add(egui::DragValue::new(&mut v.gi_radius).range(1. ..=64.).speed(0.5));});
+                    field!(ui, "Default Postprocessing", "Spotlight Bounce (Experimental)", "spot_bounce",
+                        |ui:&mut egui::Ui|{ui.add(egui::DragValue::new(&mut v.spot_bounce).range(0. ..=1.).speed(0.01))
+                            .on_hover_text("One shadow-casting spotlight. No baked room lighting. Approximate diffuse transport with limited occlusion.");});
                     field!(
                         ui, "Default Postprocessing", "Lens Dirt (uses bloom)", "lens_dirt",
                         |ui: &mut egui::Ui| {
@@ -1119,6 +1143,7 @@ fn post_project_defaults_round_trip_and_allow_camera_overrides() -> Result<()> {
     let mut values = Defaults {
         auto_exposure: 0.65, exposure_min_ev: -1.5, exposure_max_ev: 3.,
         ssr: 0.5, ssr_max_roughness: 0.4, lens_dirt: 0.75, outline: 0.25,
+        gi:0.4,gi_radius:24.,spot_bounce:0.35,
         ..Defaults::default()
     };
     values.write(&path, false)?;
@@ -1126,9 +1151,14 @@ fn post_project_defaults_round_trip_and_allow_camera_overrides() -> Result<()> {
     let grade = saved.display_grade();
     assert_eq!((grade.auto_exposure, grade.exposure_min_ev, grade.exposure_max_ev), (0.65, -1.5, 3.));
     assert_eq!((grade.ssr, grade.ssr_max_roughness, grade.lens_dirt, grade.outline), (0.5, 0.4, 0.75, 0.25));
-    let camera = crate::project::PostProcessSettings { ssr: Some(0.), ..Default::default() };
+    assert_eq!((grade.gi,grade.gi_radius,grade.spot_bounce),(0.4,24.,0.35));
+    let legacy=serde_json::to_value(Defaults::default())?;
+    assert!(legacy.get("spot_bounce").is_none() && legacy.get("gi").is_none());
+    assert_eq!(serde_json::from_value::<Defaults>(legacy)?.display_grade().spot_bounce,0.);
+    let camera = crate::project::PostProcessSettings { ssr: Some(0.),spot_bounce:Some(0.), ..Default::default() };
     let overridden = camera.apply(grade);
     assert_eq!((overridden.ssr, overridden.lens_dirt), (0., 0.75));
+    assert_eq!(overridden.spot_bounce,0.);
     values.exposure_min_ev = 4.;
     assert!(values.write(&path, true).is_err());
     assert_eq!(Defaults::read(File::open(path)?)?, saved);

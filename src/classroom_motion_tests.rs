@@ -72,6 +72,8 @@ struct Match {
     compare_reflection_depth: bool,
     #[serde(default)]
     compare_screen_space: bool,
+    #[serde(default)]
+    compare_spot_bounce: bool,
     expect_ssr: Option<bool>,
     #[serde(default)]
     compare_moving_taa: bool,
@@ -308,6 +310,32 @@ fn native_classroom_motion_capture() -> Result<()> {
             } else {
                 ensure!(captures[0]==captures[1] && captures[5]==captures[2],"Rough-only scene should not receive SSR");
             }
+        }
+        viewport.display_grade=DisplayGrade::default();
+    }
+    if setup.compare_spot_bounce {
+        viewport.set_room_lighting(probes.clone());
+        viewport.set_scene_effects([(&spot,pose),(&sky,Mat4::IDENTITY)]);
+        viewport.apply_editor_show_flags(false,false,false,0,5);
+        for (index,(frame,camera)) in setup.frames.iter().zip(&frames).enumerate(){
+            viewport.fov_deg=frame.fov_y_deg;
+            let mut captures=Vec::new();
+            for (name,strength,samples) in [("off",0.,1),("on",0.25,1),("off-movie",0.,4),("on-movie",0.25,4)]{
+                viewport.display_grade.spot_bounce=strength;
+                let now=Instant::now();
+                if samples==1{viewport.render(size,camera,&instances);}
+                else{for i in 0..samples{viewport.render_movie_sample(size,camera,&instances,Some((i,samples)));}}
+                let mut rgba=Vec::new();viewport.read_rgba(size,&mut staging,&mut rgba)?;
+                eprintln!("Spot bounce capture {index} {name}: render plus readback {:.2}ms",now.elapsed().as_secs_f64()*1000.);
+                fs::write(output.join(format!("{index:04}-spot-bounce-{name}.rgba8")),&rgba)?;
+                captures.push(rgba);
+            }
+            let changed=|a:usize,b:usize|captures[a].chunks_exact(4).zip(captures[b].chunks_exact(4))
+                .filter(|(x,y)|x[..3].iter().zip(&y[..3]).any(|(u,v)|u.abs_diff(*v)>2)).count();
+            let counts=[changed(0,1),changed(2,3)];
+            eprintln!("Spot bounce imported changed pixels preview/movie {counts:?}");
+            if probes.is_some(){ensure!(captures[0]==captures[1]&&captures[2]==captures[3],"room bake must not double count spotlight bounce");}
+            else{ensure!(counts.iter().all(|&n|n>0),"experimental spotlight bounce absent in imported view");}
         }
         viewport.display_grade=DisplayGrade::default();
     }
@@ -619,6 +647,7 @@ fn native_classroom_motion_capture() -> Result<()> {
         "compare_extended_bounces": setup.compare_extended_bounces,
         "compare_reflection_depth": setup.compare_reflection_depth,
         "compare_screen_space": setup.compare_screen_space,
+        "compare_spot_bounce": setup.compare_spot_bounce,
         "compare_moving_taa": setup.compare_moving_taa,
         "compare_rigid_taa": setup.compare_rigid_taa,
         "compare_deformed_taa": setup.compare_deformed_taa,

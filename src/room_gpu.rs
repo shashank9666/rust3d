@@ -82,6 +82,8 @@ impl Gpu {
         ]
     }
 
+    pub(crate) fn has_probes(&self)->bool {self.active.is_some()}
+
     pub(crate) fn depth_entry() -> wgpu::BindGroupLayoutEntry {
         wgpu::BindGroupLayoutEntry {
             binding: 16, visibility: wgpu::ShaderStages::FRAGMENT,

@@ -441,6 +441,8 @@ pub struct PostProcessSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gi_radius: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spot_bounce: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exposure_min_ev: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exposure_max_ev: Option<f32>,
@@ -490,6 +492,7 @@ impl PostProcessSettings {
             && self.tone_mapper.is_none()
             && self.gi.is_none()
             && self.gi_radius.is_none()
+            && self.spot_bounce.is_none()
             && self.exposure_min_ev.is_none()
             && self.exposure_max_ev.is_none()
             && self.chromatic_aberration_start.is_none()
@@ -534,6 +537,7 @@ impl PostProcessSettings {
             && rgb(self.highlights_gain, 0. ..=4.)
             && inside(self.gi, 0. ..=1.)
             && inside(self.gi_radius, 1. ..=64.)
+            && inside(self.spot_bounce, 0. ..=1.)
             && inside(self.exposure_min_ev, -8. ..=8.)
             && inside(self.exposure_max_ev, -8. ..=8.)
             && inside(self.chromatic_aberration_start, 0. ..=1.)
@@ -579,6 +583,7 @@ impl PostProcessSettings {
         if let Some(v) = self.ao_intensity { grade.ao_intensity = v; }
         if let Some(v) = self.gi { grade.gi = v; }
         if let Some(v) = self.gi_radius { grade.gi_radius = v; }
+        if let Some(v) = self.spot_bounce { grade.spot_bounce = v; }
         if let Some(v) = self.exposure_min_ev { grade.exposure_min_ev = v; }
         if let Some(v) = self.exposure_max_ev { grade.exposure_max_ev = v; }
         if let Some(v) = self.chromatic_aberration_start { grade.chromatic_aberration_start = v; }
@@ -638,6 +643,7 @@ impl PostProcessSettings {
         grade.ao_intensity += (target.ao_intensity - grade.ao_intensity) * t;
         grade.gi += (target.gi - grade.gi) * t;
         grade.gi_radius += (target.gi_radius - grade.gi_radius) * t;
+        grade.spot_bounce += (target.spot_bounce - grade.spot_bounce) * t;
         grade.exposure_min_ev += (target.exposure_min_ev - grade.exposure_min_ev) * t;
         grade.exposure_max_ev += (target.exposure_max_ev - grade.exposure_max_ev) * t;
         grade.chromatic_aberration_start +=
@@ -4197,6 +4203,7 @@ fn film_curve_and_range_grades_apply_blend_and_validate() {
     let lens = PostProcessSettings {
         gi: Some(0.4),
         gi_radius: Some(20.),
+        spot_bounce: Some(0.6),
         exposure_min_ev: Some(-3.),
         exposure_max_ev: Some(3.),
         chromatic_aberration_start: Some(0.35),
@@ -4205,11 +4212,17 @@ fn film_curve_and_range_grades_apply_blend_and_validate() {
     assert!(lens.valid());
     let graded = lens.apply(DisplayGrade::default());
     assert_eq!((graded.gi, graded.gi_radius), (0.4, 20.));
+    assert_eq!(graded.spot_bounce,0.6);
+    let mut blended=DisplayGrade::default();lens.blend_into(&mut blended,0.5);
+    assert_eq!(blended.spot_bounce,0.3);
+    assert_eq!(serde_json::from_slice::<PostProcessSettings>(&serde_json::to_vec(&lens).unwrap()).unwrap(),lens);
+    assert_eq!(serde_json::from_str::<PostProcessSettings>("{}").unwrap().apply(DisplayGrade::default()).spot_bounce,0.);
     assert_eq!((graded.exposure_min_ev, graded.exposure_max_ev), (-3., 3.));
     assert_eq!(graded.chromatic_aberration_start, 0.35);
     for bad in [
         PostProcessSettings { gi: Some(2.), ..Default::default() },
         PostProcessSettings { gi_radius: Some(0.), ..Default::default() },
+        PostProcessSettings { spot_bounce: Some(1.5), ..Default::default() },
         PostProcessSettings { chromatic_aberration_start: Some(1.5), ..Default::default() },
     ] {
         assert!(!bad.valid());

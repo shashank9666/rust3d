@@ -300,7 +300,7 @@ impl Editor {
                             ("Pixelation", grade.pixelation > 1.), ("Sharpen", grade.sharpen > 0.),
                             ("Lens Distortion", grade.lens_distortion.abs() > 0.001),
                             ("Lens Flare", grade.lens_flare > 0.), ("Reflections (SSR)", grade.ssr > 0.),
-                            ("Screen-space GI", grade.gi > 0.), ("Auto Exposure", grade.auto_exposure > 0.),
+                            ("Screen-space GI", grade.gi > 0.), ("Spotlight Bounce (configured)",grade.spot_bounce>0.), ("Auto Exposure", grade.auto_exposure > 0.),
                             ("Contrast / Saturation", grade.contrast != defaults.contrast || grade.saturation != defaults.saturation),
                         ] {
                             let color = if on { egui::Color32::from_rgb(128, 213, 166) } else { ui.visuals().weak_text_color() };
@@ -1873,7 +1873,7 @@ fn post_process_fields(
     }
 
     let gi_ssr_labels = [
-        "Global Illumination & Reflections", "Screen-Space GI", "GI Radius (px)",
+        "Global Illumination & Reflections", "Screen-Space GI", "GI Radius (px)", "Spotlight Bounce (Experimental)",
         "SSR", "SSR Max Roughness",
     ];
     if matches(&gi_ssr_labels) {
@@ -1882,6 +1882,10 @@ fn post_process_fields(
         header.show(ui, |ui| {
             if show("Screen-Space GI") { changed |= optional_number(ui, "Screen-Space GI", &mut post.gi, 0.35, 0. ..=1., 0.01); }
             if show("GI Radius (px)") { changed |= optional_number(ui, "GI Radius (px)", &mut post.gi_radius, 12., 1. ..=64., 0.5); }
+            if show("Spotlight Bounce (Experimental)") {
+                changed |= optional_number(ui, "Spotlight Bounce (Experimental)", &mut post.spot_bounce, 0.25, 0. ..=1., 0.01);
+                ui.weak("One shadow-casting spotlight, diffuse bounce from light-visible surfaces. Not full GI; use with no baked room lighting.");
+            }
             if show("SSR") { changed |= optional_number(ui, "SSR", &mut post.ssr, 0.5, 0. ..=1., 0.01); }
             if show("SSR Max Roughness") { changed |= optional_number(ui, "SSR Max Roughness", &mut post.ssr_max_roughness, 0.6, 0. ..=1., 0.01); }
         });

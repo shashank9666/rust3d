@@ -49,6 +49,18 @@ Choose **4× Hardware MSAA** under **Default Viewport** to save it as the projec
 
 Under **Rendering → Default Postprocessing**, project defaults also cover auto-exposure strength and EV bounds, screen-space reflections and maximum roughness, lens dirt, and outline intensity. Cameras and bounded Post Process Volumes can override these defaults. Lens dirt requires bloom; SSR only reflects visible screen data. SSR and screen-space GI use the active camera projection (including orthographic views and film gates) and are applied to SDR shutter samples. Max Roughness now fades and rejects SSR by the actual opaque PBR surface, including its roughness map; mapped normals steer the ray and metallic reflectivity changes the blend. Enabled SSR and/or SSGI allocate a shared single-sample material/depth replay; neither allocates a full-size target when disabled. Transparent, authored unlit and legacy non-PBR surfaces are not SSR receivers. A screen hit replaces the directional RGB environment specular term while preserving diffuse, direct light, broad scattering and emission. SSR alone uses 28 bytes per output pixel; SSGI alone uses 8 bytes and both use 32 bytes. SSGI now filters incident bounce by linear receiver base color/texture, metallic, AO, coat and fog attenuation, rejects authored unlit and transparent receivers, and respects cutout holes and foreground depth. This is conservative screen-space one-bounce lighting; it is not full dynamic GI. Rough reflections use a bounded depth-aware cone-footprint filter; sharp hits use a local plane-corrected fractional sample and a bounded projected pixel footprint to reduce motion aliasing. Invalid samples retain probe lighting. Four-sample MSAA uses a conservative source-depth edge guard. Multi-direction GGX tracing, temporal reprojection and dynamic offscreen reflections remain limited. Raw scene-linear output excludes display effects.
 
+**Screen Space GI**, **GI Radius (px)** and **Spotlight Bounce (Experimental)**
+are now available in project-wide **Rendering → Default Postprocessing**.
+The same spotlight intensity (0–1, default off) is available in camera/volume
+**Global Illumination & Reflections**. It uses one selected shadow-casting
+spotlight with light-space surface capture, so some bounce can come from
+outside the camera. It is deliberately disabled when a room lighting bake
+is active. Small opaque static occluders receive exact bounded triangle
+visibility tests; larger, masked and animated occluders use incomplete
+depth evidence. This is an experimental single-bounce approximation, not
+Lumen, full-scene ray tracing, or a raw HDR effect. Leave it off when
+unwanted light leakage or excessive contribution appears.
+
 ### GPU instancing in the viewport
 
 Open **Viewport Performance → Visibility & Anti-Aliasing → GPU Instancing

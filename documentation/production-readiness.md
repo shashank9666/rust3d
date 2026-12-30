@@ -1009,3 +1009,55 @@ mapped receiver normals, source diffuse/specular separation and temporal
 stability of the actual bounce gather remain open.
 See [measurements](../tools/environment-lighting/ssgi-material-results.json)
 and [Epic material inputs](https://dev.epicgames.com/documentation/unreal-engine/material-inputs-in-unreal-engine).
+
+### RN-03 follow-up: experimental light-space spotlight bounce
+
+Screen-only indirect lighting cannot recover a source that is outside the
+camera. The optional **Spotlight Bounce (Experimental)** intensity uses a
+separate 64x64 first-hit diffuse-material/depth capture from the selected
+shadow-casting spotlight, reusing the posed mesh draw infrastructure but
+culling in the light frustum instead of the camera frustum. Material RGB,
+metallic and alpha cutouts participate; authored unlit and fully metallic
+surfaces remain occluders but produce no diffuse bounce. Light pose and
+mesh revisions invalidate capture; camera/exposure and lamp power/color
+update transport parameters without needing a new geometry capture.
+Sixteen fixed stratified source patches reconstruct positions, geometric
+source normals, area and spotlight attenuation. Both hemispheres, bounded
+projected solid angle, an eight-metre support cap and diffuse receiver
+response constrain the contribution. Visible sources are skipped when
+screen-space GI is also enabled. The new control defaults off, works in
+project defaults, camera overrides and volume blending, shares the SDR
+shutter path, and is suppressed with an active room bake to avoid duplicate
+transport. Raw HDR output still intentionally excludes this display effect.
+
+Depth evidence from camera and light alone leaked through a divider outside
+the primary receiver region. The bounded segment test now intersects up to
+48 actual triangles from small opaque static meshes, selected in stable
+light-distance order, rejecting endpoints. Masked, blended, rigged and
+deformed meshes do not enter the exact set; complex surfaces still use
+incomplete depth evidence. This is not a full-scene BVH or general
+light-leak solution. Capped quadrature can miss small patches and moving
+occluders beyond the selected set; source normal maps, multiple dynamic
+lights, sun bounce, emissive and multi-bounce transport remain open.
+
+Native Quadro P1000 Vulkan, 200x128 controlled test, source wall never visible
+to camera: positive red receiver difference 79,071 SDR code units with red
+source, zero red and 79,071 green with green source, and zero increment with
+black source. Reducing light power 8 to 2 gave 24,956 red units. Without
+exact small-mesh intersections the divider leaked 70,810 red units; with
+them the divider contribution is zero. Four-sample 4x MSAA movie confirms
+the same behavior (79,078 red/green, low power 24,971, divider zero).
+Direct images are identical for the hidden red/green/black sources.
+
+Two matched camera views each of Classroom and Sponza at 480x270, strength
+0.25, 4x MSAA, four SDR shutter samples: Classroom mean absolute display
+difference 1.91-2.30 code units and Sponza 0.24-0.26, with nonzero preview
+and export contribution. Baked Classroom is byte-identical on/off; all 18
+disabled and raw images match the previous engine. These are contribution
+tests, not a calibrated match to Cycles. In one warm Classroom view
+render+readback was 27.19 ms off and 35.05 ms on (four samples 95.15/112.15 ms).
+First activation included pipeline creation (~948 ms), so no 1080p FPS or
+VRAM claim is justified. 404 standard tests pass plus native witnesses.
+See [measurements](../tools/environment-lighting/spot-bounce-results.json).
+References: [Epic Lumen technical details](https://dev.epicgames.com/documentation/unreal-engine/lumen-technical-details-in-unreal-engine)
+and [Reflective Shadow Maps](https://users.soe.ucsc.edu/~pang/160/s13/proposal/mijallen/proposal/media/p203-dachsbacher.pdf).

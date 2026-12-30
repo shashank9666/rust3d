@@ -50,6 +50,13 @@ pub(super) struct Pass {
 impl Pass {
     pub(super) fn new(device:&wgpu::Device, camera:&wgpu::BindGroupLayout,
         material:&wgpu::BindGroupLayout, source:&str, ssr:bool, gi:bool) -> Self {
+        Self::new_impl(device,camera,material,source,ssr,gi,false)
+    }
+    pub(super) fn new_source(device:&wgpu::Device,camera:&wgpu::BindGroupLayout,material:&wgpu::BindGroupLayout,source:&str)->Self {
+        Self::new_impl(device,camera,material,source,false,true,true)
+    }
+    fn new_impl(device:&wgpu::Device, camera:&wgpu::BindGroupLayout,
+        material:&wgpu::BindGroupLayout, source:&str, ssr:bool, gi:bool, source_capture:bool) -> Self {
         let formats:Vec<_>=(if ssr {vec![FORMAT;3]} else {vec![]}).into_iter()
             .chain(gi.then_some(wgpu::TextureFormat::Rgba8Unorm)).map(|format|Some(wgpu::ColorTargetState {
                 format,blend:None,write_mask:wgpu::ColorWrites::ALL
@@ -84,12 +91,12 @@ impl Pass {
                     depth_compare:wgpu::CompareFunction::LessEqual,stencil:Default::default(),bias:Default::default()}),
                 multisample:Default::default(),
                 fragment:Some(wgpu::FragmentState {module:&shader,
-                    entry_point:Some(match (ssr,gi,textured) {
+                    entry_point:Some(if source_capture {if textured {"gi_source_textured"} else {"gi_source_plain"}} else {match (ssr,gi,textured) {
                         (true,true,true)=>"screen_surface_textured", (true,true,false)=>"screen_surface_plain",
                         (true,false,true)=>"ssr_surface_textured", (true,false,false)=>"ssr_surface_plain",
                         (_,true,true)=>"gi_surface_textured", (_,true,false)=>"gi_surface_plain",
                         _=>unreachable!(),
-                    }),
+                    }}),
                     compilation_options:Default::default(),targets:&formats}),
                 multiview:None,cache:None,
             })

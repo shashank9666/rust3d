@@ -1,0 +1,213 @@
+{
+  "adapter": "Quadro P1000 Vulkan 582.99",
+  "method": "SDR on/off differences at matched camera, exposure, geometry and light; not offline-reference error or a calibrated irradiance score. Raw parity only confirms display-effect isolation.",
+  "controlled": {
+    "size": [
+      200,
+      128
+    ],
+    "receiver_pixels": 2610,
+    "strength": 1,
+    "source": "wall entirely outside camera gate",
+    "preview_red_green_low_power_divider_rgb": [
+      [
+        79071,
+        0,
+        0
+      ],
+      [
+        0,
+        79071,
+        0
+      ],
+      [
+        24956,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0
+      ]
+    ],
+    "4x_msaa_4sample_movie_red_green_low_power_divider_rgb": [
+      [
+        79078,
+        0,
+        0
+      ],
+      [
+        0,
+        79078,
+        0
+      ],
+      [
+        24971,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0
+      ]
+    ],
+    "before_exact_triangle_occlusion_divider_red": [
+      70810,
+      70642
+    ],
+    "after_exact_triangle_occlusion_divider_red": [
+      0,
+      0
+    ],
+    "black_source_no_bounce": true,
+    "hidden_source_direct_beauty_exact": true,
+    "raw_movie_off_on_exact": true
+  },
+  "source_capture": {
+    "edge": 64,
+    "max_light_samples": 16,
+    "exact_small_opaque_triangles": 48,
+    "max_distance_m": 8,
+    "baked_room_disables": true
+  },
+  "imported": {
+    "size": [
+      480,
+      270
+    ],
+    "strength": 0.25,
+    "msaa": 4,
+    "movie_samples": 4,
+    "classroom": {
+      "captures": [
+        {
+          "view": 0,
+          "mode": "preview",
+          "changed_pixels_gt2": 42857,
+          "mean_abs_display_code": 1.9144,
+          "max_abs_display_code": 38,
+          "off_equals_previous": true
+        },
+        {
+          "view": 0,
+          "mode": "movie",
+          "changed_pixels_gt2": 44117,
+          "mean_abs_display_code": 1.9129,
+          "max_abs_display_code": 28,
+          "off_equals_previous": true
+        },
+        {
+          "view": 1,
+          "mode": "preview",
+          "changed_pixels_gt2": 45643,
+          "mean_abs_display_code": 2.2846,
+          "max_abs_display_code": 52,
+          "off_equals_previous": true
+        },
+        {
+          "view": 1,
+          "mode": "movie",
+          "changed_pixels_gt2": 47601,
+          "mean_abs_display_code": 2.3006,
+          "max_abs_display_code": 38,
+          "off_equals_previous": true
+        }
+      ],
+      "raw_exact": 2
+    },
+    "sponza": {
+      "captures": [
+        {
+          "view": 0,
+          "mode": "preview",
+          "changed_pixels_gt2": 2556,
+          "mean_abs_display_code": 0.2591,
+          "max_abs_display_code": 8,
+          "off_equals_previous": true
+        },
+        {
+          "view": 0,
+          "mode": "movie",
+          "changed_pixels_gt2": 2210,
+          "mean_abs_display_code": 0.2551,
+          "max_abs_display_code": 7,
+          "off_equals_previous": true
+        },
+        {
+          "view": 1,
+          "mode": "preview",
+          "changed_pixels_gt2": 1882,
+          "mean_abs_display_code": 0.247,
+          "max_abs_display_code": 8,
+          "off_equals_previous": true
+        },
+        {
+          "view": 1,
+          "mode": "movie",
+          "changed_pixels_gt2": 1562,
+          "mean_abs_display_code": 0.243,
+          "max_abs_display_code": 7,
+          "off_equals_previous": true
+        }
+      ],
+      "raw_exact": 2
+    },
+    "classroom-room": {
+      "captures": [
+        {
+          "view": 0,
+          "mode": "preview",
+          "changed_pixels_gt2": 0,
+          "mean_abs_display_code": 0.0,
+          "max_abs_display_code": 0,
+          "off_equals_previous": true
+        },
+        {
+          "view": 0,
+          "mode": "movie",
+          "changed_pixels_gt2": 0,
+          "mean_abs_display_code": 0.0,
+          "max_abs_display_code": 0,
+          "off_equals_previous": true
+        },
+        {
+          "view": 1,
+          "mode": "preview",
+          "changed_pixels_gt2": 0,
+          "mean_abs_display_code": 0.0,
+          "max_abs_display_code": 0,
+          "off_equals_previous": true
+        },
+        {
+          "view": 1,
+          "mode": "movie",
+          "changed_pixels_gt2": 0,
+          "mean_abs_display_code": 0.0,
+          "max_abs_display_code": 0,
+          "off_equals_previous": true
+        }
+      ],
+      "raw_exact": 2
+    },
+    "unaffected_off_raw_byte_exact": 18
+  },
+  "warm_wall_clock_example_ms": {
+    "classroom_view_1_preview_off_on": [
+      27.19,
+      35.05
+    ],
+    "classroom_view_1_four_sample_off_on": [
+      95.15,
+      112.15
+    ],
+    "includes_readback": true,
+    "cold_first_enabled_ms": 947.68
+  },
+  "standard_regressions": {
+    "passed": 404,
+    "failed": 0,
+    "ignored": 275
+  }
+}

@@ -441,6 +441,8 @@ pub struct GpuMesh {
     count: u32,
     textured: Option<TexturedMesh>,
     skin: Option<GpuSkin>,
+    // Exact small opaque static meshes for bounded second-leg GI visibility.
+    bounce_triangles: std::sync::Arc<[[Vec3;3]]>,
 }
 
 /// GPU skinning state of a posed variant: the palette is rewritten every
@@ -962,6 +964,8 @@ pub struct DisplayGrade {
     /// Screen-space one-bounce GI gather strength and pixel radius.
     pub gi: f32,
     pub gi_radius: f32,
+    /// Experimental light-space single spotlight diffuse bounce.
+    pub spot_bounce: f32,
     /// Auto-exposure adaptation limits in stops around the metered value.
     pub exposure_min_ev: f32,
     pub exposure_max_ev: f32,
@@ -1011,6 +1015,7 @@ impl Default for DisplayGrade {
             ao_intensity: 0.65,
             gi: 0.,
             gi_radius: 12.,
+            spot_bounce: 0.,
             exposure_min_ev: -2.,
             exposure_max_ev: 2.,
             edge_aa: false,
@@ -1030,6 +1035,8 @@ pub(crate) struct FocusBlur {
 mod viewport_bloom;
 #[path = "viewport_msaa.rs"]
 mod viewport_msaa;
+#[path = "viewport_spot_bounce.rs"]
+mod viewport_spot_bounce;
 #[path = "viewport_instancing.rs"]
 mod viewport_instancing;
 #[path = "viewport_velocity_blur.rs"]
@@ -1050,6 +1057,12 @@ struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec
 @group(0) @binding(6) var ssr_fallback: texture_2d<f32>;
 @group(0) @binding(7) var ssr_current: texture_2d<f32>;
 @group(0) @binding(8) var gi_diffuse: texture_2d<f32>;
+@group(0) @binding(9) var spot_diffuse: texture_2d<f32>;
+@group(0) @binding(10) var spot_depth: texture_depth_2d;
+struct SpotTriangle { a:vec4<f32>, b:vec4<f32>, c:vec4<f32> };
+struct SpotBounce { light_to_view:mat4x4<f32>, view_to_light:mat4x4<f32>, position_power:vec4<f32>, direction_range:vec4<f32>, color_outer:vec4<f32>, params:vec4<f32>,
+    occluders:vec4<f32>, triangles:array<SpotTriangle,48> };
+@group(0) @binding(11) var<uniform> spot_bounce:SpotBounce;
 @group(1) @binding(0) var aces_lut: texture_3d<f32>;
 @group(1) @binding(1) var aces_sampler: sampler;
 @group(2) @binding(0) var bloom_pyramid: texture_2d<f32>;
@@ -1770,6 +1783,136 @@ fn ssgi(pixel: vec2<i32>, color: vec3<f32>) -> vec3<f32> {
     return color + response * bounce / select(max(1.,total),total,legacy) * strength;
 }
 
+// Fixed 4x4 quadrature over the 64x64 light-space capture. The geometry
+// and material cache sees off-camera casters; its second leg is conservative
+// depth evidence, not a scene ray trace.
+fn spot_view_point(pixel:vec2<i32>,depth:f32)->vec3<f32>{
+    let size=vec2<f32>(textureDimensions(spot_depth));
+    let ndc=((vec2<f32>(pixel)+0.5)/size)*vec2<f32>(2.,-2.)+vec2<f32>(-1.,1.);
+    let p=spot_bounce.light_to_view*vec4<f32>(ndc,depth,1.);
+    return p.xyz/p.w;
+}
+fn spot_pixel(point:vec3<f32>)->vec2<i32>{
+    let p=spot_bounce.view_to_light*vec4<f32>(point,1.);
+    if p.w<=0. || p.z<0. || p.z>=p.w {return vec2<i32>(-1);}
+    let uv=p.xy/p.w*vec2<f32>(0.5,-0.5)+0.5;
+    if any(uv<vec2<f32>(0.)) || any(uv>=vec2<f32>(1.)){return vec2<i32>(-1);}
+    return vec2<i32>(uv*vec2<f32>(textureDimensions(spot_depth)));
+}
+fn spot_segment_visible(center:vec3<f32>,source:vec3<f32>,footprint:f32)->bool {
+    // Exact two-sided triangle intersections for the bounded small-opaque
+    // occluder set, including dividers invisible in either depth buffer.
+    let segment=source-center;
+    for(var i=0u;i<u32(spot_bounce.occluders.x);i+=1u){
+        let tri=spot_bounce.triangles[i];
+        let e1=tri.b.xyz-tri.a.xyz;let e2=tri.c.xyz-tri.a.xyz;
+        let h=cross(segment,e2);let det=dot(e1,h);
+        if abs(det)<=1e-8{continue;}
+        let inv=1./det;let s=center-tri.a.xyz;let u=dot(s,h)*inv;
+        if u<0.||u>1.{continue;}
+        let q=cross(s,e1);let v=dot(segment,q)*inv;
+        if v<0.||u+v>1.{continue;}
+        let t=dot(e2,q)*inv;
+        if t>0.01&&t<0.99{return false;}
+    }
+    for(var j=1;j<=5;j+=1){
+        let p=mix(center,source,f32(j)/6.);
+        if p.z<0. {
+            let q=vec2<i32>(display.gate.xy+project_uv(p)*display.gate.zw);
+            if inside_gate(q){
+                let d=depth_at(q);
+                if valid_depth(d){
+                    let gap=-p.z-outline_view_depth(d);
+                    let px=2.*display.projection.y*select(-p.z,1.,display.midtones.w>0.5)/display.gate.w;
+                    if gap>max(0.012,px*2.) && gap<max(0.12,px*8.) {return false;}
+                }
+            }
+        }
+        let t=spot_pixel(p);
+        if all(t>=vec2<i32>(0)){
+            let d=textureLoad(spot_depth,t,0);
+            if valid_depth(d){
+                let hit=spot_view_point(t,d);
+                let gap=length(p-spot_bounce.position_power.xyz)-length(hit-spot_bounce.position_power.xyz);
+                if gap>max(0.025,footprint*1.2) && gap<max(0.20,footprint*4.) {return false;}
+            }
+        }
+    }
+    return true;
+}
+fn spot_indirect(pixel:vec2<i32>,color:vec3<f32>)->vec3<f32>{
+    if spot_bounce.params.w<=0.0001 || !inside_gate(pixel){return color;}
+    let d=depth_at(pixel);
+    if !valid_depth(d){return color;}
+    let center=view_pos(pixel,d);
+    let response=textureLoad(gi_diffuse,pixel,0);
+    let material_depth=textureLoad(ssr_surface_depth,pixel,0);
+    let pixel_span=2.*display.projection.y*select(-center.z,1.,display.midtones.w>0.5)/display.gate.w;
+    if response.a<=0. || max(response.r,max(response.g,response.b))<=0. ||
+        !valid_depth(material_depth) || abs(outline_view_depth(material_depth)+center.z)>max(0.004,pixel_span*1.5){return color;}
+    let normal=view_normal(pixel,center);
+    if dot(normal,normal)<0.5{return color;}
+    let lamp=spot_bounce.position_power.xyz;
+    let range=spot_bounce.direction_range.w;
+    let reach=min(range,8.);
+    let edge=vec2<i32>(textureDimensions(spot_depth));
+    let stride=edge/4;
+    var bounce=vec3<f32>(0.);
+    var support=0.;
+    for(var y=0;y<4;y+=1){for(var x=0;x<4;x+=1){
+        let t=vec2<i32>(x,y)*stride+stride/2;
+        let depth=textureLoad(spot_depth,t,0);
+        let albedo=textureLoad(spot_diffuse,t,0);
+        if !valid_depth(depth)||albedo.a<=0.||max(albedo.r,max(albedo.g,albedo.b))<=0.{continue;}
+        let p=spot_view_point(t,depth);
+        let delta=p-center;let dist=length(delta);
+        if dist<0.025||dist>=reach{continue;}
+        let dir=delta/dist;let rec=max(dot(dir,normal),0.);
+        if rec<=0.{continue;}
+        // The screen gather owns a source which is actually visible in the
+        // camera image. Avoid double-counting that light when both are on.
+        if display.extra2.x>0.0001 && p.z<0. {
+            let q=vec2<i32>(display.gate.xy+project_uv(p)*display.gate.zw);
+            if inside_gate(q){
+                let zd=depth_at(q);let span=2.*display.projection.y*select(-p.z,1.,display.midtones.w>0.5)/display.gate.w;
+                if valid_depth(zd)&&abs(outline_view_depth(zd)+p.z)<max(0.01,span*2.){continue;}
+            }
+        }
+        let ld=lamp-p;let r=length(ld);
+        if r<0.005 || r>=range {continue;}
+        let toward=ld/r;
+        let lx=textureLoad(spot_depth,t-vec2<i32>(1,0),0);
+        let rx=textureLoad(spot_depth,t+vec2<i32>(1,0),0);
+        let uy=textureLoad(spot_depth,t-vec2<i32>(0,1),0);
+        let dy=textureLoad(spot_depth,t+vec2<i32>(0,1),0);
+        if !valid_depth(lx)||!valid_depth(rx)||!valid_depth(uy)||!valid_depth(dy){continue;}
+        let dx=(spot_view_point(t+vec2<i32>(1,0),rx)-spot_view_point(t-vec2<i32>(1,0),lx))*0.5;
+        let dv=(spot_view_point(t+vec2<i32>(0,1),dy)-spot_view_point(t-vec2<i32>(0,1),uy))*0.5;
+        let raw=cross(dx,dv);let area=length(raw);
+        let footprint=2.*r*sqrt(max(0.,1.-spot_bounce.color_outer.w*spot_bounce.color_outer.w))/max(spot_bounce.color_outer.w,0.05)/f32(edge.x);
+        if area<1e-9 || max(length(dx),length(dv))>max(0.04,footprint*4.){continue;}
+        var n=raw/area;
+        if dot(n,toward)<0.{n=-n;}
+        let outgoing=max(dot(n,-dir),0.);let incident=max(dot(n,toward),0.);
+        if outgoing<=0.||incident<=0.{continue;}
+        let face=dot(-toward,spot_bounce.direction_range.xyz);
+        let outer=spot_bounce.color_outer.w;let inner=spot_bounce.params.x;
+        var cone=0.;
+        if inner==0. {cone=smoothstep(outer,mix(outer,1.,0.24),face);}
+        else if inner<=outer {cone=step(outer,face);}
+        else {cone=smoothstep(outer,inner,face);}
+        let ratio=(r/range)*(r/range);
+        var atten=pow(max(1.-ratio,0.),2.)/(1.+0.10*r*r);
+        if spot_bounce.params.y>0.5{atten=pow(max(1.-ratio*ratio,0.),2.)/max(r*r,0.0025);}
+        let weight=min(0.25,rec*outgoing*area*f32(stride.x*stride.y)/(3.14159265*max(dist*dist,0.000625)))*
+            (1.-smoothstep(reach*0.65,reach,dist));
+        if weight<=0.00001 || cone<=0. || !spot_segment_visible(center,p,footprint){continue;}
+        let radiance=albedo.rgb*spot_bounce.color_outer.rgb*spot_bounce.position_power.w*atten*cone*incident*spot_bounce.params.z;
+        bounce+=max(radiance,vec3<f32>(0.))*weight;support+=weight;
+    }}
+    return color+response.rgb*bounce/max(1.,support)*spot_bounce.params.w;
+}
+
 /// Average frame luminance from a fixed 4x4 stratified sample. Every pixel
 /// meters the same image, so exposure is global instead of local.
 fn metered_luminance() -> f32 {
@@ -1884,7 +2027,7 @@ fn display_pixel(pixel: vec2<i32>) -> vec2<i32> {
 fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = display_pixel(vec2<i32>(p.xy));
     let lit = ssgi(pixel, spatial_edge(pixel, scene_with_focus(pixel)));
-    let base = ssr(pixel, lit);
+    let base = ssr(pixel, spot_indirect(pixel,lit));
     return apply_grade(with_depth_outline(pixel, base) + bloom_light(pixel) + lens_ghosts(pixel), vec2<f32>(pixel) + 0.5);
 }
 
@@ -1894,7 +2037,7 @@ fn accumulate(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     if display.highlights.w > 0.5 { return textureLoad(scene, pixel, 0) * display.grade.w; }
     // Bloom extraction includes a threshold, so filtering the resolved exposure
     // would erase a highlight that crosses the threshold for only part of the shutter.
-    let base = ssr(pixel, ssgi(pixel, scene_with_focus(pixel)));
+    let base = ssr(pixel, spot_indirect(pixel,ssgi(pixel, scene_with_focus(pixel))));
     let rgb = with_depth_outline(pixel, base) + bloom_light(pixel) + lens_ghosts(pixel);
     return vec4<f32>(rgb * display.grade.w, display.grade.w);
 }
@@ -2145,6 +2288,7 @@ impl TemporalTarget {
         });
         let view = texture.create_view(&Default::default());
         let dummy=viewport_surface::Target::new(device,[1,1],[1,1]);
+        let spot=viewport_spot_bounce::SpotBounce::new(device);
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shutter resolve source"),
             layout,
@@ -2167,6 +2311,9 @@ impl TemporalTarget {
                 wgpu::BindGroupEntry {binding:6,resource:wgpu::BindingResource::TextureView(&dummy.fallback)},
                 wgpu::BindGroupEntry {binding:7,resource:wgpu::BindingResource::TextureView(&view)},
                 wgpu::BindGroupEntry{binding:8,resource:wgpu::BindingResource::TextureView(&dummy.diffuse)},
+                wgpu::BindGroupEntry{binding:9,resource:wgpu::BindingResource::TextureView(&spot.target.diffuse)},
+                wgpu::BindGroupEntry{binding:10,resource:wgpu::BindingResource::TextureView(&spot.target.depth)},
+                wgpu::BindGroupEntry{binding:11,resource:spot.params.as_entire_binding()},
             ],
         });
         Self {
@@ -2183,6 +2330,7 @@ struct Target {
     hdr_view: wgpu::TextureView,
     grade_group: wgpu::BindGroup,
     surface: viewport_surface::Target,
+    spot: viewport_spot_bounce::SpotBounce,
     _color: wgpu::Texture,
     color_view: wgpu::TextureView,
     _depth: wgpu::Texture,
@@ -2231,6 +2379,7 @@ impl Target {
         });
         let depth_view = depth.create_view(&Default::default());
         let surface = viewport_surface::Target::new(device,[1,1],[1,1]);
+        let spot=viewport_spot_bounce::SpotBounce::new(device);
         let grade_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("display-grade source"),
             layout,
@@ -2253,10 +2402,14 @@ impl Target {
                 wgpu::BindGroupEntry {binding:6,resource:wgpu::BindingResource::TextureView(&surface.fallback)},
                 wgpu::BindGroupEntry {binding:7,resource:wgpu::BindingResource::TextureView(&hdr_view)},
                 wgpu::BindGroupEntry{binding:8,resource:wgpu::BindingResource::TextureView(&surface.diffuse)},
+                wgpu::BindGroupEntry{binding:9,resource:wgpu::BindingResource::TextureView(&spot.target.diffuse)},
+                wgpu::BindGroupEntry{binding:10,resource:wgpu::BindingResource::TextureView(&spot.target.depth)},
+                wgpu::BindGroupEntry{binding:11,resource:spot.params.as_entire_binding()},
             ],
         });
         Self {
             surface,
+            spot,
             _hdr: hdr,
             hdr_view,
             grade_group,
@@ -3548,6 +3701,12 @@ impl Viewport {
                         ty:wgpu::BindingType::Texture {sample_type:wgpu::TextureSampleType::Float{filterable:false},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false}},
                     wgpu::BindGroupLayoutEntry {binding:8,visibility:wgpu::ShaderStages::FRAGMENT,count:None,
                         ty:wgpu::BindingType::Texture {sample_type:wgpu::TextureSampleType::Float{filterable:false},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false}},
+                    wgpu::BindGroupLayoutEntry {binding:9,visibility:wgpu::ShaderStages::FRAGMENT,count:None,
+                        ty:wgpu::BindingType::Texture {sample_type:wgpu::TextureSampleType::Float{filterable:false},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false}},
+                    wgpu::BindGroupLayoutEntry {binding:10,visibility:wgpu::ShaderStages::FRAGMENT,count:None,
+                        ty:wgpu::BindingType::Texture {sample_type:wgpu::TextureSampleType::Depth,view_dimension:wgpu::TextureViewDimension::D2,multisampled:false}},
+                    wgpu::BindGroupLayoutEntry {binding:11,visibility:wgpu::ShaderStages::FRAGMENT,count:None,
+                        ty:wgpu::BindingType::Buffer {ty:wgpu::BufferBindingType::Uniform,has_dynamic_offset:false,min_binding_size:wgpu::BufferSize::new(viewport_spot_bounce::PARAM_BYTES)}},
                 ],
             });
             let aces_lut_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -3878,6 +4037,12 @@ impl Viewport {
         gpu.textured = self
             .materials
             .upload(&self.state.device, &self.state.queue, mesh);
+        if mesh.rig.is_none() && mesh.vertices.len()<=viewport_spot_bounce::MAX_TRIANGLES*3
+            && mesh.materials.iter().all(|m|!m.alpha_blend && m.alpha_cutoff.is_none()) {
+            gpu.bounce_triangles=mesh.vertices.chunks_exact(3).map(|t|
+                [Vec3::from_array(t[0].position),Vec3::from_array(t[1].position),Vec3::from_array(t[2].position)])
+                .filter(|t|t.iter().all(|p|p.is_finite())).collect::<Vec<_>>().into();
+        }
         if gpu.textured.is_some() && mesh.rig.is_none() && mesh.primitives.len() > 1 {
             gpu.opaque_section_bounds = mesh.primitives.iter().map(|prim| {
                 if mesh.materials.get(prim.material)?.alpha_blend {
@@ -4089,6 +4254,7 @@ impl Viewport {
         variant.draw_bounds = None;
         variant.vertices = posed;
         variant.skin = Some(GpuSkin { palette, weights, group, joints: data.joints });
+        variant.bounce_triangles=std::sync::Arc::from([]);
         Some(variant)
     }
 
@@ -4740,7 +4906,10 @@ impl Viewport {
             self.temporal_target = None;
         }
         let surface_enabled = grade.ssr > 0.0001 && grade.ssr_max_roughness > 0. && !linear_capture;
-        let gi_enabled=grade.gi>0.0001 && !linear_capture;
+        let spot_bounce_enabled=grade.spot_bounce>0.0001 && !linear_capture && !self.unlit && mode==ViewMode::Lit
+            && (((self.scene_effects.display[3] as u32)>>3)&7)!=1 && !self.room_light.has_probes()
+            && self.scene_effects.live_spot_projection().is_some();
+        let gi_enabled=(grade.gi>0.0001 || spot_bounce_enabled) && !linear_capture;
         let surface_needed=surface_enabled || gi_enabled;
         let surface_index=usize::from(surface_enabled)+2*usize::from(gi_enabled);
         let surface_size=if surface_enabled { size } else { [1,1] };
@@ -4759,6 +4928,9 @@ impl Viewport {
                 wgpu::BindGroupEntry {binding:6,resource:wgpu::BindingResource::TextureView(&self.target.surface.fallback)},
                 wgpu::BindGroupEntry {binding:7,resource:wgpu::BindingResource::TextureView(&self.target.hdr_view)},
                 wgpu::BindGroupEntry{binding:8,resource:wgpu::BindingResource::TextureView(&self.target.surface.diffuse)},
+                wgpu::BindGroupEntry{binding:9,resource:wgpu::BindingResource::TextureView(&self.target.spot.target.diffuse)},
+                wgpu::BindGroupEntry{binding:10,resource:wgpu::BindingResource::TextureView(&self.target.spot.target.depth)},
+                wgpu::BindGroupEntry{binding:11,resource:self.target.spot.params.as_entire_binding()},
                 ],
             });
         }
@@ -4942,6 +5114,10 @@ impl Viewport {
             &self.instance_buffer,
             instances,
         );
+        self.target.spot.prepare(device,queue,&mut encoder,spot_projection.filter(|_|spot_bounce_enabled)
+            .map(|(slot,matrix)|(matrix,self.scene_effects.lights[slot])),&basis,exposure,grade.spot_bounce.clamp(0.,1.),
+            &self.live_spot.programs.layout,&self.materials.layout,
+            self.custom_scene_shader.as_deref().unwrap_or(include_str!("shaders/viewport.wgsl")),&self.instance_buffer,instances);
         let shadow_tracking=reprojection && mode==ViewMode::Lit && !self.unlit && limits.max_color_attachments>=4
             && limits.max_color_attachment_bytes_per_sample>=20
             && (sun_slot.is_some()||spot_projection.is_some()||contact_enabled);
@@ -5213,6 +5389,9 @@ impl Viewport {
                 wgpu::BindGroupEntry{binding:6,resource:wgpu::BindingResource::TextureView(&self.target.surface.fallback)},
                 wgpu::BindGroupEntry{binding:7,resource:wgpu::BindingResource::TextureView(&self.target.hdr_view)},
                 wgpu::BindGroupEntry{binding:8,resource:wgpu::BindingResource::TextureView(&self.target.surface.diffuse)},
+                wgpu::BindGroupEntry{binding:9,resource:wgpu::BindingResource::TextureView(&self.target.spot.target.diffuse)},
+                wgpu::BindGroupEntry{binding:10,resource:wgpu::BindingResource::TextureView(&self.target.spot.target.depth)},
+                wgpu::BindGroupEntry{binding:11,resource:self.target.spot.params.as_entire_binding()},
             ]}));
         let focus = self.focus_blur.filter(|_| !ortho && !mode.diagnostic());
         let gi_strength=grade.gi.clamp(0.,1.);
@@ -5507,6 +5686,7 @@ fn upload_vertices(device: &wgpu::Device, vertices: &[Vertex], label: &str) -> G
         terrain_half_extent: [0.; 2],
         textured: None,
         skin: None,
+        bounce_triangles:std::sync::Arc::from([]),
         id: next_mesh_id(),
         deformation_key: None,
         vertices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -8716,6 +8896,81 @@ mod tests {
             let glass_on=capture(&mut v,&receivers[0],Some(&glass),1.,0.,samples)?;
             assert_eq!(measure(&glass_off,&glass_on),0,"translucent overlay must not receive opaque diffuse bounce");
         }
+        Ok(())
+    }
+
+
+    #[test]
+    #[ignore = "native GPU; off-camera light-space diffuse transport"]
+    fn spotlight_bounce_recovers_hidden_surface_and_tracks_light() -> anyhow::Result<()> {
+        use crate::project::{LightSettings,SceneActor};
+        let state=gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        eprintln!("Spot bounce adapter: {:?}",state.adapter.get_info());
+        let mut v=Viewport::new_capture(&state);
+        v.show_grid=false;v.temporal_aa=false;v.fov_deg=38.;v.msaa4=false;
+        v.near_clip=Some(0.05);v.far_clip=Some(20.);
+        let cam=OrbitCamera{target:Vec3::ZERO,distance:4.,yaw:0.,pitch:0.,roll:0.};let size=[200,128];
+        let quad=|p:[[f32;3];4],normal,color|Mesh{vertices:[0,1,2,0,2,3].map(|i|Vertex{position:p[i],normal,color}).to_vec(),..Default::default()};
+        let receiver=v.upload(&quad([[-1.5,-1.2,0.],[1.5,-1.2,0.],[1.5,1.2,0.],[-1.5,1.2,0.]],[0.,0.,1.],[0.55;3]));
+        let hidden=|color|quad([[-2.45,-1.3,0.4],[-2.45,-1.3,2.35],[-2.45,1.3,2.35],[-2.45,1.3,0.4]],[1.,0.,0.],color);
+        let red=v.upload(&hidden([0.9,0.,0.]));
+        let green=v.upload(&hidden([0.,0.9,0.]));
+        let black=v.upload(&hidden([0.;3]));
+        let divider=v.upload(&quad([[-1.25,-1.4,0.05],[-1.25,-1.4,2.4],[-1.25,1.4,2.4],[-1.25,1.4,0.05]],[1.,0.,0.],[0.07;3]));
+        let lamp=Vec3::new(-1.5,0.,1.35);
+        let pose=Mat4::from_rotation_translation(glam::Quat::from_rotation_arc(Vec3::Z,Vec3::X),lamp);
+        let settings=LightSettings{color:[1.;3],intensity:8.,range:8.,cone_deg:30.,width:1.,height:1.,
+            atmosphere_sun:false,live_shadows:Some(true),shadow_source_size:None,contact_shadow_length:None,
+            temperature_kelvin:None,spot_inner_cone_deg:None,inverse_square_falloff:true};
+        let capture=|v:&mut Viewport,source:&GpuMesh,divider:Option<&GpuMesh>,power:f32,strength:f32,samples:usize,raw:bool|->anyhow::Result<Vec<u8>>{
+            let light=SceneActor::SpotLight(LightSettings{intensity:power,..settings});
+            v.set_scene_effects([(&light,pose)]);
+            v.apply_shadow_tier(5);
+            v.display_grade.spot_bounce=strength;v.linear_capture=raw;
+            let mut instances=vec![Instance{mesh:&receiver,transform:Mat4::IDENTITY,selected:false},Instance{mesh:source,transform:Mat4::IDENTITY,selected:false}];
+            if let Some(mesh)=divider{instances.push(Instance{mesh,transform:Mat4::IDENTITY,selected:false});}
+            let now=std::time::Instant::now();
+            if samples==1 {v.render(size,&cam,&instances);}
+            else {for i in 0..samples {v.render_movie_sample(size,&cam,&instances,Some((i,samples)));}}
+            let mut bytes=Vec::new();
+            if raw{v.read_linear_rgba(size,&mut None,&mut bytes)?;}
+            else{v.read_rgba(size,&mut None,&mut bytes)?;}
+            eprintln!("Spot bounce capture power={power} strength={strength} samples={samples} raw={raw} {:.2}ms",now.elapsed().as_secs_f64()*1000.);
+            Ok(bytes)
+        };
+        let difference=|off:&[u8],on:&[u8]|-> [u64;3] {
+            let mut sums=[0u64;3];for y in 35..93{for x in 90..135{
+                let k=(y*200+x)*4;for c in 0..3{sums[c]+=u64::from(on[k+c].saturating_sub(off[k+c]));}
+            }}sums
+        };
+        for (msaa,samples) in [(false,1),(true,4)] {
+            v.msaa4=msaa;
+            let off=capture(&mut v,&red,None,8.,0.,samples,false)?;
+            let on=capture(&mut v,&red,None,8.,1.,samples,false)?;
+            let red_sum=difference(&off,&on);
+            let green_off=capture(&mut v,&green,None,8.,0.,samples,false)?;
+            let green_on=capture(&mut v,&green,None,8.,1.,samples,false)?;
+            let green_sum=difference(&green_off,&green_on);
+            let black_off=capture(&mut v,&black,None,8.,0.,samples,false)?;
+            let black_on=capture(&mut v,&black,None,8.,1.,samples,false)?;
+            let low_off=capture(&mut v,&red,None,2.,0.,samples,false)?;
+            let low_on=capture(&mut v,&red,None,2.,1.,samples,false)?;
+            let low_sum=difference(&low_off,&low_on);
+            let div_off=capture(&mut v,&red,Some(&divider),8.,0.,samples,false)?;
+            let div_on=capture(&mut v,&red,Some(&divider),8.,1.,samples,false)?;
+            let div_sum=difference(&div_off,&div_on);
+            eprintln!("Spot bounce RGB sums msaa={msaa} samples={samples}: red {red_sum:?}, green {green_sum:?}, low {low_sum:?}, divider {div_sum:?}");
+            assert_eq!(off,green_off,"hidden source color must not change direct beauty");
+            assert_eq!(off,black_off,"hidden source must stay outside direct beauty");
+            assert_eq!(black_off,black_on,"black source must not emit reflected radiance");
+            assert!(red_sum[0]>500 && red_sum[0]>red_sum[1]*4,"hidden red source failed");
+            assert!(green_sum[1]>500 && green_sum[1]>green_sum[0]*4,"hidden source color not applied");
+            assert!(low_sum[0]>100 && low_sum[0]<red_sum[0],"light intensity not reflected in hidden contribution");
+            assert!(div_sum[0]*100<red_sum[0]*10,"small opaque divider must block hidden bounce");
+        }
+        let off=capture(&mut v,&red,None,8.,0.,4,true)?;
+        let on=capture(&mut v,&red,None,8.,1.,4,true)?;
+        assert_eq!(off,on,"raw scene-linear export excludes this display effect");
         Ok(())
     }
 

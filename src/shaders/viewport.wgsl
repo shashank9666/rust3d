@@ -2023,6 +2023,25 @@ fn screen_surface_textured(in:Projected,@builtin(front_facing) facing:bool) -> S
     return ScreenSurface(ssr.info,ssr.response,ssr.fallback,gi_diffuse_textured(in,facing));
 }
 
+// Light-space source reflectance: no camera exposure, ambient, selection,
+// fog or already-lit color. Unlit/metal remain opaque occluders.
+@fragment
+fn gi_source_plain(in:Projected) -> @location(0) vec4<f32> {
+    var base=in.color;
+    if in.surface>0.5 {base=land_base(in);}
+    return vec4<f32>(clamp(base,vec3<f32>(0.),vec3<f32>(1.))*0.96,1.);
+}
+@fragment
+fn gi_source_textured(in:Projected) -> @location(0) vec4<f32> {
+    let rgba=textureSample(base_map,base_sampler,in.uv_base)*material.base;
+    let mr=textureSample(mr_map,mr_sampler,in.uv_mr);
+    if material.flags.x>=0. && rgba.a<material.flags.x {discard;}
+    if material.flags.z>0.5 {discard;}
+    if material.flags.y>0.5 {return vec4<f32>(0.,0.,0.,1.);}
+    let metal=clamp(material.params.x*mr.b,0.,1.);
+    return vec4<f32>(clamp(rgba.rgb*in.color,vec3<f32>(0.),vec3<f32>(1.))*0.96*(1.-metal)*(1.-0.04*material.clearcoat.x),1.);
+}
+
 struct SkyVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) ray: vec3<f32>,

@@ -42,6 +42,14 @@ Normal saves stage and sync the manifest in the same directory before replacing 
 | OBJ | Static geometry; external MTL material behavior is not guaranteed. |
 | WAV | Dialogue: 16-bit PCM, mono/stereo, 8–96 kHz, up to 16 MiB. |
 
+**Embedded lights and bright materials.** GLB mesh import accepts
+`KHR_lights_punctual` and reports the number of declared lights. It does
+not spawn scene actors: add lights separately. `KHR_materials_emissive_strength`
+scales linear emissive RGB before texture sampling. If a color would exceed
+the material editor's peak of 64, all three channels scale down together and
+the importer warns. A glowing surface is not a replacement for a light actor.
+GLB export writes normalized RGB plus the strength extension above 1.
+
 3D model import does not impose a fixed source file-size cap. Large meshes and embedded textures still need enough memory to decode, edit, and render; texture dimensions and geometry validation are checked separately.
 
 **File → Export Model** writes the selected static mesh to GLB or OBJ in local coordinates. GLB keeps supported embedded materials and maps; OBJ is for mesh geometry, normals and base UVs. Model export does not include actor placement, rig or animation.

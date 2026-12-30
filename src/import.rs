@@ -240,6 +240,13 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
         )
     });
     let asset = gltf::Document::from_json(json).context("validate binary glTF")?;
+    // This entry point loads a mesh, not a level. Report the distinction
+    // explicitly rather than silently discarding a scene's illumination.
+    if let Some(count) = asset.lights().map(|lights| lights.count()).filter(|&n| n > 0) {
+        out.warnings.push(format!(
+            "GLB declares {count} KHR_lights_punctual light(s). Mesh import does not create light actors; add lights in the scene."
+        ));
+    }
     let binary = container
         .bin
         .as_deref()
@@ -794,6 +801,21 @@ fn read_material(
     let occlusion_texture = occlusion
         .as_ref()
         .and_then(|t| cache.map(t.texture(), t.tex_coord(), t.extension_value(UV_TRANSFORM), bin, warnings));
+    let mut emissive = material.emissive_factor();
+    if let Some(strength) = material.emissive_strength() {
+        if strength.is_finite() && strength >= 0. {
+            // Scale linear RGB before the existing texture multiplication.
+            // Preserve hue at the editor's material override ceiling.
+            let peak = emissive.into_iter().fold(0_f32, f32::max);
+            let limit = if peak > 0. { 64. / peak } else { f32::MAX };
+            if strength > limit {
+                warnings.push(format!("Material {name}: emissive peak limited to 64 to retain editable HDR color."));
+            }
+            emissive = emissive.map(|v| (v * strength.min(limit)).min(64.));
+        } else {
+            warnings.push(format!("Material {name}: invalid emissiveStrength; using 1."));
+        }
+    }
     let clearcoat = scalar_clearcoat(material.extension_value(CLEARCOAT), &name, material.unlit(), warnings);
     Material {
         name,
@@ -808,7 +830,7 @@ fn read_material(
         uv_tiling: crate::mesh::identity_tiling(),
         alpha_cutoff,
         alpha_blend: material.alpha_mode() == AlphaMode::Blend,
-        emissive: material.emissive_factor(),
+        emissive,
         emissive_texture,
         occlusion_strength: occlusion.map_or(0., |t| t.strength().clamp(0., 1.)),
         occlusion_texture,
@@ -1223,6 +1245,36 @@ mod tests {
             .join("fixtures/import")
             .join(file)
     }
+    #[test]
+    fn required_light_extensions_preserve_static_glb_and_bounded_emission() -> Result<()> {
+        use serde_json::json;
+        let bytes = include_bytes!("../fixtures/import/material-panels.glb");
+        let mut source = gltf::binary::Glb::from_slice(bytes)?;
+        let mut doc: serde_json::Value = serde_json::from_slice(&source.json)?;
+        let lights = "KHR_lights_punctual";
+        let strength = "KHR_materials_emissive_strength";
+        doc["extensionsUsed"] = json!([lights, strength]);
+        doc["extensionsRequired"] = json!([lights, strength]);
+        doc["extensions"][lights] = json!({"lights":[{"type":"point","intensity":4}]});
+        doc["nodes"][0]["extensions"][lights] = json!({"light":0});
+        doc["materials"][0]["emissiveFactor"] = json!([1,0.5,0.25]);
+        for (factor, peak) in [(8.,8.), (1500.,64.), (0.,0.), (-1.,1.)] {
+            doc["materials"][0]["extensions"][strength] = json!({"emissiveStrength":factor});
+            source.json = std::borrow::Cow::Owned(serde_json::to_vec(&doc)?);
+            let mut mesh = Mesh::default();
+            glb(&source.to_vec()?, &mut mesh)?;
+            assert!(!mesh.vertices.is_empty());
+            assert_eq!(mesh.materials[0].emissive, [peak, peak*0.5, peak*0.25]);
+            assert_eq!(mesh.warnings.iter().filter(|w| w.contains(lights)).count(), 1);
+            assert_eq!(mesh.warnings.iter().any(|w| w.contains("limited to 64")), factor > 64.);
+            assert_eq!(mesh.warnings.iter().any(|w| w.contains("invalid emissiveStrength")), factor < 0.);
+        }
+        doc["extensionsRequired"] = json!(["EXT_unknown_geometry"]);
+        source.json = std::borrow::Cow::Owned(serde_json::to_vec(&doc)?);
+        assert!(glb(&source.to_vec()?, &mut Mesh::default()).is_err());
+        Ok(())
+    }
+
     #[test]
     fn gltf_reads_emission_and_alpha_blend_without_converting_to_mask() {
         let input = br#"{"asset":{"version":"2.0"},"materials":[

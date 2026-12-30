@@ -114,6 +114,7 @@ struct Glb {
     image_index: HashMap<usize, usize>,
     any_unlit: bool,
     any_clearcoat: bool,
+    any_emissive_strength: bool,
 }
 
 impl Glb {
@@ -253,6 +254,12 @@ impl Glb {
                 "clearcoatRoughnessFactor": mat.clearcoat[1],
             }});
         }
+        let peak = mat.emissive.into_iter().fold(1_f32, f32::max);
+        if peak > 1. {
+            self.any_emissive_strength = true;
+            material["emissiveFactor"] = json!(mat.emissive.map(|c| c / peak));
+            material["extensions"]["KHR_materials_emissive_strength"] = json!({"emissiveStrength": peak});
+        }
         if let Some(map) = &mat.base_color_texture {
             material["pbrMetallicRoughness"]["baseColorTexture"] = self.texture(map, 0)?;
         }
@@ -374,6 +381,7 @@ impl Glb {
         let extensions_used = [
             self.any_unlit.then_some("KHR_materials_unlit"),
             self.any_clearcoat.then_some("KHR_materials_clearcoat"),
+            self.any_emissive_strength.then_some("KHR_materials_emissive_strength"),
         ].into_iter().flatten().collect::<Vec<_>>();
         if !extensions_used.is_empty() {
             root["extensionsUsed"] = json!(extensions_used);
@@ -400,6 +408,27 @@ impl Glb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hdr_emission_exports_normalized_rgb_without_losing_clearcoat() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let original = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/material-panels.glb");
+        let mut mesh = crate::import::load(&original)?;
+        mesh.materials[0].emissive = [4., 16., 8.];
+        mesh.materials[0].clearcoat = [0.5, 0.2];
+        let target = temp.path().join("bright.glb");
+        write(&target, &mesh)?;
+        let bytes = std::fs::read(&target)?;
+        let parsed = gltf::Gltf::from_slice(&bytes)?;
+        let mat = parsed.materials().next().unwrap();
+        assert_eq!(mat.emissive_factor(), [0.25, 1., 0.5]);
+        assert_eq!(mat.emissive_strength(), Some(16.));
+        assert!(parsed.extensions_used().any(|s| s == "KHR_materials_emissive_strength"));
+        let result = crate::import::load(&target)?;
+        assert_eq!(result.materials[0].emissive, mesh.materials[0].emissive);
+        assert_eq!(result.materials[0].clearcoat, mesh.materials[0].clearcoat);
+        Ok(())
+    }
 
     #[test]
     fn static_assets_round_trip_with_embedded_materials_without_overwriting() -> Result<()> {

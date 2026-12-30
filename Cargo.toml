@@ -13,7 +13,7 @@ bytemuck = { version = "1", features = ["derive"] }
 eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
 egui-wgpu = { version = "=0.31.1", default-features = false }
 glam = { version = "0.29.3", features = ["serde"] }
-gltf = { version = "1.4.1", default-features = false, features = ["utils", "names", "extensions", "KHR_materials_unlit"] }
+gltf = { version = "1.4.1", default-features = false, features = ["utils", "names", "extensions", "KHR_materials_unlit", "KHR_lights_punctual", "KHR_materials_emissive_strength"] }
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "hdr"] }
 pollster = "0.4"
 rfd = { version = "=0.15.4", default-features = false }

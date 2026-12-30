@@ -73,6 +73,8 @@ struct Match {
     #[serde(default)]
     compare_screen_space: bool,
     expect_ssr: Option<bool>,
+    #[serde(default)]
+    compare_moving_taa: bool,
 }
 
 fn sample_camera(frame: &Frame) -> Result<OrbitCamera> {
@@ -134,7 +136,7 @@ fn native_classroom_motion_capture() -> Result<()> {
         model.vertices.len() / 3, model.materials.len(), bounds);
     for warning in &model.warnings { eprintln!("GLB: {warning}"); }
 
-    let mut viewport = Viewport::new_capture(&state);
+    let mut viewport = if setup.compare_moving_taa {Viewport::new(&state)}else{Viewport::new_capture(&state)};
     viewport.show_grid = false;
     viewport.outdoor = false;
     viewport.screen_ambient_occlusion = false;
@@ -301,6 +303,44 @@ fn native_classroom_motion_capture() -> Result<()> {
         }
         viewport.display_grade=DisplayGrade::default();
     }
+    if setup.compare_moving_taa {
+        ensure!(setup.frames.len()>=2,"moving TAA requires two camera poses");
+        viewport.msaa4=false;
+        viewport.temporal_aa=true;
+        viewport.display_grade=DisplayGrade::default();
+        viewport.set_room_lighting(probes.clone());
+        viewport.set_scene_effects([(&spot,pose),(&sky,Mat4::IDENTITY)]);
+        viewport.apply_editor_show_flags(false,false,false,0,5);
+        let first=&setup.frames[0];
+        let last=&setup.frames[1];
+        ensure!((first.fov_y_deg-last.fov_y_deg).abs()<0.0001,"fixed FOV needed");
+        viewport.fov_deg=first.fov_y_deg;
+        let mut metrics=[0u64;2];
+        let mut reuse=[0usize;2];
+        for (i,moving) in [false,true].into_iter().enumerate() {
+            viewport.reprojected_taa=moving;
+            let mut images=Vec::new();
+            for frame in 0..16 {
+                let t=frame as f32/15.;
+                let cam=sample_camera(&Frame{eye:first.eye.lerp(last.eye,t),target:first.target.lerp(last.target,t),
+                    up:first.up.lerp(last.up,t),fov_y_deg:first.fov_y_deg})?;
+                viewport.render(size,&cam,&instances);
+                reuse[i]+=usize::from(viewport.camera_history.as_ref().is_some_and(|h|h.reused));
+                let mut rgba=Vec::new();
+                viewport.read_rgba(size,&mut staging,&mut rgba)?;
+                fs::write(output.join(format!("motion-{frame:04}-{}.rgba8",if moving{"reprojected"}else{"stationary"})),&rgba)?;
+                images.push(rgba);
+            }
+            for j in 4..images.len()-1 {
+                metrics[i]+=images[j-1].iter().zip(&images[j]).zip(&images[j+1]).enumerate().filter(|(k,_)|k%4!=3)
+                    .map(|(_,((&a,&b),&c))|(i32::from(a)-2*i32::from(b)+i32::from(c)).unsigned_abs() as u64).sum::<u64>();
+            }
+        }
+        eprintln!("Imported moving TAA old/new second differences {metrics:?}; history reuse {reuse:?}");
+        ensure!(metrics[0]>0 && reuse[1]>=12,"Imported motion did not exercise camera history (opaque scenes only)");
+        viewport.temporal_aa=false;
+        viewport.reprojected_taa=false;
+    }
     if setup.compare_spot_filter || setup.compare_soft_blockers {
         ensure!(!(setup.compare_spot_filter && setup.compare_soft_blockers), "Choose one shadow A/B");
         ensure!(if setup.compare_soft_blockers { setup.light.radius_m > 0. } else { setup.light.radius_m == 0. },
@@ -358,6 +398,7 @@ fn native_classroom_motion_capture() -> Result<()> {
         "compare_extended_bounces": setup.compare_extended_bounces,
         "compare_reflection_depth": setup.compare_reflection_depth,
         "compare_screen_space": setup.compare_screen_space,
+        "compare_moving_taa": setup.compare_moving_taa,
         "probe_visibility_disabled": setup.room_bake.as_ref().is_some_and(|r| r.disable_probe_visibility),
         "rust3d_spatial_diffuse": setup.room_bake.as_ref().is_some_and(|r| r.spatial_diffuse),
         "rust3d_baked_room_sky_strength": setup.room_bake.as_ref().map(|r| r.sky_strength),

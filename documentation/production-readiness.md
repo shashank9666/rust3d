@@ -706,3 +706,46 @@ history-based TAA, character-motion validation or UE5 parity. The larger
 remaining quality work is true temporal reprojection with rejection,
 physically sampled rough directions, dynamic offscreen coverage, and
 higher-density GI. Reference: [Epic anti-aliasing documentation](https://dev.epicgames.com/documentation/unreal-engine/anti-aliasing-and-upscaling-in-unreal-engine).
+
+### RN-05 / RN-11 follow-up: opt-in moving-camera TAA
+
+**Project Settings → Rendering → Default Viewport → Anti-Aliasing Method →
+Temporal AA (moving camera, experimental)**, or enable Temporal AA and its
+moving-camera option under Viewport Scalability / Visibility & Anti-Aliasing.
+Legacy projects retain their stationary four-sample mode. Hide the editor
+grid to use reprojection in the main viewport; insets/animation previews and
+movie export retain their previous sampling paths.
+
+The history pass reprojects current depth into the previous jittered camera,
+compares per-tap linear world depth, rejects disocclusion, clips history to
+the current 3x3 RGB range and resolves exposed HDR before lens/display effects.
+A conservative depth-tested mask rejects visible blended geometry and its
+one-pixel neighborhood, including the next frame's disocclusion. Static
+opaque sections still reuse history in scenes with glass. Authored camera
+cut markers, discontinuous timeline seeks, large camera jumps, actor/material
+or light changes, and incompatible render settings invalidate history.
+Skinned meshes, grid, lake/particle/rain modes fall back to stationary AA.
+There are no per-object motion vectors yet. SSR and post effects evaluate
+from the current depth and temporally resolved beauty; this is not a dedicated
+SSR history filter or temporal upscaler. Static views settle after eight
+samples; disabling frees history. Ping-pong HDR/R32F plus R8 mask cost 25
+bytes/pixel (~49.4 MiB at 1080p). One fullscreen pass/copy and an extra
+mask draw only when translucent sections exist; no GPU FPS claim yet.
+
+Native Quadro P1000: 20 moving-camera stripe frames reduced the sum of
+absolute temporal second differences from 4,468,320 to 1,585,296 (64.5%).
+History reused 19/20 frames. All 336 checked opaque and 336 checked glass
+background disocclusion pixels had zero red contamination. Explicit nearby
+cut, large cut and rigid actor change reset history; stationary AA, capture
+isolation and saved opt-in setting passed. The imported 16-frame matched
+camera paths reuse history on 15/16 frames in Classroom and Sponza. Total
+RGB second differences improve by 7.9% in Classroom and 1.2% in Sponza; the
+difference is a motion proxy, not an accuracy score. Initial Classroom
+fallback exposed four blend materials, motivating the rejection mask.
+Four raw comparison frames remain byte-identical with the mode off.
+See [measurements](../tools/environment-lighting/moving-taa-results.json)
+and the two `moving-taa-*.json` native capture inputs. 404 regressions passed.
+Remaining work includes per-object and skinned motion vectors, confidence
+for view-dependent shading, real performance measurement, camera cut tests
+through more interactive editor paths and production temporal filtering.
+Reference: [Epic temporal reconstruction](https://dev.epicgames.com/documentation/unreal-engine/temporal-super-resolution-in-unreal-engine).

@@ -2946,6 +2946,9 @@ impl SkinProgram {
     }
 }
 
+#[path = "viewport_camera_taa.rs"]
+mod viewport_camera_taa;
+
 #[path = "viewport_surface.rs"]
 mod viewport_surface;
 
@@ -2977,6 +2980,10 @@ pub struct Viewport {
     pub display_grade: DisplayGrade,
     pub(crate) focus_blur: Option<FocusBlur>,
     pub(crate) temporal_aa: bool,
+    pub(crate) reprojected_taa: bool,
+    camera_history: Option<viewport_camera_taa::History>,
+    previous_reprojected_taa: bool,
+    history_context: Option<(Option<usize>,Option<u32>,Option<u32>)>,
     pub(crate) msaa4: bool,
     msaa4_supported: bool,
     previous_msaa4: bool,
@@ -3683,6 +3690,10 @@ impl Viewport {
             focus_blur: None,
             last_focus_blur: None,
             temporal_aa: false,
+            reprojected_taa: false,
+            camera_history: None,
+            previous_reprojected_taa: false,
+            history_context:None,
             msaa4: false,
             msaa4_supported: viewport_msaa::supported(&state.adapter),
             previous_msaa4: false,
@@ -4371,8 +4382,22 @@ impl Viewport {
         Some((grade, dof, ao, self.previous_msaa4, self.previous_taa))
     }
 
+    /// Explicit edit/camera cut or discontinuous timeline seek, even if
+    /// camera poses are nearly identical. No history is shared across it.
+    pub(crate) fn set_camera_taa_context(&mut self,camera:Option<usize>,cut:Option<u32>,frame:Option<u32>) {
+        let changed=self.history_context.is_some_and(|(old_camera,old_cut,old_frame)| {
+            old_camera!=camera || old_cut!=cut || match (old_frame,frame) {
+                (Some(a),Some(b))=>b<a || b>a.saturating_add(1),
+                (None,None)=>false,
+                _=>true,
+            }
+        });
+        if changed && self.reprojected_taa {self.last_view=None;}
+        self.history_context=Some((camera,cut,frame));
+    }
+
     pub(crate) fn needs_aa_samples(&self) -> bool {
-        self.temporal_aa && (1..4).contains(&self.taa_samples)
+        self.temporal_aa && (1..if self.previous_reprojected_taa {8}else{4}).contains(&self.taa_samples)
     }
 
     pub(crate) fn render_temporal(
@@ -4527,9 +4552,30 @@ impl Viewport {
                 previous == self.scene_effects
             });
         let motion = motion.filter(|_| temporal.is_none() && !mode.diagnostic());
-        let taa = motion.is_none() && self.temporal_aa && self.texture.is_some() && temporal.is_none();
+        let temporal_enabled=motion.is_none() && self.temporal_aa && self.texture.is_some() && temporal.is_none();
+        // A camera-only reprojector must never pretend animated or blended
+        // geometry has static world positions. Fall back to stationary AA.
+        let reprojection=temporal_enabled && self.reprojected_taa && !movie_jitter && !msaa &&
+            !self.show_grid && !mode.diagnostic() && matches!(mode,ViewMode::Lit|ViewMode::Unlit) &&
+            lake_count==0 && self.particle_meshes.is_empty() && self.rain_mesh.is_none() &&
+            instances.iter().all(|item|item.mesh.skin.is_none());
+        let taa=temporal_enabled&&!reprojection;
+        let camera_compatible=self.last_view.is_some_and(|old| {
+            let prior=old.0.basis(config);
+            old.1==view.1 && old.2==view.2 && old.3==view.3 && old.4==view.4 &&
+            old.5==view.5 && old.6==view.6 && old.7==view.7 && old.8==view.8 &&
+            prior.back.dot(camera_basis.back)>0.995 &&
+            prior.eye.distance(camera_basis.eye)<(camera.distance*0.12).max(0.12) &&
+            (camera.distance-old.0.distance).abs()<old.0.distance.max(0.01)*0.15
+        });
+        let history_valid=reprojection && self.previous_reprojected_taa && size==self.target.size &&
+            camera_compatible && self.last_grade==Some(grade) && self.last_lut_revision==self.lut_revision &&
+            self.last_focus_blur==self.focus_blur && self.last_scene_effects==Some(self.scene_effects) &&
+            self.last_draw_distance==self.draw_distance &&
+            self.last_instances.iter().copied().eq(instances.iter().map(instance_key)) &&
+            self.camera_history.as_ref().is_some_and(|h|h.matches(size));
         let use_occlusion = self.occlusion_enabled
-            && !taa
+            && !temporal_enabled
             && temporal.is_none()
             && self.sensor_aspect.is_none()
             && mode != ViewMode::Wireframe
@@ -4546,11 +4592,12 @@ impl Viewport {
                 .occlusion
                 .as_ref()
                 .is_some_and(|o| !o.failed && o.grid.is_none() && o.pending.is_none());
-        if !taa || !self.previous_taa || !unchanged {
+        if !temporal_enabled || !self.previous_taa || !unchanged || reprojection!=self.previous_reprojected_taa {
             self.taa_samples = 0;
         }
-        if taa && self.taa_samples == 4
-            || !taa
+        let settled=if reprojection{8}else{4};
+        if temporal_enabled && self.taa_samples>=settled
+            || !temporal_enabled
                 && !self.previous_taa
                 && temporal.is_none()
                 // A live editor still animates when camera, scene time, or
@@ -4568,7 +4615,13 @@ impl Viewport {
             bloom_taps: if !linear_capture && grade.bloom > 0. { grade.bloom_taps } else { 0 },
             ..ViewportWork::default()
         };
-        self.previous_taa = taa;
+        self.previous_taa = temporal_enabled;
+        self.previous_reprojected_taa=reprojection;
+        if reprojection {
+            if self.camera_history.as_ref().is_none_or(|h|!h.matches(size)) {
+                self.camera_history=Some(viewport_camera_taa::History::new(device,size,&self.lake_camera_layout));
+            }
+        } else {self.camera_history=None;}
         self.previous_msaa4 = msaa;
         if msaa {
             let scene = self.multisampled_scene.get_or_insert_with(|| {
@@ -4656,7 +4709,11 @@ impl Viewport {
         let basis = camera.basis(config);
         let ortho = config.projection.is_orthographic();
         let mut view_projection = basis.view_projection(aspect, config);
-        let jitter = if taa {
+        let jitter = if reprojection {
+            if history_valid {
+                export_pixel_offset(self.camera_history.as_ref().unwrap().phase,8)
+            } else {Some([0.,0.])}
+        } else if taa {
             // Editor history is stationary only and resets on view or scene changes.
             Some([[0., 0.], [-0.375, -0.250], [0.375, -0.125], [0., 0.375]][self.taa_samples])
         } else if movie_jitter {
@@ -5020,6 +5077,12 @@ impl Viewport {
                 self.last_used_velocity_blur = true;
             }
         }
+        if reprojection {
+            self.camera_history.as_mut().unwrap().encode(device,queue,&mut encoder,&self.target,
+                viewport_camera_taa::Camera{vp:view_projection,eye:basis.eye,forward:-basis.back,
+                    vertical_half:basis.vertical_half,ortho},gate,history_valid,
+                    &self.camera_group,&self.instance_buffer,instances);
+        }
         let focus = self.focus_blur.filter(|_| !ortho && !mode.diagnostic());
         let display_values: DisplayValues = [
             [
@@ -5147,9 +5210,9 @@ impl Viewport {
         self.last_lut_revision = self.lut_revision;
         self.last_finish_frame = self.finish_frame;
         self.last_focus_blur = self.focus_blur;
-        self.last_view = (taa || temporal.is_none()).then_some(view);
+        self.last_view = (temporal_enabled || temporal.is_none()).then_some(view);
         self.last_draw_distance = self.draw_distance;
-        self.taa_samples += usize::from(taa);
+        self.taa_samples += usize::from(temporal_enabled);
         self.last_scene_effects = Some(self.scene_effects);
         self.last_instances.clear();
         self.last_instances
@@ -7983,6 +8046,145 @@ mod tests {
             assert_eq!((culled_draws, culled_triangles), (expected, u64::from(expected)));
             eprintln!("Section culling x={x}: {all_draws} -> {culled_draws} draws, identical pixels.");
         }
+    }
+
+    #[test]
+    #[ignore = "requires native GPU; camera-only history, disocclusion, cut and actor change"]
+    fn moving_camera_taa_reprojects_static_geometry_and_rejects_changes() -> anyhow::Result<()> {
+        let state=gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        eprintln!("Camera TAA adapter: {:?}",state.adapter.get_info());
+        let mut view=Viewport::new(&state);
+        view.show_grid=false;
+        view.unlit=true;
+        view.temporal_aa=true;
+        view.near_clip=Some(0.05);
+        view.far_clip=Some(40.);
+        let size=[128,96];
+        let camera=OrbitCamera{target:Vec3::ZERO,distance:4.,yaw:0.,pitch:0.,roll:0.};
+        let mut stripes=Mesh::default();
+        for i in 0..160 {
+            let x=-2.+i as f32*0.025;
+            let w=x+0.025;
+            let color=if i%2==0{[0.85;3]}else{[0.05;3]};
+            stripes.vertices.extend([[x,-1.8,0.],[w,-1.8,0.],[w,1.8,0.],[x,-1.8,0.],[w,1.8,0.],[x,1.8,0.]]
+                .map(|position|Vertex{position,normal:[0.,0.,1.],color}));
+        }
+        let stripes=view.upload(&stripes);
+        let capture=|v:&mut Viewport,cam:&OrbitCamera,instances:&[Instance<'_>]|->anyhow::Result<Vec<u8>>{
+            v.render(size,cam,instances);
+            let mut buf=Vec::new();v.read_rgba(size,&mut None,&mut buf)?;Ok(buf)
+        };
+        let stripe_inst=[Instance{mesh:&stripes,transform:Mat4::IDENTITY,selected:false}];
+        let mut metric=[0u64;2];
+        for (i,moving) in [false,true].into_iter().enumerate() {
+            view.reprojected_taa=moving;
+            let mut frames=Vec::new();
+            let mut reused=0;
+            for frame in 0..20 {
+                let cam=OrbitCamera{target:Vec3::X*(frame as f32*0.006-0.06),..camera};
+                frames.push(capture(&mut view,&cam,&stripe_inst)?);
+                if view.camera_history.as_ref().is_some_and(|h|h.reused){reused+=1;}
+            }
+            eprintln!("Camera TAA mode {moving} reused {reused} / 20 frames");
+            assert_eq!(reused,if moving{19}else{0});
+            for y in 24..72 {for x in 24..104 {
+                let k=(y*size[0] as usize+x)*4;
+                for j in 5..frames.len()-1 {
+                    metric[i]+=(i32::from(frames[j-1][k])-2*i32::from(frames[j][k])+i32::from(frames[j+1][k])).unsigned_abs() as u64;
+                }
+            }}
+        }
+        eprintln!("Camera TAA stripe temporal second difference old/new {metric:?}");
+        assert!(metric[0]>1000 && metric[1]*100<metric[0]*70,"moving camera did not reduce shimmer");
+        for _ in 0..9 {let _=capture(&mut view,&camera,&stripe_inst)?;}
+        assert_eq!(view.taa_samples,8);
+        assert!(!view.needs_aa_samples() && view.work.reused,"new static history must settle");
+        view.set_camera_taa_context(Some(0),Some(0),Some(10));
+        let _=capture(&mut view,&camera,&stripe_inst)?;
+        view.set_camera_taa_context(Some(0),Some(11),Some(11));
+        let near_cut=OrbitCamera{target:Vec3::X*0.002,..camera};
+        let _=capture(&mut view,&near_cut,&stripe_inst)?;
+        assert!(!view.camera_history.as_ref().unwrap().reused,"explicit nearby cut reused history");
+        // A large cut never reuses the old camera. Its first sample must match a clean render.
+        let cut=OrbitCamera{yaw:0.75,..camera};
+        let after_cut=capture(&mut view,&cut,&stripe_inst)?;
+        assert!(!view.camera_history.as_ref().unwrap().reused);
+        view.temporal_aa=false;
+        let direct=capture(&mut view,&cut,&stripe_inst)?;
+        assert_eq!(after_cut,direct,"cut inherited old pixels");
+        assert!(view.camera_history.is_none(),"disabled camera TAA must release history");
+        // A changed instance transform invalidates camera-only history.
+        view.temporal_aa=true;
+        let _=capture(&mut view,&camera,&stripe_inst)?;
+        let _=capture(&mut view,&OrbitCamera{target:Vec3::X*0.01,..camera},&stripe_inst)?;
+        let moved=[Instance{mesh:&stripes,transform:Mat4::from_translation(Vec3::X*0.2),selected:false}];
+        let after_move=capture(&mut view,&camera,&moved)?;
+        assert!(!view.camera_history.as_ref().unwrap().reused);
+        view.temporal_aa=false;
+        assert_eq!(after_move,capture(&mut view,&camera,&moved)?);
+        // Exports do not consume ordinary live-camera history.
+        let mut export=Viewport::new_capture(&state);
+        export.show_grid=false;export.unlit=true;export.near_clip=Some(0.05);export.far_clip=Some(40.);
+        let e0=capture(&mut export,&camera,&stripe_inst)?;
+        export.temporal_aa=true;export.reprojected_taa=true;
+        let e1=capture(&mut export,&camera,&stripe_inst)?;
+        assert_eq!(e0,e1);
+        assert!(export.camera_history.is_none());
+        // Camera translation reveals a deeper green wall from behind a red
+        // foreground card. A per-tap depth comparison must reject the card.
+        let square=|z:f32,w:f32,c:[f32;3]|Mesh{vertices:[[-w,-2.,z],[w,-2.,z],[w,2.,z],[-w,-2.,z],[w,2.,z],[-w,2.,z]]
+            .map(|position|Vertex{position,normal:[0.,0.,1.],color:c}).to_vec(),..Default::default()};
+        let back=view.upload(&square(0.,2.,[0.,0.8,0.]));
+        let front=view.upload(&square(2.5,0.35,[0.9,0.,0.]));
+        let layers=[&back,&front].map(|mesh|Instance{mesh,transform:Mat4::IDENTITY,selected:false});
+        view.temporal_aa=true;
+        let _=capture(&mut view,&camera,&layers)?;
+        let pan=OrbitCamera{target:Vec3::X*0.10,..camera};
+        let on=capture(&mut view,&pan,&layers)?;
+        assert!(view.camera_history.as_ref().unwrap().reused);
+        view.temporal_aa=false;
+        let prior=capture(&mut view,&camera,&layers)?;
+        let current=capture(&mut view,&pan,&layers)?;
+        let mut count=0;let mut contaminated=0;
+        for y in 20..76 {for x in 2..size[0]-2 {
+            let k=((y*size[0]+x)*4) as usize;
+            if prior[k]>180 && (k-8..=k+8).step_by(4).all(|p|current[p]<3 && current[p+1]>180) {
+                count+=1;contaminated+=usize::from(on[k]>3);
+            }
+        }}
+        eprintln!("Camera TAA disocclusion {count} pixels, red contamination {contaminated}");
+        assert!(count>30 && contaminated==0);
+        // Transparent pixels have no reliable single depth. On a static
+        // glass layer the scene should still reuse opaque history, while
+        // newly uncovered background does not inherit glass tint.
+        let mut glass_data=square(2.5,0.35,[1.;3]);
+        glass_data.uvs=vec![TexCoords::default();6];
+        glass_data.primitives=vec![crate::mesh::Primitive{first:0,count:6,material:0}];
+        glass_data.materials=vec![crate::mesh::Material{name:"translucent test".into(),base_color:[0.9,0.,0.,0.9],
+            metallic:0.,roughness:0.5,clearcoat:[0.;2],base_color_texture:None,metal_rough_texture:None,
+            normal_texture:None,normal_scale:1.,uv_tiling:[1.;2],alpha_cutoff:None,alpha_blend:true,
+            emissive:[0.;3],emissive_texture:None,occlusion_strength:0.,occlusion_texture:None,unlit:true}];
+        let glass=view.upload(&glass_data);
+        let transparent_layers=[&back,&glass].map(|mesh|Instance{mesh,transform:Mat4::IDENTITY,selected:false});
+        view.temporal_aa=true;
+        let _=capture(&mut view,&camera,&transparent_layers)?;
+        let glass_on=capture(&mut view,&pan,&transparent_layers)?;
+        assert!(view.camera_history.as_ref().unwrap().reused,"glass must not disable opaque history");
+        view.temporal_aa=false;
+        let glass_prior=capture(&mut view,&camera,&transparent_layers)?;
+        let glass_current=capture(&mut view,&pan,&transparent_layers)?;
+        let mut glass_count=0;
+        let mut glass_ghost=0;
+        for y in 20..76 {for x in 2..size[0]-2 {
+            let k=((y*size[0]+x)*4) as usize;
+            if glass_prior[k]>180 && (k-8..=k+8).step_by(4).all(|p|glass_current[p]<3 && glass_current[p+1]>180) {
+                glass_count+=1;glass_ghost+=usize::from(glass_on[k]>3);
+            }
+        }}
+        eprintln!("Camera TAA glass disocclusion {glass_count} pixels, red contamination {glass_ghost}");
+        assert!(glass_count>30 && glass_ghost==0);
+
+        Ok(())
     }
 
     #[test]

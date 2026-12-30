@@ -1,0 +1,67 @@
+{
+  "adapter": "NVIDIA Quadro P1000 Vulkan 582.99",
+  "feature": "Opt-in main viewport camera-only TAA with local disocclusion and translucent mask rejection",
+  "analytic": {
+    "resolution": [
+      128,
+      96
+    ],
+    "frames": 20,
+    "history_reuses": [
+      0,
+      19
+    ],
+    "stripe_temporal_second_difference_stationary_reprojected": [
+      4468320,
+      1585296
+    ],
+    "opaque_disocclusion_pixels": 336,
+    "opaque_red_contamination": 0,
+    "translucent_disocclusion_pixels": 336,
+    "translucent_red_contamination": 0,
+    "explicit_near_cut_reset": true,
+    "large_cut_matches_clean": true,
+    "actor_transform_reset_matches_clean": true,
+    "static_settle_frames": 8,
+    "disabled_releases_history": true,
+    "capture_independent": true
+  },
+  "imported": {
+    "resolution": [
+      480,
+      270
+    ],
+    "frames": 16,
+    "msaa": 1,
+    "history_reuse_stationary_reprojected": {
+      "classroom": [
+        0,
+        15
+      ],
+      "sponza": [
+        0,
+        15
+      ]
+    },
+    "rgb_temporal_second_difference_stationary_reprojected": {
+      "classroom": [
+        78955007,
+        72731222
+      ],
+      "sponza": [
+        38925780,
+        38459125
+      ]
+    },
+    "raw_hdr_frames_equal_to_previous_revision": 4,
+    "notes": "Identical interpolated camera poses and authored light, no asset edits; second difference is movement/aliasing proxy, not perceptual image accuracy. Classroom contains four alpha-blended materials and uses translucent rejection mask."
+  },
+  "cost": {
+    "history_and_mask_bytes_per_pixel": 25,
+    "additional_fullscreen_passes": 1,
+    "additional_copy_per_frame": 1,
+    "translucent_mask_pass_only_when_blend_present": true,
+    "realtime_fps_unmeasured": true
+  },
+  "limits": "Main viewport only. Camera movement with static rigid geometry; animated meshes, actor transform changes and large cuts reset/fall back. No per-object/skinned motion vectors, sky accumulation, temporal upscale or SSR-specific history. Grid/unsupported lake/particle/rain modes use stationary AA. Movie export unaffected."
+}

@@ -17,6 +17,8 @@ struct Defaults {
     realtime: bool,
     temporal_aa: bool,
     #[serde(default, skip_serializing_if = "disabled")]
+    reprojected_taa: bool,
+    #[serde(default, skip_serializing_if = "disabled")]
     msaa4: bool,
     #[serde(default)]
     edge_aa: bool,
@@ -81,6 +83,7 @@ impl Default for Defaults {
         Self {
             realtime: true,
             temporal_aa: false,
+            reprojected_taa:false,
             msaa4: false,
             edge_aa: false,
             fxaa: false,
@@ -141,6 +144,7 @@ impl Defaults {
             !(self.msaa4 && (self.temporal_aa || self.edge_aa || self.fxaa)),
             "Hardware MSAA cannot be combined with the other viewport AA modes"
         );
+        ensure!(!self.reprojected_taa || self.temporal_aa,"Moving camera TAA requires temporal AA");
         ensure!(
             !(self.temporal_aa && self.occlusion),
             "Stationary AA and occlusion cannot run together"
@@ -330,6 +334,7 @@ impl Editor {
         let performance = &mut self.chrome.performance;
         performance.realtime = values.realtime;
         performance.temporal_aa = values.temporal_aa;
+        performance.reprojected_taa=values.reprojected_taa;
         performance.msaa4 = values.msaa4 && self.gpu.hardware_msaa_supported();
         performance.edge_aa = values.edge_aa;
         performance.fxaa = values.fxaa;
@@ -789,24 +794,27 @@ fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
                         "Anti-Aliasing Method",
                         "temporal_aa",
                         |ui: &mut egui::Ui| {
-                            let old = if v.msaa4 { 2 } else { u8::from(v.temporal_aa) };
+                            let old = if v.msaa4 {2}else if v.temporal_aa && v.reprojected_taa{3}else{u8::from(v.temporal_aa)};
                             let mut aa = old;
                             egui::ComboBox::from_id_salt("ps-aa")
                                 .selected_text(match aa {
                                     2 if !msaa4_supported => "4× Hardware MSAA (unavailable)",
                                     2 => "4× Hardware MSAA",
                                     1 => "Temporal AA (stationary)",
+                                    3 => "Temporal AA (moving camera, experimental)",
                                     _ => "None",
                                 })
                                 .show_ui(ui, |ui| {
                                     ui.selectable_value(&mut aa, 0, "None");
                                     ui.selectable_value(&mut aa, 1, "Temporal AA (stationary)");
+                                    ui.selectable_value(&mut aa, 3, "Temporal AA (moving camera, experimental)");
                                     ui.add_enabled_ui(msaa4_supported, |ui| {
                                         ui.selectable_value(&mut aa, 2, "4× Hardware MSAA");
                                     });
                                 });
                             if aa != old {
-                                v.temporal_aa = aa == 1;
+                                v.temporal_aa = aa == 1 || aa == 3;
+                                v.reprojected_taa=aa==3;
                                 v.msaa4 = aa == 2;
                                 if v.temporal_aa {
                                     v.occlusion = false;
@@ -1124,6 +1132,22 @@ fn post_project_defaults_round_trip_and_allow_camera_overrides() -> Result<()> {
     values.exposure_min_ev = 4.;
     assert!(values.write(&path, true).is_err());
     assert_eq!(Defaults::read(File::open(path)?)?, saved);
+    Ok(())
+}
+
+#[test]
+fn moving_camera_taa_preference_round_trips_and_is_opt_in() -> Result<()> {
+    let legacy=serde_json::to_value(Defaults::default())?;
+    assert!(legacy.get("reprojected_taa").is_none());
+    let mut saved:Defaults=serde_json::from_value(legacy)?;
+    assert!(!saved.reprojected_taa);
+    saved.reprojected_taa=true;
+    assert!(saved.validate().is_err());
+    saved.temporal_aa=true;
+    let dir=tempfile::tempdir()?;
+    let path=dir.path().join(FILE);
+    saved.write(&path,false)?;
+    assert_eq!(Defaults::read(File::open(path)?)?,saved);
     Ok(())
 }
 

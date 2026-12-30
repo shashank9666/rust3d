@@ -356,6 +356,7 @@ impl Editor {
         preview.screen_ambient_occlusion = post_show.ambient_occlusion;
         preview.finish_frame = self.transport.frame();
         preview.temporal_aa = performance.temporal_aa;
+                    preview.reprojected_taa=false;
         preview.msaa4 = performance.msaa4;
         preview.focus_blur = focus_blur;
         preview.particle_time = self.transport.frame() as f32 / project.sequence.fps.max(1) as f32;

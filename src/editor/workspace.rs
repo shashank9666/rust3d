@@ -131,6 +131,7 @@ impl MaterialQuality {
 pub(super) struct Performance {
     pub(super) realtime: bool,
     pub(super) temporal_aa: bool,
+    pub(super) reprojected_taa: bool,
     pub(super) edge_aa: bool,
     pub(super) fxaa: bool,
     pub(super) msaa4: bool,
@@ -152,6 +153,7 @@ impl Default for Performance {
         Self {
             realtime: true,
             temporal_aa: false,
+            reprojected_taa: false,
             edge_aa: false,
             fxaa: false,
             msaa4: false,
@@ -195,6 +197,7 @@ impl Performance {
             self.edge_aa = false;
             self.fxaa = false;
             self.temporal_aa = false;
+            self.reprojected_taa=false;
         }
     }
 
@@ -218,6 +221,7 @@ impl Performance {
     fn set_aa_tier(&mut self, tier: u8) {
         self.msaa4 = false;
         self.temporal_aa = tier >= 4;
+        self.reprojected_taa=false;
         self.edge_aa = matches!(tier, 2 | 4);
         self.fxaa = matches!(tier, 3 | 5);
     }
@@ -995,6 +999,9 @@ impl Editor {
             ui.menu_button("Visibility & Anti-Aliasing", |ui| {
                 ui.checkbox(&mut settings.temporal_aa, "Temporal AA (stationary)");
                 ui.weak("Accumulates four jittered samples while the view is still.");
+                ui.add_enabled(settings.temporal_aa && !settings.msaa4,
+                    egui::Checkbox::new(&mut settings.reprojected_taa,"Moving-camera TAA (experimental)"))
+                    .on_hover_text("Camera reprojection on static meshes; hide the editor grid. Transparent surfaces reject history; skinned and unsupported scenes fall back to stationary AA.");
                 settings.draw_msaa_toggle(ui, true);
                 ui.add_enabled_ui(!settings.msaa4, |ui| {
                     spatial_aa_picker(ui, &mut settings.edge_aa, &mut settings.fxaa);
@@ -3089,6 +3096,7 @@ impl Editor {
         if defaults.clicked() {
             self.chrome.show = Default::default();
             self.chrome.performance.temporal_aa = false;
+            self.chrome.performance.reprojected_taa=false;
             self.chrome.performance.edge_aa = false;
             self.chrome.performance.fxaa = false;
             self.settings.show_grid = None;

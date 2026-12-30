@@ -302,3 +302,5 @@ rust3d --mrq "E:\Projects\Classroom\render.mrq.json" --resume-frames "E:\Project
 ```
 
 The bake uses the saved level, existing static-light rules, and a graphics adapter to construct the same editor scene and cache fingerprint. It writes only the derived room-lighting cache, not the scene manifest. A missing room or invalid volume returns an error instead of silently delivering an unbaked scene. Rerun after changing the geometry, lights, or room volumes. For an A/B comparison, use distinct output destinations so frames from different lighting states are not combined.
+
+**Moving-camera TAA (experimental)** is an opt-in viewport method under Project Settings → Rendering → Default Viewport, or Visibility & Anti-Aliasing after enabling Temporal AA. Hide the grid. It reprojects static geometry using camera motion and depth, rejects visible blended surfaces, resets at camera cuts/scene changes, and falls back to stationary AA for skinned or unsupported scenes. It does not change movie render AA. See the production checklist for measured quality and limits.

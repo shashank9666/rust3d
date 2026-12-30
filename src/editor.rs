@@ -3314,6 +3314,7 @@ impl Editor {
                 self.gpu.material_quality = performance.material as u8;
                 self.gpu.realtime = performance.realtime;
                 self.gpu.temporal_aa = performance.temporal_aa;
+                self.gpu.reprojected_taa=performance.reprojected_taa;
                 self.gpu.msaa4 = performance.msaa4;
                 self.gpu.occlusion_enabled = performance.occlusion_enabled;
                 self.gpu.set_gpu_instancing(performance.gpu_instancing);
@@ -3326,6 +3327,12 @@ impl Editor {
                 let px = performance.scaled(px);
                 self.refresh_modeling_preview();
                 self.prepare_asset_modes(self.modes.active == modes::EditorMode::Fracture);
+                let context_camera=self.active_camera_index();
+                let context_frame=self.show_sequencer.then_some(self.transport.frame());
+                let context_cut=if self.follow_camera_cuts {
+                    self.project.sequence.camera_cuts().range(..=self.transport.frame()).next_back().map(|(&frame,_)|frame)
+                }else{None};
+                self.gpu.set_camera_taa_context(context_camera,context_cut,context_frame);
                 let (mut view_camera, config, camera_settings) = self.displayed_camera();
                 self.apply_live_shake_preview(ctx, &mut view_camera);
                 let fallback_ev = self.viewport_exposure_ev();
@@ -3635,6 +3642,7 @@ impl Editor {
                     preview.screen_ambient_occlusion = post_show.ambient_occlusion;
                     preview.finish_frame = self.gpu.finish_frame;
                     preview.temporal_aa = performance.temporal_aa;
+                    preview.reprojected_taa=false;
                     preview.msaa4 = performance.msaa4;
                     preview.focus_blur = preview_dof.then(|| lens_settings.focus_blur()).flatten();
                     preview.sensor_aspect = lens_settings

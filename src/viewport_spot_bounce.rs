@@ -12,6 +12,8 @@ pub(super) struct SpotBounce {
     pass:Option<viewport_surface::Pass>,
     previous:Option<Mat4>,
     active:bool,
+    #[cfg(test)] pub(super) force_depth_veto:bool,
+    #[cfg(test)] pub(super) complete_visibility:bool,
     casters:Vec<(u64,Mat4)>,
 }
 impl SpotBounce {
@@ -20,6 +22,8 @@ impl SpotBounce {
             usage:wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::UNIFORM,mapped_at_creation:false});
         Self{target:viewport_surface::Target::new(device,[1,1],[EDGE,EDGE]),
             params:buffer("spot bounce transport",PARAM_BYTES),bvh:viewport_spot_bvh::Cache::new(device),camera:buffer("spot bounce capture projection",144),
+            #[cfg(test)] force_depth_veto:false,
+            #[cfg(test)] complete_visibility:false,
             pass:None,previous:None,active:false,casters:Vec::new()}
     }
     pub(super) fn prepare(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,
@@ -43,7 +47,19 @@ impl SpotBounce {
         let world_lamp=Vec3::from_array(light.position_kind[..3].try_into().unwrap());
         let (count,dirty)=self.bvh.prepare(device,queue,instances,world_lamp,view.inverse(),&mut params[13..]);
         params[12][0]=count as f32;
-        params[12][1]=f32::from(dense_sources);
+        // 0 = standard; 1 = dense with depth fallback; 2 = dense with
+        // every rigid opaque instance represented in the triangle atlas.
+        // A partially covered mesh (including masked faces) is not enough.
+        let covered = dense_sources && count > 0 && count == instances.len()
+            && instances.iter().all(|item| {
+                let m = item.mesh;
+                m.surface == 0. && m.bounce_triangles.len() * 3 == m.count as usize
+            });
+        #[cfg(test)]
+        let covered = covered && !self.force_depth_veto;
+        #[cfg(test)]
+        { self.complete_visibility = covered; }
+        params[12][1]=if covered { 2. } else { f32::from(dense_sources) };
         params[12][2]=if dense_sources {source_phase as f32} else {0.};
         params[12][3]=f32::from(repair);
         queue.write_buffer(&self.params,0,bytemuck::cast_slice(&params));

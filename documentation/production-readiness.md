@@ -1294,3 +1294,27 @@ fell 69.8% and 81.9%. Every return pose matched its first render and all
 72 control files matched across the two experiments. These small absolute
 errors measure reconstruction only. No inference about P1000 cost or
 motion artifacts shared by the full-resolution path.
+
+### RN-03: remove false depth vetoes on dense rigid-mesh bounce
+
+The five-step camera and light depth tests could reject valid indirect
+paths merely because something lay in front of a point along the path.
+For Dense Sources, when the atlas covers all submitted instances and their
+opaque triangles, test the actual receiver-to-source segment instead.
+Keep the prior conservative depth checks when the atlas is partial,
+including masked/deformed/over-budget cases or landscape surfaces. This
+does not change the direct light, exposure, default 16-source setting,
+or traversal budget. Traversal still fails closed on budget exhaustion.
+Bypassing early depth rejection can cost extra BVH work.
+
+A controlled 200×128 Vulkan test placed an opaque strip in front of a
+projected segment without touching it. The 16-pixel patch had a summed
+red increment of 80 with no blocker, 0 under the old veto, and 80 with
+complete visibility. A strip actually crossing the ray bundle reduced
+it to 0. Omitting the strip from the atlas explicitly retained the legacy
+fallback. On 800×450 viewport pairs using the motion-test presets, the
+inspection pass changed by more than two codes at 5,101 Playset and 8,258
+Sponza pixels, but the ordinary Lit view changed by that amount at only
+0 and 36 pixels respectively. Inspection gain is 32×; this is local
+visibility correction, not a large global lighting change. Recheck GPU
+cost and real-world thin blockers before recommending this for gameplay.

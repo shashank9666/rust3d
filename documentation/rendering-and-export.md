@@ -83,7 +83,10 @@ spotlight with light-space surface capture, so some bounce can come from
 outside the camera. It is deliberately disabled when a room lighting bake
 is active. Opaque rigid mesh primitives receive bounded software BVH segment tests
 (up to one million unique triangles and 64 instances). Masked, deformed
-and over-budget geometry still use incomplete depth evidence. The atlas
+and over-budget geometry still use incomplete depth evidence. With
+Dense Sources and complete rigid opaque coverage, an object visible
+in front of a light path no longer blocks it unless the path intersects
+geometry. Incomplete coverage retains the conservative depth fallback. The atlas
 is cached across camera changes and rigid transforms and released from GPU
 memory when disabled; CPU geometry and packed cache are retained for reuse.
 At present the feature has a substantial render-time cost on a P1000,

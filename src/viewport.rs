@@ -1860,6 +1860,10 @@ fn spot_bvh_visible(center:vec3<f32>,source:vec3<f32>)->bool{
     return true;
 }
 fn spot_segment_visible(center:vec3<f32>,source:vec3<f32>,footprint:f32)->bool {
+    // A surface between the camera and a ray sample is not necessarily
+    // between the reflector and receiver. Trust bounded triangle visibility
+    // when complete; missing geometry still needs the conservative veto.
+    if spot_bounce.occluders.y>1.5 {return spot_bvh_visible(center,source);}
     // Reject supported depth blockers before the more expensive BVH.
     for(var j=1;j<=5;j+=1){
         let p=mix(center,source,f32(j)/6.);
@@ -9297,6 +9301,40 @@ mod tests {
         let restored = capture(&mut v,&red,None,8.,1.,1,false)?;
         assert!(restored != isolated, "inspection reused as beauty");
         assert!(export == capture(&mut v,&red,None,8.,1.,4,false)?, "inspection leaked into movie");
+        // A thin reflector and a black strip in front of the projected
+        // segment. The strip does not intersect any segment to the central
+        // patch. Moving it into the segment should block that patch.
+        let narrow = v.upload(&quad([[-2.45,-1.3,1.29],[-2.45,-1.3,1.41],
+            [-2.45,1.3,1.41],[-2.45,1.3,1.29]], [1.,0.,0.],[0.9,0.,0.]));
+        let strip = |z| quad([[-1.25,-0.8,z],[-1.15,-0.8,z],[-1.15,0.8,z],[-1.25,0.8,z]],
+            [0.,0.,1.],[0.;3]);
+        let near = v.upload(&strip(0.765));
+        let cross = v.upload(&strip(0.66));
+        let patch = |v: &mut Viewport, blocker: Option<&GpuMesh>| -> anyhow::Result<u64> {
+            let dark = capture(v,&narrow,blocker,8.,0.,1,false)?;
+            let lit = capture(v,&narrow,blocker,8.,1.,1,false)?;
+            let mut sum = 0;
+            for y in 60..68 { for x in 99..101 {
+                let k=(y*200+x)*4;
+                sum += u64::from(lit[k].saturating_sub(dark[k]));
+            }}
+            Ok(sum)
+        };
+        v.display_grade.spot_bounce_full_res=true;
+        let clear = patch(&mut v,None)?;
+        v.target.spot.force_depth_veto=true;
+        let old = patch(&mut v,Some(&near))?;
+        v.target.spot.force_depth_veto=false;
+        let foreground = patch(&mut v,Some(&near))?;
+        assert!(v.target.spot.complete_visibility);
+        let blocked = patch(&mut v,Some(&cross))?;
+        eprintln!("Indirect red patch: clear {clear}, legacy {old}, foreground {foreground}, intersecting {blocked}");
+        assert!(clear>0 && old<foreground && foreground==clear && blocked*4<clear);
+        let mut incomplete = v.upload(&strip(0.765));
+        incomplete.bounce_triangles = std::sync::Arc::from([]);
+        assert_eq!(patch(&mut v,Some(&incomplete))?, old);
+        assert!(!v.target.spot.complete_visibility);
+        v.display_grade.spot_bounce_full_res=false;
         let mut source_sums = [0u64; 2];
         for y in [0.035, 0.055, 0.075, 0.095] {
             let strip = v.upload(&quad([

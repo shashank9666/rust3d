@@ -887,3 +887,46 @@ ray-traced reflection. Contact-only motion, more error cases, real
 frame-time/VRAM measurement and dynamic reflection/GI history remain open.
 
 Reference: [Epic shadowing](https://dev.epicgames.com/documentation/unreal-engine/shadowing-in-unreal-engine) and [temporal reconstruction](https://dev.epicgames.com/documentation/unreal-engine/temporal-super-resolution-in-unreal-engine).
+
+
+### RN-11 follow-up: reactive reflected-source radiance in animated TAA
+
+Screen-space reflection rays now read both the current linear HDR beauty and
+its reprojected resolve when animated geometry has changed. The previous
+color estimate corresponds to visible source geometry, not to the reflected
+ray's motion; stale source color could smear or dim moving reflections.
+After the existing depth-plane acceptance, each radiance tap compares the
+relative RGB difference and blends toward the current source between 4% and
+20% disagreement, with an 85% cap. The cap preserves some AA: an uncapped
+version increased temporal second differences beyond fresh 1x shading.
+The gate uses transform/mesh revisions and an eight-render settling tail;
+static camera motion, stationary AA, MSAA, movie export and SSR-off behavior
+retain their existing paths. No additional full-resolution texture, ray or
+geometry pass is required: the current HDR target remains available until
+the display pass reads the existing resolved history, then the normal
+history-to-HDR copy runs. This is a reactive source-tap filter, not a
+standalone reprojected reflection buffer or an off-screen ray tracer.
+
+On Quadro P1000 Vulkan, 20 matched frames at 200x120 (819 analytic reflected
+pixels, fixed camera, independently moving striped source), red-channel
+absolute error against fresh same-engine shading fell 157,783 to 30,015
+(81.0%) for a mirror, and 47,650 to 6,689 (86.0%) for a rough receiver.
+Temporal second difference remained below unfiltered direct shading
+(263,286 vs 289,345 mirror and 172,368 vs 181,844 rough), but higher than
+the excessively smoothed legacy history; this is an accuracy/stability
+tradeoff, not a claim to eliminate shimmer. The existing SSR different-depth
+edge test continued to show zero green contamination in preview and movie.
+
+In Classroom and Sponza, unchanged imported assets and lighting were
+rendered with an independently moving test source and polished witness.
+16 frames each, 480x270; 3,183 and 1,340 analytic reflection pixels:
+absolute red-channel error fell 246,758 to 45,818 (81.4%) and 165,032 to
+30,883 (81.3%). Both temporal second differences remained below fresh 1x
+shading. All 32 camera-only baseline frames and four scene-linear TAA-off
+frames matched byte-for-byte; eight SSR-off dynamic frames and eight
+SSR-on raw HDR dynamic frames also matched legacy TAA exactly. These are
+controlled reflection witnesses, not claims for the original classroom
+material's reflection accuracy. [Measurements](../tools/environment-lighting/reflection-taa-results.json).
+RN-11 remains open for true rough-direction integration, reflection hit
+motion/disocclusion history, dynamic offscreen geometry and frame time.
+Reference: [Epic reflection controls](https://dev.epicgames.com/documentation/unreal-engine/post-process-effects-in-unreal-engine#reflections).

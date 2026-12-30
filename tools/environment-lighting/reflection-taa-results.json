@@ -1,0 +1,75 @@
+{
+  "adapter": "Quadro P1000 Vulkan 582.99",
+  "method": "Fixed camera, independently moving striped source. Sum absolute red-channel display errors in analytic reflected receiver mask compared to current-frame same-engine unjittered 1x shading. Temporal second differences are fresh/legacy/reactive. These are not path-traced ground truth.",
+  "controlled": {
+    "size": [
+      200,
+      120
+    ],
+    "frames": 20,
+    "pixels": 819,
+    "mirror": {
+      "error_legacy_reactive": [
+        157783,
+        30015
+      ],
+      "temporal_second_diff": [
+        289345,
+        80820,
+        263286
+      ]
+    },
+    "rough": {
+      "error_legacy_reactive": [
+        47650,
+        6689
+      ],
+      "temporal_second_diff": [
+        181844,
+        44317,
+        172368
+      ]
+    },
+    "different_depth_edge_contaminated_pixels": 0
+  },
+  "imported": {
+    "size": [
+      480,
+      270
+    ],
+    "frames": 16,
+    "classroom": {
+      "triangles": 606026,
+      "pixels": 3183,
+      "error_legacy_reactive": [
+        246758,
+        45818
+      ],
+      "temporal_second_diff": [
+        695866,
+        319764,
+        634911
+      ]
+    },
+    "sponza": {
+      "triangles": 227326,
+      "pixels": 1340,
+      "error_legacy_reactive": [
+        165032,
+        30883
+      ],
+      "temporal_second_diff": [
+        369046,
+        102839,
+        333971
+      ]
+    }
+  },
+  "unchanged": {
+    "camera_only_baseline_frames": 32,
+    "raw_hdr_baseline_frames": 4,
+    "dynamic_ssr_off_frames": 8,
+    "dynamic_ssr_on_raw_hdr_frames": 8
+  },
+  "limitations": "No full reflection hit-history reprojection, offscreen tracing, extra GGX ray integration, or GPU performance claim. More reactivity restores motion detail but reduces the apparent smoothing of stale history."
+}

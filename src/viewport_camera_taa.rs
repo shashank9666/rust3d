@@ -198,6 +198,7 @@ pub(super) struct History {
     empty_deformation:wgpu::TextureView,
     pub(super) shadow_track:Option<ShadowTrack>,
     pub(super) phase:usize,
+    pub(super) reflection_frames:u8,
     pub(super) reused:bool,
     #[cfg(test)] pub(super) deformed_rows:usize,
 }
@@ -278,7 +279,12 @@ impl History {
             current_id,identity_plain,identity_textured,rows:row_buffer(device,1),row_capacity:1,
             previous_keys:Vec::new(),deformation:None,deformation_supported,
             empty_deformation:deformation_texture(device,[1,1],wgpu::TextureFormat::Rgba16Float),
-            shadow_track:None,phase:0,reused:false,#[cfg(test)] deformed_rows:0}
+            shadow_track:None,phase:0,reflection_frames:0,reused:false,#[cfg(test)] deformed_rows:0}
+    }
+    pub(super) fn resolved_view(&self)->&wgpu::TextureView{&self.frames[self.index].color_view}
+    pub(super) fn copy_resolved(&self,encoder:&mut wgpu::CommandEncoder,target:&Target){
+        encoder.copy_texture_to_texture(self.frames[self.index].color.as_image_copy(),target._hdr.as_image_copy(),
+            wgpu::Extent3d{width:self.size[0],height:self.size[1],depth_or_array_layers:1});
     }
     pub(super) fn matches(&self,size:[u32;2])->bool{self.size==size}
     pub(super) fn prepare_shadow_track(&mut self,device:&wgpu::Device,camera:&wgpu::BindGroupLayout,material:&wgpu::BindGroupLayout,enabled:bool,valid:bool,moving:bool){
@@ -298,7 +304,7 @@ impl History {
     pub(super) fn encode(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,encoder:&mut wgpu::CommandEncoder,
                         target:&Target,current:Camera,gate:[f32;4],valid:bool,
                         camera_group:&wgpu::BindGroup,material_layout:&wgpu::BindGroupLayout,camera_layout:&wgpu::BindGroupLayout,instance_buffer:&wgpu::Buffer,instances:&[Instance<'_>],
-                        previous:&[(u64,Mat4,bool)],appended:&[u32],draws:&[viewport_surface::Draw<'_>]){
+                        previous:&[(u64,Mat4,bool)],appended:&[u32],draws:&[viewport_surface::Draw<'_>],defer_copy:bool){
         if self.deformation_supported && instances.iter().any(|item|item.mesh.deformation_key.is_some()){
             if self.deformation.is_none(){
                 self.deformation=Some(Deformation::new(device,self.size,camera_layout,material_layout));
@@ -408,8 +414,8 @@ impl History {
                 depth_stencil_attachment:None,occlusion_query_set:None,timestamp_writes:None});
             pass.set_pipeline(self.shadow_track.as_ref().map_or(&self.pipeline,|s|&s.resolve));pass.set_bind_group(0,&group,&[]);pass.draw(0..3,0..1);
         }
-        encoder.copy_texture_to_texture(dst.color.as_image_copy(),target._hdr.as_image_copy(),
-            wgpu::Extent3d{width:self.size[0],height:self.size[1],depth_or_array_layers:1});
+        if !defer_copy {encoder.copy_texture_to_texture(dst.color.as_image_copy(),target._hdr.as_image_copy(),
+            wgpu::Extent3d{width:self.size[0],height:self.size[1],depth_or_array_layers:1});}
         if let Some(deformation)=&mut self.deformation{deformation.snapshot(device,encoder,instances);}
         if let Some(s)=&mut self.shadow_track{s.valid=true;}
         self.previous_keys.clear();self.previous_keys.extend(instances.iter().map(|item|item.mesh.deformation_key));

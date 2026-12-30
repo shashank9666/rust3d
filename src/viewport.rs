@@ -1048,6 +1048,7 @@ struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec
 @group(0) @binding(4) var ssr_surface_depth: texture_depth_2d;
 @group(0) @binding(5) var ssr_response: texture_2d<f32>;
 @group(0) @binding(6) var ssr_fallback: texture_2d<f32>;
+@group(0) @binding(7) var ssr_current: texture_2d<f32>;
 @group(1) @binding(0) var aces_lut: texture_3d<f32>;
 @group(1) @binding(1) var aces_sampler: sampler;
 @group(2) @binding(0) var bloom_pyramid: texture_2d<f32>;
@@ -1425,6 +1426,20 @@ fn ssr_plane_weight(q:vec2<i32>,center:vec3<f32>,normal:vec3<f32>,tolerance:f32)
     return 1.-smoothstep(tolerance*0.4,tolerance,separation);
 }
 
+// Reprojection tracks receiver geometry, not the independent path of a
+// reflected source. Large changes at a source texel must use current
+// radiance, while small changes can still benefit from scene history.
+fn ssr_source_radiance(q:vec2<i32>) -> vec3<f32> {
+    let accumulated=max(textureLoad(scene,q,0).rgb,vec3<f32>(0.));
+    if display.extra.w<0.5 {return accumulated;}
+    let current=max(textureLoad(ssr_current,q,0).rgb,vec3<f32>(0.));
+    let delta=abs(current-accumulated);
+    let magnitude=max(max(current,accumulated),vec3<f32>(0.05));
+    let relative=delta/magnitude;
+    let reactive=0.85*smoothstep(0.04,0.20,max(relative.x,max(relative.y,relative.z)));
+    return mix(accumulated,current,reactive);
+}
+
 fn ssr_plane_bilinear(pos:vec2<f32>,center:vec3<f32>,normal:vec3<f32>,
                       tolerance:f32) -> vec4<f32> {
     let lo=vec2<i32>(floor(pos));
@@ -1448,7 +1463,7 @@ fn ssr_plane_bilinear(pos:vec2<f32>,center:vec3<f32>,normal:vec3<f32>,
             let wx=select(1.-f.x,f.x,x==1);
             let wy=select(1.-f.y,f.y,y==1);
             let weight=wx*wy*plane;
-            result+=vec4<f32>(max(textureLoad(scene,q,0).rgb,vec3<f32>(0.))*weight,weight);
+            result+=vec4<f32>(ssr_source_radiance(q)*weight,weight);
         }
     }
     return result;
@@ -1482,7 +1497,7 @@ fn ssr_hit_differential(offset:vec2<f32>,p:vec3<f32>,geometric:vec3<f32>,n:vec3<
 
 fn ssr_rough_radiance(hit_pixel:vec2<i32>,hit_uv:vec2<f32>,roughness:f32,
                       travel:f32,footprint:f32,dx:vec2<f32>,dy:vec2<f32>) -> vec4<f32> {
-    let sharp=max(textureLoad(scene,hit_pixel,0).rgb,vec3<f32>(0.));
+    let sharp=ssr_source_radiance(hit_pixel);
     // Roughness is perceptual; GGX alpha = roughness squared. Convert a
     // compact angular footprint into screen pixels at the actual hit depth.
     let radius=clamp(0.45*roughness*roughness*travel/max(footprint,0.0001),0.,12.);
@@ -2103,6 +2118,7 @@ impl TemporalTarget {
                 wgpu::BindGroupEntry {binding:4,resource:wgpu::BindingResource::TextureView(&dummy.depth)},
                 wgpu::BindGroupEntry {binding:5,resource:wgpu::BindingResource::TextureView(&dummy.response)},
                 wgpu::BindGroupEntry {binding:6,resource:wgpu::BindingResource::TextureView(&dummy.fallback)},
+                wgpu::BindGroupEntry {binding:7,resource:wgpu::BindingResource::TextureView(&view)},
             ],
         });
         Self {
@@ -2187,6 +2203,7 @@ impl Target {
                 wgpu::BindGroupEntry {binding:4,resource:wgpu::BindingResource::TextureView(&surface.depth)},
                 wgpu::BindGroupEntry {binding:5,resource:wgpu::BindingResource::TextureView(&surface.response)},
                 wgpu::BindGroupEntry {binding:6,resource:wgpu::BindingResource::TextureView(&surface.fallback)},
+                wgpu::BindGroupEntry {binding:7,resource:wgpu::BindingResource::TextureView(&hdr_view)},
             ],
         });
         Self {
@@ -2984,6 +3001,7 @@ pub struct Viewport {
     pub(crate) temporal_aa: bool,
     pub(crate) reprojected_taa: bool,
     #[cfg(test)] taa_shadow_rejection:bool,
+    #[cfg(test)] taa_reflection_rejection:bool,
     camera_history: Option<viewport_camera_taa::History>,
     previous_reprojected_taa: bool,
     history_context: Option<(Option<usize>,Option<u32>,Option<u32>)>,
@@ -3476,6 +3494,8 @@ impl Viewport {
                         ty:wgpu::BindingType::Texture {sample_type:wgpu::TextureSampleType::Float{filterable:false},
                             view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},
                     },
+                    wgpu::BindGroupLayoutEntry {binding:7,visibility:wgpu::ShaderStages::FRAGMENT,count:None,
+                        ty:wgpu::BindingType::Texture {sample_type:wgpu::TextureSampleType::Float{filterable:false},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false}},
                 ],
             });
             let aces_lut_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -3695,6 +3715,7 @@ impl Viewport {
             temporal_aa: false,
             reprojected_taa: false,
             #[cfg(test)] taa_shadow_rejection:true,
+            #[cfg(test)] taa_reflection_rejection:true,
             camera_history: None,
             previous_reprojected_taa: false,
             history_context:None,
@@ -4679,6 +4700,7 @@ impl Viewport {
                     wgpu::BindGroupEntry {binding:4,resource:wgpu::BindingResource::TextureView(&self.target.surface.depth)},
                 wgpu::BindGroupEntry {binding:5,resource:wgpu::BindingResource::TextureView(&self.target.surface.response)},
                 wgpu::BindGroupEntry {binding:6,resource:wgpu::BindingResource::TextureView(&self.target.surface.fallback)},
+                wgpu::BindGroupEntry {binding:7,resource:wgpu::BindingResource::TextureView(&self.target.hdr_view)},
                 ],
             });
         }
@@ -4866,9 +4888,9 @@ impl Viewport {
             && limits.max_color_attachment_bytes_per_sample>=20
             && (sun_slot.is_some()||spot_projection.is_some()||contact_enabled);
         #[cfg(test)] let shadow_tracking=shadow_tracking&&self.taa_shadow_rejection;
-        let shadow_geometry_moves=history_valid && !self.last_instances.iter().copied().eq(instances.iter().map(instance_key));
+        let geometry_moves=history_valid && !self.last_instances.iter().copied().eq(instances.iter().map(instance_key));
         if let Some(history)=&mut self.camera_history{
-            history.prepare_shadow_track(device,&self.lake_camera_layout,&self.materials.layout,shadow_tracking,history_valid,shadow_geometry_moves);
+            history.prepare_shadow_track(device,&self.lake_camera_layout,&self.materials.layout,shadow_tracking,history_valid,geometry_moves);
         }
         let shadow_scene=self.camera_history.as_ref().and_then(|h|h.shadow_track.as_ref());
         let mut surface_draws=Vec::new();
@@ -5104,13 +5126,35 @@ impl Viewport {
                 self.last_used_velocity_blur = true;
             }
         }
+        // Keep the existing raw HDR image available during display; the
+        // TAA history already owns the resolved beauty so no new target or
+        // extra geometry pass is necessary. Only dynamic geometry needs the
+        // reactive source tap. Keep a short tail while history settles.
+        let mut reactive_ssr=false;
+        if let Some(h)=&mut self.camera_history {
+            h.reflection_frames=if !history_valid {0} else if geometry_moves {8} else {h.reflection_frames.saturating_sub(1)};
+            reactive_ssr=surface_enabled && h.reflection_frames>0;
+        }
+        #[cfg(test)] {reactive_ssr=reactive_ssr&&self.taa_reflection_rejection;}
         if reprojection {
             self.camera_history.as_mut().unwrap().encode(device,queue,&mut encoder,&self.target,
                 viewport_camera_taa::Camera{vp:view_projection,eye:basis.eye,forward:-basis.back,
                     vertical_half:basis.vertical_half,ortho},gate,history_valid,
                     &self.camera_group,&self.materials.layout,&self.lake_camera_layout,&self.instance_buffer,instances,&self.last_instances,
-                    &instance_plan.original_rows,&surface_draws);
+                    &instance_plan.original_rows,&surface_draws,reactive_ssr);
         }
+        let resolved=self.camera_history.as_ref().filter(|_|reactive_ssr).map(|h|h.resolved_view());
+        let reactive_group=resolved.map(|beauty|device.create_bind_group(&wgpu::BindGroupDescriptor{
+            label:Some("SSR current radiance with resolved beauty"),layout:&self.grade_layout,entries:&[
+                wgpu::BindGroupEntry{binding:0,resource:wgpu::BindingResource::TextureView(beauty)},
+                wgpu::BindGroupEntry{binding:1,resource:self.grade_buffer.as_entire_binding()},
+                wgpu::BindGroupEntry{binding:2,resource:wgpu::BindingResource::TextureView(&self.target.depth_view)},
+                wgpu::BindGroupEntry{binding:3,resource:wgpu::BindingResource::TextureView(&self.target.surface.info)},
+                wgpu::BindGroupEntry{binding:4,resource:wgpu::BindingResource::TextureView(&self.target.surface.depth)},
+                wgpu::BindGroupEntry{binding:5,resource:wgpu::BindingResource::TextureView(&self.target.surface.response)},
+                wgpu::BindGroupEntry{binding:6,resource:wgpu::BindingResource::TextureView(&self.target.surface.fallback)},
+                wgpu::BindGroupEntry{binding:7,resource:wgpu::BindingResource::TextureView(&self.target.hdr_view)},
+            ]}));
         let focus = self.focus_blur.filter(|_| !ortho && !mode.diagnostic());
         let display_values: DisplayValues = [
             [
@@ -5137,8 +5181,8 @@ impl Viewport {
             [grade.temperature, grade.tint, grade.lens_distortion, grade.auto_exposure.clamp(0.0, 1.0)],
             [grade.lift[0], grade.lift[1], grade.lift[2], grade.wheel_gamma],
             [grade.gain[0], grade.gain[1], grade.gain[2], if grade.neutral_lut { 1.0 } else { 0.0 }],
-            // SSR strength, roughness limit and conservative MSAA source-edge guard.
-            [grade.ssr, grade.ssr_max_roughness, f32::from(msaa), 0.],
+            // SSR strength, roughness limit, MSAA source-edge guard, reactive radiance.
+            [grade.ssr, grade.ssr_max_roughness, f32::from(msaa), f32::from(reactive_ssr)],
             [grade.film_toe, grade.film_shoulder, grade.film_black_clip, grade.film_white_clip],
             [grade.shadows[0], grade.shadows[1], grade.shadows[2], self.custom_lut.map_or(0.0, |size| size as f32)],
             [grade.midtones[0], grade.midtones[1], grade.midtones[2], f32::from(ortho)],
@@ -5153,7 +5197,7 @@ impl Viewport {
         ];
         queue.write_buffer(&self.grade_buffer, 0, bytemuck::cast_slice(&display_values));
         let bloom_group = self.bloom_filter.encode(
-            device, &mut encoder, size, &self.target.hdr_view, &self.grade_buffer,
+            device, &mut encoder, size, resolved.unwrap_or(&self.target.hdr_view), &self.grade_buffer,
             gate[3], work.bloom_taps,
         );
         if let Some((i, _)) = temporal {
@@ -5178,7 +5222,7 @@ impl Viewport {
             });
             pass.set_pipeline(&self.accumulation_pipeline);
             pass.set_bind_group(2, bloom_group, &[]);
-            pass.set_bind_group(0, &self.target.grade_group, &[]);
+            pass.set_bind_group(0, reactive_group.as_ref().unwrap_or(&self.target.grade_group), &[]);
             pass.set_bind_group(1, &self.aces_lut_group, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -5211,7 +5255,7 @@ impl Viewport {
             } else {
                 pass.set_pipeline(&self.grade_pipeline);
                 pass.set_bind_group(2, bloom_group, &[]);
-                pass.set_bind_group(0, &self.target.grade_group, &[]);
+                pass.set_bind_group(0, reactive_group.as_ref().unwrap_or(&self.target.grade_group), &[]);
             }
             pass.set_bind_group(1, &self.aces_lut_group, &[]);
             pass.draw(0..3, 0..1);
@@ -5223,6 +5267,7 @@ impl Viewport {
             ));
             outline.draw(device, &mut encoder, &self.target, gate, &self.camera_group, &self.instance_buffer, instances);
         }
+        if reactive_ssr {self.camera_history.as_ref().unwrap().copy_resolved(&mut encoder,&self.target);}
         let mut encoder = Some(encoder);
         if reduce_depth {
             self.occlusion
@@ -8502,7 +8547,7 @@ mod tests {
     fn rough_ssr_filters_reflected_detail_without_cross_depth_bleed() -> anyhow::Result<()> {
         let gpu=gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
         eprintln!("Rough SSR adapter: {:?}",gpu.adapter.get_info());
-        let mut view=Viewport::new_capture(&gpu);
+        let mut view=Viewport::new(&gpu);
         view.show_grid=false;
         view.unlit=true;
         view.temporal_aa=false;
@@ -8633,6 +8678,55 @@ mod tests {
             assert_eq!(frames[0],capture(&mut view,&camera,&mirror,&stripe_gpu,None,1.,1,-5.5*0.008)?);
         }
         view.msaa4=false;
+        // Compare reflection motion independently from the directly visible
+        // source. A static camera keeps geometry/depth exactly matched.
+        for (case,receiver) in [&mirror,&rough].into_iter().enumerate(){
+            let mut clips=Vec::new();
+            for mode in 0..3 {
+                view.temporal_aa=mode!=0;view.reprojected_taa=mode!=0;
+                view.taa_reflection_rejection=mode==2;
+                view.set_camera_taa_context(Some(0),Some((case*10+mode) as u32),Some(0));
+                let mut frames=Vec::new();let mut reused=0;
+                for frame in 0..20{
+                    frames.push(capture(&mut view,&camera,receiver,&stripe_gpu,None,1.,1,(frame as f32-9.5)*0.012)?);
+                    reused+=usize::from(view.camera_history.as_ref().is_some_and(|h|h.reused));
+                }
+                assert_eq!(reused,if mode==0{0}else{19});
+                clips.push(frames);
+            }
+            let mut error=[0u64;2];let mut temporal_error=[0u64;3];let mut count=0;
+            for y in 1..size[1]-1{for x in 1..size[0]-1{
+                if !mask(camera,x,y,false){continue;}
+                let k=((y*size[0]+x)*4) as usize;
+                count+=1;
+                for f in 1..20{for i in 0..2{error[i]+=u64::from(clips[0][f][k].abs_diff(clips[i+1][f][k]));}}
+                for f in 1..19{for i in 0..3{temporal_error[i]+=(i32::from(clips[i][f-1][k])-2*i32::from(clips[i][f][k])+i32::from(clips[i][f+1][k])).unsigned_abs() as u64;}}
+            }}
+            eprintln!("SSR reactive {case}: {count} reflection pixels; error {error:?}, temporal second diff {temporal_error:?}");
+            assert_eq!(clips[0][0],clips[2][0]);
+            assert!(error[0]>1000 && error[1]*100<error[0]*40,"reactive SSR failed to recover moving radiance");
+            assert!(temporal_error[2]*100<temporal_error[0]*110,"reactivity introduced excess variation over fresh shading");
+            assert_eq!(view.camera_history.as_ref().unwrap().reflection_frames,8);
+            view.set_camera_taa_context(Some(0),Some(90+case as u32),Some(0));
+            assert_eq!(clips[0][0],capture(&mut view,&camera,receiver,&stripe_gpu,None,1.,1,-9.5*0.012)?);
+            assert_eq!(view.camera_history.as_ref().unwrap().reflection_frames,0);
+        }
+        // Geometry-static camera motion must not change the existing source
+        // filtering, regardless of the new reactive feature switch.
+        let mut camera_only=Vec::new();
+        for enabled in [false,true]{
+            view.taa_reflection_rejection=enabled;
+            view.set_camera_taa_context(Some(0),Some(200+u32::from(enabled)),Some(0));
+            let mut frames=Vec::new();
+            for f in 0..12{
+                let cam=OrbitCamera{target:camera.target+Vec3::X*((f as f32-5.5)*0.008),..camera};
+                frames.push(capture(&mut view,&cam,&mirror,&stripe_gpu,None,1.,1,0.)?);
+                assert_eq!(view.camera_history.as_ref().unwrap().reflection_frames,0);
+            }
+            camera_only.push(frames);
+        }
+        assert_eq!(camera_only[0],camera_only[1]);
+        view.temporal_aa=false;
         let compare_edge=|v:&mut Viewport,receiver:&GpuMesh,samples|->anyhow::Result<[u64;4]> {
             let off=capture(v,&camera,receiver,&red_gpu,Some(&green_gpu),0.,samples,0.)?;
             let on=capture(v,&camera,receiver,&red_gpu,Some(&green_gpu),1.,samples,0.)?;

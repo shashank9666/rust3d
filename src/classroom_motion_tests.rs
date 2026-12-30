@@ -81,6 +81,8 @@ struct Match {
     compare_deformed_taa: bool,
     #[serde(default)]
     compare_shadow_taa: bool,
+    #[serde(default)]
+    compare_reflection_taa: bool,
 }
 
 fn sample_camera(frame: &Frame) -> Result<OrbitCamera> {
@@ -142,7 +144,7 @@ fn native_classroom_motion_capture() -> Result<()> {
         model.vertices.len() / 3, model.materials.len(), bounds);
     for warning in &model.warnings { eprintln!("GLB: {warning}"); }
 
-    let mut viewport = if setup.compare_moving_taa || setup.compare_rigid_taa || setup.compare_deformed_taa || setup.compare_shadow_taa {Viewport::new(&state)}else{Viewport::new_capture(&state)};
+    let mut viewport = if setup.compare_moving_taa || setup.compare_rigid_taa || setup.compare_deformed_taa || setup.compare_shadow_taa || setup.compare_reflection_taa {Viewport::new(&state)}else{Viewport::new_capture(&state)};
     viewport.show_grid = false;
     viewport.outdoor = false;
     viewport.screen_ambient_occlusion = false;
@@ -413,6 +415,88 @@ fn native_classroom_motion_capture() -> Result<()> {
         ensure!(deformed[1]==if setup.compare_deformed_taa{15}else{0},"Expected previous deformed geometry path");
         viewport.temporal_aa=false;viewport.reprojected_taa=false;
     }
+    if setup.compare_reflection_taa {
+        // A polished witness and striped emissive source in the unmodified
+        // imported architecture. The source is independently animated.
+        viewport.msaa4=false;viewport.display_grade=DisplayGrade::default();
+        viewport.set_room_lighting(probes.clone());
+        viewport.set_scene_effects([(&spot,pose),(&sky,Mat4::IDENTITY)]);
+        viewport.apply_editor_show_flags(false,false,false,0,5);
+        let cam=frames[0];viewport.fov_deg=setup.frames[0].fov_y_deg;
+        let target=Vec3::new(0.,0.45,-0.7);let d=Vec3::new(0.25,3.,4.)-target;
+        let local=OrbitCamera{target,distance:d.length(),yaw:d.x.atan2(d.z),pitch:(d.y/d.length()).asin(),roll:0.};
+        let basis=|c:OrbitCamera|{let (r,u,b)=c.perspective_axes();Mat4::from_cols(r.extend(0.),u.extend(0.),b.extend(0.),c.eye().extend(1.))};
+        let map=basis(cam)*Mat4::from_scale(Vec3::splat(0.14))*basis(local).inverse();
+        let quad=|corners:[[f32;3];4],normal,color|crate::mesh::Mesh{vertices:[0,1,2,0,2,3].map(|i|Vertex{position:corners[i],normal,color}).to_vec(),..Default::default()};
+        let mut plane=quad([[-5.,0.,-5.],[-5.,0.,5.],[5.,0.,5.],[5.,0.,-5.]],[0.,1.,0.],[0.;3]);
+        plane.uvs=vec![TexCoords::default();6];
+        plane.primitives=vec![crate::mesh::Primitive{first:0,count:6,material:0}];
+        plane.materials=vec![crate::mesh::Material{name:"SSR motion witness".into(),base_color:[1.;4],metallic:0.,roughness:0.07,
+            clearcoat:[0.;2],base_color_texture:None,metal_rough_texture:None,normal_texture:None,normal_scale:1.,uv_tiling:[1.;2],
+            alpha_cutoff:None,alpha_blend:false,emissive:[0.;3],emissive_texture:None,occlusion_strength:0.,occlusion_texture:None,unlit:false}];
+        let receiver=viewport.upload(&plane);
+        let mut stripes=crate::mesh::Mesh::default();
+        for i in 0..40{
+            let x=-1.6+i as f32*0.08;let w=x+0.08;
+            let stripe=quad([[x,0.3,-2.],[w,0.3,-2.],[w,1.8,-2.],[x,1.8,-2.]],[0.,0.,1.],if i%2==0{[1.,0.,0.]}else{[0.;3]});
+            let first=stripes.vertices.len() as u32;stripes.vertices.extend(stripe.vertices);
+            stripes.primitives.push(crate::mesh::Primitive{first,count:6,material:i%2});
+        }
+        stripes.uvs=vec![TexCoords::default();stripes.vertices.len()];
+        for i in 0..2{let mut m=plane.materials[0].clone();m.unlit=true;m.base_color=if i==0{[1.,0.,0.,1.]}else{[0.,0.,0.,1.]};stripes.materials.push(m);}
+        let source=viewport.upload(&stripes);
+        let aspect=size[0] as f32/size[1] as f32;let config=viewport.view_config();
+        let mut mask=Vec::new();
+        for y in 1..size[1]-1{for x in 1..size[0]-1{
+            let ndc=glam::Vec2::new(2.*(x as f32+0.5)/size[0] as f32-1.,1.-2.*(y as f32+0.5)/size[1] as f32);
+            let (o,d)=local.ray_for(aspect,ndc,config);let t=-o.y/d.y;let p=o+d*t;
+            let r=Vec3::new(d.x,-d.y,d.z);let travel=(-2.-p.z)/r.z;let hit=p+r*travel;
+            let proj=local.matrix_for(aspect,config).project_point3(hit);let direct_t=(-2.-o.z)/d.z;let direct=o+d*direct_t;
+            if t>0. && travel>0. && hit.y>0.58 && hit.y<1.52 && hit.x.abs()<0.75 && proj.x.abs()<0.85 && proj.y.abs()<0.85 &&
+                !(direct_t>0. && direct_t<t && direct.x.abs()<1.6 && direct.y>0.3 && direct.y<1.8){mask.push(((y*size[0]+x)*4) as usize);}
+        }}
+        let mut clips=Vec::new();
+        for mode in 0..3{
+            viewport.temporal_aa=mode!=0;viewport.reprojected_taa=mode!=0;viewport.taa_reflection_rejection=mode==2;
+            viewport.display_grade.ssr=1.;viewport.display_grade.ssr_max_roughness=0.8;
+            viewport.set_camera_taa_context(Some(0),Some(500+mode as u32),Some(0));
+            let mut images=Vec::new();let mut reused=0;
+            for f in 0..16{
+                let mut scene=instances.to_vec();scene.push(Instance{mesh:&receiver,transform:map,selected:false});
+                scene.push(Instance{mesh:&source,transform:map*Mat4::from_translation(Vec3::X*((f as f32-7.5)*0.012)),selected:false});
+                viewport.render(size,&cam,&scene);reused+=usize::from(viewport.camera_history.as_ref().is_some_and(|h|h.reused));
+                let mut rgba=Vec::new();viewport.read_rgba(size,&mut staging,&mut rgba)?;
+                fs::write(output.join(format!("reflection-motion-{f:04}-{mode}.rgba8")),&rgba)?;images.push(rgba);
+            }
+            ensure!(reused==if mode==0{0}else{15},"reflection TAA history reuse");clips.push(images);
+        }
+        let mut err=[0u64;2];let mut variation=[0u64;3];
+        for &k in &mask{for f in 1..16{for i in 0..2{err[i]+=u64::from(clips[0][f][k].abs_diff(clips[i+1][f][k]));}}
+            for f in 1..15{for i in 0..3{variation[i]+=(i32::from(clips[i][f-1][k])-2*i32::from(clips[i][f][k])+i32::from(clips[i][f+1][k])).unsigned_abs() as u64;}}}
+        eprintln!("Imported reflection motion pixels {}, error {err:?}, temporal second diff {variation:?}",mask.len());
+        ensure!(mask.len()>100 && err[0]>1000 && err[1]*100<err[0]*40 && variation[2]*100<variation[0]*110,"reflection witness failed to preserve motion fidelity");
+        ensure!(clips[0][0]==clips[2][0],"first reflected frame changed");
+        // Existing legacy and reactive beauty must be identical if the
+        // effect is absent, even while source geometry moves. Also compare
+        // the linear readback when the effect is on (no display change).
+        for strength in [0.,1.]{
+            let mut sets=Vec::new();
+            for mode in 0..2{
+                viewport.display_grade.ssr=strength;viewport.taa_reflection_rejection=mode==1;
+                viewport.set_camera_taa_context(Some(0),Some(600+mode as u32),Some(0));
+                let mut images=Vec::new();
+                for f in 0..4{
+                    let mut scene=instances.to_vec();scene.push(Instance{mesh:&receiver,transform:map,selected:false});
+                    scene.push(Instance{mesh:&source,transform:map*Mat4::from_translation(Vec3::X*(f as f32*0.012)),selected:false});
+                    viewport.render(size,&cam,&scene);
+                    let mut rgba=Vec::new();if strength==0.{viewport.read_rgba(size,&mut staging,&mut rgba)?;}else{viewport.read_linear_rgba(size,&mut None,&mut rgba)?;}images.push(rgba);
+                }
+                sets.push(images);
+            }
+            ensure!(sets[0]==sets[1],"reactive SSR altered unaffected {}",if strength==0.{"display"}else{"raw HDR"});
+        }
+        viewport.temporal_aa=false;viewport.reprojected_taa=false;viewport.display_grade=DisplayGrade::default();
+    }
     if setup.compare_shadow_taa {
         // Move a small geometric blocker in the existing spotlight beam.
         // Environment, lights, camera, exposure and materials are unchanged.
@@ -539,6 +623,7 @@ fn native_classroom_motion_capture() -> Result<()> {
         "compare_rigid_taa": setup.compare_rigid_taa,
         "compare_deformed_taa": setup.compare_deformed_taa,
         "compare_shadow_taa": setup.compare_shadow_taa,
+        "compare_reflection_taa": setup.compare_reflection_taa,
         "probe_visibility_disabled": setup.room_bake.as_ref().is_some_and(|r| r.disable_probe_visibility),
         "rust3d_spatial_diffuse": setup.room_bake.as_ref().is_some_and(|r| r.spatial_diffuse),
         "rust3d_baked_room_sky_strength": setup.room_bake.as_ref().map(|r| r.sky_strength),

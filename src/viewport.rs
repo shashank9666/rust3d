@@ -1685,10 +1685,13 @@ fn range_grade(rgb: vec3<f32>, shadows: vec3<f32>, midtones: vec3<f32>, highligh
     );
 }
 
-// One-bounce screen-space GI: gather visible neighborhood radiance weighted
-// by hemisphere orientation and inverse distance. Off-screen light is lost.
+// A one-bounce screen-space estimate, with bounded projected source area.
+// Visible source planes must face the receiver. Missing taps represent
+// missing solid angle, not permission to amplify the surviving samples.
 fn ssgi(pixel: vec2<i32>, color: vec3<f32>) -> vec3<f32> {
-    let strength = clamp(display.extra2.x, 0.0, 1.0);
+    // Negative strength is emitted only by the native A/B test harness.
+    let legacy=display.extra2.x<0.;
+    let strength = clamp(abs(display.extra2.x), 0.0, 1.0);
     if strength <= 0.0001 || !inside_gate(pixel) { return color; }
     let center_depth = depth_at(pixel);
     if !valid_depth(center_depth) { return color; }
@@ -1706,21 +1709,54 @@ fn ssgi(pixel: vec2<i32>, color: vec3<f32>) -> vec3<f32> {
         let angle = f32(k) * 2.3999632;
         let reach = radius * sqrt((f32(k) + 0.5) / 8.0);
         let offset = vec2<i32>(vec2<f32>(cos(angle), sin(angle)) * reach);
-        let sp = clamp(pixel + offset, low, high);
+        let sp = select(pixel+offset,clamp(pixel+offset,low,high),legacy);
+        if !inside_gate(sp) {continue;}
         let d = depth_at(sp);
         if d <= 0.0 || d >= 1.0 { continue; }
         let sample_position = view_pos(sp, d);
         let delta = sample_position - center;
         let distance = length(delta);
         if distance < 0.0001 || distance > max_distance { continue; }
-        let cosine = max(dot(delta / distance, normal), 0.0);
+        let direction=delta/distance;
+        let cosine = max(dot(direction, normal), 0.0);
         if cosine <= 0.0 { continue; }
-        let weight = cosine / (1.0 + distance * distance);
+        var weight = cosine / (1.0 + distance * distance);
+        if !legacy {
+            let source_normal=view_normal(sp,sample_position);
+            let outgoing=max(dot(-direction,source_normal),0.);
+            if outgoing<=0. || dot(source_normal,source_normal)<0.5 {continue;}
+            let footprint=2.*display.projection.y*select(-sample_position.z,1.,display.midtones.w>0.5)/display.gate.w;
+            if distance<max(0.002,footprint*1.5) {continue;}
+            let facing=max(dot(source_normal,view_direction(sample_position)),0.15);
+            // Uniform screen-disk taps approximate projected differential
+            // area; divide by camera foreshortening to estimate patch area.
+            // Pi cancels in disk area / Lambert's pi. Cap singular estimates.
+            let area=(radius*footprint)*(radius*footprint)/8./facing;
+            weight=min(cosine*outgoing*area/max(distance*distance,0.000004),0.25);
+            weight*=1.-smoothstep(max_distance*0.65,max_distance,distance);
+            if weight<=0.00001 {continue;}
+            // A visible near-depth blocker along the segment is evidence
+            // against transport. Wider gaps are uncertain in screen space.
+            var blocked=false;
+            for (var j=1; j<=3; j+=1){
+                let p=mix(center,sample_position,f32(j)*0.25);
+                let uv=project_uv(p);
+                let q=vec2<i32>(display.gate.xy+uv*display.gate.zw);
+                if !inside_gate(q){blocked=true;break;}
+                let z=depth_at(q);
+                if valid_depth(z){
+                    let gap=-p.z-outline_view_depth(z);
+                    let thickness=max(0.012,footprint*2.);
+                    if gap>thickness && gap<max(0.12,footprint*8.){blocked=true;break;}
+                }
+            }
+            if blocked {continue;}
+        }
         bounce += max(textureLoad(scene, sp, 0).rgb, vec3<f32>(0.0)) * weight;
         total += weight;
     }
     if total <= 0.0001 { return color; }
-    return color + bounce / total * strength;
+    return color + bounce / select(max(1.,total),total,legacy) * strength;
 }
 
 /// Average frame luminance from a fixed 4x4 stratified sample. Every pixel
@@ -3002,6 +3038,7 @@ pub struct Viewport {
     pub(crate) reprojected_taa: bool,
     #[cfg(test)] taa_shadow_rejection:bool,
     #[cfg(test)] taa_reflection_rejection:bool,
+    #[cfg(test)] legacy_ssgi:bool,
     camera_history: Option<viewport_camera_taa::History>,
     previous_reprojected_taa: bool,
     history_context: Option<(Option<usize>,Option<u32>,Option<u32>)>,
@@ -3716,6 +3753,7 @@ impl Viewport {
             reprojected_taa: false,
             #[cfg(test)] taa_shadow_rejection:true,
             #[cfg(test)] taa_reflection_rejection:true,
+            #[cfg(test)] legacy_ssgi:false,
             camera_history: None,
             previous_reprojected_taa: false,
             history_context:None,
@@ -5156,6 +5194,8 @@ impl Viewport {
                 wgpu::BindGroupEntry{binding:7,resource:wgpu::BindingResource::TextureView(&self.target.hdr_view)},
             ]}));
         let focus = self.focus_blur.filter(|_| !ortho && !mode.diagnostic());
+        let gi_strength=grade.gi.clamp(0.,1.);
+        #[cfg(test)] let gi_strength=if self.legacy_ssgi {-gi_strength}else{gi_strength};
         let display_values: DisplayValues = [
             [
                 if grade.aces_sdr { 2. } else { f32::from(grade.filmic) },
@@ -5187,7 +5227,7 @@ impl Viewport {
             [grade.shadows[0], grade.shadows[1], grade.shadows[2], self.custom_lut.map_or(0.0, |size| size as f32)],
             [grade.midtones[0], grade.midtones[1], grade.midtones[2], f32::from(ortho)],
             [grade.highlights[0], grade.highlights[1], grade.highlights[2], f32::from(linear_capture)],
-            [grade.gi, grade.gi_radius, grade.exposure_min_ev, grade.exposure_max_ev],
+            [gi_strength, grade.gi_radius, grade.exposure_min_ev, grade.exposure_max_ev],
             [grade.chromatic_aberration_start, grade.lens_dirt, grade.pixelation, grade.outline],
             // Inverse projection scales at unit depth (perspective) or
             // absolute image-plane half extents (orthographic), NDC jitter.
@@ -8541,6 +8581,43 @@ mod tests {
         assert_eq!(read64(&state, &viewport), motion);
     }
 
+
+    #[test]
+    #[ignore = "native GPU; SSGI source-facing and projected support witnesses"]
+    fn screen_space_gi_rejects_backside_and_unsupported_bounce() -> anyhow::Result<()> {
+        let state=gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        eprintln!("SSGI adapter: {:?}",state.adapter.get_info());
+        let mut v=Viewport::new_capture(&state);
+        v.show_grid=false;v.unlit=true;v.msaa4=false;v.temporal_aa=false;v.fov_deg=40.;
+        v.near_clip=Some(0.05);v.far_clip=Some(20.);v.display_grade.gi_radius=40.;
+        let cam=OrbitCamera{target:Vec3::ZERO,distance:4.,yaw:0.,pitch:0.,roll:0.};let size=[200,128];
+        let quad=|p:[[f32;3];4],normal,color|Mesh{vertices:[0,1,2,0,2,3].map(|i|Vertex{position:p[i],normal,color}).to_vec(),..Default::default()};
+        let receiver=v.upload(&quad([[-2.,-1.4,0.],[2.,-1.4,0.],[2.,1.4,0.],[-2.,1.4,0.]],[0.,0.,1.],[0.06;3]));
+        let back=v.upload(&quad([[-0.68,-0.45,0.35],[-0.15,-0.45,0.35],[-0.15,0.45,0.35],[-0.68,0.45,0.35]],[0.,0.,1.],[1.,0.,0.]));
+        let facing=Vec3::new(0.65,0.,0.53).normalize().to_array();
+        let front=v.upload(&quad([[-0.68,-0.45,0.75],[-0.15,-0.45,0.10],[-0.15,0.45,0.10],[-0.68,0.45,0.75]],facing,[1.,0.,0.]));
+        let small=v.upload(&quad([[-0.52,-0.12,0.56],[-0.32,-0.12,0.315],[-0.32,0.12,0.315],[-0.52,0.12,0.56]],facing,[1.,0.,0.]));
+        let mut stat=[[0u64;3];3];
+        for (i,source) in [&back,&front,&small].into_iter().enumerate(){
+            let instances=[Instance{mesh:&receiver,transform:Mat4::IDENTITY,selected:false},Instance{mesh:source,transform:Mat4::IDENTITY,selected:false}];
+            let mut clips=Vec::new();
+            for mode in 0..3{
+                v.display_grade.gi=if mode==0{0.}else{1.};v.legacy_ssgi=mode==1;v.last_grade=None;
+                v.render(size,&cam,&instances);let mut bytes=Vec::new();v.read_rgba(size,&mut None,&mut bytes)?;clips.push(bytes);
+            }
+            for y in 35..93{for x in 80..145{
+                let k=(y*200+x)*4;
+                if clips[0][k].abs_diff(clips[0][k+1])>1 || clips[0][k]>100 {continue;}
+                stat[i][0]+=1;
+                for m in 1..3{stat[i][m]+=u64::from(clips[m][k].saturating_sub(clips[0][k]));}
+            }}
+        }
+        eprintln!("SSGI receiver pixel count/legacy/new backside {:?}, facing {:?}, smaller facing {:?}",stat[0],stat[1],stat[2]);
+        assert!(stat[0][1]>1000 && stat[0][2]*100<stat[0][1]*10,"backside leakage not rejected");
+        assert!(stat[1][2]>100 && stat[1][2]<stat[1][1],"facing source must provide bounded nonzero bounce");
+        assert!(stat[2][2]<stat[1][2],"smaller source should illuminate less");
+        Ok(())
+    }
 
     #[test]
     #[ignore = "native GPU; rough SSR spatial and subpixel-motion witness"]

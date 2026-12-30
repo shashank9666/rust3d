@@ -1,0 +1,138 @@
+{
+  "adapter": "Quadro P1000 Vulkan 582.99",
+  "method": "Absolute SDR RGB change vs same-renderer GI disabled, not comparison to ground truth. Controlled fixture reports red contribution on mask. Same exposure, lighting, camera and geometry.",
+  "controlled": {
+    "size": [
+      200,
+      128
+    ],
+    "strength": 1,
+    "radius_px": 40,
+    "backside": {
+      "pixels": 3198,
+      "legacy_new_red_sum": [
+        303738,
+        0
+      ]
+    },
+    "facing": {
+      "pixels": 3218,
+      "legacy_new_red_sum": [
+        304482,
+        22627
+      ]
+    },
+    "smaller_facing": {
+      "pixels": 3710,
+      "legacy_new_red_sum": [
+        66960,
+        1716
+      ]
+    }
+  },
+  "imported": {
+    "size": [
+      480,
+      270
+    ],
+    "strength": 0.25,
+    "radius_px": 12,
+    "msaa": 4,
+    "movie_samples": 4,
+    "classroom": {
+      "triangles": 606026,
+      "changed_pixels_preview": [
+        4548,
+        4522
+      ],
+      "changed_pixels_movie": [
+        4259,
+        4189
+      ],
+      "legacy_new_preview_abs_rgb": [
+        [
+          4398318,
+          152371
+        ],
+        [
+          4227322,
+          166169
+        ]
+      ],
+      "legacy_new_movie_abs_rgb": [
+        [
+          4407702,
+          151105
+        ],
+        [
+          4242878,
+          164525
+        ]
+      ]
+    },
+    "sponza": {
+      "triangles": 227326,
+      "changed_pixels_preview": [
+        3916,
+        4085
+      ],
+      "changed_pixels_movie": [
+        4034,
+        4138
+      ],
+      "legacy_new_preview_abs_rgb": [
+        [
+          3622511,
+          124091
+        ],
+        [
+          3543290,
+          127649
+        ]
+      ],
+      "legacy_new_movie_abs_rgb": [
+        [
+          3601650,
+          122965
+        ],
+        [
+          3539942,
+          124454
+        ]
+      ]
+    },
+    "classroom_baked": {
+      "triangles": 606026,
+      "changed_pixels_preview": [
+        8179,
+        8023
+      ],
+      "changed_pixels_movie": [
+        7544,
+        7500
+      ],
+      "legacy_new_preview_abs_rgb": [
+        [
+          4663745,
+          170869
+        ],
+        [
+          4571277,
+          182747
+        ]
+      ],
+      "legacy_new_movie_abs_rgb": [
+        [
+          4666259,
+          171249
+        ],
+        [
+          4570524,
+          182131
+        ]
+      ]
+    }
+  },
+  "unaffected_frames_byte_equal": 30,
+  "limitations": "Depth-only normals and conservative approximate visibility, no receiver albedo/metallic response or offscreen GI. Reduced contribution is not a universal accuracy estimate."
+}

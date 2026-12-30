@@ -930,3 +930,42 @@ material's reflection accuracy. [Measurements](../tools/environment-lighting/ref
 RN-11 remains open for true rough-direction integration, reflection hit
 motion/disocclusion history, dynamic offscreen geometry and frame time.
 Reference: [Epic reflection controls](https://dev.epicgames.com/documentation/unreal-engine/post-process-effects-in-unreal-engine#reflections).
+
+
+### RN-02 / RN-03 follow-up: bounded screen-space diffuse transport
+
+The former eight-tap SSGI gather normalized by the accepted weights, so one
+bright sample could add almost its full color irrespective of coverage, and
+it accepted the invisible backside of a visible source plane. The new
+screen-space gather uses both receiver and depth-reconstructed source
+hemisphere cosines; estimates source area by the projected disk footprint
+at hit depth with bounded camera foreshortening; weights by inverse squared
+separation; limits each tap to 0.25 and total support to one; smoothly fades
+the distance limit; and rejects samples outside the camera gate rather than
+clamping and repeating border pixels. Three intermediate depth checks reject
+near-depth blockers; large depth gaps remain ambiguous and off-screen
+geometry is unavailable. This is conservative one-bounce transport with the
+same strength/radius controls, not full dynamic GI. Existing projects with
+SSGI enabled will see a deliberately smaller, less halo-prone contribution.
+There is no added full-resolution target or geometry pass, but additional
+depth reads have not been profiled. Receiver diffuse material response,
+transparent sources and true off-screen/multi-bounce transport remain open.
+
+Native Quadro P1000 Vulkan, 200x128: on 3,198 non-source receiver pixels the
+parallel backside red contribution fell from 303,738 display code units to
+zero. A tilted source that faces the receiver still added 22,627 units
+(legacy 304,482 on 3,218 pixels); reducing its area gave 1,716 units (legacy
+66,960 on 3,710 pixels). These are controlled display contribution measures,
+not a calibrated radiometric error or complete light-leak test.
+
+Two matched views each of Classroom (606,026 triangles), Sponza (227,326
+triangles), and baked Classroom: SSGI strength 0.25, default radius 12 px,
+4x MSAA and four shutter samples in movie export. Geometry-aware GI still
+changed 3,916–8,179 pixels in preview and 4,034–7,544 pixels in movie
+(>2 display codes). The old large halos around lamps, bulletin boards,
+furniture and columns are reduced; total absolute display contribution is
+much lower, so this fix must not be interpreted as adding stronger GI.
+All 30 GI-disabled/SSR-only/raw HDR captures equal the previous files
+byte-for-byte; standard regressions and native display grade test pass.
+See [measurements](../tools/environment-lighting/ssgi-geometry-results.json).
+Reference: [Epic screen-space global illumination](https://dev.epicgames.com/documentation/unreal-engine/screen-space-global-illumination).

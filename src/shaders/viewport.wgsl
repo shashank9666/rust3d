@@ -1807,6 +1807,52 @@ fn mesh_unlit(in: Projected) -> @location(0) vec4<f32> {
     return exposed(base);
 }
 
+// Optional material information pass. Pack a view-space octahedral normal,
+// perceptual roughness and achromatic F0. Negative/zero F0 is an invalid
+// receiver, including legacy non-PBR primitives and glTF unlit/translucency.
+fn ssr_encode_normal(n: vec3<f32>) -> vec2<f32> {
+    let v = n / max(abs(n.x)+abs(n.y)+abs(n.z), 1e-7);
+    let sign_xy = select(vec2<f32>(-1.),vec2<f32>(1.),v.xy >= vec2<f32>(0.));
+    return select((1.-abs(v.yx))*sign_xy, v.xy, v.z >= 0.) * 0.5 + 0.5;
+}
+
+@fragment
+fn ssr_surface_plain(in: Projected) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.);
+}
+
+@fragment
+fn ssr_surface_textured(in: Projected, @builtin(front_facing) facing: bool) -> @location(0) vec4<f32> {
+    let rgba = textureSample(base_map,base_sampler,in.uv_base)*material.base;
+    let quality = camera.view_settings.w;
+    var mr = vec4<f32>(1.);
+    if quality < 1.5 { mr = textureSample(mr_map,mr_sampler,in.uv_mr); }
+    let gn = in.normal/max(length(in.normal),1e-6)*select(-1.,1.,facing);
+    var surface = vec4<f32>(gn,0.);
+    if quality < 0.5 { surface = mapped_normal(in,gn); }
+    if material.flags.x >= 0. && rgba.a < material.flags.x { discard; }
+    if material.flags.z > 0.5 {
+        // Suppress opaque SSR beneath visible transparent overlays.
+        if rgba.a <= 0.001 { discard; }
+        return vec4<f32>(0.);
+    }
+    if material.flags.y > 0.5 || quality > 2.5 { return vec4<f32>(0.); }
+    let wet = select(0.,ground_wetness(in.world,gn),material.flags.x < 0.);
+    let base = seasonal_leaf_albedo(rgba.rgb*in.color,material.flags.x >= 0.,gn.y)*mix(1.,0.72,wet);
+    let metal=clamp(material.params.x*mr.b,0.,1.);
+    let dry=clamp(material.params.y*mr.g,0.07,1.);
+    var rough=mix(dry,min(dry,0.18),wet*0.72);
+    if has_authored_lighting(in.world) {
+        rough=select(rough,sqrt(sqrt(min(1.,rough*rough*rough*rough+surface.w))),surface.w>0.);
+    }
+    let n = surface.xyz;
+    let view_n=vec3<f32>(dot(n,normalize(camera.ray_x.xyz)),dot(n,normalize(camera.ray_y.xyz)),
+        -dot(n,camera.ray_forward.xyz));
+    let f0=mix(vec3<f32>(0.04),clamp(base,vec3<f32>(0.),vec3<f32>(1.)),metal);
+    // Keep black-metal receivers distinguishable from invalid pixels.
+    return vec4<f32>(ssr_encode_normal(view_n),rough,max(0.0001,dot(f0,vec3<f32>(0.2126,0.7152,0.0722))));
+}
+
 struct SkyVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) ray: vec3<f32>,

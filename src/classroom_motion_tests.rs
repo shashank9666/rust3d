@@ -72,6 +72,7 @@ struct Match {
     compare_reflection_depth: bool,
     #[serde(default)]
     compare_screen_space: bool,
+    expect_ssr: Option<bool>,
 }
 
 fn sample_camera(frame: &Frame) -> Result<OrbitCamera> {
@@ -291,7 +292,12 @@ fn native_classroom_motion_capture() -> Result<()> {
                 .filter(|(x,y)| x[..3].iter().zip(&y[..3]).any(|(u,v)|u.abs_diff(*v)>2)).count();
             let counts=[changed(0,1),changed(5,2),changed(0,3),changed(5,4)];
             eprintln!("Screen-space frame {index}: changed SSR/SSR export/GI/GI export pixels {counts:?}");
-            ensure!(counts.iter().all(|&n|n>0),"Screen-space effect missing from display or movie");
+            ensure!(counts[2..].iter().all(|&n|n>0),"SSGI missing from display or movie");
+            if setup.expect_ssr.unwrap_or(true) {
+                ensure!(counts[..2].iter().all(|&n|n>0),"SSR missing from display or movie");
+            } else {
+                ensure!(captures[0]==captures[1] && captures[5]==captures[2],"Rough-only scene should not receive SSR");
+            }
         }
         viewport.display_grade=DisplayGrade::default();
     }

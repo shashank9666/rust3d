@@ -1042,6 +1042,8 @@ const DISPLAY_SHADER: &str = r#"
 struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec4<f32>, bloom: vec4<f32>, flare: vec4<f32>, color: vec4<f32>, wheels0: vec4<f32>, wheels1: vec4<f32>, extra: vec4<f32>, film: vec4<f32>, shadows: vec4<f32>, midtones: vec4<f32>, highlights: vec4<f32>, extra2: vec4<f32>, extra3: vec4<f32>, projection: vec4<f32> };
 @group(0) @binding(1) var<uniform> display: Display;
 @group(0) @binding(2) var scene_depth: texture_depth_2d;
+@group(0) @binding(3) var ssr_surface: texture_2d<f32>;
+@group(0) @binding(4) var ssr_surface_depth: texture_depth_2d;
 @group(1) @binding(0) var aces_lut: texture_3d<f32>;
 @group(1) @binding(1) var aces_sampler: sampler;
 @group(2) @binding(0) var bloom_pyramid: texture_2d<f32>;
@@ -1400,20 +1402,37 @@ fn ray_gap(p: vec3<f32>, uv: vec2<f32>) -> f32 {
     return -p.z - outline_view_depth(d);
 }
 
+fn ssr_decode_normal(encoded: vec2<f32>) -> vec3<f32> {
+    let xy=encoded*2.-1.;
+    let z=1.-abs(xy.x)-abs(xy.y);
+    let sn=select(vec2<f32>(-1.),vec2<f32>(1.),xy>=vec2<f32>(0.));
+    return normalize(vec3<f32>(select((1.-abs(xy.yx))*sn,xy,z>=0.),z));
+}
+
 fn ssr(pixel: vec2<i32>, color: vec3<f32>) -> vec3<f32> {
     let strength = clamp(display.extra.x, 0., 1.);
     if strength <= 0.0001 || !inside_gate(pixel) { return color; }
     let d = depth_at(pixel);
     if !valid_depth(d) { return color; }
     let p = view_pos(pixel, d);
-    let n = view_normal(pixel, p);
-    if dot(n,n) < 0.5 { return color; }
-    let v = view_direction(p);
-    let r = reflect(-v, n);
-    // Offset by a fraction of a pixel footprint; avoid self-reflection.
+    let limit=clamp(display.extra.y,0.,1.);
+    if limit<=0. {return color;}
+    let info=textureLoad(ssr_surface,pixel,0);
+    if info.w<=0. || info.z>=limit { return color; }
+    let rough_fade=1.-smoothstep(max(0.,limit-0.15),limit,info.z);
     let footprint = 2. * display.projection.y *
         select(-p.z,1.,display.midtones.w > 0.5) / display.gate.w;
-    let origin = p + n * max(0.001, footprint * 0.2);
+    let center_depth=textureLoad(ssr_surface_depth,pixel,0);
+    // Center geometry must agree with the foreground resolved sample.
+    if !valid_depth(center_depth) || abs(outline_view_depth(center_depth)+p.z)>max(0.004,footprint*1.5) {return color;}
+    let geometric=view_normal(pixel,p);
+    if dot(geometric,geometric)<0.5 {return color;}
+    let n=ssr_decode_normal(info.xy);
+    let v=view_direction(p);
+    if dot(n,v)<=0. {return color;}
+    let r=reflect(-v,n);
+    if dot(r,geometric)<=0. {return color;}
+    let origin=p+geometric*max(0.001,footprint*0.2);
     var stride = max(0.005, footprint * 0.5);
     var distance = stride;
     var previous = 0.;
@@ -1448,8 +1467,8 @@ fn ssr(pixel: vec2<i32>, color: vec3<f32>) -> vec3<f32> {
                 let edge = min(hit_uv, 1. - hit_uv);
                 let fade = smoothstep(0., 0.035, min(edge.x, edge.y));
                 let radiance = max(textureLoad(scene, hit_pixel, 0).rgb, vec3<f32>(0.));
-                let fres = pow(1. - clamp(dot(n, v), 0., 1.), 3.);
-                return mix(color, radiance, fade * clamp(strength * (0.2 + 0.8 * fres), 0., 0.5));
+                let fres=info.w+(1.-info.w)*pow(1.-clamp(dot(n,v),0.,1.),5.);
+                return mix(color,radiance,fade*rough_fade*strength*clamp(fres,0.,1.));
             }
         }
         previous = distance;
@@ -1900,6 +1919,7 @@ impl TemporalTarget {
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
+        let dummy=viewport_surface::Target::new(device,[1,1]);
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shutter resolve source"),
             layout,
@@ -1916,6 +1936,8 @@ impl TemporalTarget {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(&target.depth_view),
                 },
+                wgpu::BindGroupEntry {binding:3,resource:wgpu::BindingResource::TextureView(&dummy.info)},
+                wgpu::BindGroupEntry {binding:4,resource:wgpu::BindingResource::TextureView(&dummy.depth)},
             ],
         });
         Self {
@@ -1931,6 +1953,7 @@ struct Target {
     _hdr: wgpu::Texture,
     hdr_view: wgpu::TextureView,
     grade_group: wgpu::BindGroup,
+    surface: viewport_surface::Target,
     _color: wgpu::Texture,
     color_view: wgpu::TextureView,
     _depth: wgpu::Texture,
@@ -1978,6 +2001,7 @@ impl Target {
             ..desc
         });
         let depth_view = depth.create_view(&Default::default());
+        let surface = viewport_surface::Target::new(device,[1,1]);
         let grade_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("display-grade source"),
             layout,
@@ -1994,9 +2018,12 @@ impl Target {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(&depth_view),
                 },
+                wgpu::BindGroupEntry {binding:3,resource:wgpu::BindingResource::TextureView(&surface.info)},
+                wgpu::BindGroupEntry {binding:4,resource:wgpu::BindingResource::TextureView(&surface.depth)},
             ],
         });
         Self {
+            surface,
             _hdr: hdr,
             hdr_view,
             grade_group,
@@ -2754,6 +2781,9 @@ impl SkinProgram {
     }
 }
 
+#[path = "viewport_surface.rs"]
+mod viewport_surface;
+
 #[path = "viewport_selection.rs"]
 mod viewport_selection;
 
@@ -2790,6 +2820,7 @@ pub struct Viewport {
     // captures use the embedded default without allocating a second source.
     custom_scene_shader: Option<Box<str>>,
     multisampled_target: Option<viewport_msaa::Target>,
+    surface_pass: Option<viewport_surface::Pass>,
     pub(crate) occlusion_enabled: bool,
     gpu_instancing: bool,
     occlusion: Option<Occlusion>,
@@ -3250,6 +3281,16 @@ impl Viewport {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding:3,visibility:wgpu::ShaderStages::FRAGMENT,count:None,
+                        ty:wgpu::BindingType::Texture {sample_type:wgpu::TextureSampleType::Float{filterable:false},
+                            view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding:4,visibility:wgpu::ShaderStages::FRAGMENT,count:None,
+                        ty:wgpu::BindingType::Texture {sample_type:wgpu::TextureSampleType::Depth,
+                            view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},
+                    },
                 ],
             });
             let aces_lut_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -3471,6 +3512,7 @@ impl Viewport {
             msaa4_supported: viewport_msaa::supported(&state.adapter),
             previous_msaa4: false,
             multisampled_scene: None,
+            surface_pass: None,
             custom_scene_shader: (scene_shader != include_str!("shaders/viewport.wgsl"))
                 .then(|| scene_shader.into()),
             multisampled_target: None,
@@ -4385,6 +4427,25 @@ impl Viewport {
             self.target = target;
             self.temporal_target = None;
         }
+        let surface_enabled = grade.ssr > 0.0001 && grade.ssr_max_roughness > 0. && !linear_capture;
+        let surface_size=if surface_enabled { size } else { [1,1] };
+        if self.target.surface.size != surface_size {
+            self.target.surface=viewport_surface::Target::new(device,surface_size);
+            self.target.grade_group=device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label:Some("SSR display source"),layout:&self.grade_layout,
+                entries:&[
+                    wgpu::BindGroupEntry {binding:0,resource:wgpu::BindingResource::TextureView(&self.target.hdr_view)},
+                    wgpu::BindGroupEntry {binding:1,resource:self.grade_buffer.as_entire_binding()},
+                    wgpu::BindGroupEntry {binding:2,resource:wgpu::BindingResource::TextureView(&self.target.depth_view)},
+                    wgpu::BindGroupEntry {binding:3,resource:wgpu::BindingResource::TextureView(&self.target.surface.info)},
+                    wgpu::BindGroupEntry {binding:4,resource:wgpu::BindingResource::TextureView(&self.target.surface.depth)},
+                ],
+            });
+        }
+        if surface_enabled && self.surface_pass.is_none() {
+            self.surface_pass=Some(viewport_surface::Pass::new(device,&self.lake_camera_layout,&self.materials.layout,
+                self.custom_scene_shader.as_deref().unwrap_or(include_str!("shaders/viewport.wgsl"))));
+        }
         self.last_linear_accumulated = linear_capture && temporal.is_some();
         if temporal.is_some() && self.temporal_target.as_ref().is_none_or(|t| t.size != size) {
             self.temporal_target = Some(TemporalTarget::new(
@@ -4552,6 +4613,7 @@ impl Viewport {
             &self.instance_buffer,
             instances,
         );
+        let mut surface_draws=Vec::new();
         let msaa_target = self.multisampled_target.as_ref();
         let msaa_scene = self.multisampled_scene.as_ref().filter(|_| msaa);
         {
@@ -4611,6 +4673,8 @@ impl Viewport {
                 }
                 work.mesh_draw_instanced(batch.vertices.end - batch.vertices.start,
                     batch.instances.end - batch.instances.start);
+                if surface_enabled {surface_draws.push(viewport_surface::Draw {mesh:batch.mesh,material:batch.material,
+                    vertices:batch.vertices.clone(),instances:batch.instances.clone(),translucent:false});}
                 pass.draw(batch.vertices.clone(), batch.instances.clone());
             }
 
@@ -4662,6 +4726,8 @@ impl Viewport {
                                 prim.first..prim.first + prim.count,
                                 instance_id..instance_id + 1,
                             );
+                            if surface_enabled {surface_draws.push(viewport_surface::Draw {mesh:item.mesh,material:Some(prim.material),
+                                vertices:prim.first..prim.first+prim.count,instances:instance_id..instance_id+1,translucent:false});}
                             work.mesh_draw(prim.count);
                         }
                     }
@@ -4673,11 +4739,15 @@ impl Viewport {
                     });
 
                     if item.mesh.draw_sections.is_empty() {
+                        if surface_enabled {surface_draws.push(viewport_surface::Draw {mesh:item.mesh,material:None,
+                            vertices:0..item.mesh.count,instances:instance_id..instance_id+1,translucent:false});}
                         pass.draw(0..item.mesh.count, instance_id..instance_id + 1);
                         work.mesh_draw(item.mesh.count);
                     } else {
                         for (range, bounds) in &item.mesh.draw_sections {
                             if visible(*bounds) {
+                                if surface_enabled {surface_draws.push(viewport_surface::Draw {mesh:item.mesh,material:None,
+                                    vertices:range.clone(),instances:instance_id..instance_id+1,translucent:false});}
                                 pass.draw(range.clone(), instance_id..instance_id + 1);
                                 work.mesh_draw(range.end - range.start);
                             }
@@ -4709,11 +4779,17 @@ impl Viewport {
                         pass.set_vertex_buffer(0, item.mesh.vertices.slice(..));
                         pass.set_vertex_buffer(2, mesh.uv.slice(..));
                         pass.set_bind_group(1, material, &[]);
+                        if surface_enabled {surface_draws.push(viewport_surface::Draw {mesh:item.mesh,material:Some(prim.material),
+                            vertices:prim.first..prim.first+prim.count,instances:id..id+1,translucent:true});}
                         pass.draw(prim.first..prim.first + prim.count, id..id + 1);
                         work.mesh_draw(prim.count);
                     }
                 }
             }
+        }
+        if surface_enabled {
+            self.surface_pass.as_ref().unwrap().encode(&mut encoder,&self.target.surface,gate,
+                &self.camera_group,&self.instance_buffer,&surface_draws);
         }
         if let Some((scene, target)) = msaa_scene.zip(msaa_target) {
             scene.resolve_depth(&mut encoder, target, &self.target.depth_view);
@@ -7921,7 +7997,14 @@ mod tests {
             }).to_vec(),
             ..Mesh::default()
         };
-        let floor = view.upload(&quad([[-5.,0.,-5.],[-5.,0.,5.],[5.,0.,5.],[5.,0.,-5.]], [0.,1.,0.], [0.;3]));
+        let mut floor_data=quad([[-5.,0.,-5.],[-5.,0.,5.],[5.,0.,5.],[5.,0.,-5.]], [0.,1.,0.], [0.;3]);
+        floor_data.uvs=vec![TexCoords::default();6];
+        floor_data.materials=vec![crate::mesh::Material {name:"glossy dielectric".into(),base_color:[1.;4],metallic:0.,roughness:0.07,
+            clearcoat:[0.;2],base_color_texture:None,metal_rough_texture:None,normal_texture:None,normal_scale:1.,
+            uv_tiling:[1.;2],alpha_cutoff:None,alpha_blend:false,emissive:[0.;3],emissive_texture:None,
+            occlusion_strength:0.,occlusion_texture:None,unlit:false}];
+        floor_data.primitives=vec![crate::mesh::Primitive{first:0,count:6,material:0}];
+        let floor=view.upload(&floor_data);
         let card = view.upload(&quad([[-0.9,0.3,-2.],[0.9,0.3,-2.],[0.9,1.8,-2.],[-0.9,1.8,-2.]], [0.,0.,1.], [1.,0.,0.]));
         let actors = [&floor,&card].map(|mesh| Instance { mesh, transform: Mat4::IDENTITY, selected:false });
         let target = Vec3::new(0.,0.45,-0.7);
@@ -7989,6 +8072,115 @@ mod tests {
                 assert_eq!(&movie[k..k+4],&off[k..k+4],"SSR shutter must not paint letterbox pixels");
             }}
         }
+        // The material map is sampled with its own UVs, and cutout/unlit/
+        // transparent state must not inject a mirror into the post stack.
+        view.projection=Projection::Perspective;
+        view.fov_deg=35.;
+        view.sensor_aspect=None;
+        let map=|name:&str,width:u32,rgba:Vec<u8>| crate::mesh::TextureMap {
+            image:std::sync::Arc::new(crate::mesh::ImportedImage {name:name.into(),width,height:1,rgba}),
+            tex_coord:0,uv_transform:glam::Affine2::IDENTITY,
+            wrap_u:crate::mesh::Wrap::Clamp,wrap_v:crate::mesh::Wrap::Clamp,
+            min_linear:false,mag_linear:false,mip_linear:None,
+        };
+        for (uv,vertex) in floor_data.uvs.iter_mut().zip(&floor_data.vertices) {
+            let p=vertex.position;
+            let coord=[(p[0]+5.)/10.,(p[2]+5.)/10.];
+            uv.metal_rough=coord;
+            uv.normal=coord;
+        }
+        let mut patterned=floor_data.clone();
+        patterned.materials[0].roughness=1.;
+        patterned.materials[0].metal_rough_texture=Some(map("split roughness",2,vec![255,18,0,255,255,230,0,255]));
+        let patterned_gpu=view.upload(&patterned);
+        let read=|v:&mut Viewport, mesh:&GpuMesh, strength:f32, max:f32, samples:usize| -> anyhow::Result<Vec<u8>> {
+            v.display_grade.ssr=strength;
+            v.display_grade.ssr_max_roughness=max;
+            let instances=[mesh,&card].map(|mesh|Instance{mesh,transform:Mat4::IDENTITY,selected:false});
+            if samples==1 {v.render(size,&camera,&instances);}
+            else {for i in 0..samples {v.render_movie_sample(size,&camera,&instances,Some((i,samples)));}}
+            let mut out=Vec::new();v.read_rgba(size,&mut None,&mut out)?;Ok(out)
+        };
+        for msaa in [false,true] {
+            view.msaa4=msaa;
+            let off=read(&mut view,&patterned_gpu,0.,0.6,1)?;
+            assert_eq!(view.target.surface.size,[1,1]);
+            let enabled=read(&mut view,&patterned_gpu,1.,0.6,1)?;
+            assert_eq!(view.target.surface.size,size);
+            let zero=read(&mut view,&patterned_gpu,1.,0.,1)?;
+            assert_eq!(off,zero,"zero max roughness must disable all rays");
+            assert_eq!(view.target.surface.size,[1,1]);
+            let all=read(&mut view,&patterned_gpu,1.,1.,1)?;
+            let film_off=read(&mut view,&patterned_gpu,0.,0.6,4)?;
+            let film_on=read(&mut view,&patterned_gpu,1.,0.6,4)?;
+            let mut counts=[0usize;6];
+            for y in 1..size[1]-1 {for x in 1..size[0]-1 {
+                let ndc=glam::Vec2::new(2.*(x as f32+0.5)/size[0] as f32-1.,1.-2.*(y as f32+0.5)/size[1] as f32);
+                let (o,d)=camera.ray_for(size[0] as f32/size[1] as f32,ndc,view.view_config());
+                let t=-o.y/d.y;
+                let p=o+d*t;
+                if t<=0. || p.x.abs()<0.05 || p.x.abs()>4.8 || p.z.abs()>4.8 {continue;}
+                let idx=((y*size[0]+x)*4) as usize;
+                if off[idx]>8 || film_off[idx]>8 {continue;}
+                let side=usize::from(p.x>0.);
+                counts[side]+=usize::from(enabled[idx]>off[idx].saturating_add(12));
+                counts[2+side]+=usize::from(all[idx]>off[idx].saturating_add(12));
+                counts[4+side]+=usize::from(film_on[idx]>film_off[idx].saturating_add(12));
+            }}
+            eprintln!("SSR split roughness MSAA {msaa}: polished/matte, open threshold, sampled export {counts:?}");
+            assert!(counts[0]>200 && counts[1]==0 && counts[3]>100 &&
+                counts[4]>200 && counts[5]==0,"map and maximum roughness must agree in both paths");
+        }
+        view.msaa4=false;
+        let glossy=view.upload(&floor_data);
+        let flat=read(&mut view,&glossy,1.,0.6,1)?;
+        let mut tilted=floor_data.clone();
+        tilted.materials[0].normal_texture=Some(map("tilted normal",1,vec![185,128,241,255]));
+        let tilted_gpu=view.upload(&tilted);
+        let angled=read(&mut view,&tilted_gpu,1.,0.6,1)?;
+        let changes=flat.chunks_exact(4).zip(angled.chunks_exact(4)).filter(|(a,b)| a[0].abs_diff(b[0])>12).count();
+        eprintln!("SSR mapped normal changes {changes} pixels");
+        assert!(changes>200,"normal map did not redirect the ray");
+        let mut metal_data=floor_data.clone();
+        for vertex in &mut metal_data.vertices {vertex.color=[0.35;3];}
+        let dielectric=view.upload(&metal_data);
+        metal_data.materials[0].metallic=1.;
+        let metal=view.upload(&metal_data);
+        let energy=|v:&mut Viewport,m:&GpuMesh| -> anyhow::Result<u64> {
+            let off=read(v,m,0.,0.6,1)?;
+            let on=read(v,m,1.,0.6,1)?;
+            Ok(off.chunks_exact(4).zip(on.chunks_exact(4)).map(|(a,b)|
+                u64::from(b[0].saturating_sub(a[0]))).sum())
+        };
+        let d=energy(&mut view,&dielectric)?;
+        let m=energy(&mut view,&metal)?;
+        eprintln!("SSR dielectric vs metal red energy {d} -> {m}");
+        assert!(m>d*2 && d>100);
+        let mut unlit_data=floor_data.clone();
+        unlit_data.materials[0].unlit=true;
+        let unlit=view.upload(&unlit_data);
+        assert_eq!(read(&mut view,&unlit,0.,0.6,1)?,read(&mut view,&unlit,1.,0.6,1)?);
+        // A cutout with fully discarded alpha must leave the underlying
+        // reflection unchanged; a visible blend overlay must suppress it.
+        let mut overlay=floor_data.clone();
+        for vertex in &mut overlay.vertices { vertex.position[1]+=0.02; }
+        overlay.materials[0].base_color[3]=0.;
+        overlay.materials[0].alpha_cutoff=Some(0.5);
+        let masked=view.upload(&overlay);
+        overlay.materials[0].alpha_cutoff=None;
+        overlay.materials[0].alpha_blend=true;
+        overlay.materials[0].base_color[3]=0.5;
+        let transparent=view.upload(&overlay);
+        let capture_overlay=|v:&mut Viewport, overlay:&GpuMesh, strength:f32| -> anyhow::Result<Vec<u8>> {
+            v.display_grade.ssr=strength;
+            v.display_grade.ssr_max_roughness=0.6;
+            let instances=[&glossy,&card,overlay].map(|mesh|Instance{mesh,transform:Mat4::IDENTITY,selected:false});
+            v.render(size,&camera,&instances);
+            let mut bytes=Vec::new(); v.read_rgba(size,&mut None,&mut bytes)?;Ok(bytes)
+        };
+        assert_eq!(capture_overlay(&mut view,&masked,1.)?,flat,"discarded cutout changed SSR");
+        assert_eq!(capture_overlay(&mut view,&transparent,0.)?,capture_overlay(&mut view,&transparent,1.)?,
+            "visible transparent layer should not inherit opaque SSR");
         Ok(())
     }
 

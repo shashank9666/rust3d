@@ -1,0 +1,141 @@
+{
+  "adapter": "Quadro P1000 Vulkan 582.99",
+  "feature": "Material-aware SSR (single-sample surface metadata; center depth consistency versus resolved MSAA)",
+  "analytic": {
+    "resolution": [
+      160,
+      96
+    ],
+    "columns": [
+      "visible_truth",
+      "preview_true_positive",
+      "preview_false_positive",
+      "preview_false_negative",
+      "four_sample_movie_true_positive"
+    ],
+    "corrected": {
+      "narrow": [
+        999,
+        952,
+        47,
+        47,
+        970
+      ],
+      "wide": [
+        169,
+        156,
+        13,
+        13,
+        167
+      ],
+      "pillar": [
+        503,
+        455,
+        35,
+        48,
+        468
+      ],
+      "letter": [
+        205,
+        184,
+        26,
+        21,
+        205
+      ],
+      "ortho": [
+        1362,
+        1168,
+        52,
+        194,
+        1214
+      ]
+    },
+    "roughness_map": {
+      "columns": [
+        "polished default",
+        "matte default",
+        "polished threshold 1",
+        "matte threshold 1",
+        "polished four sample export",
+        "matte four sample export"
+      ],
+      "single_sample": [
+        417,
+        0,
+        417,
+        509,
+        438,
+        0
+      ],
+      "msaa4": [
+        437,
+        0,
+        437,
+        527,
+        463,
+        0
+      ]
+    },
+    "mapped_normal_changed_pixels": 1117,
+    "dielectric_metal_red_change_sum": [
+      7465,
+      41304
+    ],
+    "zero_threshold_off_exact": true,
+    "unlit_off_exact": true,
+    "discarded_cutout_preserves_reflection": true,
+    "visible_blend_suppresses_opaque_ssr": true
+  },
+  "imported": {
+    "resolution": [
+      480,
+      270
+    ],
+    "msaa": 4,
+    "shutter_samples": 4,
+    "columns": [
+      "SSR preview",
+      "SSR export",
+      "SSGI preview",
+      "SSGI export"
+    ],
+    "changed_pixels_rgb_delta_gt_2": {
+      "classroom": [
+        [
+          8456,
+          8442,
+          110847,
+          116834
+        ],
+        [
+          7889,
+          7120,
+          110294,
+          116332
+        ]
+      ],
+      "sponza": [
+        [
+          0,
+          0,
+          114299,
+          119916
+        ],
+        [
+          0,
+          0,
+          114556,
+          119433
+        ]
+      ]
+    },
+    "sponza_ssr_enabled_disabled_byte_exact": true,
+    "notes": "Same setup as screen-space-results.json. No asset edits or lighting tuning. Sponza materials roughness .85, default maximum .6. Counts measure effect reach, not ground truth image accuracy."
+  },
+  "cost": {
+    "surface_bytes_per_pixel": 12,
+    "additional_passes_when_ssr_active": 1,
+    "extra_full_resolution_allocations_when_disabled": 0,
+    "frame_rate_not_measured": true
+  }
+}

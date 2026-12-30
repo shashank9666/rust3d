@@ -567,3 +567,39 @@ open: the forward renderer still lacks a per-pixel specular/roughness and
 shading-normal G-buffer for SSR; Max Roughness currently does not gate the
 trace. Further work must also address thin/transparent surfaces, temporal
 stability, and performance at production resolutions.
+
+### RN-11 follow-up: material-aware SSR
+
+The existing **SSR Max Roughness** controls now fade and reject reflection
+rays using the visible PBR material, including the green metallic-roughness
+texture channel, wetness and normal variance where the beauty path uses it.
+A separate, lazy single-sampled RGBA16F surface + Depth32F pass replays the
+same visible opaque/instanced/transparent draw ranges, with actual UVs,
+alpha-style coverage and the shared normal-map tangent frame. It stores an
+octahedral view normal, perceptual roughness and achromatic F0 computed from
+base color and the metallic factor/blue texture channel. Center depth must
+agree with beauty depth before tracing. Cutout holes preserve the underlying
+receiver; visible blend overlays, authored unlit and legacy non-PBR geometry
+are not SSR receivers. The existing probe/HDRI contribution survives misses.
+At zero strength or roughness limit the pass is skipped and only 1x1 dummy
+bindings remain. One extra geometry pass costs 12 bytes per output pixel
+(~23.7 MiB at 1920x1080), regardless of MSAA. Actual performance remains unmeasured.
+
+Quadro P1000 native tests: the camera-projection fixture still achieves
+~90% preview coverage. A split roughness texture gives 417 polished / 0
+matte changed pixels at the default threshold, 437 / 0 with 4x MSAA, and
+438 / 0 or 463 / 0 in sampled export. Raising Max Roughness to 1 restores
+509/527 matte pixels in this deliberate test. Normal-map tilt redirected
+1117 pixels and metal increased the red contribution sum from 7465 to 41304
+with the same unlit base-color fixture. Zero threshold, cutouts, unlit and
+blend suppression were checked against matching images.
+
+Classroom preview changed 8,456/7,889 pixels instead of 37,656/34,689 in
+the prior depth-only SSR test, and both of Sponza's rough-only frames were
+byte-identical with SSR on/off, in preview and four-sample export. SSGI counts
+are unchanged. See [measurements](../tools/environment-lighting/screen-space-material-results.json).
+These are effect isolation tests, not a Cycles comparison or photorealism score.
+RN-11 remains open: the current single-ray display blend uses scalar Fresnel,
+not separate RGB specular replacement or a stochastic rough-lobe integration;
+clearcoat, true transparent/water reflections and moving temporal stability
+remain separate work. Reference: [Epic reflection settings](https://dev.epicgames.com/documentation/unreal-engine/post-process-effects-in-unreal-engine).

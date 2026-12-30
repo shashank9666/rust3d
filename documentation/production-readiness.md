@@ -637,3 +637,38 @@ This verifies composition and regression behavior, not an engine-wide image
 accuracy score. Remaining RN-11 work: multiple rays or depth-aware rough-lobe
 reconstruction, temporal quality, offscreen dynamic reflections, coat/water
 and transparent surfaces, and integrating SSR earlier than display blur.
+
+### RN-11 follow-up: rough reflection reconstruction
+
+Screen hits now have a bounded, deterministic 13-position cone-footprint
+filter. Perceptual roughness squared, ray travel, and the projected hit
+footprint determine the radius (maximum 12 pixels). Near-mirror receivers
+retain the original sharp path. Bilinear source taps must agree with the
+local reconstructed hit plane; clipped or depth-incompatible samples lower
+confidence so the existing probe supplies missing energy. With 4x MSAA, a
+one-pixel depth-discontinuity guard rejects potentially mixed source colors.
+The filter adds no full-size texture or additional pass, but has extra
+per-hit depth/color sampling cost. This is a bounded single-hit
+reconstruction, not a full GGX ray distribution or temporal denoiser.
+
+Native P1000 test, 12 camera positions, 797 interior reflection pixels:
+roughness 0.07 and 0.45 previously had identical mirror-like stripe detail.
+The new rough result has spatial variation 305,576 -> 17,580 (94.2% lower)
+and temporal second-difference sum 107,654 -> 61,526 (42.8% lower).
+Mirror statistics are unchanged; decoded linear red sum is 274.09 versus
+275.96 for the mirror (0.68% difference). The first filter had 83
+cross-depth green-contaminated MSAA shutter pixels; the added guard leaves
+zero in 231 checked edge pixels both in preview and four-sample 4x MSAA
+export, while red contribution remains visible. Reproduction:
+`rough_ssr_filters_reflected_detail_without_cross_depth_bleed` (optionally
+set `RUST3D_ROUGH_SSR_QA` to a fresh output folder for PNG witnesses).
+
+Native Classroom, Classroom with room bake, and Sponza pass at 480x270,
+4x MSAA and four shutter samples. Thirty raw HDR / SSR-off / SSGI-only
+captures are byte-identical to the preceding revision; rough-only Sponza
+still shows no SSR contribution at the default limit. See [results](../tools/environment-lighting/screen-space-rough-filter-results.json).
+Aggregate capture timing includes all variants and readbacks, not GPU-only
+performance. Existing projection and specular isolation checks pass.
+Remaining RN-11: actual multisample rough-direction integration and temporal
+reprojection/history rejection, dynamic offscreen coverage, robust thin
+transparency/clearcoat/water, and proper pre-lens composition.

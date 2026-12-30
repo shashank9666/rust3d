@@ -1411,6 +1411,84 @@ fn ssr_decode_normal(encoded: vec2<f32>) -> vec3<f32> {
     return normalize(vec3<f32>(select((1.-abs(xy.yx))*sn,xy,z>=0.),z));
 }
 
+// A bounded deterministic cone-footprint approximation. Sample a continuous
+// screen footprint around the refined hit, but only accept texels belonging
+// to the local hit plane. Missing samples retain probe lighting, rather than
+// smearing unrelated foreground geometry across a glossy reflection.
+fn ssr_plane_weight(q:vec2<i32>,center:vec3<f32>,normal:vec3<f32>,tolerance:f32) -> f32 {
+    if !inside_gate(q) {return 0.;}
+    let z=depth_at(q);
+    if !valid_depth(z) {return 0.;}
+    let separation=abs(dot(view_pos(q,z)-center,normal));
+    return 1.-smoothstep(tolerance*0.4,tolerance,separation);
+}
+
+fn ssr_plane_bilinear(pos:vec2<f32>,center:vec3<f32>,normal:vec3<f32>,
+                      tolerance:f32) -> vec4<f32> {
+    let lo=vec2<i32>(floor(pos));
+    let f=fract(pos);
+    var result=vec4<f32>(0.);
+    for (var y=0; y<2; y+=1) {
+        for (var x=0; x<2; x+=1) {
+            let q=lo+vec2<i32>(x,y);
+            var plane=ssr_plane_weight(q,center,normal,tolerance);
+            if plane<=0. {continue;}
+            // Resolved MSAA color can mix two depth layers although nearest
+            // depth still reports the foreground. Erode one pixel at a
+            // discontinuity before trusting its color for rough reflections.
+            if display.extra.z>0.5 {
+                plane=min(plane,ssr_plane_weight(q+vec2<i32>(1,0),center,normal,tolerance));
+                plane=min(plane,ssr_plane_weight(q+vec2<i32>(-1,0),center,normal,tolerance));
+                plane=min(plane,ssr_plane_weight(q+vec2<i32>(0,1),center,normal,tolerance));
+                plane=min(plane,ssr_plane_weight(q+vec2<i32>(0,-1),center,normal,tolerance));
+                if plane<=0. {continue;}
+            }
+            let wx=select(1.-f.x,f.x,x==1);
+            let wy=select(1.-f.y,f.y,y==1);
+            let weight=wx*wy*plane;
+            result+=vec4<f32>(max(textureLoad(scene,q,0).rgb,vec3<f32>(0.))*weight,weight);
+        }
+    }
+    return result;
+}
+
+fn ssr_rough_radiance(hit_pixel:vec2<i32>,hit_uv:vec2<f32>,roughness:f32,
+                      travel:f32,footprint:f32) -> vec4<f32> {
+    let sharp=max(textureLoad(scene,hit_pixel,0).rgb,vec3<f32>(0.));
+    // Roughness is perceptual; GGX alpha = roughness squared. Convert a
+    // compact angular footprint into screen pixels at the actual hit depth.
+    let radius=clamp(0.45*roughness*roughness*travel/max(footprint,0.0001),0.,12.);
+    let blend=smoothstep(0.10,0.20,roughness)*smoothstep(0.65,1.5,radius);
+    if blend<=0.0001 {return vec4<f32>(sharp,1.);}
+    let center=view_pos(hit_pixel,depth_at(hit_pixel));
+    let normal=view_normal(hit_pixel,center);
+    if dot(normal,normal)<0.5 {return vec4<f32>(sharp,1.);}
+    let tolerance=max(0.006,footprint*0.6);
+    let pos=display.gate.xy+hit_uv*display.gate.zw-0.5;
+    // Fixed concentric kernel; unlike per-frame stochastic rotation this
+    // has no random flicker. Nine inner taps and four outer taps.
+    let offsets=array<vec2<f32>,13>(
+        vec2<f32>(0.), vec2<f32>(0.47,0.17), vec2<f32>(-0.47,-0.17),
+        vec2<f32>(-0.17,0.47), vec2<f32>(0.17,-0.47),
+        vec2<f32>(0.30,0.64),vec2<f32>(-0.30,-0.64),
+        vec2<f32>(-0.64,0.30),vec2<f32>(0.64,-0.30),
+        vec2<f32>(0.86,0.31),vec2<f32>(-0.86,-0.31),
+        vec2<f32>(-0.31,0.86),vec2<f32>(0.31,-0.86));
+    var gathered=vec4<f32>(0.);
+    var total=0.;
+    for (var i=0u;i<13u;i+=1u) {
+        let o=offsets[i];
+        let weight=exp(-2.0*dot(o,o));
+        gathered+=ssr_plane_bilinear(pos+o*radius,center,normal,tolerance)*weight;
+        total+=weight;
+    }
+    let support=clamp(gathered.w/max(total,0.0001),0.,1.);
+    let confidence=mix(1.,support,blend);
+    // Interpolate covered radiance, not two independently normalized values.
+    let covered=mix(sharp,gathered.rgb/max(total,0.0001),blend);
+    return vec4<f32>(covered/max(confidence,0.0001),confidence);
+}
+
 fn ssr(pixel: vec2<i32>, color: vec3<f32>) -> vec3<f32> {
     let strength = clamp(display.extra.x, 0., 1.);
     if strength <= 0.0001 || !inside_gate(pixel) { return color; }
@@ -1468,10 +1546,11 @@ fn ssr(pixel: vec2<i32>, color: vec3<f32>) -> vec3<f32> {
                 && any(hit_pixel != pixel) && high > footprint {
                 let edge = min(hit_uv, 1. - hit_uv);
                 let fade = smoothstep(0., 0.035, min(edge.x, edge.y));
-                let radiance = max(textureLoad(scene, hit_pixel, 0).rgb, vec3<f32>(0.));
+                let filtered=ssr_rough_radiance(hit_pixel,hit_uv,info.z,high,hit_footprint);
+                let radiance=filtered.rgb;
                 let response=textureLoad(ssr_response,pixel,0).rgb;
                 let fallback=min(color,max(textureLoad(ssr_fallback,pixel,0).rgb,vec3<f32>(0.)));
-                let confidence=fade*rough_fade*strength;
+                let confidence=fade*rough_fade*strength*filtered.w;
                 // The scene and fallback are already exposed. Replace only
                 // the directional environment lobe; no second exposure or
                 // Fresnel multiplication on the removed probe contribution.
@@ -4892,7 +4971,8 @@ impl Viewport {
             [grade.temperature, grade.tint, grade.lens_distortion, grade.auto_exposure.clamp(0.0, 1.0)],
             [grade.lift[0], grade.lift[1], grade.lift[2], grade.wheel_gamma],
             [grade.gain[0], grade.gain[1], grade.gain[2], if grade.neutral_lut { 1.0 } else { 0.0 }],
-            [grade.ssr, grade.ssr_max_roughness, grade.ao_radius, grade.ao_intensity],
+            // SSR strength, roughness limit and conservative MSAA source-edge guard.
+            [grade.ssr, grade.ssr_max_roughness, f32::from(msaa), 0.],
             [grade.film_toe, grade.film_shoulder, grade.film_black_clip, grade.film_white_clip],
             [grade.shadows[0], grade.shadows[1], grade.shadows[2], self.custom_lut.map_or(0.0, |size| size as f32)],
             [grade.midtones[0], grade.midtones[1], grade.midtones[2], f32::from(ortho)],
@@ -8001,6 +8081,133 @@ mod tests {
         assert_eq!(read64(&state, &viewport), motion);
     }
 
+
+    #[test]
+    #[ignore = "native GPU; rough SSR spatial and subpixel-motion witness"]
+    fn rough_ssr_filters_reflected_detail_without_cross_depth_bleed() -> anyhow::Result<()> {
+        let gpu=gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        eprintln!("Rough SSR adapter: {:?}",gpu.adapter.get_info());
+        let mut view=Viewport::new_capture(&gpu);
+        view.show_grid=false;
+        view.unlit=true;
+        view.temporal_aa=false;
+        view.msaa4=false;
+        view.near_clip=Some(0.05);
+        view.far_clip=Some(30.);
+        view.fov_deg=35.;
+        view.display_grade.ssr_max_roughness=0.8;
+        let quad=|corners:[[f32;3];4],normal,color| -> Mesh {
+            Mesh{vertices:[0,1,2,0,2,3].map(|i|Vertex{position:corners[i],normal,color}).to_vec(),
+                ..Default::default()}
+        };
+        let mut floor=quad([[-5.,0.,-5.],[-5.,0.,5.],[5.,0.,5.],[5.,0.,-5.]],[0.,1.,0.],[0.;3]);
+        floor.uvs=vec![TexCoords::default();6];
+        floor.primitives=vec![crate::mesh::Primitive{first:0,count:6,material:0}];
+        floor.materials=vec![crate::mesh::Material{name:"rough SSR fixture".into(),base_color:[1.;4],metallic:0.,roughness:0.07,
+            clearcoat:[0.;2],base_color_texture:None,metal_rough_texture:None,normal_texture:None,normal_scale:1.,
+            uv_tiling:[1.;2],alpha_cutoff:None,alpha_blend:false,emissive:[0.;3],emissive_texture:None,
+            occlusion_strength:0.,occlusion_texture:None,unlit:false}];
+        let mirror=view.upload(&floor);
+        floor.materials[0].roughness=0.45;
+        let rough=view.upload(&floor);
+        let wall=|x0:f32,x1:f32,z:f32,color:[f32;3]| quad([[x0,0.3,z],[x1,0.3,z],[x1,1.8,z],[x0,1.8,z]],[0.,0.,1.],color);
+        let mut stripes=Mesh::default();
+        for i in 0..40 {
+            let x=-1.6+i as f32*0.08;
+            stripes.vertices.extend(wall(x,x+0.08,-2.,if i%2==0{[1.,0.,0.]}else{[0.;3]}).vertices);
+        }
+        let stripe_gpu=view.upload(&stripes);
+        let red_gpu=view.upload(&wall(-0.9,0.9,-2.,[1.,0.,0.]));
+        let green_gpu=view.upload(&wall(-2.,2.,-2.75,[0.,1.,0.]));
+        let size=[200,120];
+        let target=Vec3::new(0.,0.45,-0.7);
+        let delta=Vec3::new(0.25,3.,4.)-target;
+        let camera=OrbitCamera{target,distance:delta.length(),yaw:delta.x.atan2(delta.z),
+            pitch:(delta.y/delta.length()).asin(),roll:0.};
+        let aspect=size[0] as f32/size[1] as f32;
+        let config=view.view_config();
+        let mask=|cam:OrbitCamera,x:u32,y:u32,edge:bool| {
+            let ndc=glam::Vec2::new(2.*(x as f32+0.5)/size[0] as f32-1.,1.-2.*(y as f32+0.5)/size[1] as f32);
+            let (o,d)=cam.ray_for(aspect,ndc,config);
+            let t=-o.y/d.y;
+            let p=o+d*t;
+            let r=Vec3::new(d.x,-d.y,d.z);
+            let travel=(-2.-p.z)/r.z;
+            let hit=p+r*travel;
+            let proj=cam.matrix_for(aspect,config).project_point3(hit);
+            let direct_t=(-2.-o.z)/d.z;
+            let direct=o+d*direct_t;
+            t>0. && travel>0. && hit.y>0.58 && hit.y<1.52 && proj.x.abs()<0.85 && proj.y.abs()<0.85 &&
+            !(direct_t>0. && direct_t<t && direct.x.abs()<1.6 && direct.y>0.3 && direct.y<1.8) &&
+            if edge { hit.x.abs()>0.65 && hit.x.abs()<0.86 } else { hit.x.abs()<0.75 }
+        };
+        let capture=|v:&mut Viewport,cam:&OrbitCamera,receiver:&GpuMesh,source:&GpuMesh,behind:Option<&GpuMesh>,strength:f32,samples:usize|->anyhow::Result<Vec<u8>>{
+            let mut instances=vec![Instance{mesh:receiver,transform:Mat4::IDENTITY,selected:false},Instance{mesh:source,transform:Mat4::IDENTITY,selected:false}];
+            if let Some(mesh)=behind {instances.push(Instance{mesh,transform:Mat4::IDENTITY,selected:false});}
+            v.display_grade.ssr=strength;
+            if samples==1 {v.render(size,cam,&instances);}
+            else {for i in 0..samples {v.render_movie_sample(size,cam,&instances,Some((i,samples)));}}
+            let mut bytes=Vec::new();v.read_rgba(size,&mut None,&mut bytes)?;Ok(bytes)
+        };
+        let mut stats=[[0u64;4];2];
+        let mut linear_red=[0f64;2];
+        let evidence=std::env::var_os("RUST3D_ROUGH_SSR_QA").map(std::path::PathBuf::from);
+        if let Some(folder)=&evidence {std::fs::create_dir(folder)?;}
+        for (i,receiver) in [&mirror,&rough].into_iter().enumerate() {
+            let mut frames=Vec::new();
+            for frame in 0..12 {
+                let cam=OrbitCamera{target:camera.target+Vec3::X*((frame as f32-5.5)*0.008),..camera};
+                frames.push(capture(&mut view,&cam,receiver,&stripe_gpu,None,1.,1)?);
+            }
+            if let Some(folder)=&evidence {
+                image::save_buffer(folder.join(if i==0 {"mirror.png"}else{"rough.png"}),&frames[6],
+                    size[0],size[1],image::ColorType::Rgba8)?;
+            }
+            for y in 1..size[1]-1 {for x in 1..size[0]-1 {
+                if !mask(camera,x,y,false) || !mask(camera,x+1,y,false) {continue;}
+                let k=((y*size[0]+x)*4) as usize;
+                stats[i][0]+=1;
+                for frame in &frames {
+                    stats[i][1]+=u64::from(frame[k].abs_diff(frame[k+4]));
+                    stats[i][2]+=u64::from(frame[k]);
+                    let red=f64::from(frame[k])/255.;
+                    linear_red[i]+=if red<=0.04045 {red/12.92}else{((red+0.055)/1.055).powf(2.4)};
+                }
+                for j in 1..frames.len()-1 {
+                    stats[i][3]+=(i32::from(frames[j-1][k])-2*i32::from(frames[j][k])+i32::from(frames[j+1][k])).unsigned_abs() as u64;
+                }
+            }}
+        }
+        eprintln!("SSR stripe count/spatial variation/red sum/temporal second difference mirror {:?}, rough {:?}",stats[0],stats[1]);
+        assert!(stats[0][0]>100 && stats[1][0]==stats[0][0] && stats[1][2]>1000);
+        eprintln!("SSR stripe linear red sum {linear_red:?}");
+        assert!(stats[1][1]*100 < stats[0][1]*40,"rough surface still has mirror-like detail");
+        assert!(stats[1][3]*100 < stats[0][3]*85,"rough reflection did not reduce abrupt motion change");
+        assert!((0.75..=1.25).contains(&(linear_red[1]/linear_red[0])),
+            "filter lost/gained excessive linear light");
+        let compare_edge=|v:&mut Viewport,samples|->anyhow::Result<[u64;4]> {
+            let off=capture(v,&camera,&rough,&red_gpu,Some(&green_gpu),0.,samples)?;
+            let on=capture(v,&camera,&rough,&red_gpu,Some(&green_gpu),1.,samples)?;
+            let mut stat=[0u64;4]; // count, red contribution, green contamination, green polluted pixels
+            for y in 1..size[1]-1 {for x in 1..size[0]-1 {
+                if !mask(camera,x,y,true) {continue;}
+                let k=((y*size[0]+x)*4) as usize;
+                if off[k]>8 || off[k+1]>8 {continue;}
+                let red=on[k].saturating_sub(off[k]);
+                let green=on[k+1].saturating_sub(off[k+1]);
+                stat[0]+=1;stat[1]+=u64::from(red);stat[2]+=u64::from(green);
+                stat[3]+=u64::from(green>3);
+            }}
+            Ok(stat)
+        };
+        let edge=compare_edge(&mut view,1)?;
+        view.msaa4=true;
+        let movie=compare_edge(&mut view,4)?;
+        eprintln!("SSR different-depth edge count/red sum/green sum/polluted pixels preview {edge:?}, movie {movie:?}");
+        assert!(edge[0]>30 && edge[1]>100 && movie[1]>100);
+        assert_eq!((edge[3],movie[3]),(0,0),"unrelated depth layer polluted a rough reflection");
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires a native GPU and analytic screen-space reflection witnesses"]

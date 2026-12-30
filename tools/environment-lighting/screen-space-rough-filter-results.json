@@ -1,0 +1,185 @@
+{
+  "adapter": "NVIDIA Quadro P1000 Vulkan 582.99",
+  "fixture": {
+    "resolution": [
+      200,
+      120
+    ],
+    "frames": 12,
+    "mask_pixels": 797,
+    "roughness": [
+      0.07,
+      0.45
+    ],
+    "columns": [
+      "mask pixels",
+      "spatial variation",
+      "red code sum",
+      "temporal second difference"
+    ],
+    "before": {
+      "mirror": [
+        797,
+        305576,
+        326064,
+        107654
+      ],
+      "rough": [
+        797,
+        305576,
+        326064,
+        107654
+      ]
+    },
+    "after": {
+      "mirror": [
+        797,
+        305576,
+        326064,
+        107654
+      ],
+      "rough": [
+        797,
+        17580,
+        448918,
+        61526
+      ]
+    },
+    "linear_red_sum_after": [
+      275.9597381479304,
+      274.0936745592263
+    ],
+    "different_depth_edge": {
+      "columns": [
+        "mask pixels",
+        "red sum",
+        "green sum",
+        "green polluted pixels"
+      ],
+      "before": {
+        "preview": [
+          231,
+          15666,
+          0,
+          0
+        ],
+        "movie4_msaa": [
+          231,
+          15666,
+          0,
+          0
+        ]
+      },
+      "first_filter": {
+        "preview": [
+          231,
+          15134,
+          0,
+          0
+        ],
+        "movie4_msaa": [
+          231,
+          15108,
+          701,
+          83
+        ]
+      },
+      "final_filter": {
+        "preview": [
+          231,
+          15134,
+          0,
+          0
+        ],
+        "movie4_msaa": [
+          231,
+          14840,
+          0,
+          0
+        ]
+      }
+    }
+  },
+  "imported": {
+    "resolution": [
+      480,
+      270
+    ],
+    "msaa": 4,
+    "shutter_samples": 4,
+    "columns": [
+      "SSR preview",
+      "SSR export",
+      "SSGI preview",
+      "SSGI export"
+    ],
+    "changed_pixels_rgb_delta_gt_2": {
+      "classroom": [
+        [
+          8260,
+          8023,
+          110847,
+          116834
+        ],
+        [
+          7927,
+          7724,
+          110294,
+          116332
+        ]
+      ],
+      "classroom_with_room_bake": [
+        [
+          3545,
+          3227,
+          112304,
+          119722
+        ],
+        [
+          4263,
+          4113,
+          111545,
+          119433
+        ]
+      ],
+      "sponza": [
+        [
+          0,
+          0,
+          114299,
+          119916
+        ],
+        [
+          0,
+          0,
+          114556,
+          119433
+        ]
+      ]
+    },
+    "exact_unaffected_frames": 30,
+    "capture_elapsed_seconds_before_after": {
+      "classroom": [
+        3.0474423,
+        3.3127438
+      ],
+      "classroom_room": [
+        3.2285883,
+        3.3579867
+      ],
+      "sponza": [
+        2.7403709,
+        2.7945636
+      ]
+    },
+    "notes": "One aggregate capture time per run, includes all variants and readbacks; not an isolated GPU timing or FPS claim. Same config files as prior specular replacement. SSR counts do not measure image accuracy."
+  },
+  "filter": {
+    "tap_positions": 13,
+    "per_position_bilinear_taps": 4,
+    "max_radius_pixels": 12,
+    "additional_full_resolution_targets": 0,
+    "additional_passes": 0,
+    "limitations": "Single hit; bounded depth-aware reconstruction, no physically sampled GGX directional lobe or temporal reprojection."
+  }
+}

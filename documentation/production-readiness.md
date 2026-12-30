@@ -750,7 +750,7 @@ for view-dependent shading, real performance measurement, camera cut tests
 through more interactive editor paths and production temporal filtering.
 Reference: [Epic temporal reconstruction](https://dev.epicgames.com/documentation/unreal-engine/temporal-super-resolution-in-unreal-engine).
 
-### RN-05 follow-up: rigid-object temporal reprojection
+### RN-05 baseline: rigid-object temporal reprojection (extended below)
 
 The existing experimental viewport mode now uses previous rigid transforms,
 not camera motion alone. The depth-equal identity pass replays exactly the
@@ -793,3 +793,47 @@ scenes, and measured viewport frame time/VRAM remain open. No temporal
 upscaling or UE5 parity claim.
 
 Reference: [Epic temporal reconstruction](https://dev.epicgames.com/documentation/unreal-engine/temporal-super-resolution-in-unreal-engine).
+
+### RN-05 follow-up: temporal reprojection for CPU/GPU deformed meshes
+
+The experimental viewport AA mode now retains stable topology identity for
+posed variants while their ordinary mesh revision still invalidates shadow
+and render caches. It copies the actual last rendered vertex buffer after
+the resolve, not the most recent intermediate pose evaluation. Previous
+local vertex positions are perspective-interpolated over the current
+depth-equal triangle with the original material alpha test. The resolve
+transforms that position by the previous actor matrix and camera, requiring
+matching object identity and linear depth. A missing/unsupported snapshot
+rejects only those deformed pixels; other opaque objects still reuse
+history. For unchanged poses the rigid path is retained.
+
+On Quadro P1000 Vulkan, the 20-frame stripe shear witness improved identical
+CPU and GPU skinning second differences from 1,030,080 to 207,816 (79.8%).
+The independent GPU morph witness improved 776,736 to 168,680 (78.3%).
+An imported two-joint GLB animated 15 pose steps, with 1,116 changed pixels;
+the local 127,434-vertex VRM arm/head/expression test reused previous
+deformed geometry on 15/16 poses and changed 846 endpoint pixels. The actual
+VRM full-frame second differences improved modestly, 957,884 to 938,319
+(2.0%), not the stripe test's result. 56 near-coplanar disocclusion edge
+pixels had no red contamination despite two intermediate pose evaluations.
+The unavailable-snapshot fallback, explicit cut and disabling/releasing
+history were checked.
+
+The independent GPU-skinned witness in the unchanged Classroom and Sponza
+scenes at 480x270 reduced full-frame RGB second differences from
+20,257,061 to 4,169,377 (79.4%) and 8,288,536 to 1,356,256 (83.6%);
+the central witness regions improved 81.1% and 84.8% respectively. Both
+reuse 15/16 previous poses. Moving-camera-only totals were unchanged;
+four raw comparison frames matched the published baseline byte-for-byte.
+This is a temporal-change proxy, not a ground-truth accuracy rating.
+See [measurements](../tools/environment-lighting/deformed-taa-results.json).
+
+The optional deformation pass requires a renderable/sampled RGBA32Float
+position target and four vertex buffers. It adds 16 bytes/pixel (53 total,
+about 105 MiB at 1080p) and at most 64 MiB of last-rendered vertex snapshots.
+The VRM fixture requires about 4.4 MiB of vertex snapshot storage.
+Disabled/non-deformed views release the full-sized deformation resources;
+no movie export change. No frame-rate claim. More work remains on
+persistent actor IDs for moving repeated meshes, dynamic shadow and
+reflection history, character motion under moving cameras, temporal
+upscaling and GPU performance. Reference: [Epic temporal reconstruction](https://dev.epicgames.com/documentation/unreal-engine/temporal-super-resolution-in-unreal-engine).

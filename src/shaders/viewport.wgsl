@@ -184,6 +184,36 @@ fn taa_identity_textured(in: Projected) -> @location(0) u32 {
     return in.actor_id;
 }
 
+// Previous local positions interpolate over the CURRENT triangle.
+struct TaaDeformed {
+    @builtin(position) position:vec4f,
+    @location(0) previous_local:vec3f,
+    @location(1) uv:vec2f,
+    @location(2) @interpolate(flat) row:u32,
+};
+@vertex
+fn taa_deformed_vs(in:Inputs,@location(13) previous_local:vec3f,@builtin(instance_index) row:u32)->TaaDeformed {
+    let model=mat4x4f(in.model_x,in.model_y,in.model_z,in.model_w);
+    let world=model*vec4f(in.position,1.);
+    return TaaDeformed(camera.view_projection*world,previous_local,vec2f(0.),row);
+}
+@vertex
+fn taa_deformed_textured_vs(in:Inputs,@location(8) uv:vec2f,@location(13) previous_local:vec3f,@builtin(instance_index) row:u32)->TaaDeformed {
+    let model=mat4x4f(in.model_x,in.model_y,in.model_z,in.model_w);
+    let world=model*vec4f(in.position,1.);
+    return TaaDeformed(camera.view_projection*world,previous_local,uv,row);
+}
+@fragment
+fn taa_deformed_plain(in:TaaDeformed)->@location(0) vec4f {
+    return vec4f(in.previous_local,f32(in.row));
+}
+@fragment
+fn taa_deformed_textured(in:TaaDeformed)->@location(0) vec4f {
+    let alpha=textureSample(base_map,base_sampler,in.uv).a*material.base.a;
+    if material.flags.x>=0. && alpha<material.flags.x{discard;}
+    return vec4f(in.previous_local,f32(in.row));
+}
+
 @fragment
 fn selection_solid() -> @location(0) f32 { return 1.0; }
 

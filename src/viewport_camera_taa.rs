@@ -1,4 +1,4 @@
-//! Camera and rigid-object temporal AA with depth, identity and translucent rejection.
+//! Camera, rigid-object and deformed-mesh temporal AA with depth, identity and translucent rejection.
 //! Ambiguous topology/identity edits invalidate history.
 use super::*;
 
@@ -23,6 +23,7 @@ struct Params {
 @group(0) @binding(7) var history_id:texture_2d<u32>;
 struct Row { previous_from_current:mat4x4f, identity:vec4u };
 @group(0) @binding(8) var<storage,read> rows:array<Row>;
+@group(0) @binding(9) var previous_deformed:texture_2d<f32>;
 @vertex fn vs(@builtin(vertex_index) i:u32)->@builtin(position) vec4f{
     return vec4f(f32((i<<1u)&2u)*2.-1., f32(i&2u)*2.-1.,0.,1.);
 }
@@ -55,7 +56,14 @@ fn inside(q:vec2i)->bool {
     let identity=rows[row].identity.x;
     if identity==0u{return Out(color,0.,0u);}
     if linear<=0.||params.control.x<=0.5 {return Out(color,max(linear,0.),identity);}
-    let previous_world=(rows[row].previous_from_current*vec4f(world,1.)).xyz;
+    var previous_world=(rows[row].previous_from_current*vec4f(world,1.)).xyz;
+    // A changed deformation needs an actual previous vertex sample.
+    if rows[row].identity.y==2u{return Out(color,linear,identity);}
+    if rows[row].identity.y==1u{
+        let deformed=textureLoad(previous_deformed,q,0);
+        if u32(deformed.w)!=row{return Out(color,linear,identity);}
+        previous_world=(rows[row].previous_from_current*vec4f(deformed.xyz,1.)).xyz;
+    }
     let clip=params.previous*vec4f(previous_world,1.);
     if clip.w<=1e-6 {return Out(color,linear,identity);}
     let ndc=clip.xyz/clip.w;
@@ -123,14 +131,16 @@ impl Frame {
     }
 }
 /// Repeated mesh transforms are ambiguous without persistent actor IDs.
-pub(super) fn compatible_instances(previous:&[(u64,Mat4,bool)],current:&[Instance<'_>])->bool {
-    if previous.len()!=current.len(){return false;}
+fn compatible_instances(previous:&[(u64,Mat4,bool)],previous_keys:&[Option<u64>],current:&[Instance<'_>])->bool {
+    if previous.len()!=current.len()||previous_keys.len()!=current.len(){return false;}
     if previous.iter().copied().eq(current.iter().map(instance_key)){return true;}
     let mut counts=std::collections::HashMap::new();
-    for item in current {*counts.entry(item.mesh.id).or_insert(0usize)+=1;}
-    previous.iter().zip(current).all(|(&(id,old,selected),item)| {
-        if id!=item.mesh.id||selected!=item.selected{return false;}
-        old==item.transform || (counts[&id]==1 && old.is_finite() && item.transform.is_finite()
+    for item in current {*counts.entry(item.mesh.deformation_key.unwrap_or(item.mesh.id)).or_insert(0usize)+=1;}
+    previous.iter().zip(previous_keys).zip(current).all(|((&(id,old,selected),&old_key),item)| {
+        if selected!=item.selected||old_key!=item.mesh.deformation_key{return false;}
+        if id!=item.mesh.id&&old_key.is_none(){return false;}
+        let key=item.mesh.deformation_key.unwrap_or(item.mesh.id);
+        old==item.transform || (counts[&key]==1 && old.is_finite() && item.transform.is_finite()
             && item.transform.determinant().abs()>1e-8 && old.determinant().abs()>1e-8
             && (old*item.transform.inverse()).is_finite())
     })
@@ -161,11 +171,16 @@ pub(super) struct History {
     identity_textured:wgpu::RenderPipeline,
     rows:wgpu::Buffer,
     row_capacity:usize,
+    previous_keys:Vec<Option<u64>>,
+    deformation:Option<Deformation>,
+    deformation_supported:bool,
+    empty_deformation:wgpu::TextureView,
     pub(super) phase:usize,
     pub(super) reused:bool,
+    #[cfg(test)] pub(super) deformed_rows:usize,
 }
 impl History {
-    pub(super) fn new(device:&wgpu::Device,size:[u32;2],camera_layout:&wgpu::BindGroupLayout,material_layout:&wgpu::BindGroupLayout)->Self{
+    pub(super) fn new(device:&wgpu::Device,size:[u32;2],camera_layout:&wgpu::BindGroupLayout,material_layout:&wgpu::BindGroupLayout,deformation_supported:bool)->Self{
         let shader=device.create_shader_module(wgpu::ShaderModuleDescriptor{
             label:Some("camera TAA shader"),source:wgpu::ShaderSource::Wgsl(SHADER.into())
         });
@@ -179,7 +194,7 @@ impl History {
                 tex(1,float),tex(2,wgpu::TextureSampleType::Depth),tex(3,float),tex(4,float),tex(5,float),
                 tex(6,wgpu::TextureSampleType::Uint),tex(7,wgpu::TextureSampleType::Uint),
                 wgpu::BindGroupLayoutEntry{binding:8,visibility:wgpu::ShaderStages::FRAGMENT,count:None,
-                    ty:wgpu::BindingType::Buffer{ty:wgpu::BufferBindingType::Storage{read_only:true},has_dynamic_offset:false,min_binding_size:wgpu::BufferSize::new(80)}}]});
+                    ty:wgpu::BindingType::Buffer{ty:wgpu::BufferBindingType::Storage{read_only:true},has_dynamic_offset:false,min_binding_size:wgpu::BufferSize::new(80)}},tex(9,float)]});
         let pipeline_layout=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{
             label:Some("camera TAA"),bind_group_layouts:&[&layout],push_constant_ranges:&[]});
         let pipeline=device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{
@@ -238,18 +253,41 @@ impl History {
         };
         let identity_plain=identity_pipeline(false);let identity_textured=identity_pipeline(true);
         Self{size,frames:[Frame::new(device,size),Frame::new(device,size)],index:0,previous:None,pipeline,layout,uniform,mask,mask_pipeline,
-            current_id,identity_plain,identity_textured,rows:row_buffer(device,1),row_capacity:1,phase:0,reused:false}
+            current_id,identity_plain,identity_textured,rows:row_buffer(device,1),row_capacity:1,
+            previous_keys:Vec::new(),deformation:None,deformation_supported,
+            empty_deformation:deformation_texture(device,[1,1],wgpu::TextureFormat::Rgba16Float),
+            phase:0,reused:false,#[cfg(test)] deformed_rows:0}
     }
     pub(super) fn matches(&self,size:[u32;2])->bool{self.size==size}
+    #[cfg(test)] pub(super) fn without_deformation_snapshot(&mut self){self.deformation_supported=false;self.deformation=None;}
+    pub(super) fn compatible_instances(&self,previous:&[(u64,Mat4,bool)],current:&[Instance<'_>])->bool {
+        compatible_instances(previous,&self.previous_keys,current)
+    }
     pub(super) fn encode(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,encoder:&mut wgpu::CommandEncoder,
                         target:&Target,current:Camera,gate:[f32;4],valid:bool,
-                        camera_group:&wgpu::BindGroup,instance_buffer:&wgpu::Buffer,instances:&[Instance<'_>],
+                        camera_group:&wgpu::BindGroup,material_layout:&wgpu::BindGroupLayout,camera_layout:&wgpu::BindGroupLayout,instance_buffer:&wgpu::Buffer,instances:&[Instance<'_>],
                         previous:&[(u64,Mat4,bool)],appended:&[u32],draws:&[viewport_surface::Draw<'_>]){
+        if self.deformation_supported && instances.iter().any(|item|item.mesh.deformation_key.is_some()){
+            if self.deformation.is_none(){
+                self.deformation=Some(Deformation::new(device,self.size,camera_layout,material_layout));
+            }
+        }else{self.deformation=None;}
         let mut rows=vec![Row{previous_from_current:Mat4::IDENTITY.to_cols_array_2d(),identity:[0;4]}];
         for (i,item) in instances.iter().enumerate(){
-            let matrix=if valid && previous[i].1!=item.transform {previous[i].1*item.transform.inverse()} else {Mat4::IDENTITY};
-            rows.push(Row{previous_from_current:matrix.to_cols_array_2d(),identity:[i as u32+1,0,0,0]});
+            let mut matrix=Mat4::IDENTITY;
+            let mut kind=0;
+            if valid {
+                if previous[i].0!=item.mesh.id {
+                    kind=2;
+                    if item.mesh.deformation_key.and_then(|key|self.deformation.as_ref()?.snapshots.get(&key))
+                        .is_some_and(|s|s.revision==previous[i].0 && s.count==item.mesh.count) {
+                        kind=1;matrix=previous[i].1;
+                    }
+                }else if previous[i].1!=item.transform {matrix=previous[i].1*item.transform.inverse();}
+            }
+            rows.push(Row{previous_from_current:matrix.to_cols_array_2d(),identity:[i as u32+1,kind,0,0]});
         }
+        #[cfg(test)] {self.deformed_rows=rows.iter().filter(|r|r.identity[1]==1).count();}
         for &id in appended {rows.push(rows[id as usize]);}
         if rows.len()>self.row_capacity {
             self.row_capacity=rows.len().next_power_of_two();
@@ -274,6 +312,9 @@ impl History {
                 }else{pass.set_pipeline(&self.identity_plain);}
                 pass.draw(draw.vertices.clone(),draw.instances.clone());
             }
+        }
+        if let Some(deformation)=&self.deformation{
+            deformation.replay(encoder,target,gate,camera_group,instance_buffer,draws,&rows);
         }
         let translucent=instances.iter().any(|item|item.mesh.textured.as_ref().is_some_and(|m|m.blend_centers.iter().any(Option::is_some)));
         if translucent {
@@ -319,7 +360,8 @@ impl History {
                 wgpu::BindGroupEntry{binding:5,resource:wgpu::BindingResource::TextureView(&self.mask)},
                 wgpu::BindGroupEntry{binding:6,resource:wgpu::BindingResource::TextureView(&self.current_id)},
                 wgpu::BindGroupEntry{binding:7,resource:wgpu::BindingResource::TextureView(&src.id_view)},
-                wgpu::BindGroupEntry{binding:8,resource:self.rows.as_entire_binding()}]});
+                wgpu::BindGroupEntry{binding:8,resource:self.rows.as_entire_binding()},
+                wgpu::BindGroupEntry{binding:9,resource:wgpu::BindingResource::TextureView(self.deformation.as_ref().map_or(&self.empty_deformation,|d|&d.previous_local))}]});
         {
             let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{
                 label:Some("reproject camera history"),color_attachments:&[&dst.color_view,&dst.depth_view,&dst.id_view].map(|view|
@@ -330,7 +372,120 @@ impl History {
         }
         encoder.copy_texture_to_texture(dst.color.as_image_copy(),target._hdr.as_image_copy(),
             wgpu::Extent3d{width:self.size[0],height:self.size[1],depth_or_array_layers:1});
+        if let Some(deformation)=&mut self.deformation{deformation.snapshot(device,encoder,instances);}
+        self.previous_keys.clear();self.previous_keys.extend(instances.iter().map(|item|item.mesh.deformation_key));
         self.index=next;self.previous=Some(current);self.reused=valid;
         self.phase=if valid{(self.phase+1)%8}else{1};
+    }
+}
+
+
+// Snapshot only the geometry from the last rendered frame, not intermediate
+// animation evaluations. This works for both GPU and CPU skinning and morphs.
+const SNAPSHOT_BUDGET:u64=64*1024*1024;
+struct Snapshot {buffer:wgpu::Buffer,revision:u64,count:u32}
+struct Deformation {
+    previous_local:wgpu::TextureView,
+    plain:wgpu::RenderPipeline,
+    textured:wgpu::RenderPipeline,
+    snapshots:std::collections::HashMap<u64,Snapshot>,
+}
+
+fn deformation_texture(device:&wgpu::Device,size:[u32;2],format:wgpu::TextureFormat)->wgpu::TextureView{
+    device.create_texture(&wgpu::TextureDescriptor{
+        label:Some("TAA previous deformed local position"),
+        size:wgpu::Extent3d{width:size[0],height:size[1],depth_or_array_layers:1},
+        mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format,
+        usage:wgpu::TextureUsages::RENDER_ATTACHMENT|wgpu::TextureUsages::TEXTURE_BINDING,view_formats:&[],
+    }).create_view(&Default::default())
+}
+
+impl Deformation {
+    fn new(device:&wgpu::Device,size:[u32;2],camera:&wgpu::BindGroupLayout,material:&wgpu::BindGroupLayout)->Self{
+        let shader=device.create_shader_module(wgpu::ShaderModuleDescriptor{
+            label:Some("TAA previous deformed position shader"),
+            source:wgpu::ShaderSource::Wgsl(include_str!("shaders/viewport.wgsl").into())});
+        const PREVIOUS:[wgpu::VertexAttribute;1]=wgpu::vertex_attr_array![13=>Float32x3];
+        let pipeline=|textured:bool|{
+            let mut layouts=vec![camera];
+            let mut buffers=vec![
+                wgpu::VertexBufferLayout{array_stride:std::mem::size_of::<Vertex>() as u64,step_mode:wgpu::VertexStepMode::Vertex,attributes:&MESH_ATTRIBUTES},
+                wgpu::VertexBufferLayout{array_stride:std::mem::size_of::<InstanceData>() as u64,step_mode:wgpu::VertexStepMode::Instance,attributes:&INSTANCE_ATTRIBUTES}];
+            if textured{
+                layouts.push(material);
+                buffers.push(wgpu::VertexBufferLayout{array_stride:std::mem::size_of::<TexCoords>() as u64,
+                    step_mode:wgpu::VertexStepMode::Vertex,attributes:&UV_ATTRIBUTES});
+            }
+            buffers.push(wgpu::VertexBufferLayout{array_stride:std::mem::size_of::<Vertex>() as u64,
+                step_mode:wgpu::VertexStepMode::Vertex,attributes:&PREVIOUS});
+            let layout=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{
+                label:Some("TAA previous deformed position"),bind_group_layouts:&layouts,push_constant_ranges:&[]});
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{
+                label:Some("TAA depth-equal deformed position"),layout:Some(&layout),
+                vertex:wgpu::VertexState{module:&shader,entry_point:Some(if textured{"taa_deformed_textured_vs"}else{"taa_deformed_vs"}),
+                    compilation_options:Default::default(),buffers:&buffers},
+                fragment:Some(wgpu::FragmentState{module:&shader,entry_point:Some(if textured{"taa_deformed_textured"}else{"taa_deformed_plain"}),
+                    compilation_options:Default::default(),targets:&[Some(wgpu::TextureFormat::Rgba32Float.into())]}),
+                primitive:Default::default(),depth_stencil:Some(wgpu::DepthStencilState{format:DEPTH,depth_write_enabled:false,
+                    depth_compare:wgpu::CompareFunction::Equal,stencil:Default::default(),bias:Default::default()}),
+                multisample:Default::default(),multiview:None,cache:None})
+        };
+        Self{previous_local:deformation_texture(device,size,wgpu::TextureFormat::Rgba32Float),
+            plain:pipeline(false),textured:pipeline(true),snapshots:Default::default()}
+    }
+
+    fn replay(&self,encoder:&mut wgpu::CommandEncoder,target:&Target,gate:[f32;4],camera:&wgpu::BindGroup,
+              instances:&wgpu::Buffer,draws:&[viewport_surface::Draw<'_>],rows:&[Row]){
+        if !rows.iter().any(|r|r.identity[1]==1){return;}
+        let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{
+            label:Some("TAA reconstruct previous deformed surfaces"),
+            color_attachments:&[Some(wgpu::RenderPassColorAttachment{view:&self.previous_local,resolve_target:None,
+                ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),store:wgpu::StoreOp::Store}})],
+            depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment{view:&target.depth_view,depth_ops:None,stencil_ops:None}),
+            timestamp_writes:None,occlusion_query_set:None});
+        pass.set_viewport(gate[0],gate[1],gate[2],gate[3],0.,1.);
+        pass.set_bind_group(0,camera,&[]);
+        pass.set_vertex_buffer(1,instances.slice(..));
+        for draw in draws.iter().filter(|d|!d.translucent){
+            let Some(snapshot)=draw.mesh.deformation_key.and_then(|key|self.snapshots.get(&key))else{continue;};
+            if !draw.instances.clone().any(|i|rows[i as usize].identity[1]==1){continue;}
+            pass.set_vertex_buffer(0,draw.mesh.vertices.slice(..));
+            if let (Some(mesh),Some(material))=(&draw.mesh.textured,draw.material){
+                pass.set_pipeline(&self.textured);
+                pass.set_vertex_buffer(2,mesh.uv.slice(..));pass.set_vertex_buffer(3,snapshot.buffer.slice(..));
+                pass.set_bind_group(1,&mesh.materials[material],&[]);
+            }else{
+                pass.set_pipeline(&self.plain);pass.set_vertex_buffer(2,snapshot.buffer.slice(..));
+            }
+            // Only rows with a verified previous revision are allowed to
+            // produce a prior local point, including batched instances.
+            for i in draw.instances.clone().filter(|&i|rows[i as usize].identity[1]==1){
+                pass.draw(draw.vertices.clone(),i..i+1);
+            }
+        }
+    }
+
+    fn snapshot(&mut self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,instances:&[Instance<'_>]){
+        let active:std::collections::HashSet<_>=instances.iter().filter_map(|i|i.mesh.deformation_key).collect();
+        self.snapshots.retain(|key,_|active.contains(key));
+        let mut bytes=self.snapshots.values().map(|s|s.buffer.size()).sum::<u64>();
+        for item in instances{
+            let Some(key)=item.mesh.deformation_key else{continue;};
+            let count=item.mesh.count;
+            let size=u64::from(count)*std::mem::size_of::<Vertex>() as u64;
+            if size==0||size>device.limits().max_buffer_size{continue;}
+            if !self.snapshots.contains_key(&key){
+                if bytes+size>SNAPSHOT_BUDGET{continue;}
+                let buffer=device.create_buffer(&wgpu::BufferDescriptor{
+                    label:Some("TAA last rendered deformed vertices"),size,
+                    usage:wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::VERTEX,mapped_at_creation:false});
+                self.snapshots.insert(key,Snapshot{buffer,revision:0,count});
+                bytes+=size;
+            }
+            let snapshot=self.snapshots.get_mut(&key).unwrap();
+            if snapshot.count!=count||snapshot.revision==item.mesh.id{continue;}
+            encoder.copy_buffer_to_buffer(&item.mesh.vertices,0,&snapshot.buffer,0,size);
+            snapshot.revision=item.mesh.id;
+        }
     }
 }

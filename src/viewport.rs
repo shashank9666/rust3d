@@ -428,6 +428,8 @@ fn clip_planes(local_to_clip: Mat4) -> [glam::Vec4; 6] {
 #[derive(Clone)]
 pub struct GpuMesh {
     id: u64,
+    // Stable topology identity for mutable posed variants.
+    deformation_key: Option<u64>,
     shadow_geometry_key: u64,
     draw_bounds: Option<DrawBounds>,
     draw_sections: Vec<(std::ops::Range<u32>, DrawBounds)>,
@@ -3826,6 +3828,7 @@ impl Viewport {
     ) -> GpuMesh {
         debug_assert_eq!(original.count as usize, vertices.len());
         let mut variant = upload_vertices(&self.state.device, vertices, name);
+        variant.deformation_key = Some(variant.id);
         variant.surface = original.surface;
         variant.terrain_half_extent = original.terrain_half_extent;
         variant.textured = original.textured.clone();
@@ -4003,6 +4006,7 @@ impl Viewport {
         });
         let mut variant = base.clone();
         variant.id = next_mesh_id();
+        variant.deformation_key = Some(variant.id);
         variant.shadow_geometry_key = variant.id;
         // Posed bounds are only known after skinning; skipping the cull keeps
         // moving limbs from being clipped by the rest-pose box.
@@ -4553,7 +4557,6 @@ impl Viewport {
             });
         let motion = motion.filter(|_| temporal.is_none() && !mode.diagnostic());
         let temporal_enabled=motion.is_none() && self.temporal_aa && self.texture.is_some() && temporal.is_none();
-        // Skinned geometry does not provide previous deformed vertices yet.
         let limits=device.limits();
         // Extra instancing rows are bounded by Plan::MAX_EXTRA_RECORDS.
         let row_count=instances.len().saturating_add(16_385).checked_next_power_of_two();
@@ -4561,8 +4564,7 @@ impl Viewport {
             && row_count.is_some_and(|n|(n as u64).saturating_mul(80)<=u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size));
         let reprojection=temporal_enabled && self.reprojected_taa && !movie_jitter && !msaa && row_storage_supported && self.custom_scene_shader.is_none() &&
             !self.show_grid && !mode.diagnostic() && matches!(mode,ViewMode::Lit|ViewMode::Unlit) &&
-            lake_count==0 && self.particle_meshes.is_empty() && self.rain_mesh.is_none() &&
-            instances.iter().all(|item|item.mesh.skin.is_none());
+            lake_count==0 && self.particle_meshes.is_empty() && self.rain_mesh.is_none();
         let taa=temporal_enabled&&!reprojection;
         let camera_compatible=self.last_view.is_some_and(|old| {
             let prior=old.0.basis(config);
@@ -4576,8 +4578,7 @@ impl Viewport {
             camera_compatible && self.last_grade==Some(grade) && self.last_lut_revision==self.lut_revision &&
             self.last_focus_blur==self.focus_blur && self.last_scene_effects==Some(self.scene_effects) &&
             self.last_draw_distance==self.draw_distance &&
-            viewport_camera_taa::compatible_instances(&self.last_instances,instances) &&
-            self.camera_history.as_ref().is_some_and(|h|h.matches(size));
+            self.camera_history.as_ref().is_some_and(|h|h.matches(size) && h.compatible_instances(&self.last_instances,instances));
         let use_occlusion = self.occlusion_enabled
             && !temporal_enabled
             && temporal.is_none()
@@ -4623,7 +4624,9 @@ impl Viewport {
         self.previous_reprojected_taa=reprojection;
         if reprojection {
             if self.camera_history.as_ref().is_none_or(|h|!h.matches(size)) {
-                self.camera_history=Some(viewport_camera_taa::History::new(device,size,&self.lake_camera_layout,&self.materials.layout));
+                self.camera_history=Some(viewport_camera_taa::History::new(device,size,&self.lake_camera_layout,&self.materials.layout,
+                    limits.max_vertex_buffers>=4 && limits.max_vertex_attributes>=14 &&
+                    self.state.adapter.get_texture_format_features(wgpu::TextureFormat::Rgba32Float).allowed_usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT|wgpu::TextureUsages::TEXTURE_BINDING)));
             }
         } else {self.camera_history=None;}
         self.previous_msaa4 = msaa;
@@ -4716,10 +4719,10 @@ impl Viewport {
         // With a stationary camera, an independent moving actor supplies
         // fractional coverage through object motion itself. Jittering the
         // entire unchanged background can instead introduce visible shimmer.
-        let rigid_moves=history_valid && self.last_view.is_some_and(|old|old.0==*camera)
-            && self.last_instances.iter().zip(instances).any(|(old,item)|old.1!=item.transform);
+        let object_moves=history_valid && self.last_view.is_some_and(|old|old.0==*camera)
+            && self.last_instances.iter().zip(instances).any(|(old,item)|old.1!=item.transform||old.0!=item.mesh.id);
         let jitter = if reprojection {
-            if history_valid && !rigid_moves {
+            if history_valid && !object_moves {
                 export_pixel_offset(self.camera_history.as_ref().unwrap().phase,8)
             } else {Some([0.,0.])}
         } else if taa {
@@ -5090,7 +5093,7 @@ impl Viewport {
             self.camera_history.as_mut().unwrap().encode(device,queue,&mut encoder,&self.target,
                 viewport_camera_taa::Camera{vp:view_projection,eye:basis.eye,forward:-basis.back,
                     vertical_half:basis.vertical_half,ortho},gate,history_valid,
-                    &self.camera_group,&self.instance_buffer,instances,&self.last_instances,
+                    &self.camera_group,&self.materials.layout,&self.lake_camera_layout,&self.instance_buffer,instances,&self.last_instances,
                     &instance_plan.original_rows,&surface_draws);
         }
         let focus = self.focus_blur.filter(|_| !ortho && !mode.diagnostic());
@@ -5384,12 +5387,14 @@ fn upload_vertices(device: &wgpu::Device, vertices: &[Vertex], label: &str) -> G
         textured: None,
         skin: None,
         id: next_mesh_id(),
+        deformation_key: None,
         vertices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label),
             contents: bytemuck::cast_slice(data),
             usage: wgpu::BufferUsages::VERTEX
                 | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::STORAGE,
+                | wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC,
         }),
         count: vertices.len() as u32,
     }

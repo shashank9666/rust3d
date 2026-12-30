@@ -1,0 +1,92 @@
+{
+  "adapter": "Quadro P1000 Vulkan 582.99",
+  "metric": "Sum absolute temporal second differences, not ground-truth image accuracy.",
+  "stripe_witness": {
+    "size": [
+      128,
+      96
+    ],
+    "frames": 20,
+    "cpu_skin": [
+      1030080,
+      207816
+    ],
+    "gpu_skin": [
+      1030080,
+      207816
+    ],
+    "gpu_morph": [
+      776736,
+      168680
+    ],
+    "history_reuse": 19
+  },
+  "near_coplanar_deformed_edge": {
+    "checked_pixels": 56,
+    "red_contamination": 0,
+    "intermediate_pose_writes": 2,
+    "snapshot_fallback_exact": true
+  },
+  "imported_arm": {
+    "pose_count": 16,
+    "changed_pixels_over_motion": 1116
+  },
+  "external_vrm": {
+    "vertices": 127434,
+    "size": [
+      320,
+      240
+    ],
+    "pose_count": 16,
+    "history_reuse": 15,
+    "changed_endpoint_pixels": 846,
+    "metric": [
+      957884,
+      938319
+    ],
+    "asset_not_bundled": true
+  },
+  "imported_environments": {
+    "size": [
+      480,
+      270
+    ],
+    "frames_per_variant": 16,
+    "classroom": {
+      "full": [
+        20257061,
+        4169377
+      ],
+      "center": [
+        2638074,
+        498138
+      ],
+      "camera_only": [
+        78955007,
+        72731222
+      ]
+    },
+    "sponza": {
+      "full": [
+        8288536,
+        1356256
+      ],
+      "center": [
+        3783792,
+        574299
+      ],
+      "camera_only": [
+        38925780,
+        38459125
+      ]
+    },
+    "raw_baseline_frames_equal": 4,
+    "history_reused": 15
+  },
+  "memory": {
+    "bytes_per_pixel_total_with_deformation": 53,
+    "maximum_snapshot_bytes": 67108864,
+    "vrm_snapshot_bytes": 4587624
+  },
+  "notes": "Fixed camera with independently changing pose; static imported backgrounds unchanged. Transparent surfaces reject history; unsupported/missing snapshot rejects deformation only. No FPS claim."
+}

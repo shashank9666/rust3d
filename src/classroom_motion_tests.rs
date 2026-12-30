@@ -77,6 +77,8 @@ struct Match {
     compare_moving_taa: bool,
     #[serde(default)]
     compare_rigid_taa: bool,
+    #[serde(default)]
+    compare_deformed_taa: bool,
 }
 
 fn sample_camera(frame: &Frame) -> Result<OrbitCamera> {
@@ -138,7 +140,7 @@ fn native_classroom_motion_capture() -> Result<()> {
         model.vertices.len() / 3, model.materials.len(), bounds);
     for warning in &model.warnings { eprintln!("GLB: {warning}"); }
 
-    let mut viewport = if setup.compare_moving_taa || setup.compare_rigid_taa {Viewport::new(&state)}else{Viewport::new_capture(&state)};
+    let mut viewport = if setup.compare_moving_taa || setup.compare_rigid_taa || setup.compare_deformed_taa {Viewport::new(&state)}else{Viewport::new_capture(&state)};
     viewport.show_grid = false;
     viewport.outdoor = false;
     viewport.screen_ambient_occlusion = false;
@@ -343,7 +345,8 @@ fn native_classroom_motion_capture() -> Result<()> {
         viewport.temporal_aa=false;
         viewport.reprojected_taa=false;
     }
-    if setup.compare_rigid_taa {
+    if setup.compare_rigid_taa || setup.compare_deformed_taa {
+        ensure!(!(setup.compare_rigid_taa && setup.compare_deformed_taa),"Choose rigid or deformed card test");
         // Independent moving geometric test card in front of the unchanged
         // imported environment. No artistic or lighting settings are refitted.
         viewport.msaa4=false;viewport.temporal_aa=true;
@@ -361,22 +364,35 @@ fn native_classroom_motion_capture() -> Result<()> {
             card.vertices.extend([[x,-0.18,0.],[w,-0.18,0.],[w,0.18,0.],[x,-0.18,0.],[w,0.18,0.],[x,0.18,0.]]
                 .map(|position|Vertex{position,normal:[0.,0.,1.],color}));
         }
-        let card=viewport.upload(&card);
+        let card_base=viewport.upload(&card);
+        let mut card=if setup.compare_deformed_taa {
+            let data=crate::rig::GpuSkinData{rest:card.vertices.clone(),
+                influences:card.vertices.iter().map(|v|crate::rig::GpuInfluence{
+                    joints:[0,1,0,0],weights:if v.position[1]>0.{[0.,1.,0.,0.]}else{[1.,0.,0.,0.]}
+                }).collect(),joints:2,morph_ranges:vec![[0,0];card.vertices.len()],morph_entries:Vec::new(),morph_deltas:Vec::new()};
+            viewport.gpu_skin_variant(&card_base,&data).context("benchmark GPU skin")?
+        }else{card_base};
+        let joint=|x:f32|crate::rig::GpuJoint{
+            point:Mat4::from_translation(Vec3::X*x).to_cols_array(),normal:Mat4::IDENTITY.to_cols_array()};
         let basis=Mat4::from_cols(right.extend(0.),up.extend(0.),back.extend(0.),(cam.eye()-back*1.2).extend(1.));
-        let mut metrics=[0u64;2];let mut central=[0u64;2];let mut reuse=[0usize;2];
+        let mut metrics=[0u64;2];let mut central=[0u64;2];let mut reuse=[0usize;2];let mut deformed=[0usize;2];
         for (i,moving) in [false,true].into_iter().enumerate(){
             viewport.reprojected_taa=moving;
             viewport.set_camera_taa_context(Some(0),Some(100+i as u32),Some(100));
             let mut images=Vec::new();
             for frame in 0..16{
                 let shift=(frame as f32-8.)*0.002;
+                let transform=if setup.compare_deformed_taa {
+                    ensure!(viewport.skin_variant(&mut card,&[joint(-shift),joint(shift)],&[0.;crate::mouth::TOTAL_MORPHS]),"card palette");
+                    basis
+                }else{basis*Mat4::from_translation(Vec3::X*shift)*Mat4::from_rotation_z(frame as f32*0.001)};
                 let mut scene=instances.to_vec();
-                scene.push(Instance{mesh:&card,transform:basis*Mat4::from_translation(Vec3::X*shift)
-                    *Mat4::from_rotation_z(frame as f32*0.001),selected:false});
+                scene.push(Instance{mesh:&card,transform,selected:false});
                 viewport.render(size,&cam,&scene);
                 reuse[i]+=usize::from(viewport.camera_history.as_ref().is_some_and(|h|h.reused));
+                deformed[i]+=viewport.camera_history.as_ref().map_or(0,|h|h.deformed_rows);
                 let mut rgba=Vec::new();viewport.read_rgba(size,&mut staging,&mut rgba)?;
-                fs::write(output.join(format!("rigid-{frame:04}-{}.rgba8",if moving{"reprojected"}else{"stationary"})),&rgba)?;
+                fs::write(output.join(format!("{}-{frame:04}-{}.rgba8",if setup.compare_deformed_taa{"deformed"}else{"rigid"},if moving{"reprojected"}else{"stationary"})),&rgba)?;
                 images.push(rgba);
             }
             for j in 4..images.len()-1{
@@ -389,9 +405,10 @@ fn native_classroom_motion_capture() -> Result<()> {
                 }
             }
         }
-        eprintln!("Imported rigid TAA full RGB second differences {metrics:?}, center {central:?}; reused {reuse:?}");
+        eprintln!("Imported {} TAA full RGB second differences {metrics:?}, center {central:?}; reused {reuse:?}; deformed rows {deformed:?}",if setup.compare_deformed_taa{"deformed"}else{"rigid"});
         ensure!(reuse[1]==15 && central[0]>0 && central[1]<central[0] && metrics[1]<metrics[0],
-            "Rigid imported scene temporal test must improve both card and full frame");
+            "Imported scene temporal test must improve both card and full frame");
+        ensure!(deformed[1]==if setup.compare_deformed_taa{15}else{0},"Expected previous deformed geometry path");
         viewport.temporal_aa=false;viewport.reprojected_taa=false;
     }
     if setup.compare_spot_filter || setup.compare_soft_blockers {
@@ -453,6 +470,7 @@ fn native_classroom_motion_capture() -> Result<()> {
         "compare_screen_space": setup.compare_screen_space,
         "compare_moving_taa": setup.compare_moving_taa,
         "compare_rigid_taa": setup.compare_rigid_taa,
+        "compare_deformed_taa": setup.compare_deformed_taa,
         "probe_visibility_disabled": setup.room_bake.as_ref().is_some_and(|r| r.disable_probe_visibility),
         "rust3d_spatial_diffuse": setup.room_bake.as_ref().is_some_and(|r| r.spatial_diffuse),
         "rust3d_baked_room_sky_strength": setup.room_bake.as_ref().map(|r| r.sky_strength),

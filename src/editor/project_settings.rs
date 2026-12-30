@@ -801,13 +801,13 @@ fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
                                     2 if !msaa4_supported => "4× Hardware MSAA (unavailable)",
                                     2 => "4× Hardware MSAA",
                                     1 => "Temporal AA (stationary)",
-                                    3 => "Temporal AA (camera + rigid objects, experimental)",
+                                    3 => "Temporal AA (camera + animated objects, experimental)",
                                     _ => "None",
                                 })
                                 .show_ui(ui, |ui| {
                                     ui.selectable_value(&mut aa, 0, "None");
                                     ui.selectable_value(&mut aa, 1, "Temporal AA (stationary)");
-                                    ui.selectable_value(&mut aa, 3, "Temporal AA (camera + rigid objects, experimental)");
+                                    ui.selectable_value(&mut aa, 3, "Temporal AA (camera + animated objects, experimental)");
                                     ui.add_enabled_ui(msaa4_supported, |ui| {
                                         ui.selectable_value(&mut aa, 2, "4× Hardware MSAA");
                                     });

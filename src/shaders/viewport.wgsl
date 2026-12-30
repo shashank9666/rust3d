@@ -757,6 +757,7 @@ struct RoomLightProbe {
     diffuse_sh: array<vec4<f32>, 9>,
     spatial_sh: array<array<vec4<f32>, 9>, 8>,
     sample_origins: array<vec4<f32>, 8>,
+    visibility: array<vec4<u32>, 32>,
 };
 struct RoomLights {
     count: vec4<u32>,
@@ -806,6 +807,29 @@ fn room_diffuse(world: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
     var sh: array<vec4<f32>, 9>;
     if room_lights.probes[i].low.w > 1.5 {
         var weight_sum = 0.;
+        // Decode the surrounding eight visibility masks once, then smoothly
+        // blend each probe's binary line-of-sight over the cell footprint.
+        var masks: array<u32, 8>;
+        var cell_weights: array<f32, 8>;
+        var blocked_fraction = 0.;
+        let use_visibility = room_lights.probes[i].low.w > 2.5;
+        if use_visibility {
+            let pos = clamp(8. * (world - low) / width - 0.5, vec3<f32>(0.), vec3<f32>(7.));
+            let base = vec3<u32>(floor(pos));
+            let f = fract(pos);
+            for (var c = 0u; c < 8u; c += 1u) {
+                let corner = vec3<bool>((c & 1u) != 0u, (c & 2u) != 0u, (c & 4u) != 0u);
+                let xyz = min(base + select(vec3<u32>(0), vec3<u32>(1), corner), vec3<u32>(7));
+                let linear = xyz.x + 8u * (xyz.y + 8u * xyz.z);
+                let word = room_lights.probes[i].visibility[linear / 16u][linear / 4u % 4u];
+                masks[c] = (word >> (8u * (linear % 4u))) & 255u;
+                let blend = select(1. - f, f, corner);
+                cell_weights[c] = blend.x * blend.y * blend.z;
+                blocked_fraction += select(cell_weights[c], 0., masks[c] == 255u);
+            }
+        }
+        var legacy_sh: array<vec4<f32>, 9>;
+        var legacy_sum = 0.;
         for (var k = 0u; k < 8u; k += 1u) {
             let capture = room_lights.probes[i].sample_origins[k];
             let corner = vec3<bool>((k & 1u) != 0u, (k & 2u) != 0u, (k & 4u) != 0u);
@@ -815,13 +839,36 @@ fn room_diffuse(world: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
             // Don't borrow most of a sample's light from behind the receiving
             // normal. A soft floor maintains continuity at grazing angles.
             let face = mix(0.08, 1.0, smoothstep(-0.12, 0.45, dot(n, toward)));
-            let w = blend.x * blend.y * blend.z * face;
+            let base_weight = blend.x * blend.y * blend.z * face;
+            var w = base_weight;
+            if use_visibility {
+                var visible = 0.;
+                for (var c = 0u; c < 8u; c += 1u) {
+                    visible += cell_weights[c] * f32((masks[c] >> k) & 1u);
+                }
+                // Preserve the original interpolation when all cells see this
+                // probe. A small reserve allows an adjacent visible probe to
+                // replace an occluded one, even beyond the nominal grid edge.
+                w = (base_weight + blocked_fraction * 0.0125 * face) * visible * visible;
+                legacy_sum += base_weight;
+                for (var j = 0u; j < 9u; j += 1u) {
+                    legacy_sh[j] += room_lights.probes[i].spatial_sh[k][j] * base_weight;
+                }
+            }
             weight_sum += w;
             for (var j = 0u; j < 9u; j += 1u) {
                 sh[j] += room_lights.probes[i].spatial_sh[k][j] * w;
             }
         }
-        for (var j = 0u; j < 9u; j += 1u) { sh[j] /= max(weight_sum, 1e-6); }
+        for (var j = 0u; j < 9u; j += 1u) {
+            sh[j] /= max(weight_sum, 1e-6);
+            if use_visibility {
+                // Empty/inside-solid cells have no trustworthy estimate.
+                // Smoothly fall back, rather than making black voxel seams.
+                sh[j] = mix(legacy_sh[j] / max(legacy_sum, 1e-6), sh[j],
+                    smoothstep(0.001, 0.03, weight_sum));
+            }
+        }
         return vec4<f32>(environment_sh(n, sh), 1.);
     }
     for (var j = 0u; j < 9u; j += 1u) {

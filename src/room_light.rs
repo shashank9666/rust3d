@@ -25,6 +25,12 @@ pub(crate) const MAX: usize = 4;
 const MAGIC: &[u8; 8] = b"R3DRL001";
 const SPATIAL_MAGIC: &[u8; 8] = b"R3DRL002";
 const ORIGINS_MAGIC: &[u8; 8] = b"R3DRL003";
+const VISIBILITY_MAGIC: &[u8; 8] = b"R3DRL004";
+// 8³ cells; one eight-bit mask per cell, four masks per u32.
+pub(crate) const VIS_EDGE: usize = 8;
+pub(crate) type VisibilityGrid = [[u32; 4]; VIS_EDGE * VIS_EDGE * VIS_EDGE / 16];
+const VIS_BYTES: usize = VIS_EDGE * VIS_EDGE * VIS_EDGE;
+const EMPTY_VIS: VisibilityGrid = [[0; 4]; VIS_EDGE * VIS_EDGE * VIS_EDGE / 16];
 pub(crate) const DIFFUSE_SAMPLES: usize = 8;
 pub(crate) type DiffuseGrid = [[[f32; 4]; 9]; DIFFUSE_SAMPLES];
 const EMPTY_GRID: DiffuseGrid = [[[0.; 4]; 9]; DIFFUSE_SAMPLES];
@@ -81,6 +87,7 @@ pub(crate) struct Probe {
     pub sh: [[f32; 4]; 9],
     pub spatial: Option<Box<DiffuseGrid>>,
     pub sample_origins: Option<SampleOrigins>,
+    pub visibility: Option<Box<VisibilityGrid>>,
     pub mips: Vec<(u32, Vec<u16>)>,
 }
 
@@ -105,6 +112,7 @@ impl ProbeSet {
                         v.cmpge(p.bounds.min()).all() && v.cmple(p.bounds.max()).all()
                             && (o[3] == 0. || o[3] == 1.)
                     }))
+                && (p.visibility.is_none() || p.sample_origins.is_some())
                 && p.mips.len() == MIPS as usize
                 && p.mips
                     .iter()
@@ -121,10 +129,12 @@ impl ProbeSet {
         self.validate()?;
         let has_spatial = self.probes.iter().any(|p| p.spatial.is_some());
         let has_origins = self.probes.iter().any(|p| p.sample_origins.is_some());
+        let has_visibility = self.probes.iter().any(|p| p.visibility.is_some());
         let probe_bytes = PROBE_BYTES + if has_spatial { GRID_BYTES } else { 0 }
-            + if has_origins { ORIGIN_BYTES } else { 0 };
+            + if has_origins { ORIGIN_BYTES } else { 0 }
+            + if has_visibility { VIS_BYTES } else { 0 };
         let mut bytes = Vec::with_capacity(24 + self.probes.len() * probe_bytes);
-        bytes.extend_from_slice(if has_origins { ORIGINS_MAGIC } else if has_spatial { SPATIAL_MAGIC } else { MAGIC });
+        bytes.extend_from_slice(if has_visibility { VISIBILITY_MAGIC } else if has_origins { ORIGINS_MAGIC } else if has_spatial { SPATIAL_MAGIC } else { MAGIC });
         bytes.extend_from_slice(&key.to_le_bytes());
         bytes.extend_from_slice(&(self.probes.len() as u32).to_le_bytes());
         for p in &self.probes {
@@ -139,7 +149,7 @@ impl ProbeSet {
                 bytes.extend_from_slice(&x.to_le_bytes());
             }
             if has_spatial {
-                let mode = u32::from(p.spatial.is_some()) + u32::from(p.sample_origins.is_some());
+                let mode = u32::from(p.spatial.is_some()) + u32::from(p.sample_origins.is_some()) + u32::from(p.visibility.is_some());
                 bytes.extend_from_slice(&mode.to_le_bytes());
                 for &f in p.spatial.as_deref().unwrap_or(&EMPTY_GRID).iter().flatten().flatten() {
                     bytes.extend_from_slice(&f.to_le_bytes());
@@ -148,6 +158,11 @@ impl ProbeSet {
             if has_origins {
                 for &f in p.sample_origins.as_ref().unwrap_or(&EMPTY_ORIGINS).iter().flatten() {
                     bytes.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+            if has_visibility {
+                for &word in p.visibility.as_deref().unwrap_or(&EMPTY_VIS).iter().flatten() {
+                    bytes.extend_from_slice(&word.to_le_bytes());
                 }
             }
             for (_, data) in &p.mips {
@@ -178,18 +193,20 @@ impl ProbeSet {
         );
         let mut bytes = Vec::new();
         std::fs::File::open(path)?
-            .take((25 + MAX * (PROBE_BYTES + GRID_BYTES + ORIGIN_BYTES)) as u64)
+            .take((25 + MAX * (PROBE_BYTES + GRID_BYTES + ORIGIN_BYTES + VIS_BYTES)) as u64)
             .read_to_end(&mut bytes)?;
         ensure!(
-            bytes.len() >= 24 && [MAGIC, SPATIAL_MAGIC, ORIGINS_MAGIC].iter().any(|m| &bytes[..8] == *m),
+            bytes.len() >= 24 && [MAGIC, SPATIAL_MAGIC, ORIGINS_MAGIC, VISIBILITY_MAGIC].iter().any(|m| &bytes[..8] == *m),
             "Unsupported room lighting cache"
         );
         let read_u32 = |i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
         let count = read_u32(16) as usize;
-        let has_origins = &bytes[..8] == ORIGINS_MAGIC;
+        let has_visibility = &bytes[..8] == VISIBILITY_MAGIC;
+        let has_origins = has_visibility || &bytes[..8] == ORIGINS_MAGIC;
         let has_spatial = has_origins || &bytes[..8] == SPATIAL_MAGIC;
         let probe_bytes = PROBE_BYTES + if has_spatial { GRID_BYTES } else { 0 }
-            + if has_origins { ORIGIN_BYTES } else { 0 };
+            + if has_origins { ORIGIN_BYTES } else { 0 }
+            + if has_visibility { VIS_BYTES } else { 0 };
         ensure!(
             (1..=MAX).contains(&count) && bytes.len() == 24 + count * probe_bytes,
             "Wrong room lighting cache size"
@@ -222,7 +239,7 @@ impl ProbeSet {
             };
             let (spatial, mode) = if has_spatial {
                 let mode = read_u32(offset);
-                ensure!(mode <= if has_origins { 2 } else { 1 }, "Invalid spatial room cache flag");
+                ensure!(mode <= if has_visibility { 3 } else if has_origins { 2 } else { 1 }, "Invalid spatial room cache flag");
                 offset += 4;
                 let grid = (mode > 0).then(|| Box::new(std::array::from_fn(|i|
                     std::array::from_fn(|j| std::array::from_fn(|k| {
@@ -233,11 +250,17 @@ impl ProbeSet {
                 (grid, mode)
             } else { (None, 0) };
             let sample_origins = if has_origins {
-                let origins = (mode == 2).then(|| std::array::from_fn(|i| std::array::from_fn(|j| {
+                let origins = (mode >= 2).then(|| std::array::from_fn(|i| std::array::from_fn(|j| {
                     f32::from_bits(read_u32(offset + (i * 4 + j) * 4))
                 })));
                 offset += ORIGIN_BYTES;
                 origins
+            } else { None };
+            let visibility = if has_visibility {
+                let grid = (mode == 3).then(|| Box::new(std::array::from_fn(|i|
+                    std::array::from_fn(|j| read_u32(offset + (i * 4 + j) * 4)))));
+                offset += VIS_BYTES;
+                grid
             } else { None };
             let mips = (0..MIPS)
                 .map(|m| {
@@ -251,7 +274,7 @@ impl ProbeSet {
                     (edge, data)
                 })
                 .collect();
-            probes.push(Probe { bounds, sh, spatial, sample_origins, mips });
+            probes.push(Probe { bounds, sh, spatial, sample_origins, visibility, mips });
         }
         let result = Self { probes };
         result.validate()?;
@@ -282,6 +305,7 @@ mod tests {
                 sh: raw.diffuse(),
                 spatial: None,
                 sample_origins: None,
+                visibility: None,
                 mips: raw.mips(),
             }],
         };

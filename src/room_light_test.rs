@@ -423,7 +423,7 @@ fn spatial_fixture() -> Result<(ProbeSet, ProbeSet)> {
 
 #[test]
 fn spatial_room_bake_varies_diffuse_without_changing_reflection_cubes() -> Result<()> {
-    let (legacy, spatial) = spatial_fixture()?;
+    let (legacy, mut spatial) = spatial_fixture()?;
     let spatial_coeffs = spatial.probes[0].spatial.as_ref().unwrap();
     let avg_x = |side: usize| (side..8).step_by(2).map(|i| spatial_coeffs[i][0][0]).sum::<f32>() / 4.;
     eprintln!("Spatial diffuse DC near/far: {:.5} / {:.5}", avg_x(0), avg_x(1));
@@ -438,13 +438,24 @@ fn spatial_room_bake_varies_diffuse_without_changing_reflection_cubes() -> Resul
     let path = dir.path().join("spatial.re5cache");
     spatial.save(&path, 5)?;
     let bytes = std::fs::read(&path)?;
-    assert_eq!(&bytes[..8], b"R3DRL003");
+    assert_eq!(&bytes[..8], b"R3DRL004");
     let opened = ProbeSet::load(&path, 5)?.unwrap();
     assert!(ProbeSet::load(&path, 6).is_err());
     for (a, b) in spatial.probes.iter().zip(&opened.probes) {
         assert_eq!(a.spatial, b.spatial);
         assert_eq!(a.sample_origins, b.sample_origins);
+        assert_eq!(a.visibility, b.visibility);
         assert_eq!(a.mips, b.mips);
+    }
+    // Prior cache version still loads and keeps the exact same origins/SH.
+    for p in &mut spatial.probes { p.visibility = None; }
+    spatial.save(&path, 5)?;
+    assert_eq!(&std::fs::read(&path)?[..8], b"R3DRL003");
+    let prior = ProbeSet::load(&path, 5)?.unwrap();
+    for (a, b) in spatial.probes.iter().zip(&prior.probes) {
+        assert_eq!(a.spatial, b.spatial);
+        assert_eq!(a.sample_origins, b.sample_origins);
+        assert!(b.visibility.is_none());
     }
     Ok(())
 }
@@ -493,5 +504,67 @@ fn native_spatial_room_bounce_varies_smoothly_and_stays_local() -> Result<()> {
     eprintln!("Software adapter {:?}: red receiver samples near/mid/far, one {before:?}, eight {after:?}", gpu.adapter.get_info());
     assert!((before[0] - before[2]).abs() < 2., "single room sample should be uniform");
     assert!(after[0] > after[1] && after[1] > after[2] && after[0] > after[2] + 10.);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires native wgpu to verify spatial visibility weighting across a divider"]
+fn native_probe_visibility_rejects_a_blocked_bright_sample() -> Result<()> {
+    let gpu = crate::editor::tests::offscreen_gpu()?;
+    let bounds = Bounds { centre: Vec3::ZERO, half: Vec3::new(2., 1.5, 2.) };
+    let raw = cube::Cube::capture(EDGE, |_| Vec3::ZERO);
+    let origins = std::array::from_fn(|i| [
+        if i & 1 == 0 { -1. } else { 1. },
+        if i & 2 == 0 { -0.75 } else { 0.75 },
+        if i & 4 == 0 { -1. } else { 1. }, 1.,
+    ]);
+    // Constant bright/dark SH values isolate the interpolation itself.
+    // CPU mask production is separately checked by the opaque divider test.
+    let grid = Box::new(std::array::from_fn(|i| std::array::from_fn(|j| {
+        let n = 16*i + 4*j;
+        (0..4).fold(0u32, |word, k| {
+            word | (if (n+k)%8 < 4 { 0x55 } else { 0xaa }) << (8*k)
+        })
+    })));
+    let coefficients = Box::new(std::array::from_fn(|i| {
+        let mut sh = [[0.; 4]; 9];
+        sh[0] = [if i & 1 == 0 { 4. } else { 0.1 }; 4];
+        sh
+    }));
+    let make = |visibility| Arc::new(ProbeSet { probes: vec![Probe {
+        bounds, sh: raw.diffuse(), spatial: Some(coefficients.clone()), sample_origins: Some(origins),
+        visibility, mips: raw.mips(),
+    }] });
+    let mut view = Viewport::new_capture(&gpu);
+    view.show_grid = false;
+    let (key, pose) = key();
+    let disabled = SceneActor::PointLight(LightSettings { intensity: 0., ..key });
+    view.set_scene_effects([(&disabled, pose)]);
+    let floor = view.upload(&Mesh {
+        vertices: quad(Vec3::new(0., -1., 0.), Vec3::X * 1.9,
+            -Vec3::Z, Vec3::splat(0.65)).collect(),
+        ..Default::default()
+    });
+    let camera = OrbitCamera { target: Vec3::new(0., -1., 0.), distance: 5.8,
+        yaw: 0., pitch: 0.78, roll: 0. };
+    let mut staging = None;
+    let mut capture = |set| -> Result<[f32; 2]> {
+        view.set_room_lighting(Some(set));
+        view.render(SIZE, &camera, &[Instance { mesh: &floor, transform: Mat4::IDENTITY, selected: false }]);
+        let mut rgba = Vec::new();
+        view.read_rgba(SIZE, &mut staging, &mut rgba)?;
+        let clip = camera.matrix_for(SIZE[0] as f32 / SIZE[1] as f32, view.view_config());
+        Ok([-0.5, 0.5].map(|x| {
+            // Narrow region so the sample excludes the shared cell transition.
+            let p = clip.project_point3(Vec3::new(x, -1., 0.));
+            let px = ((p.x * 0.5 + 0.5) * SIZE[0] as f32) as usize;
+            let py = ((0.5 - p.y * 0.5) * SIZE[1] as f32) as usize;
+            f32::from(rgba[(py * SIZE[0] as usize + px) * 4])
+        }))
+    };
+    let before = capture(make(None))?;
+    let after = capture(make(Some(grid)))?;
+    eprintln!("Blocked sample proof, lit/dark red code: {before:?} -> {after:?}");
+    assert!(after[0] >= before[0] && after[1] + 10. < before[1]);
     Ok(())
 }

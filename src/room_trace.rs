@@ -454,6 +454,33 @@ fn spatial_origin(bvh: &Bvh<'_>, bounds: Bounds, octant: Vec3, expanded: bool) -
     })
 }
 
+// Sample static line-of-sight independently of captured radiance. The bounded
+// 8³ grid is deliberately coarse: it cannot represent thin or moving occluders.
+fn visibility_grid(bvh: &Bvh<'_>, bounds: Bounds, origins: &super::SampleOrigins) -> Box<super::VisibilityGrid> {
+    use super::VIS_EDGE;
+    let mut grid = Box::new([[0u32; 4]; VIS_EDGE * VIS_EDGE * VIS_EDGE / 16]);
+    for z in 0..VIS_EDGE {
+        for y in 0..VIS_EDGE {
+            for x in 0..VIS_EDGE {
+                let p = bounds.min() + 2. * bounds.half *
+                    ((Vec3::new(x as f32, y as f32, z as f32) + 0.5) / VIS_EDGE as f32);
+                let mut visible = 0u32;
+                for (i, o) in origins.iter().enumerate() {
+                    let delta = p - Vec3::new(o[0], o[1], o[2]);
+                    let d = delta.length();
+                    if d <= 2. * BIAS || bvh.trace(Vec3::new(o[0], o[1], o[2]),
+                        delta / d, d - BIAS, true).is_none() {
+                        visible |= 1 << i;
+                    }
+                }
+                let linear = x + VIS_EDGE * (y + VIS_EDGE * z);
+                grid[linear / 16][linear / 4 % 4] |= visible << (8 * (linear % 4));
+            }
+        }
+    }
+    grid
+}
+
 #[derive(Clone, Copy)]
 enum Placement {
     GeometryAware,
@@ -658,7 +685,8 @@ fn bake_impl(
             });
             let sample_origins = (spatial.is_some() && matches!(placement, Placement::GeometryAware))
                 .then_some(origins);
-            Probe { bounds, sh, spatial, sample_origins, mips: cap.mips() }
+            let visibility = sample_origins.as_ref().map(|o| visibility_grid(&bvh, bounds, o));
+            Probe { bounds, sh, spatial, sample_origins, visibility, mips: cap.mips() }
         })
         .collect();
     let set = ProbeSet { probes };
@@ -724,4 +752,32 @@ fn geometry_aware_probe_stays_on_the_visible_side_of_a_partition() {
     assert!(expanded.x < 0.45);
     assert_eq!(spatial_origin(&wall(0.50), bounds, Vec3::ONE, true), None,
         "when no safe in-octant candidate remains, the caller must use the centre sample");
+}
+
+#[test]
+fn spatial_visibility_masks_do_not_pass_through_an_opaque_divider() {
+    let bounds = Bounds { centre: Vec3::ZERO, half: Vec3::splat(2.) };
+    let [a, b, c, d] = [
+        Vec3::new(0., -2., -2.), Vec3::new(0., 2., -2.),
+        Vec3::new(0., 2., 2.), Vec3::new(0., -2., 2.),
+    ];
+    let bvh = Bvh::new(vec![[a, b, c], [a, c, d]].into_iter().map(|p| Face {
+        p, color: [Vec3::ONE; 3], uv: [Vec2::ZERO; 3],
+        emit_uv: [Vec2::ZERO; 3], material: None,
+    }).collect());
+    let origins = std::array::from_fn(|i| [
+        if i & 1 == 0 { -1. } else { 1. },
+        if i & 2 == 0 { -1. } else { 1. },
+        if i & 4 == 0 { -1. } else { 1. }, 1.
+    ]);
+    let grid = visibility_grid(&bvh, bounds, &origins);
+    for z in 0..8 {
+        for y in 0..8 {
+            for x in 0..8 {
+                let i = x + 8 * (y + 8 * z);
+                let m = (grid[i / 16][i / 4 % 4] >> (8 * (i % 4))) & 255;
+                assert_eq!(m, if x < 4 { 0x55 } else { 0xaa });
+            }
+        }
+    }
 }

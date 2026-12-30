@@ -1,0 +1,332 @@
+{
+  "Sponza": {
+    "asset_sha256": "581b0eb4817fb92223412f1be15a39557c115d6555c099ce7f114885fce7f5bd",
+    "native_gain": 0.62,
+    "cycles_gain": 1.841397,
+    "capture": {
+      "aa": "4x MSAA",
+      "adapter": "llvmpipe (LLVM 19.1.7, 256 bits)",
+      "base_color_maps": 0,
+      "capture_elapsed_s": 22.809325493,
+      "direct_light": "spot inverse square",
+      "fps": 16.0,
+      "frames": 2,
+      "height": 270,
+      "isolated_lighting": false,
+      "materials": 22,
+      "motion_blur": false,
+      "normal_maps": 0,
+      "notes": "Rust3D intensity is relative; division by 4pi is an approximation, not photometric calibration.",
+      "rust3d_baked_room_sky_strength": 0.10999999940395355,
+      "rust3d_constant_fill": 0.10999999940395355,
+      "rust3d_inner_cone_deg": 15.0,
+      "rust3d_relative_power": 437.67608642578125,
+      "rust3d_spatial_diffuse": true,
+      "shadow_tier": "Cinematic",
+      "triangles": 227326,
+      "width": 480
+    },
+    "match": {
+      "width": 480,
+      "height": 270,
+      "fps": 16,
+      "near_clip": 0.05,
+      "far_clip": 75,
+      "frames": [
+        {
+          "eye": [
+            -6.8,
+            5.8,
+            0.4
+          ],
+          "target": [
+            2,
+            4.2,
+            0.0
+          ],
+          "up": [
+            0,
+            1,
+            0
+          ],
+          "fov_y_deg": 58
+        },
+        {
+          "eye": [
+            -6.8,
+            5.8,
+            0.68
+          ],
+          "target": [
+            2,
+            4.2,
+            0.28
+          ],
+          "up": [
+            0,
+            1,
+            0
+          ],
+          "fov_y_deg": 58
+        }
+      ],
+      "world_strength": 0.11,
+      "light": {
+        "position": [
+          -2,
+          12.25,
+          0.1
+        ],
+        "target": [
+          0,
+          1,
+          0
+        ],
+        "color": [
+          1,
+          0.95,
+          0.88
+        ],
+        "cone_deg": 38,
+        "radius_m": 0.2,
+        "watts": 5500,
+        "spot_inner_cone_deg": 15
+      },
+      "room_bake": {
+        "centre": [
+          0,
+          6.2,
+          0
+        ],
+        "half": [
+          14.93,
+          6.24,
+          9.18
+        ],
+        "sky_strength": 0.11,
+        "spatial_diffuse": true
+      },
+      "compare_visibility": true
+    },
+    "frames": [
+      {
+        "before_mean_abs_rgb8": 11.167692901234568,
+        "visibility_mean_abs_rgb8": 11.229822530864197,
+        "pixels_changed_ge_2_rgb8": 5184
+      },
+      {
+        "before_mean_abs_rgb8": 11.203683127572017,
+        "visibility_mean_abs_rgb8": 11.242906378600823,
+        "pixels_changed_ge_2_rgb8": 5169
+      }
+    ],
+    "before_mean": 11.185688014403294,
+    "visibility_mean": 11.23636445473251
+  },
+  "Classroom": {
+    "asset_sha256": "df9d137bcac00131a4c64041d6a453e669bbd26f8fb747a5d04a7dd650f307c4",
+    "native_gain": 0.408467,
+    "cycles_gain": 1.0,
+    "capture": {
+      "aa": "4x MSAA",
+      "adapter": "llvmpipe (LLVM 19.1.7, 256 bits)",
+      "base_color_maps": 45,
+      "capture_elapsed_s": 21.253625987,
+      "direct_light": "spot inverse square",
+      "fps": 16.0,
+      "frames": 2,
+      "height": 270,
+      "isolated_lighting": false,
+      "materials": 75,
+      "motion_blur": false,
+      "normal_maps": 0,
+      "notes": "Rust3D intensity is relative; division by 4pi is an approximation, not photometric calibration.",
+      "rust3d_baked_room_sky_strength": 0.1599999964237213,
+      "rust3d_constant_fill": 0.1599999964237213,
+      "rust3d_inner_cone_deg": 24.0,
+      "rust3d_relative_power": 67.6408462524414,
+      "rust3d_spatial_diffuse": true,
+      "shadow_tier": "Cinematic",
+      "triangles": 607364,
+      "width": 480
+    },
+    "match": {
+      "width": 480,
+      "height": 270,
+      "fps": 16,
+      "near_clip": 0.05,
+      "far_clip": 55.0,
+      "frames": [
+        {
+          "eye": [
+            2.2473738193511963,
+            1.094476580619812,
+            4.551453113555908
+          ],
+          "target": [
+            0.7350724935531616,
+            1.1616690158843994,
+            -1.2544431686401367
+          ],
+          "up": [
+            0.0028259679675102234,
+            0.9999373555183411,
+            0.010836321860551834
+          ],
+          "fov_y_deg": 39.597752709049864,
+          "blender": {
+            "eye": [
+              2.2473738193511963,
+              -4.551453113555908,
+              1.094476580619812
+            ],
+            "target": [
+              0.7350724935531616,
+              1.2544431686401367,
+              1.1616690158843994
+            ],
+            "up": [
+              0.0028259679675102234,
+              -0.010836321860551834,
+              0.9999373555183411
+            ]
+          },
+          "time_s": 0.0
+        },
+        {
+          "eye": [
+            2.5833957195281982,
+            1.094475507736206,
+            4.463927268981934
+          ],
+          "target": [
+            1.0710943937301636,
+            1.161667823791504,
+            -1.3419690132141113
+          ],
+          "up": [
+            0.0028259679675102234,
+            0.9999373555183411,
+            0.010836321860551834
+          ],
+          "fov_y_deg": 39.597752709049864,
+          "blender": {
+            "eye": [
+              2.5833957195281982,
+              -4.463927268981934,
+              1.094475507736206
+            ],
+            "target": [
+              1.0710943937301636,
+              1.3419690132141113,
+              1.161667823791504
+            ],
+            "up": [
+              0.0028259679675102234,
+              -0.010836321860551834,
+              0.9999373555183411
+            ]
+          },
+          "time_s": 1.5
+        }
+      ],
+      "light": {
+        "position": [
+          2.35,
+          2.85,
+          1.15
+        ],
+        "target": [
+          -0.5,
+          0.55,
+          -1.55
+        ],
+        "color": [
+          1,
+          0.91,
+          0.8
+        ],
+        "cone_deg": 56.0,
+        "radius_m": 0.1,
+        "watts": 850.0,
+        "cycles_spot_blend": 0.45,
+        "blender": {
+          "position": [
+            2.35,
+            -1.15,
+            2.85
+          ],
+          "target": [
+            -0.5,
+            1.55,
+            0.55
+          ]
+        },
+        "spot_inner_cone_deg": 24.0
+      },
+      "world_strength": 0.16,
+      "world_rgb": [
+        0.75,
+        0.75,
+        0.75
+      ],
+      "cycles_settings": {
+        "view_transform": "Standard",
+        "exposure_ev": 0,
+        "gamma": 1,
+        "max_bounces": 5,
+        "diffuse_bounces": 3,
+        "glossy_bounces": 3,
+        "transmission_bounces": 2,
+        "samples_per_pixel": 12,
+        "animated_seed": false,
+        "denoiser": "OpenImageDenoise CPU (RGB + albedo + normals)"
+      },
+      "camera_lens_shift": [
+        0,
+        0
+      ],
+      "motion_blur": false,
+      "source": {
+        "url": "https://download.blender.org/demo/test/classroom.zip",
+        "name": "Classroom",
+        "author": "Christophe Seux",
+        "license": "CC0; Blender demo page",
+        "geometry": "Evaluated original render-visible static geometry including linked furniture instances and curves; old scene lights, camera, and synthetic daylight portal excluded.",
+        "materials": "Legacy color/texture inputs translated to portable Principled glTF; source procedural blends, transparency, and original compositing unavailable; both engines consume this same GLB."
+      },
+      "triangles_realized": 607478,
+      "material_total": 74,
+      "materials_with_color_maps": 45,
+      "room_bake": {
+        "centre": [
+          -0.5797444,
+          1.548743,
+          0.67583214
+        ],
+        "half": [
+          5.105375,
+          1.57316,
+          4.269442
+        ],
+        "sky_strength": 0.16,
+        "spatial_diffuse": true
+      },
+      "compare_visibility": true
+    },
+    "frames": [
+      {
+        "before_mean_abs_rgb8": 12.61483024691358,
+        "visibility_mean_abs_rgb8": 12.567628600823046,
+        "pixels_changed_ge_2_rgb8": 48704
+      },
+      {
+        "before_mean_abs_rgb8": 12.955108024691357,
+        "visibility_mean_abs_rgb8": 12.95016975308642,
+        "pixels_changed_ge_2_rgb8": 52544
+      }
+    ],
+    "before_mean": 12.78496913580247,
+    "visibility_mean": 12.758899176954733
+  }
+}

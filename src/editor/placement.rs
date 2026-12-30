@@ -1333,6 +1333,13 @@ impl Editor {
                     let spatial_control = ui.checkbox(&mut volume.room_spatial_diffuse, "Spatial Diffuse Bounce")
                         .on_hover_text("Bakes eight diffuse samples within this room. Reflections still use one capture. Rebuild after changing this option.");
                     changed |= spatial_control.changed();
+                    if volume.room_spatial_diffuse {
+                        let visibility = ui.checkbox(&mut volume.room_probe_visibility, "Probe Visibility (Experimental)")
+                            .on_hover_text("Bakes a coarse static line-of-sight grid to reduce indirect light bleeding. Best in compact rooms; rebuild after changing.");
+                        changed |= visibility.changed();
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-room-probe-visibility"), visibility.rect));
+                    }
                     #[cfg(test)]
                     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-room-spatial-diffuse"), spatial_control.rect));
                     #[cfg(test)]

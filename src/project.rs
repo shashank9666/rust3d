@@ -150,6 +150,7 @@ impl SceneActorKind {
                 room_lighting: false,
                 room_sky: false,
                 room_spatial_diffuse: false,
+                room_probe_visibility: false,
                 unbound: false,
                 priority: 0.0,
                 blend_weight: 1.0,
@@ -1224,6 +1225,8 @@ pub struct VolumeSettings {
     pub(crate) room_sky: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) room_spatial_diffuse: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) room_probe_visibility: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub unbound: bool,
     #[serde(default)]

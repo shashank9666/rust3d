@@ -30,6 +30,7 @@ struct Inputs<'a> {
     bounds: Vec<Bounds>,
     room_sky: Vec<Vec3>,
     spatial_rooms: Vec<bool>,
+    visibility_rooms: Vec<bool>,
     meshes: Vec<(usize, MeshInput<'a>)>,
     lights: Vec<Light>,
     live_key: u64,
@@ -76,7 +77,10 @@ pub(crate) fn run_headless_room_bake(project_path: &std::path::Path) -> Result<(
     let cache_key = inputs.cache_key(&editor.project.root, &editor.project.assets);
     let geometry = inputs.meshes.into_iter().map(|(_, mesh)| mesh).collect::<Vec<_>>();
     let start = std::time::Instant::now();
-    let probes = room_light::bake_spatial(&inputs.bounds, &geometry, &inputs.lights, &inputs.room_sky, &inputs.spatial_rooms)?;
+    let mut probes = room_light::bake_spatial(&inputs.bounds, &geometry, &inputs.lights, &inputs.room_sky, &inputs.spatial_rooms)?;
+    for (probe, enabled) in probes.probes.iter_mut().zip(inputs.visibility_rooms) {
+        if !enabled { probe.visibility = None; }
+    }
     let path = editor.project.level_cache_path("room-lighting.re5cache");
     probes.save(&path, cache_key)?;
     let adapter = state.adapter.get_info();
@@ -99,6 +103,7 @@ impl Editor {
         let mut bounds = Vec::new();
         let mut use_sky = Vec::new();
         let mut spatial_rooms = Vec::new();
+        let mut visibility_rooms = Vec::new();
         for (i, a) in self
             .project
             .actors
@@ -119,6 +124,7 @@ impl Editor {
                 );
                 use_sky.push(volume.room_sky);
                 spatial_rooms.push(volume.room_spatial_diffuse);
+                visibility_rooms.push(volume.room_spatial_diffuse && volume.room_probe_visibility);
                 bounds.push(Bounds {
                     centre: a.position,
                     half: volume.size * a.effective_scale() * 0.5,
@@ -233,10 +239,15 @@ impl Editor {
                 hash.integer(u64::from(enabled));
             }
         }
+        if visibility_rooms.contains(&true) {
+            hash.integer(0x5649_5349_4249_4c31);
+            for &enabled in &visibility_rooms { hash.integer(u64::from(enabled)); }
+        }
         Ok(Some(Inputs {
             bounds,
             room_sky,
             spatial_rooms,
+            visibility_rooms,
             meshes,
             lights,
             live_key: hash.finish(),
@@ -293,6 +304,7 @@ impl Editor {
         let bounds = inputs.bounds;
         let room_sky = inputs.room_sky;
         let spatial_rooms = inputs.spatial_rooms;
+        let visibility_rooms = inputs.visibility_rooms;
         let lights = inputs.lights;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
@@ -306,7 +318,12 @@ impl Editor {
                         tint: *tint,
                     })
                     .collect::<Vec<_>>();
-                let probes = room_light::bake_spatial(&bounds, &geometry, &lights, &room_sky, &spatial_rooms);
+                let probes = room_light::bake_spatial(&bounds, &geometry, &lights, &room_sky, &spatial_rooms).map(|mut set| {
+                    for (probe, enabled) in set.probes.iter_mut().zip(visibility_rooms) {
+                        if !enabled { probe.visibility = None; }
+                    }
+                    set
+                });
                 let _ = tx.send(JobResult {
                     live_key,
                     cache_key,
@@ -456,9 +473,17 @@ fn room_bake_options_reopen_and_invalidate_cache_when_edited() -> Result<()> {
     let spatial = config(&app)?.1;
     assert_ne!(spatial, enabled);
     assert_eq!(app.room_lighting_inputs()?.unwrap().spatial_rooms, [true]);
+    draw(&mut app, vec![]);
+    let pos = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("test-room-probe-visibility")))
+        .context("Probe visibility Details control must be visible")?.center();
+    for pressed in [true, false] {
+        draw(&mut app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE }]);
+    }
+    assert_eq!(app.room_lighting_inputs()?.unwrap().visibility_rooms, [true]);
+    assert_ne!(config(&app)?.1, spatial);
     assert!(app.save());
     let loaded = Project::open_existing(&app.project.root)?;
-    assert!(matches!(loaded.actors[room].scene, Some(SceneActor::Volume(v)) if v.room_lighting && v.room_sky && v.room_spatial_diffuse));
+    assert!(matches!(loaded.actors[room].scene, Some(SceneActor::Volume(v)) if v.room_lighting && v.room_sky && v.room_spatial_diffuse && v.room_probe_visibility));
     app.project.actors[sky].visible = false;
     assert_eq!(config(&app)?.0, [Vec3::ZERO]);
     assert_ne!(config(&app)?.1, spatial);

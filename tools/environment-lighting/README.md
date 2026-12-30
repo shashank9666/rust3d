@@ -83,3 +83,46 @@ Cycles dropped the right-gallery median from 0.002395 to 0.000310 in linear
 luma. The latest native bake's right-gallery patch was still about 1.5×
 that of the full Cycles reference. More global fill is therefore not the
 appropriate lever; resolve diffuse distribution by surface and position.
+
+## Experimental receiver-visibility comparison
+
+To preserve the earlier Sponza reference, pass
+`room_bake.disable_probe_visibility=true` in the matched native capture
+configuration. To evaluate the new grid, set `compare_visibility=true` at
+the top level instead and leave that disable flag absent. The native capture
+renders the same bake twice: the full visibility grid and the identical
+SH, origins and reflection cube with the visibility grid removed
+(`native/no-probe-visibility/`). Use the same match JSON for Cycles.
+
+The new option is off by default in saved editor scenes. A real-time
+renderer cannot infer visibility from probe position alone; the bounded
+static grid is an approximation rather than dynamic global illumination.
+
+Use `compare_visibility.py` with the fixed display gains from prior reference
+registrations, two poses per environment, and the native linear and Cycles
+float32 files in their respective directories. For example:
+
+```sh
+python tools/environment-lighting/compare_visibility.py /tmp/visibility-proof \
+  --case Sponza /absolute/sponza/sponza.glb /absolute/sponza 0.62 1.841397 \
+  --case Classroom /absolute/classroom/classroom-shared.glb /absolute/classroom 0.408467 1.0
+```
+
+Inspect both the whole-frame RGB deviation and actual aligned views; lower
+numbers do not imply all materials or local shadows improved. The controlled
+divider proof tests static visibility independently of scene matching.
+
+### Recorded static visibility result
+
+[Run data](visibility-results.json) includes the two inputs and the matched
+geometry, camera and lighting configurations. Native Vulkan software
+rendering, Cycles CPU at 96 spp with OIDN. Overall mean absolute display
+RGB code difference over both poses: Classroom 12.785 to 12.759; Sponza
+11.186 to 11.236. The differences are mixed and too small to establish a
+general visual improvement. In the controlled divider shader test, the
+dark receiver's red code dropped from 110 to 37 while the lit receiver went
+from 203 to 222. The new option therefore remains experimental and default
+off. Coarse cells cannot replace higher-resolution visibility, local
+lightmap transport or dynamic GI. No P1000 performance measurement was made.
+398 standard tests passed, plus the targeted native visibility, smooth
+spatial blend and UI save/reopen checks.

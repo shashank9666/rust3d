@@ -37,6 +37,8 @@ struct RoomBake {
     geometry_aware: Option<bool>,
     #[serde(default)]
     prior_spatial: bool,
+    #[serde(default)]
+    disable_probe_visibility: bool,
 }
 
 #[derive(Deserialize)]
@@ -52,6 +54,8 @@ struct Match {
     room_bake: Option<RoomBake>,
     #[serde(default)]
     isolate_lighting: bool,
+    #[serde(default)]
+    compare_visibility: bool,
 }
 
 fn sample_camera(frame: &Frame) -> Result<OrbitCamera> {
@@ -144,7 +148,7 @@ fn native_classroom_motion_capture() -> Result<()> {
     let probes = if let Some(room) = &setup.room_bake {
         use crate::room_light::{bake_spatial_comparison, Bounds, Light, MeshInput};
         let start = Instant::now();
-        let (probes, audit) = bake_spatial_comparison(
+        let (mut probes, audit) = bake_spatial_comparison(
             &[Bounds { centre: room.centre, half: room.half }],
             &[MeshInput { mesh: &model, world: Mat4::IDENTITY, tint: Vec3::ONE }],
             &[Light::from_actor(spot, pose).context("Expected a bakeable spotlight")?],
@@ -153,6 +157,9 @@ fn native_classroom_motion_capture() -> Result<()> {
             room.geometry_aware.unwrap_or(true),
             room.prior_spatial,
         )?;
+        if room.disable_probe_visibility {
+            for probe in &mut probes.probes { probe.visibility = None; }
+        }
         eprintln!("Room bake took {:.2}s, diffuse DC {:?}, {audit:?}", start.elapsed().as_secs_f32(), probes.probes[0].sh[0]);
         Some(std::sync::Arc::new(probes))
     } else { None };
@@ -164,6 +171,15 @@ fn native_classroom_motion_capture() -> Result<()> {
     // Keep identical scene/camera/bake and disable one contribution at a time.
     // The zero cube keeps the room reflection active (and global fallback off).
     let mut variants = vec![("", spot, probes.clone())];
+    if setup.compare_visibility {
+        use crate::room_light::{Probe, ProbeSet};
+        let original = probes.as_ref().context("Visibility comparison requires a room bake")?;
+        let previous = ProbeSet { probes: original.probes.iter().map(|p| Probe {
+            bounds: p.bounds, sh: p.sh, spatial: p.spatial.clone(),
+            sample_origins: p.sample_origins, visibility: None, mips: p.mips.clone(),
+        }).collect() };
+        variants.push(("no-probe-visibility", spot, Some(std::sync::Arc::new(previous))));
+    }
     if setup.isolate_lighting {
         use crate::room_light::{Probe, ProbeSet};
         let original = probes.as_ref().context("Lighting isolation requires a room bake")?;
@@ -171,6 +187,7 @@ fn native_classroom_motion_capture() -> Result<()> {
             probes: original.probes.iter().map(|p| Probe {
                 bounds: p.bounds,
                 sample_origins: p.sample_origins,
+                visibility: p.visibility.clone(),
                 sh: if diffuse { [[0.; 4]; 9] } else { p.sh },
                 spatial: p.spatial.as_ref().map(|s| {
                     if diffuse { Box::new([[[0.; 4]; 9]; 8]) } else { s.clone() }
@@ -211,6 +228,8 @@ fn native_classroom_motion_capture() -> Result<()> {
         "rust3d_relative_power": setup.light.watts / (4. * std::f32::consts::PI),
         "rust3d_constant_fill": setup.world_strength.unwrap_or(0.16),
         "isolated_lighting": setup.isolate_lighting,
+        "compare_visibility": setup.compare_visibility,
+        "probe_visibility_disabled": setup.room_bake.as_ref().is_some_and(|r| r.disable_probe_visibility),
         "rust3d_spatial_diffuse": setup.room_bake.as_ref().is_some_and(|r| r.spatial_diffuse),
         "rust3d_baked_room_sky_strength": setup.room_bake.as_ref().map(|r| r.sky_strength),
         "notes": "Rust3D intensity is relative; division by 4pi is an approximation, not photometric calibration."

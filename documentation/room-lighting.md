@@ -62,3 +62,25 @@ camera or a character moves. This does not trace receiver-to-probe visibility;
 a partition still needs separate room volumes. Runtime uses the same textures
 and adds 512 bytes to the four-room uniform. Bake again to update spatial
 caches; single-sample projects do not need to rebuild.
+
+## Experimental static probe visibility
+
+With Spatial Diffuse Bounce enabled, turn on **Probe Visibility
+(Experimental)** and rebuild. Each room stores a coarse 8×8×8 static
+visibility grid. The baker traces segments from all eight actual sample
+origins to each cell center (4,096 bounded rays per room). The shader blends
+adjacent cell masks and downweights blocked samples. Where the grid has no
+reliable visible sample it fades back to the ordinary normal-aware blend.
+
+This adds 512 bytes per room to the version-four cache, and 2,048 bytes to
+the four-room uniform (7,888 bytes total, below a 16 KiB uniform limit).
+No additional reflection textures or render passes are required. Older
+cache versions remain readable, and projects with this option off preserve
+the previous spatial cache key and rendering behavior. The toggle is
+saved and applies to both the editor and headless bake; no scene-specific
+lighting changes are necessary.
+
+The approximation does not resolve sub-cell occluders, moving objects or
+multi-bounce paths behind corners. Leave it off when a large volume has
+complex partitions; use separate room volumes or a denser future probe
+system. It is opt-in until broader scene validation and real GPU timing.

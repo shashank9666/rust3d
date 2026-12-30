@@ -1,0 +1,922 @@
+{
+  "adapter": "Quadro P1000 Vulkan 582.99",
+  "method": "Same two poses per environment, 480x270, 4x MSAA, strength 0.25, warmed render and CPU readback; four shutter samples. Median split vs bounded 12-bin SAH; same ray budget, unchanged scenes. Not a FPS or offline accuracy claim.",
+  "environments": {
+    "classroom": {
+      "median": [
+        {
+          "view": 0,
+          "mode": "off",
+          "ms": 27.1,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "full",
+          "ms": 144.3,
+          "triangles": 578686,
+          "atlas_bytes": 35454976,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "on",
+          "ms": 97.35,
+          "triangles": 578686,
+          "atlas_bytes": 35454976,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "off-movie",
+          "ms": 94.72,
+          "triangles": 578686,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "full-movie",
+          "ms": 507.19,
+          "triangles": 578686,
+          "atlas_bytes": 35454976,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "on-movie",
+          "ms": 357.59,
+          "triangles": 578686,
+          "atlas_bytes": 35454976,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "off",
+          "ms": 24.82,
+          "triangles": 578686,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "full",
+          "ms": 151.96,
+          "triangles": 578686,
+          "atlas_bytes": 35454976,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "on",
+          "ms": 114.03,
+          "triangles": 578686,
+          "atlas_bytes": 35454976,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "off-movie",
+          "ms": 100.34,
+          "triangles": 578686,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "full-movie",
+          "ms": 516.06,
+          "triangles": 578686,
+          "atlas_bytes": 35454976,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "on-movie",
+          "ms": 370.09,
+          "triangles": 578686,
+          "atlas_bytes": 35454976,
+          "builds": 1
+        }
+      ],
+      "sah": [
+        {
+          "view": 0,
+          "mode": "off",
+          "ms": 26.28,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "full",
+          "ms": 70.11,
+          "triangles": 578686,
+          "atlas_bytes": 34144256,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "on",
+          "ms": 54.03,
+          "triangles": 578686,
+          "atlas_bytes": 34144256,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "off-movie",
+          "ms": 98.48,
+          "triangles": 578686,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "full-movie",
+          "ms": 248.58,
+          "triangles": 578686,
+          "atlas_bytes": 34144256,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "on-movie",
+          "ms": 196.06,
+          "triangles": 578686,
+          "atlas_bytes": 34144256,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "off",
+          "ms": 25.74,
+          "triangles": 578686,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "full",
+          "ms": 67.6,
+          "triangles": 578686,
+          "atlas_bytes": 34144256,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "on",
+          "ms": 55.5,
+          "triangles": 578686,
+          "atlas_bytes": 34144256,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "off-movie",
+          "ms": 94.21,
+          "triangles": 578686,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "full-movie",
+          "ms": 245.56,
+          "triangles": 578686,
+          "atlas_bytes": 34144256,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "on-movie",
+          "ms": 211.39,
+          "triangles": 578686,
+          "atlas_bytes": 34144256,
+          "builds": 1
+        }
+      ],
+      "timing_summary": {
+        "full": {
+          "median_ms": 148.13,
+          "sah_ms": 68.85,
+          "reduction_percent": 53.52
+        },
+        "on": {
+          "median_ms": 105.69,
+          "sah_ms": 54.77,
+          "reduction_percent": 48.18
+        },
+        "full-movie": {
+          "median_ms": 511.62,
+          "sah_ms": 247.07,
+          "reduction_percent": 51.71
+        },
+        "on-movie": {
+          "median_ms": 363.84,
+          "sah_ms": 203.72,
+          "reduction_percent": 44.01
+        }
+      },
+      "fixed_images": [
+        {
+          "view": 0,
+          "movie": false,
+          "disabled_exact": true,
+          "sah_full_vs_half": {
+            "mean_abs_code": 0.04999,
+            "peak_code": 18,
+            "p95": 0.0
+          },
+          "sah_vs_median_full": {
+            "mean_abs_code": 0.173166,
+            "peak_code": 16,
+            "p95": 1.0
+          },
+          "median_bounce_abs_sum": 445291,
+          "sah_bounce_abs_sum": 512618
+        },
+        {
+          "view": 0,
+          "movie": true,
+          "disabled_exact": true,
+          "sah_full_vs_half": {
+            "mean_abs_code": 0.038063,
+            "peak_code": 12,
+            "p95": 0.0
+          },
+          "sah_vs_median_full": {
+            "mean_abs_code": 0.17321,
+            "peak_code": 15,
+            "p95": 1.0
+          },
+          "median_bounce_abs_sum": 446085,
+          "sah_bounce_abs_sum": 513429
+        },
+        {
+          "view": 1,
+          "movie": false,
+          "disabled_exact": true,
+          "sah_full_vs_half": {
+            "mean_abs_code": 0.066741,
+            "peak_code": 25,
+            "p95": 0.0
+          },
+          "sah_vs_median_full": {
+            "mean_abs_code": 0.181921,
+            "peak_code": 29,
+            "p95": 1.0
+          },
+          "median_bounce_abs_sum": 577332,
+          "sah_bounce_abs_sum": 648063
+        },
+        {
+          "view": 1,
+          "movie": true,
+          "disabled_exact": true,
+          "sah_full_vs_half": {
+            "mean_abs_code": 0.052785,
+            "peak_code": 14,
+            "p95": 0.0
+          },
+          "sah_vs_median_full": {
+            "mean_abs_code": 0.183652,
+            "peak_code": 16,
+            "p95": 1.0
+          },
+          "median_bounce_abs_sum": 579930,
+          "sah_bounce_abs_sum": 651334
+        }
+      ],
+      "motion": {
+        "poses": 12,
+        "sah_full_vs_half": {
+          "mean_abs_code": 0.05703,
+          "peak_code": 25,
+          "p95": 0.0
+        },
+        "median_full_temporal_second_difference": 5495843,
+        "sah_full_temporal_second_difference": 5976535,
+        "sah_half_temporal_second_difference": 5898589
+      }
+    },
+    "sponza": {
+      "median": [
+        {
+          "view": 0,
+          "mode": "off",
+          "ms": 29.07,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "full",
+          "ms": 73.0,
+          "triangles": 227326,
+          "atlas_bytes": 13008896,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "on",
+          "ms": 53.29,
+          "triangles": 227326,
+          "atlas_bytes": 13008896,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "off-movie",
+          "ms": 77.66,
+          "triangles": 227326,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "full-movie",
+          "ms": 278.33,
+          "triangles": 227326,
+          "atlas_bytes": 13008896,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "on-movie",
+          "ms": 211.29,
+          "triangles": 227326,
+          "atlas_bytes": 13008896,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "off",
+          "ms": 20.23,
+          "triangles": 227326,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "full",
+          "ms": 71.08,
+          "triangles": 227326,
+          "atlas_bytes": 13008896,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "on",
+          "ms": 51.27,
+          "triangles": 227326,
+          "atlas_bytes": 13008896,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "off-movie",
+          "ms": 74.12,
+          "triangles": 227326,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "full-movie",
+          "ms": 271.63,
+          "triangles": 227326,
+          "atlas_bytes": 13008896,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "on-movie",
+          "ms": 203.57,
+          "triangles": 227326,
+          "atlas_bytes": 13008896,
+          "builds": 1
+        }
+      ],
+      "sah": [
+        {
+          "view": 0,
+          "mode": "off",
+          "ms": 33.93,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "full",
+          "ms": 44.06,
+          "triangles": 227326,
+          "atlas_bytes": 13402112,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "on",
+          "ms": 36.18,
+          "triangles": 227326,
+          "atlas_bytes": 13402112,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "off-movie",
+          "ms": 75.35,
+          "triangles": 227326,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "full-movie",
+          "ms": 168.28,
+          "triangles": 227326,
+          "atlas_bytes": 13402112,
+          "builds": 1
+        },
+        {
+          "view": 0,
+          "mode": "on-movie",
+          "ms": 142.57,
+          "triangles": 227326,
+          "atlas_bytes": 13402112,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "off",
+          "ms": 19.27,
+          "triangles": 227326,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "full",
+          "ms": 42.64,
+          "triangles": 227326,
+          "atlas_bytes": 13402112,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "on",
+          "ms": 35.53,
+          "triangles": 227326,
+          "atlas_bytes": 13402112,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "off-movie",
+          "ms": 74.7,
+          "triangles": 227326,
+          "atlas_bytes": 0,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "full-movie",
+          "ms": 164.87,
+          "triangles": 227326,
+          "atlas_bytes": 13402112,
+          "builds": 1
+        },
+        {
+          "view": 1,
+          "mode": "on-movie",
+          "ms": 139.49,
+          "triangles": 227326,
+          "atlas_bytes": 13402112,
+          "builds": 1
+        }
+      ],
+      "timing_summary": {
+        "full": {
+          "median_ms": 72.04,
+          "sah_ms": 43.35,
+          "reduction_percent": 39.83
+        },
+        "on": {
+          "median_ms": 52.28,
+          "sah_ms": 35.86,
+          "reduction_percent": 31.42
+        },
+        "full-movie": {
+          "median_ms": 274.98,
+          "sah_ms": 166.57,
+          "reduction_percent": 39.42
+        },
+        "on-movie": {
+          "median_ms": 207.43,
+          "sah_ms": 141.03,
+          "reduction_percent": 32.01
+        }
+      },
+      "fixed_images": [
+        {
+          "view": 0,
+          "movie": false,
+          "disabled_exact": true,
+          "sah_full_vs_half": {
+            "mean_abs_code": 0.008524,
+            "peak_code": 4,
+            "p95": 0.0
+          },
+          "sah_vs_median_full": {
+            "mean_abs_code": 0.018927,
+            "peak_code": 7,
+            "p95": 0.0
+          },
+          "median_bounce_abs_sum": 76396,
+          "sah_bounce_abs_sum": 83755
+        },
+        {
+          "view": 0,
+          "movie": true,
+          "disabled_exact": true,
+          "sah_full_vs_half": {
+            "mean_abs_code": 0.006608,
+            "peak_code": 3,
+            "p95": 0.0
+          },
+          "sah_vs_median_full": {
+            "mean_abs_code": 0.018742,
+            "peak_code": 5,
+            "p95": 0.0
+          },
+          "median_bounce_abs_sum": 74783,
+          "sah_bounce_abs_sum": 82070
+        },
+        {
+          "view": 1,
+          "movie": false,
+          "disabled_exact": true,
+          "sah_full_vs_half": {
+            "mean_abs_code": 0.007142,
+            "peak_code": 4,
+            "p95": 0.0
+          },
+          "sah_vs_median_full": {
+            "mean_abs_code": 0.020597,
+            "peak_code": 7,
+            "p95": 0.0
+          },
+          "median_bounce_abs_sum": 68785,
+          "sah_bounce_abs_sum": 76793
+        },
+        {
+          "view": 1,
+          "movie": true,
+          "disabled_exact": true,
+          "sah_full_vs_half": {
+            "mean_abs_code": 0.005651,
+            "peak_code": 2,
+            "p95": 0.0
+          },
+          "sah_vs_median_full": {
+            "mean_abs_code": 0.020612,
+            "peak_code": 4,
+            "p95": 0.0
+          },
+          "median_bounce_abs_sum": 67203,
+          "sah_bounce_abs_sum": 75217
+        }
+      ],
+      "motion": {
+        "poses": 12,
+        "sah_full_vs_half": {
+          "mean_abs_code": 0.008027,
+          "peak_code": 5,
+          "p95": 0.0
+        },
+        "median_full_temporal_second_difference": 1159223,
+        "sah_full_temporal_second_difference": 1209766,
+        "sah_half_temporal_second_difference": 1209873
+      }
+    },
+    "classroom-room": {
+      "median": [
+        {
+          "view": 0,
+          "mode": "off",
+          "ms": 31.26,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "full",
+          "ms": 31.89,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "on",
+          "ms": 32.88,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "off-movie",
+          "ms": 115.33,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "full-movie",
+          "ms": 122.61,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "on-movie",
+          "ms": 119.8,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 1,
+          "mode": "off",
+          "ms": 30.31,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 1,
+          "mode": "full",
+          "ms": 31.48,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 1,
+          "mode": "on",
+          "ms": 30.77,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 1,
+          "mode": "off-movie",
+          "ms": 119.87,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 1,
+          "mode": "full-movie",
+          "ms": 119.98,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 1,
+          "mode": "on-movie",
+          "ms": 110.38,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        }
+      ],
+      "sah": [
+        {
+          "view": 0,
+          "mode": "off",
+          "ms": 32.39,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "full",
+          "ms": 34.6,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "on",
+          "ms": 34.7,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "off-movie",
+          "ms": 113.45,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "full-movie",
+          "ms": 121.84,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 0,
+          "mode": "on-movie",
+          "ms": 114.38,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 1,
+          "mode": "off",
+          "ms": 30.02,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 1,
+          "mode": "full",
+          "ms": 31.06,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 1,
+          "mode": "on",
+          "ms": 30.52,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 1,
+          "mode": "off-movie",
+          "ms": 119.28,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 1,
+          "mode": "full-movie",
+          "ms": 119.71,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        },
+        {
+          "view": 1,
+          "mode": "on-movie",
+          "ms": 111.03,
+          "triangles": 0,
+          "atlas_bytes": 0,
+          "builds": 0
+        }
+      ],
+      "timing_summary": {
+        "full": {
+          "median_ms": 31.69,
+          "sah_ms": 32.83,
+          "reduction_percent": -3.61
+        },
+        "on": {
+          "median_ms": 31.83,
+          "sah_ms": 32.61,
+          "reduction_percent": -2.47
+        },
+        "full-movie": {
+          "median_ms": 121.3,
+          "sah_ms": 120.78,
+          "reduction_percent": 0.43
+        },
+        "on-movie": {
+          "median_ms": 115.09,
+          "sah_ms": 112.7,
+          "reduction_percent": 2.07
+        }
+      },
+      "fixed_images": [
+        {
+          "view": 0,
+          "movie": false,
+          "disabled_exact": true,
+          "sah_full_vs_half": {
+            "mean_abs_code": 0.0,
+            "peak_code": 0,
+            "p95": 0.0
+          },
+          "sah_vs_median_full": {
+            "mean_abs_code": 0.0,
+            "peak_code": 0,
+            "p95": 0.0
+          },
+          "median_bounce_abs_sum": 0,
+          "sah_bounce_abs_sum": 0
+        },
+        {
+          "view": 0,
+          "movie": true,
+          "disabled_exact": true,
+          "sah_full_vs_half": {
+            "mean_abs_code": 0.0,
+            "peak_code": 0,
+            "p95": 0.0
+          },
+          "sah_vs_median_full": {
+            "mean_abs_code": 0.0,
+            "peak_code": 0,
+            "p95": 0.0
+          },
+          "median_bounce_abs_sum": 0,
+          "sah_bounce_abs_sum": 0
+        },
+        {
+          "view": 1,
+          "movie": false,
+          "disabled_exact": true,
+          "sah_full_vs_half": {
+            "mean_abs_code": 0.0,
+            "peak_code": 0,
+            "p95": 0.0
+          },
+          "sah_vs_median_full": {
+            "mean_abs_code": 0.0,
+            "peak_code": 0,
+            "p95": 0.0
+          },
+          "median_bounce_abs_sum": 0,
+          "sah_bounce_abs_sum": 0
+        },
+        {
+          "view": 1,
+          "movie": true,
+          "disabled_exact": true,
+          "sah_full_vs_half": {
+            "mean_abs_code": 0.0,
+            "peak_code": 0,
+            "p95": 0.0
+          },
+          "sah_vs_median_full": {
+            "mean_abs_code": 0.0,
+            "peak_code": 0,
+            "p95": 0.0
+          },
+          "median_bounce_abs_sum": 0,
+          "sah_bounce_abs_sum": 0
+        }
+      ],
+      "motion": {}
+    }
+  },
+  "controlled": {
+    "dense_divider_red_full_half_preview": [
+      2,
+      0
+    ],
+    "dense_divider_red_full_half_movie": [
+      0,
+      0
+    ],
+    "thin_foreground_peak_code": 1,
+    "black_foreground_exact_pixels": 232,
+    "raw_exact": true,
+    "all_previous_controlled_metrics_exact": true
+  },
+  "rejected_experiment": {
+    "description": "Separate full-resolution reconstructed contribution target and trace-free grading shader",
+    "result": "No consistent improvement across both scenes; +8 bytes/full pixel and additional quantization. Reverted."
+  },
+  "standard_regressions": {
+    "passed": 406,
+    "failed": 0,
+    "ignored": 275
+  }
+}

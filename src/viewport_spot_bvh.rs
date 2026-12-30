@@ -39,15 +39,63 @@ impl Face {
         Self{p,centre:(p[0]+p[1]+p[2])/3.,lo:p[0].min(p[1]).min(p[2]),hi:p[0].max(p[1]).max(p[2])}
     }
 }
+// Binned surface-area heuristic: minimize expected child intersections,
+// not just the number of triangles on each side. Limit imbalance and keep
+// >=4 faces per non-root leaf so the existing four-texels/triangle budget
+// remains conservative even for strongly clustered geometry.
+const BINS:usize=12;
+#[derive(Clone,Copy)]
+struct Bin {lo:Vec3,hi:Vec3,count:usize}
+impl Bin {
+    fn empty()->Self {Self{lo:Vec3::splat(f32::INFINITY),hi:Vec3::splat(f32::NEG_INFINITY),count:0}}
+    fn add(&mut self,f:&Face){self.lo=self.lo.min(f.lo);self.hi=self.hi.max(f.hi);self.count+=1;}
+    fn merge(self,b:Self)->Self{Self{lo:self.lo.min(b.lo),hi:self.hi.max(b.hi),count:self.count+b.count}}
+    fn cost(self)->f32 {
+        if self.count==0{return 0.;}
+        let d=(self.hi-self.lo).max(Vec3::ZERO);
+        (d.x*d.y+d.y*d.z+d.z*d.x)*self.count as f32
+    }
+}
+fn bin_index(x:f32,lo:f32,scale:f32)->usize {(((x-lo)*scale) as usize).min(BINS-1)}
+fn sah_split(faces:&mut [Face],clo:Vec3,chi:Vec3)->usize {
+    let span=chi-clo;
+    let min_side=4.max(faces.len()/8);
+    let mut best:Option<(f32,usize,usize,f32)>=None;
+    for axis in 0..3 {
+        if span[axis]<=1e-7{continue;}
+        let scale=BINS as f32/span[axis];
+        let mut bins=[Bin::empty();BINS];
+        for f in faces.iter(){bins[bin_index(f.centre[axis],clo[axis],scale)].add(f);}
+        let mut suffix=[Bin::empty();BINS];
+        suffix[BINS-1]=bins[BINS-1];
+        for i in (0..BINS-1).rev(){suffix[i]=bins[i].merge(suffix[i+1]);}
+        let mut left=Bin::empty();
+        for i in 0..BINS-1 {
+            left=left.merge(bins[i]);let right=suffix[i+1];
+            if left.count<min_side||right.count<min_side{continue;}
+            let score=left.cost()+right.cost();
+            if score.is_finite()&&best.is_none_or(|(old,_,_,_)|score<old){best=Some((score,axis,i,scale));}
+        }
+    }
+    if let Some((_,axis,split,scale))=best {
+        let mut mid=0;
+        for i in 0..faces.len(){
+            if bin_index(faces[i].centre[axis],clo[axis],scale)<=split{faces.swap(mid,i);mid+=1;}
+        }
+        if mid>=min_side&&faces.len()-mid>=min_side{return mid;}
+    }
+    let axis=if span.x>=span.y.max(span.z){0}else if span.y>=span.z{1}else{2};
+    let mid=faces.len()/2;
+    faces.select_nth_unstable_by(mid,|a,b|a.centre[axis].total_cmp(&b.centre[axis]));
+    mid
+}
 fn tree(nodes:&mut Vec<[Texel;2]>,faces:&mut [Face],first:usize) {
     let (mut lo,mut hi)=(Vec3::splat(f32::INFINITY),Vec3::splat(f32::NEG_INFINITY));
     let (mut clo,mut chi)=(lo,hi);
     for f in faces.iter(){lo=lo.min(f.lo);hi=hi.max(f.hi);clo=clo.min(f.centre);chi=chi.max(f.centre);}
     let index=nodes.len();nodes.push([[0.;4];2]);
     let leaf=if faces.len()<=LEAF {(first*16+faces.len()) as f32} else {
-        let span=chi-clo;let axis=if span.x>=span.y.max(span.z){0}else if span.y>=span.z{1}else{2};
-        let mid=faces.len()/2;
-        faces.select_nth_unstable_by(mid,|a,b|a.centre[axis].total_cmp(&b.centre[axis]));
+        let mid=sah_split(faces,clo,chi);
         let (left,right)=faces.split_at_mut(mid);
         tree(nodes,left,first);tree(nodes,right,first+mid);
         -1.
@@ -168,4 +216,30 @@ fn spot_bvh_packed_preorder_covers_every_triangle() {
         }
     }
     assert!(seen.iter().all(|x|*x));assert_eq!(packed.len(),r.triangles as usize+triangles.len()*3);
+}
+
+#[cfg(test)]
+#[test]
+fn spot_bvh_sah_separates_clusters_and_bounds_atlas() {
+    // A median would group near and far faces in one child. SAH should
+    // separate the two clusters while keeping leaves large enough to cap VRAM.
+    let mut faces:Vec<_>=(0..80).map(|i|{
+        let x=if i<20 {i as f32*0.01}else{100.+(i-20) as f32*0.01};
+        Face::new([Vec3::new(x,0.,0.),Vec3::new(x,1.,0.),Vec3::new(x,0.,1.)])
+    }).collect();
+    let clo=faces.iter().map(|f|f.centre).fold(Vec3::splat(f32::INFINITY),Vec3::min);
+    let chi=faces.iter().map(|f|f.centre).fold(Vec3::splat(f32::NEG_INFINITY),Vec3::max);
+    let mid=sah_split(&mut faces,clo,chi);
+    assert_eq!(mid,20);
+    assert!(faces[..mid].iter().all(|f|f.centre.x<1.));
+    assert!(faces[mid..].iter().all(|f|f.centre.x>99.));
+    // Include degenerate centroid distributions, and small leaves.
+    for n in 1..513 {
+        let mut packed=Vec::new();
+        let source:Vec<_>=(0..n).map(|i|faces[i%faces.len()].p).collect();
+        let r=pack(&mut packed,&source);
+        assert!(packed.len()<=4*n+2);
+        assert_eq!(r.triangle_count,n);
+        if n>LEAF{assert!(packed.len()<=4*n);}
+    }
 }

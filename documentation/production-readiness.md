@@ -1169,3 +1169,41 @@ thin features. Native P1000 full scene bounce remains costly; next steps
 are trace-free display reconstruction/adaptive repair scheduling and
 temporal reuse. See [measurements](../tools/environment-lighting/spot-half-results.json)
 and [Epic Lumen performance reference](https://dev.epicgames.com/documentation/unreal-engine/lumen-performance-guide-for-unreal-engine).
+
+### RN-03 follow-up: surface-area BVH construction
+
+A separate full-resolution reconstructed contribution texture did not improve
+timings consistently, cost another 8 bytes/pixel, and added quantization;
+the experiment was discarded. Instead the ray-occlusion acceleration structure
+now chooses a bounded 12-bin surface-area partition across all three centroid
+axes, with median fallback for degenerate/imbalanced splits. Non-root leaves
+retain at least four triangles (at most eight), preserving the conservative
+atlas allocation and exact packed integer addressing. The 384-node per-ray
+fail-closed budget, material eligibility, shader intersection and half-resolution
+reconstruction are unchanged. A new CPU test verifies that uneven clusters
+separate and the atlas bound holds for 1 to 512 triangles.
+
+On Quadro P1000 Vulkan, same Classroom and Sponza inputs, 480x270, 4x MSAA,
+strength 0.25, warmed render plus CPU readback:
+- Classroom full preview 148.13 -> 68.85 ms (-53.5%); half 105.69 -> 54.77
+  ms (-48.2%). Four-sample full/half 511.62 -> 247.07 and 363.84 -> 203.72 ms.
+- Sponza full preview 72.04 -> 43.35 ms (-39.8%); half 52.28 -> 35.86
+  ms (-31.4%). Four-sample full/half 274.98 -> 166.57 and 207.43 -> 141.03 ms.
+
+Atlas allocation changes from 33.81 to 32.56 MiB Classroom and 12.41 to
+12.78 MiB Sponza; one build per mesh across repeated views. This does not
+measure cold-build cost or 1080p frame rate. Native controlled hidden-source,
+dense-divider, moving occluder, thin-depth-edge and raw-capture results
+match the previous algorithm. All 24 moving off frames, twelve fixed off
+frames and six raw frames are byte-identical; the baked-room captures stay
+byte-identical with the spotlight feature disabled/enabled. Twelve moving
+poses per scene give new full-vs-half code MAE 0.0570 and 0.0080 (p95 zero).
+The full-quality bounce increment is higher (first fixed view +15.1% and
++9.6% respectively), consistent with fewer budget-rejected visibility rays;
+this is not an independent proof of GI correctness. Absolute temporal
+second-difference sums increase with the larger lighting contribution
+(Classroom 5.50M -> 5.98M, Sponza 1.16M -> 1.21M); investigate temporal
+stability and matched offline lighting before claiming a visual improvement.
+Remaining production gaps include dynamic multi-light transport, masked and
+deformed occluders, offscreen reflections and temporal reuse. See the
+[matched measurements](../tools/environment-lighting/spot-sah-results.json).

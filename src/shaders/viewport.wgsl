@@ -296,6 +296,36 @@ fn depth_in_metres(depth: f32, near: f32, far: f32) -> f32 {
 }
 
 const FRACTIONAL_SOFT_SUN_PCF: bool = true;
+// Blend blocker contributions rather than interpolating raw depths. A
+// background texel contributes zero weight, not an imaginary intermediate
+// occluder. Retain the receiver-plane correction at each physical texel.
+fn blocker_sample(map: texture_depth_2d, q: vec2<i32>, size: vec2<i32>,
+                  receiver: vec2<f32>, depth: f32, bias: f32,
+                  slope: vec2<f32>, near_far: vec2<f32>) -> vec2<f32> {
+    let tc = clamp(q, vec2<i32>(0), size - 1);
+    let dz = clamp(dot(slope, vec2<f32>(tc) + 0.5 - receiver), -0.014, 0.014);
+    let z = textureLoad(map, tc, 0);
+    if z >= depth + dz - bias { return vec2<f32>(0.0); }
+    let blocker_z = z - dz;
+    let metres = select(blocker_z * near_far.y,
+        depth_in_metres(blocker_z, near_far.x, near_far.y), near_far.x > 0.0);
+    return vec2<f32>(metres, 1.0);
+}
+
+fn fractional_blocker(map: texture_depth_2d, tap: vec2<f32>, size: vec2<i32>,
+                      receiver: vec2<f32>, depth: f32, bias: f32,
+                      slope: vec2<f32>, near_far: vec2<f32>) -> vec2<f32> {
+    let grid = tap - 0.5;
+    let base = vec2<i32>(floor(grid));
+    let f = fract(grid);
+    let a = blocker_sample(map, base, size, receiver, depth, bias, slope, near_far);
+    let b = blocker_sample(map, base + vec2<i32>(1, 0), size, receiver, depth, bias, slope, near_far);
+    let c = blocker_sample(map, base + vec2<i32>(0, 1), size, receiver, depth, bias, slope, near_far);
+    let d = blocker_sample(map, base + vec2<i32>(1, 1), size, receiver, depth, bias, slope, near_far);
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+const FRACTIONAL_PCSS_BLOCKERS: bool = true;
 
 // Search a bounded footprint for blockers, then grow the filter with
 // receiver-to-blocker separation. Directional maps store linear depth;
@@ -310,6 +340,7 @@ fn soft_visibility(map: texture_depth_2d, texel: vec2<f32>, depth: f32,
     // crosses a penumbra. Keep the extra filtered taps to the Cinematic tier.
     let fractional = (perspective || FRACTIONAL_SOFT_SUN_PCF) &&
         ((u32(scene.display.w) >> 3u) & 7u) >= 5u;
+    let weighted_blockers = FRACTIONAL_PCSS_BLOCKERS && fractional;
     let span = near_far.y;
     let receiver = select(depth * span, depth_in_metres(depth, near_far.x, span), perspective);
     let footprint_scale = select(1.0, f32(size.x) / 512.0, perspective);
@@ -318,8 +349,14 @@ fn soft_visibility(map: texture_depth_2d, texel: vec2<f32>, depth: f32,
     var count = 0.0;
     for (var y = -2; y <= 2; y++) {
         for (var x = -2; x <= 2; x++) {
-            let q = clamp(vec2<i32>(texel + vec2<f32>(f32(x), f32(y)) * (search * 0.5)),
-                          vec2<i32>(0), size - 1);
+            let tap = texel + vec2<f32>(f32(x), f32(y)) * (search * 0.5);
+            if weighted_blockers {
+                let contribution = fractional_blocker(map, tap, size, texel, depth, bias, slope, near_far);
+                sum += contribution.x;
+                count += contribution.y;
+                continue;
+            }
+            let q = clamp(vec2<i32>(tap), vec2<i32>(0), size - 1);
             let dz = clamp(dot(slope, vec2<f32>(q) + 0.5 - texel), -0.014, 0.014);
             let z = textureLoad(map, q, 0);
             if z < depth + dz - bias {
@@ -348,7 +385,10 @@ fn soft_visibility(map: texture_depth_2d, texel: vec2<f32>, depth: f32,
             visible += select(0.0, 1.0, depth + dz - bias <= textureLoad(map, q, 0));
         }
     }
-    return visible / 25.0;
+    // When the last fractional blocker leaves the search footprint, fade
+    // its vanishing support instead of abruptly dropping the entire shadow.
+    let support = select(1.0, smoothstep(0.0, 0.25, count), weighted_blockers);
+    return mix(1.0, visible / 25.0, support);
 }
 
 const FRACTIONAL_SUN_PCF: bool = true;

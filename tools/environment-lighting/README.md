@@ -162,3 +162,26 @@ The controlled linear-coverage regression is:
 Recorded data: [spot-filter-results.json](spot-filter-results.json).
 This is a matched shader A/B, not a Cycles ground-truth test, scene-wide accuracy
 score, or hardware frame-rate claim.
+## Soft spotlight blocker A/B (Windows/P1000)
+
+Repeat the native capture instructions above with
+`soft-blockers-classroom.json` and `soft-blockers-sponza.json` (same GLBs,
+same two endpoints; 12 evenly interpolated camera positions, 0.2 m source
+radius). `compare_soft_blockers` compares only fractional blocker search:
+both variants retain fractional final PCF at Cinematic. The native capture
+writes the legacy variant under `legacy-soft-blockers/`. Run the same
+`compare_spot_filter.py` audit; it recognizes the new metadata and rejects
+identical or nonfinite output. [Recorded differences](soft-blocker-results.json).
+
+For a controlled temporal shadow-edge profile and contact preservation:
+
+    cargo test --locked cinematic_fractional_blockers_smooth_mixed_depth_penumbra -- --ignored --nocapture
+    cargo test --locked moving_slope_box_and_rail_shadows -- --ignored --nocapture
+
+Tested on Quadro P1000 Vulkan 582.99. At 121 camera positions across
+overlapping cast shadows, the max adjacent brightness-code step fell
+31 -> 29 and the sum of absolute second differences fell 180 -> 160.
+Lower-tier captures matched. Slope/rail test at 48 camera poses measured
+1.92 mm max adjacent centre drift and 3.67 mm max absolute centre offset.
+The imported environment data represent visible shader changes, not temporal
+error metrics or reference accuracy. No full-scene GPU FPS claim.

@@ -58,6 +58,8 @@ struct Match {
     compare_visibility: bool,
     #[serde(default)]
     compare_spot_filter: bool,
+    #[serde(default)]
+    compare_soft_blockers: bool,
 }
 
 fn sample_camera(frame: &Frame) -> Result<OrbitCamera> {
@@ -218,11 +220,17 @@ fn native_classroom_motion_capture() -> Result<()> {
         }
         eprintln!("Captured {name:?} ({count} frames)", count=frames.len());
     }
-    if setup.compare_spot_filter {
-        ensure!(setup.light.radius_m == 0., "Hard spotlight A/B requires zero source radius");
+    if setup.compare_spot_filter || setup.compare_soft_blockers {
+        ensure!(!(setup.compare_spot_filter && setup.compare_soft_blockers), "Choose one shadow A/B");
+        ensure!(if setup.compare_soft_blockers { setup.light.radius_m > 0. } else { setup.light.radius_m == 0. },
+            "Soft blocker A/B requires positive source radius; hard filter A/B requires zero");
+
         let shader = include_str!("shaders/viewport.wgsl");
-        let old = shader.replace("const FRACTIONAL_SPOT_PCF: bool = true;",
-            "const FRACTIONAL_SPOT_PCF: bool = false;");
+        let (toggle, variant) = if setup.compare_soft_blockers {
+            ("FRACTIONAL_PCSS_BLOCKERS", "legacy-soft-blockers")
+        } else { ("FRACTIONAL_SPOT_PCF", "legacy-spot-filter") };
+        let old = shader.replace(&format!("const {toggle}: bool = true;"),
+            &format!("const {toggle}: bool = false;"));
         ensure!(old != shader, "Missing spotlight filter toggle");
         // Drop current GPU resources before loading the identical scene again
         // so large imported scenes stay within the same memory budget.
@@ -242,14 +250,14 @@ fn native_classroom_motion_capture() -> Result<()> {
         viewport.set_room_lighting(probes);
         let mesh = viewport.upload(&model);
         let instances = [Instance { mesh: &mesh, transform: Mat4::IDENTITY, selected: false }];
-        let folder = output.join("legacy-spot-filter");
+        let folder = output.join(variant);
         fs::create_dir_all(&folder)?;
         for (index, (frame, camera)) in setup.frames.iter().zip(&frames).enumerate() {
             viewport.fov_deg = frame.fov_y_deg;
             viewport.render(size, camera, &instances);
             viewport.read_linear_rgba(size, &mut staging, fs::File::create(folder.join(format!("{index:04}.rgba16f")))?)?;
         }
-        eprintln!("Captured legacy spot filter ({} frames)", frames.len());
+        eprintln!("Captured {variant} ({} frames)", frames.len());
     }
     let maps = model.materials.iter().filter(|m| m.base_color_texture.is_some()).count();
     let normals = model.materials.iter().filter(|m| m.normal_texture.is_some()).count();
@@ -265,6 +273,7 @@ fn native_classroom_motion_capture() -> Result<()> {
         "isolated_lighting": setup.isolate_lighting,
         "compare_visibility": setup.compare_visibility,
         "compare_spot_filter": setup.compare_spot_filter,
+        "compare_soft_blockers": setup.compare_soft_blockers,
         "probe_visibility_disabled": setup.room_bake.as_ref().is_some_and(|r| r.disable_probe_visibility),
         "rust3d_spatial_diffuse": setup.room_bake.as_ref().is_some_and(|r| r.spatial_diffuse),
         "rust3d_baked_room_sky_strength": setup.room_bake.as_ref().map(|r| r.sky_strength),

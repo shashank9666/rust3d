@@ -1,0 +1,261 @@
+{
+  "note": "A/B linear RGB difference, not a ground-truth error score.",
+  "cases": [
+    {
+      "case": "Classroom",
+      "render": {
+        "aa": "4x MSAA",
+        "adapter": "Quadro P1000",
+        "base_color_maps": 42,
+        "capture_elapsed_s": 24.1541352,
+        "compare_soft_blockers": true,
+        "compare_spot_filter": false,
+        "compare_visibility": false,
+        "direct_light": "spot inverse square",
+        "fps": 16.0,
+        "frames": 12,
+        "height": 270,
+        "isolated_lighting": false,
+        "materials": 76,
+        "motion_blur": false,
+        "normal_maps": 0,
+        "notes": "Rust3D intensity is relative; division by 4pi is an approximation, not photometric calibration.",
+        "probe_visibility_disabled": false,
+        "rust3d_baked_room_sky_strength": null,
+        "rust3d_constant_fill": 0.1599999964237213,
+        "rust3d_inner_cone_deg": null,
+        "rust3d_relative_power": 67.6408462524414,
+        "rust3d_spatial_diffuse": false,
+        "shadow_tier": "Cinematic",
+        "triangles": 606026,
+        "width": 480
+      },
+      "frames": [
+        {
+          "frame": 0,
+          "pixels": 129600,
+          "changed_pixels": 6923,
+          "changed_over_0_001_linear": 3745,
+          "mean_absolute_linear_difference": 0.00036568305222317576,
+          "maximum_linear_difference": 0.796875
+        },
+        {
+          "frame": 1,
+          "pixels": 129600,
+          "changed_pixels": 7118,
+          "changed_over_0_001_linear": 3819,
+          "mean_absolute_linear_difference": 0.00036089972127228975,
+          "maximum_linear_difference": 0.48828125
+        },
+        {
+          "frame": 2,
+          "pixels": 129600,
+          "changed_pixels": 7185,
+          "changed_over_0_001_linear": 3789,
+          "mean_absolute_linear_difference": 0.00035835595917887986,
+          "maximum_linear_difference": 1.1640625
+        },
+        {
+          "frame": 3,
+          "pixels": 129600,
+          "changed_pixels": 7384,
+          "changed_over_0_001_linear": 3765,
+          "mean_absolute_linear_difference": 0.0003619666676968336,
+          "maximum_linear_difference": 1.140625
+        },
+        {
+          "frame": 4,
+          "pixels": 129600,
+          "changed_pixels": 7396,
+          "changed_over_0_001_linear": 3813,
+          "mean_absolute_linear_difference": 0.00034899322781711817,
+          "maximum_linear_difference": 1.0078125
+        },
+        {
+          "frame": 5,
+          "pixels": 129600,
+          "changed_pixels": 7466,
+          "changed_over_0_001_linear": 3736,
+          "mean_absolute_linear_difference": 0.0003496867429930717,
+          "maximum_linear_difference": 1.0546875
+        },
+        {
+          "frame": 6,
+          "pixels": 129600,
+          "changed_pixels": 7561,
+          "changed_over_0_001_linear": 3705,
+          "mean_absolute_linear_difference": 0.00032778672175481915,
+          "maximum_linear_difference": 0.5703125
+        },
+        {
+          "frame": 7,
+          "pixels": 129600,
+          "changed_pixels": 7344,
+          "changed_over_0_001_linear": 3691,
+          "mean_absolute_linear_difference": 0.0003180261410307139,
+          "maximum_linear_difference": 0.58203125
+        },
+        {
+          "frame": 8,
+          "pixels": 129600,
+          "changed_pixels": 7089,
+          "changed_over_0_001_linear": 3553,
+          "mean_absolute_linear_difference": 0.00030951277585700154,
+          "maximum_linear_difference": 0.375
+        },
+        {
+          "frame": 9,
+          "pixels": 129600,
+          "changed_pixels": 6835,
+          "changed_over_0_001_linear": 3468,
+          "mean_absolute_linear_difference": 0.0003139871114399284,
+          "maximum_linear_difference": 0.833984375
+        },
+        {
+          "frame": 10,
+          "pixels": 129600,
+          "changed_pixels": 6788,
+          "changed_over_0_001_linear": 3503,
+          "mean_absolute_linear_difference": 0.00031613954342901707,
+          "maximum_linear_difference": 0.8046875
+        },
+        {
+          "frame": 11,
+          "pixels": 129600,
+          "changed_pixels": 6664,
+          "changed_over_0_001_linear": 3368,
+          "mean_absolute_linear_difference": 0.000314534263452515,
+          "maximum_linear_difference": 0.7939453125
+        }
+      ]
+    },
+    {
+      "case": "Sponza",
+      "render": {
+        "aa": "4x MSAA",
+        "adapter": "Quadro P1000",
+        "base_color_maps": 0,
+        "capture_elapsed_s": 4.1497398,
+        "compare_soft_blockers": true,
+        "compare_spot_filter": false,
+        "compare_visibility": false,
+        "direct_light": "spot inverse square",
+        "fps": 16.0,
+        "frames": 12,
+        "height": 270,
+        "isolated_lighting": false,
+        "materials": 22,
+        "motion_blur": false,
+        "normal_maps": 0,
+        "notes": "Rust3D intensity is relative; division by 4pi is an approximation, not photometric calibration.",
+        "probe_visibility_disabled": false,
+        "rust3d_baked_room_sky_strength": null,
+        "rust3d_constant_fill": 0.10999999940395355,
+        "rust3d_inner_cone_deg": 15.0,
+        "rust3d_relative_power": 437.67608642578125,
+        "rust3d_spatial_diffuse": false,
+        "shadow_tier": "Cinematic",
+        "triangles": 227326,
+        "width": 480
+      },
+      "frames": [
+        {
+          "frame": 0,
+          "pixels": 129600,
+          "changed_pixels": 7493,
+          "changed_over_0_001_linear": 1925,
+          "mean_absolute_linear_difference": 0.00011912067566299811,
+          "maximum_linear_difference": 0.38671875
+        },
+        {
+          "frame": 1,
+          "pixels": 129600,
+          "changed_pixels": 7445,
+          "changed_over_0_001_linear": 1932,
+          "mean_absolute_linear_difference": 0.00012263657117728144,
+          "maximum_linear_difference": 0.47412109375
+        },
+        {
+          "frame": 2,
+          "pixels": 129600,
+          "changed_pixels": 7505,
+          "changed_over_0_001_linear": 1955,
+          "mean_absolute_linear_difference": 0.0001257795956917107,
+          "maximum_linear_difference": 0.48193359375
+        },
+        {
+          "frame": 3,
+          "pixels": 129600,
+          "changed_pixels": 7484,
+          "changed_over_0_001_linear": 1888,
+          "mean_absolute_linear_difference": 0.0001242143480340019,
+          "maximum_linear_difference": 0.44140625
+        },
+        {
+          "frame": 4,
+          "pixels": 129600,
+          "changed_pixels": 7394,
+          "changed_over_0_001_linear": 1862,
+          "mean_absolute_linear_difference": 0.0001250221102964133,
+          "maximum_linear_difference": 0.51318359375
+        },
+        {
+          "frame": 5,
+          "pixels": 129600,
+          "changed_pixels": 7330,
+          "changed_over_0_001_linear": 1899,
+          "mean_absolute_linear_difference": 0.0001222301070811227,
+          "maximum_linear_difference": 0.501953125
+        },
+        {
+          "frame": 6,
+          "pixels": 129600,
+          "changed_pixels": 7378,
+          "changed_over_0_001_linear": 1853,
+          "mean_absolute_linear_difference": 0.00011942423589061946,
+          "maximum_linear_difference": 0.4169921875
+        },
+        {
+          "frame": 7,
+          "pixels": 129600,
+          "changed_pixels": 7298,
+          "changed_over_0_001_linear": 1875,
+          "mean_absolute_linear_difference": 0.00012125705688958988,
+          "maximum_linear_difference": 0.3935546875
+        },
+        {
+          "frame": 8,
+          "pixels": 129600,
+          "changed_pixels": 7294,
+          "changed_over_0_001_linear": 1890,
+          "mean_absolute_linear_difference": 0.00012124283239245415,
+          "maximum_linear_difference": 0.384765625
+        },
+        {
+          "frame": 9,
+          "pixels": 129600,
+          "changed_pixels": 7318,
+          "changed_over_0_001_linear": 1777,
+          "mean_absolute_linear_difference": 0.00012262529344297945,
+          "maximum_linear_difference": 0.521484375
+        },
+        {
+          "frame": 10,
+          "pixels": 129600,
+          "changed_pixels": 7234,
+          "changed_over_0_001_linear": 1813,
+          "mean_absolute_linear_difference": 0.00011076695955125615,
+          "maximum_linear_difference": 0.3212890625
+        },
+        {
+          "frame": 11,
+          "pixels": 129600,
+          "changed_pixels": 7132,
+          "changed_over_0_001_linear": 1800,
+          "mean_absolute_linear_difference": 0.00011136300599901006,
+          "maximum_linear_difference": 0.390625
+        }
+      ]
+    }
+  ]
+}

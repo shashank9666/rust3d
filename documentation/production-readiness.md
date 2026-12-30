@@ -341,3 +341,40 @@ and exact reproduction steps are in [the benchmark README](../tools/environment-
 Keep RN-04/RN-05 open: full moving-camera and soft-source blocker-search
 stability, sun/spot costs, and reference alignment remain unverified.
 Reference: [Epic shadowing properties](https://dev.epicgames.com/documentation/en-us/unreal-engine/shadowing-in-unreal-engine).
+### RN-04/RN-05 follow-up: fractional soft-source blocker search
+
+Cinematic soft sunlight and spotlights now blend blocker weights and
+linear-distance contributions at fractional texel positions, in addition to
+the existing fractional visibility filter. Lit texels do not interpolate
+into invented occluders; receiver-plane bias still applies per texel. Fade
+vanishing blocker support to avoid a discontinuous transition into full
+light. The hard-source paths and lower shadow tiers are unchanged. This is
+a bounded PCSS approximation of contact hardening, not ray tracing or
+virtual shadow maps.
+
+Native Quadro P1000 / Vulkan 582.99 verification:
+
+- 121 moving camera samples across two overlapping cast shadows. Compared
+  with fractional final PCF but integer blocker search, largest adjacent
+  green-code step 31 -> 29, sum of absolute second differences 180 -> 160
+  (11.1% lower), unchanged full shadow and clear endpoints; lower-tier
+  samples identical. The synchronized tiny 256x144 capture took 0.14 s vs
+  0.21 s in one run; no production frame-rate claim. Cinematic blocker
+  search may use up to 100 depth loads rather than 25.
+- Moving slope/rail contact check, 48 frames at 960x540: peak adjacent drift
+  1.92 mm, peak absolute rail offset 3.67 mm, no clear-slope darkening.
+- Both sun and local spotlight preview/export regression checks passed.
+- 12 paired moving-camera poses each in Classroom and Sponza at 480x270,
+  4x MSAA, 0.2 m source radius: respectively 6,664-7,561 and 7,132-7,505
+  changed pixels per matched frame. Mean absolute linear RGB differences
+  across all poses 0.000337 and 0.000120. This confirms the new path runs in
+  both imported environments, not that it is closer to ground truth.
+- 399 standard tests passed; 264 ignored native/external fixtures, including
+  the targeted tests run separately in this pass.
+
+[Reproduction and capture data](../tools/environment-lighting/README.md).
+RN-04 and RN-05 remain open: quantified reference alignment, actual animated
+casters, temporal foliage and glossy stability, and real workload costs are
+not yet validated. Continue with indirect light transport and reflection
+accuracy rather than calibrating scene-specific exposure.
+Behavior reference: [Epic virtual shadow maps, soft shadows](https://dev.epicgames.com/documentation/unreal-engine/virtual-shadow-maps-in-unreal-engine).

@@ -1,4 +1,4 @@
-"""Audit a matched spotlight shader A/B; pixel change is NOT reference accuracy."""
+"""Audit a matched hard or soft spotlight shader A/B; pixel change is NOT reference accuracy."""
 import argparse
 import json
 from pathlib import Path
@@ -7,8 +7,10 @@ import numpy as np
 
 def compare(name, root):
     meta = json.loads((root / "render.json").read_text())
-    if not meta.get("compare_spot_filter"):
-        raise ValueError(f"{name}: not a spotlight A/B capture")
+    soft = meta.get("compare_soft_blockers", False)
+    if soft == meta.get("compare_spot_filter", False):
+        raise ValueError(f"{name}: expected exactly one spotlight A/B variant")
+    variant = "legacy-soft-blockers" if soft else "legacy-spot-filter"
     frames = []
     for i in range(meta["frames"]):
         file = f"{i:04}.rgba16f"
@@ -18,7 +20,7 @@ def compare(name, root):
             if not np.isfinite(pixels).all():
                 raise ValueError(f"{path}: non-finite pixels")
             return pixels[..., :3]
-        old = rgb(root / "legacy-spot-filter" / file)
+        old = rgb(root / variant / file)
         new = rgb(root / file)
         diff = np.abs(old - new)
         per_pixel = diff.max(axis=-1)
@@ -30,7 +32,7 @@ def compare(name, root):
             "maximum_linear_difference": float(diff.max()),
         })
     if not any(f["changed_pixels"] for f in frames):
-        raise ValueError(f"{name}: identical captures; confirm visible hard spotlight and both shader paths")
+        raise ValueError(f"{name}: identical captures; confirm visible spotlight and both shader paths")
     return {"case": name, "render": meta, "frames": frames}
 
 

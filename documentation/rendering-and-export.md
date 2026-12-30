@@ -47,7 +47,7 @@ Opaque trilinear material textures use up to 4× anisotropic filtering on suppor
 
 Choose **4× Hardware MSAA** under **Default Viewport** to save it as the project's viewport default. It is exclusive with stationary temporal AA and the spatial edge filters in the viewport. On an unsupported adapter the saved preference is retained but the viewport uses single-sample rendering. The **Movie Export** MSAA setting is separate.
 
-Under **Rendering → Default Postprocessing**, project defaults also cover auto-exposure strength and EV bounds, screen-space reflections and maximum roughness, lens dirt, and outline intensity. Cameras and bounded Post Process Volumes can override these defaults. Lens dirt requires bloom; SSR only reflects visible screen data.
+Under **Rendering → Default Postprocessing**, project defaults also cover auto-exposure strength and EV bounds, screen-space reflections and maximum roughness, lens dirt, and outline intensity. Cameras and bounded Post Process Volumes can override these defaults. Lens dirt requires bloom; SSR only reflects visible screen data. SSR and screen-space GI use the active camera projection (including orthographic views and film gates) and are applied to SDR shutter samples. The current depth-only SSR is approximate: the saved Max Roughness setting is reserved for the upcoming material-aware reflection pass; it does not yet filter surfaces. Raw scene-linear output excludes display effects.
 
 ### GPU instancing in the viewport
 

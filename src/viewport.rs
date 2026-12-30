@@ -1035,11 +1035,11 @@ mod viewport_velocity_blur;
 pub(crate) use viewport_velocity_blur::Motion as VelocityMotion;
 
 // One vec4 per member of the WGSL Display uniform.
-type DisplayValues = [[f32; 4]; 16];
+type DisplayValues = [[f32; 4]; 17];
 const DISPLAY_BUFFER_SIZE: u64 = std::mem::size_of::<DisplayValues>() as u64;
 const DISPLAY_SHADER: &str = r#"
 @group(0) @binding(0) var scene: texture_2d<f32>;
-struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec4<f32>, bloom: vec4<f32>, flare: vec4<f32>, color: vec4<f32>, wheels0: vec4<f32>, wheels1: vec4<f32>, extra: vec4<f32>, film: vec4<f32>, shadows: vec4<f32>, midtones: vec4<f32>, highlights: vec4<f32>, extra2: vec4<f32>, extra3: vec4<f32> };
+struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec4<f32>, bloom: vec4<f32>, flare: vec4<f32>, color: vec4<f32>, wheels0: vec4<f32>, wheels1: vec4<f32>, extra: vec4<f32>, film: vec4<f32>, shadows: vec4<f32>, midtones: vec4<f32>, highlights: vec4<f32>, extra2: vec4<f32>, extra3: vec4<f32>, projection: vec4<f32> };
 @group(0) @binding(1) var<uniform> display: Display;
 @group(0) @binding(2) var scene_depth: texture_depth_2d;
 @group(1) @binding(0) var aces_lut: texture_3d<f32>;
@@ -1329,49 +1329,136 @@ fn with_depth_outline(pixel: vec2<i32>, color: vec3<f32>) -> vec3<f32> {
     return color * (1.0 - strength * smoothstep(0.015, 0.065, gap));
 }
 
+// Reconstruct in the same camera coordinates as the beauty pass, including
+// a cropped gate and the current temporal subpixel projection translation.
+fn inside_gate(pixel: vec2<i32>) -> bool {
+    let lo = vec2<i32>(display.gate.xy);
+    return all(pixel >= lo) && all(pixel < lo + vec2<i32>(display.gate.zw));
+}
+
 fn view_pos(pixel: vec2<i32>, depth: f32) -> vec3<f32> {
-    let uv = (vec2<f32>(pixel) + 0.5) / max(display.gate.zw, vec2<f32>(1.0));
-    let ndc = vec3<f32>(uv * 2.0 - 1.0, depth);
-    // Approximate view-space reconstruction for screen-space effects.
-    let near = max(display.lens.x, 0.0001);
-    let far = max(display.lens.y, near + 0.001);
-    let z = (near * far) / max(far - depth * (far - near), 0.0001);
-    return vec3<f32>((ndc.x) * z, (-ndc.y) * z, -z);
+    let uv = (vec2<f32>(pixel) + 0.5 - display.gate.xy) / display.gate.zw;
+    let ndc = vec2<f32>(2. * uv.x - 1., 1. - 2. * uv.y) - display.projection.zw;
+    let z = outline_view_depth(depth);
+    let span = select(z, 1., display.midtones.w > 0.5);
+    return vec3<f32>(ndc * display.projection.xy * span, -z);
+}
+
+fn project_uv(p: vec3<f32>) -> vec2<f32> {
+    let span = select(max(-p.z, 0.0001), 1., display.midtones.w > 0.5);
+    let ndc = p.xy / (display.projection.xy * span) + display.projection.zw;
+    return vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+}
+
+fn valid_depth(d: f32) -> bool { return d >= 0. && d < 1.; }
+
+fn view_direction(p: vec3<f32>) -> vec3<f32> {
+    return select(normalize(-p), vec3<f32>(0., 0., 1.), display.midtones.w > 0.5);
+}
+
+// At depth boundaries choose the contiguous side rather than differentiating
+// across the silhouette or a sky/letterbox sample. Orient toward the camera.
+fn view_tangent(pixel: vec2<i32>, p: vec3<f32>, axis: vec2<i32>) -> vec3<f32> {
+    var negative = vec3<f32>(0.);
+    var positive = vec3<f32>(0.);
+    var ne = 1e20;
+    var pe = 1e20;
+    if inside_gate(pixel - axis) {
+        let d = depth_at(pixel - axis);
+        if valid_depth(d) {
+            negative = p - view_pos(pixel - axis, d);
+            ne = abs(negative.z);
+        }
+    }
+    if inside_gate(pixel + axis) {
+        let d = depth_at(pixel + axis);
+        if valid_depth(d) {
+            positive = view_pos(pixel + axis, d) - p;
+            pe = abs(positive.z);
+        }
+    }
+    return select(positive, negative, ne < pe);
+}
+
+fn view_normal(pixel: vec2<i32>, p: vec3<f32>) -> vec3<f32> {
+    let a = view_tangent(pixel, p, vec2<i32>(1,0));
+    let b = view_tangent(pixel, p, vec2<i32>(0,1));
+    let raw = cross(a,b);
+    let norm = length(raw);
+    if norm < 1e-12 { return vec3<f32>(0.); }
+    let n = raw / norm;
+    return select(-n, n, dot(n, view_direction(p)) >= 0.);
+}
+
+// Negative distance means the ray is still in front of visible geometry.
+// Reject clear depth (including sky) and do not clamp outside the picture.
+fn ray_gap(p: vec3<f32>, uv: vec2<f32>) -> f32 {
+    if any(uv < vec2<f32>(0.)) || any(uv >= vec2<f32>(1.)) { return -1e20; }
+    let sp = vec2<i32>(display.gate.xy + uv * display.gate.zw);
+    let d = depth_at(sp);
+    if !valid_depth(d) { return -1e20; }
+    return -p.z - outline_view_depth(d);
 }
 
 fn ssr(pixel: vec2<i32>, color: vec3<f32>) -> vec3<f32> {
-    let strength = clamp(display.extra.x, 0.0, 1.0);
-    if strength <= 0.0001 { return color; }
+    let strength = clamp(display.extra.x, 0., 1.);
+    if strength <= 0.0001 || !inside_gate(pixel) { return color; }
     let d = depth_at(pixel);
-    if d <= 0.0 || d >= 1.0 { return color; }
+    if !valid_depth(d) { return color; }
     let p = view_pos(pixel, d);
-    let px = view_pos(pixel + vec2<i32>(1,0), depth_at(pixel + vec2<i32>(1,0)));
-    let py = view_pos(pixel + vec2<i32>(0,1), depth_at(pixel + vec2<i32>(0,1)));
-    var n = normalize(cross(px - p, py - p));
-    if length(n) < 0.0001 { return color; }
-    let v = normalize(-p);
+    let n = view_normal(pixel, p);
+    if dot(n,n) < 0.5 { return color; }
+    let v = view_direction(p);
     let r = reflect(-v, n);
-    var hit = vec3<f32>(0.0);
-    var found = false;
-    var step = 0.02 * max(abs(p.z), 1.0);
-    var ray = p + r * step;
-    for (var i: i32 = 0; i < 24; i = i + 1) {
-        let uv = vec2<f32>(ray.x / max(-ray.z, 0.0001) * 0.5 + 0.5, -ray.y / max(-ray.z, 0.0001) * 0.5 + 0.5);
-        if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) { break; }
+    // Offset by a fraction of a pixel footprint; avoid self-reflection.
+    let footprint = 2. * display.projection.y *
+        select(-p.z,1.,display.midtones.w > 0.5) / display.gate.w;
+    let origin = p + n * max(0.001, footprint * 0.2);
+    var stride = max(0.005, footprint * 0.5);
+    var distance = stride;
+    var previous = 0.;
+    var previous_gap = -1.;
+    for (var i = 0; i < 48; i += 1) {
+        let ray = origin + r * distance;
+        if -ray.z < display.lens.x || -ray.z >= display.lens.y { break; }
+        let uv = project_uv(ray);
+        if any(uv < vec2<f32>(0.)) || any(uv >= vec2<f32>(1.)) { break; }
         let sp = vec2<i32>(display.gate.xy + uv * display.gate.zw);
-        let sd = depth_at(sp);
-        let spv = view_pos(sp, sd);
-        if ray.z < spv.z && abs(ray.z - spv.z) < step * 2.0 {
-            hit = max(textureLoad(scene, clamp(sp, vec2<i32>(display.gate.xy), vec2<i32>(display.gate.xy + display.gate.zw) - 1), 0).rgb, vec3<f32>(0.0));
-            found = true;
-            break;
+        let gap = ray_gap(ray, uv);
+        if gap >= 0. && previous_gap < 0. && any(sp != pixel) {
+            // Refine the front/behind crossing. A depth discontinuity is not a
+            // hit if its final depth separation exceeds the surface thickness.
+            var low = previous;
+            var high = distance;
+            for (var j = 0; j < 7; j += 1) {
+                let mid = (low + high) * 0.5;
+                let test = origin + r * mid;
+                if ray_gap(test, project_uv(test)) >= 0. { high = mid; }
+                else { low = mid; }
+            }
+            let hit = origin + r * high;
+            let hit_uv = project_uv(hit);
+            let hit_pixel = vec2<i32>(display.gate.xy + hit_uv * display.gate.zw);
+            let hit_gap = ray_gap(hit, hit_uv);
+            let hit_footprint = 2. * display.projection.y *
+                select(-hit.z,1.,display.midtones.w > 0.5) / display.gate.w;
+            let thickness = max(0.015, hit_footprint * 1.5);
+            if hit_gap >= 0. && hit_gap <= thickness && inside_gate(hit_pixel)
+                && any(hit_pixel != pixel) && high > footprint {
+                let edge = min(hit_uv, 1. - hit_uv);
+                let fade = smoothstep(0., 0.035, min(edge.x, edge.y));
+                let radiance = max(textureLoad(scene, hit_pixel, 0).rgb, vec3<f32>(0.));
+                let fres = pow(1. - clamp(dot(n, v), 0., 1.), 3.);
+                return mix(color, radiance, fade * clamp(strength * (0.2 + 0.8 * fres), 0., 0.5));
+            }
         }
-        step *= 1.2;
-        ray += r * step;
+        previous = distance;
+        previous_gap = gap;
+        stride *= 1.13;
+        distance += stride;
     }
-    if !found { return color; }
-    let fres = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 3.0);
-    return mix(color, hit, clamp(strength * (0.2 + 0.8 * fres), 0.0, 0.5));
+    // Misses retain the forward-shaded environment/probe reflection.
+    return color;
 }
 
 fn film_curve(rgb: vec3<f32>, film: vec4<f32>) -> vec3<f32> {
@@ -1405,15 +1492,12 @@ fn range_grade(rgb: vec3<f32>, shadows: vec3<f32>, midtones: vec3<f32>, highligh
 // by hemisphere orientation and inverse distance. Off-screen light is lost.
 fn ssgi(pixel: vec2<i32>, color: vec3<f32>) -> vec3<f32> {
     let strength = clamp(display.extra2.x, 0.0, 1.0);
-    if strength <= 0.0001 { return color; }
+    if strength <= 0.0001 || !inside_gate(pixel) { return color; }
     let center_depth = depth_at(pixel);
-    if center_depth <= 0.0 || center_depth >= 1.0 { return color; }
+    if !valid_depth(center_depth) { return color; }
     let center = view_pos(pixel, center_depth);
-    let px = view_pos(pixel + vec2<i32>(1, 0), depth_at(pixel + vec2<i32>(1, 0)));
-    let py = view_pos(pixel + vec2<i32>(0, 1), depth_at(pixel + vec2<i32>(0, 1)));
-    let raw_normal = cross(px - center, py - center);
-    if length(raw_normal) < 0.0001 { return color; }
-    let normal = normalize(raw_normal);
+    let normal = view_normal(pixel, center);
+    if dot(normal,normal) < 0.5 { return color; }
     let radius = clamp(display.extra2.y, 1.0, 64.0);
     let max_distance = max(abs(center.z) * 0.25, 0.25);
     let low = vec2<i32>(display.gate.xy);
@@ -1566,7 +1650,8 @@ fn accumulate(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     if display.highlights.w > 0.5 { return textureLoad(scene, pixel, 0) * display.grade.w; }
     // Bloom extraction includes a threshold, so filtering the resolved exposure
     // would erase a highlight that crosses the threshold for only part of the shutter.
-    let rgb = with_depth_outline(pixel, scene_with_focus(pixel)) + bloom_light(pixel) + lens_ghosts(pixel);
+    let base = ssr(pixel, ssgi(pixel, scene_with_focus(pixel)));
+    let rgb = with_depth_outline(pixel, base) + bloom_light(pixel) + lens_ghosts(pixel);
     return vec4<f32>(rgb * display.grade.w, display.grade.w);
 }
 
@@ -4715,6 +4800,11 @@ impl Viewport {
             [grade.highlights[0], grade.highlights[1], grade.highlights[2], f32::from(linear_capture)],
             [grade.gi, grade.gi_radius, grade.exposure_min_ev, grade.exposure_max_ev],
             [grade.chromatic_aberration_start, grade.lens_dirt, grade.pixelation, grade.outline],
+            // Inverse projection scales at unit depth (perspective) or
+            // absolute image-plane half extents (orthographic), NDC jitter.
+            [basis.vertical_half * aspect, basis.vertical_half,
+             2. * jitter.map_or(0., |j| j[0]) / gate[2],
+             2. * jitter.map_or(0., |j| j[1]) / gate[3]],
         ];
         queue.write_buffer(&self.grade_buffer, 0, bytemuck::cast_slice(&display_values));
         let bloom_group = self.bloom_filter.encode(
@@ -7812,6 +7902,95 @@ mod tests {
         assert_eq!(read64(&state, &viewport), motion);
     }
 
+
+    #[test]
+    #[ignore = "requires a native GPU and analytic screen-space reflection witnesses"]
+    fn screen_space_reflections_match_camera_projection() -> anyhow::Result<()> {
+        let gpu = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        eprintln!("SSR adapter: {:?}", gpu.adapter.get_info());
+        let mut view = Viewport::new_capture(&gpu);
+        view.show_grid = false;
+        view.unlit = true;
+        view.temporal_aa = false;
+        view.msaa4 = false;
+        view.near_clip = Some(0.05);
+        view.far_clip = Some(30.);
+        let quad = |corners: [[f32;3];4], normal, color| Mesh {
+            vertices: [0,1,2,0,2,3].map(|i| Vertex {
+                position: corners[i], normal, color,
+            }).to_vec(),
+            ..Mesh::default()
+        };
+        let floor = view.upload(&quad([[-5.,0.,-5.],[-5.,0.,5.],[5.,0.,5.],[5.,0.,-5.]], [0.,1.,0.], [0.;3]));
+        let card = view.upload(&quad([[-0.9,0.3,-2.],[0.9,0.3,-2.],[0.9,1.8,-2.],[-0.9,1.8,-2.]], [0.,0.,1.], [1.,0.,0.]));
+        let actors = [&floor,&card].map(|mesh| Instance { mesh, transform: Mat4::IDENTITY, selected:false });
+        let target = Vec3::new(0.,0.45,-0.7);
+        let eye = Vec3::new(0.25,3.,4.);
+        let delta = eye-target;
+        let camera = OrbitCamera {target,distance:delta.length(),yaw:delta.x.atan2(delta.z),
+            pitch:(delta.y/delta.length()).asin(),roll:0.};
+        let size=[160,96];
+        for (name,projection,fov,gate) in [
+            ("narrow",Projection::Perspective,35.,[0,0,160,96]),
+            ("wide",Projection::Perspective,75.,[0,0,160,96]),
+            ("pillar",Projection::Perspective,48.,[32,0,96,96]),
+            ("letter",Projection::Perspective,50.,[0,16,160,64]),
+            ("ortho",Projection::CameraOrthographic{height_m:4.},45.,[0,0,160,96]),
+        ] {
+            view.projection=projection;
+            view.fov_deg=fov;
+            view.sensor_aspect=if gate==[0,0,160,96] {None} else {Some(gate[2] as f32/gate[3] as f32)};
+            let aspect=gate[2] as f32/gate[3] as f32;
+            let clip=camera.matrix_for(aspect,view.view_config());
+            let capture=|v:&mut Viewport, ssr, samples:usize| -> anyhow::Result<Vec<u8>> {
+                v.display_grade.ssr=ssr;
+                if samples==1 {v.render(size,&camera,&actors);}
+                else {for i in 0..samples {v.render_movie_sample(size,&camera,&actors,Some((i,samples)));}}
+                let mut buf=Vec::new();
+                v.read_rgba(size,&mut None,&mut buf)?;
+                Ok(buf)
+            };
+            let off=capture(&mut view,0.,1)?;
+            let on=capture(&mut view,1.,1)?;
+            let movie=capture(&mut view,1.,4)?;
+            let mut stats=[0usize;5]; // visible truth, true positives, false positives, missed, movie true positives
+            for y in gate[1]..gate[1]+gate[3] {for x in gate[0]..gate[0]+gate[2] {
+                let ndc=glam::Vec2::new(2.*(x as f32+0.5-gate[0] as f32)/gate[2] as f32-1.,
+                    1.-2.*(y as f32+0.5-gate[1] as f32)/gate[3] as f32);
+                let (origin,dir)=camera.ray_for(aspect,ndc,view.view_config());
+                let t=-origin.y/dir.y;
+                let p=origin+dir*t;
+                if t<=0. || p.x.abs()>4.8 || p.z.abs()>4.8 {continue;}
+                let idx=((y*size[0]+x)*4) as usize;
+                if off[idx]>8 {continue;} // source visible directly, not mirror
+                let r=Vec3::new(dir.x,-dir.y,dir.z);
+                let travel=(-2.-p.z)/r.z;
+                let q=p+r*travel;
+                let proj=clip.project_point3(q);
+                let inside=travel>0. && q.x.abs()<0.9 && q.y>0.3 && q.y<1.8
+                    && proj.x.abs()<0.97 && proj.y.abs()<0.97 && (0.0..1.0).contains(&proj.z);
+                let found=on[idx]>off[idx].saturating_add(12) && on[idx]>on[idx+1].saturating_add(12);
+                let film=movie[idx]>off[idx].saturating_add(12) && movie[idx]>movie[idx+1].saturating_add(12);
+                stats[0]+=usize::from(inside);
+                stats[1]+=usize::from(inside&&found);
+                stats[2]+=usize::from(!inside&&found);
+                stats[3]+=usize::from(inside&&!found);
+                stats[4]+=usize::from(inside&&film);
+            }}
+            eprintln!("{name}: truth/TP/FP/FN/movie TP {stats:?}");
+            assert!(stats[0]>30,"fixture must contain visible reflection pixels");
+            assert!(stats[1]*100 >= stats[0]*80, "{name}: insufficient preview reflection coverage");
+            assert!(stats[2]*5 <= stats[0], "{name}: too many false reflected pixels");
+            assert!(stats[4]*100 >= stats[0]*80, "{name}: sampled export lost reflections");
+            for y in 0..size[1] {for x in 0..size[0] {
+                if x>=gate[0] && x<gate[0]+gate[2] && y>=gate[1] && y<gate[1]+gate[3] {continue;}
+                let k=((y*size[0]+x)*4) as usize;
+                assert_eq!(&on[k..k+4],&off[k..k+4],"SSR must not paint letterbox pixels");
+                assert_eq!(&movie[k..k+4],&off[k..k+4],"SSR shutter must not paint letterbox pixels");
+            }}
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires a wgpu adapter"]

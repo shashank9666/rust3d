@@ -70,6 +70,8 @@ struct Match {
     compare_extended_bounces: bool,
     #[serde(default)]
     compare_reflection_depth: bool,
+    #[serde(default)]
+    compare_screen_space: bool,
 }
 
 fn sample_camera(frame: &Frame) -> Result<OrbitCamera> {
@@ -262,6 +264,37 @@ fn native_classroom_motion_capture() -> Result<()> {
         }
         eprintln!("Captured {name:?} ({count} frames)", count=frames.len());
     }
+    if setup.compare_screen_space {
+        // SDR display captures; raw scene-linear plates intentionally exclude
+        // display effects. Hold lighting, exposure, geometry and camera fixed.
+        viewport.set_room_lighting(probes.clone());
+        viewport.set_scene_effects([(&spot, pose), (&sky, Mat4::IDENTITY)]);
+        viewport.apply_editor_show_flags(false, false, false, 0, 5);
+        for (index,(frame,camera)) in setup.frames.iter().zip(&frames).enumerate() {
+            viewport.fov_deg = frame.fov_y_deg;
+            let mut captures = Vec::new();
+            for (name,ssr,gi,samples) in [
+                ("off",0.,0.,1), ("ssr",0.6,0.,1), ("ssr-movie",0.6,0.,4),
+                ("gi",0.,0.25,1), ("gi-movie",0.,0.25,4),
+                ("off-movie",0.,0.,4),
+            ] {
+                viewport.display_grade.ssr=ssr;
+                viewport.display_grade.gi=gi;
+                if samples==1 { viewport.render(size,camera,&instances); }
+                else { for i in 0..samples { viewport.render_movie_sample(size,camera,&instances,Some((i,samples))); }}
+                let mut rgba=Vec::new();
+                viewport.read_rgba(size,&mut staging,&mut rgba)?;
+                fs::write(output.join(format!("{index:04}-{name}.rgba8")), &rgba)?;
+                captures.push(rgba);
+            }
+            let changed=|a:usize,b:usize| captures[a].chunks_exact(4).zip(captures[b].chunks_exact(4))
+                .filter(|(x,y)| x[..3].iter().zip(&y[..3]).any(|(u,v)|u.abs_diff(*v)>2)).count();
+            let counts=[changed(0,1),changed(5,2),changed(0,3),changed(5,4)];
+            eprintln!("Screen-space frame {index}: changed SSR/SSR export/GI/GI export pixels {counts:?}");
+            ensure!(counts.iter().all(|&n|n>0),"Screen-space effect missing from display or movie");
+        }
+        viewport.display_grade=DisplayGrade::default();
+    }
     if setup.compare_spot_filter || setup.compare_soft_blockers {
         ensure!(!(setup.compare_spot_filter && setup.compare_soft_blockers), "Choose one shadow A/B");
         ensure!(if setup.compare_soft_blockers { setup.light.radius_m > 0. } else { setup.light.radius_m == 0. },
@@ -318,6 +351,7 @@ fn native_classroom_motion_capture() -> Result<()> {
         "compare_soft_blockers": setup.compare_soft_blockers,
         "compare_extended_bounces": setup.compare_extended_bounces,
         "compare_reflection_depth": setup.compare_reflection_depth,
+        "compare_screen_space": setup.compare_screen_space,
         "probe_visibility_disabled": setup.room_bake.as_ref().is_some_and(|r| r.disable_probe_visibility),
         "rust3d_spatial_diffuse": setup.room_bake.as_ref().is_some_and(|r| r.spatial_diffuse),
         "rust3d_baked_room_sky_strength": setup.room_bake.as_ref().map(|r| r.sky_strength),

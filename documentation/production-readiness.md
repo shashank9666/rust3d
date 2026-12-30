@@ -538,3 +538,32 @@ restoration passed. Mixed-resolution cache rejection, parallel ray order,
 sealed-room probe behavior and all 403 ordinary tests passed.
 
 [Recorded native and analytic results](../tools/environment-lighting/reflection-resolution-results.json).
+
+### RN-11 follow-up: screen-space camera geometry and sampled export
+
+The display shader now reconstructs actual view coordinates using the camera's
+vertical half extent or FOV, gate aspect and origin, orthographic depth and
+per-sample NDC jitter. SSR uses side-selected depth tangents, a bounded
+48-step march, seven crossing refinements, thickness rejection and an edge
+fade; misses keep the existing forward shading. SSGI shares the corrected
+position and camera-facing normal reconstruction. Both run for each SDR movie
+shutter sample, instead of disappearing when the sample count exceeds one.
+Raw scene-linear output still excludes display-stage effects by design.
+
+Native Quadro P1000 Vulkan 582.99, analytic visible red-card reflection on a
+black plane: five camera/gate configurations, 3,238 expected positive pixels.
+Old preview found 88 (2.7%); corrected preview finds 2,915 (90.0%) with 172
+false positives vs 365 before. Four-sample export finds 3,026 (93.5%) vs zero
+before. Per-configuration thresholds and untouched letterbox pixels are gated
+by the native regression test. The geometry fixture is not a photorealistic
+scene or a material-accuracy test.
+
+Classroom (606,026 triangles) and Sponza (227,326 triangles) confirmed both
+SSR and SSGI active in preview and four-sample SDR export at two fixed camera
+poses each, 480x270, 4x MSAA. See [measurements](../tools/environment-lighting/screen-space-results.json)
+and the two `screen-space-*.json` inputs for `native_classroom_motion_capture`.
+These on/off counts are not Cycles accuracy or FPS measurements. RN-11 stays
+open: the forward renderer still lacks a per-pixel specular/roughness and
+shading-normal G-buffer for SSR; Max Roughness currently does not gate the
+trace. Further work must also address thin/transparent surfaces, temporal
+stability, and performance at production resolutions.

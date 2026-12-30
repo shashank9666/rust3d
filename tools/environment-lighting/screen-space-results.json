@@ -1,0 +1,135 @@
+{
+  "adapter": "NVIDIA Quadro P1000, Vulkan 582.99",
+  "analytic": {
+    "resolution": [
+      160,
+      96
+    ],
+    "columns": [
+      "visible_truth",
+      "preview_true_positive",
+      "preview_false_positive",
+      "preview_false_negative",
+      "four_sample_movie_true_positive"
+    ],
+    "baseline": {
+      "narrow": [
+        999,
+        0,
+        175,
+        999,
+        0
+      ],
+      "wide": [
+        169,
+        88,
+        36,
+        81,
+        0
+      ],
+      "pillar": [
+        503,
+        0,
+        153,
+        503,
+        0
+      ],
+      "letter": [
+        205,
+        0,
+        0,
+        205,
+        0
+      ],
+      "ortho": [
+        1362,
+        0,
+        1,
+        1362,
+        0
+      ]
+    },
+    "corrected": {
+      "narrow": [
+        999,
+        950,
+        47,
+        49,
+        971
+      ],
+      "wide": [
+        169,
+        157,
+        13,
+        12,
+        167
+      ],
+      "pillar": [
+        503,
+        455,
+        35,
+        48,
+        468
+      ],
+      "letter": [
+        205,
+        183,
+        26,
+        22,
+        204
+      ],
+      "ortho": [
+        1362,
+        1170,
+        51,
+        192,
+        1216
+      ]
+    }
+  },
+  "imported": {
+    "resolution": [
+      480,
+      270
+    ],
+    "msaa": 4,
+    "shutter_samples": 4,
+    "columns": [
+      "SSR preview",
+      "SSR export",
+      "SSGI preview",
+      "SSGI export"
+    ],
+    "changed_pixels_rgb_delta_gt_2": {
+      "classroom": [
+        [
+          37656,
+          42333,
+          110847,
+          116834
+        ],
+        [
+          34689,
+          39005,
+          110294,
+          116332
+        ]
+      ],
+      "sponza": [
+        [
+          41921,
+          52395,
+          114299,
+          119916
+        ],
+        [
+          39435,
+          48210,
+          114556,
+          119433
+        ]
+      ]
+    },
+    "notes": "Screen-space on/off tests measure active display and sampled export paths, not reference error. No room bake. Same camera, light, geometry within each scene; no asset edits."
+  }
+}

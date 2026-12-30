@@ -1880,8 +1880,7 @@ fn ssr_surface_plain(in: Projected) -> SsrSurface {
     return no_ssr_surface();
 }
 
-@fragment
-fn ssr_surface_textured(in: Projected, @builtin(front_facing) facing: bool) -> SsrSurface {
+fn ssr_surface_impl(in: Projected, facing: bool) -> SsrSurface {
     let receiver_plane=cross(dpdx(in.world),dpdy(in.world));
     let rgba = textureSample(base_map,base_sampler,in.uv_base)*material.base;
     let quality = camera.view_settings.w;
@@ -1942,6 +1941,86 @@ fn ssr_surface_textured(in: Projected, @builtin(front_facing) facing: bool) -> S
     return SsrSurface(vec4<f32>(ssr_encode_normal(view_n),rough,1.),
         vec4<f32>(clamp(response*attenuation,vec3<f32>(0.),vec3<f32>(1.)),1.),
         exposed(fallback*attenuation));
+}
+
+@fragment
+fn ssr_surface_textured(in: Projected, @builtin(front_facing) facing: bool) -> SsrSurface {
+    return ssr_surface_impl(in,facing);
+}
+
+// Diffuse response is linear reflectance, not already-lit scene color.
+// A zero response means no diffuse receiving lobe, including authored unlit,
+// metals and transparent overlays. Keep their depth/coverage for occlusion.
+fn gi_fog_transmission(in: Projected) -> f32 {
+    if viewport_mode()!=0u {return 1.;}
+    let delta=camera.eye.xyz-in.world;
+    let dist=max(length(delta),0.0001);
+    let depths=fog_depths(in.world,-delta/dist,dist);
+    return exp(-depths.x-depths.y);
+}
+fn gi_diffuse_plain(in: Projected,facing:bool) -> vec4<f32> {
+    if viewport_mode()>1u {return vec4<f32>(0.);}
+    let gn=in.normal/max(length(in.normal),1e-6)*select(-1.,1.,facing);
+    var base=select(in.color,land_base(in),in.surface>0.5);
+    if viewport_mode()==0u {
+        if in.surface==3. {base=vec3<f32>(reference_checker(in).x);}
+        let snow=seasonal_snow(in,gn);
+        base=seasonal_land_albedo(in,base,snow)*mix(1.,0.72,ground_wetness(in.world,gn)*(1.-snow));
+    }
+    return vec4<f32>(clamp(base,vec3<f32>(0.),vec3<f32>(1.))*0.96*
+        (1.-in.selection*0.28)*gi_fog_transmission(in),1.);
+}
+fn gi_diffuse_textured(in:Projected,facing:bool) -> vec4<f32> {
+    let rgba=textureSample(base_map,base_sampler,in.uv_base)*material.base;
+    let quality=camera.view_settings.w;
+    var mr=vec4<f32>(1.);
+    if quality<1.5 {mr=textureSample(mr_map,mr_sampler,in.uv_mr);}
+    var ao=1.;
+    if material.flags.w>0. && quality<2.5 {
+        ao=mix(1.,textureSample(occlusion_map,occlusion_sampler,in.uv_occlusion).r,material.flags.w);
+    }
+    if material.flags.x>=0. && rgba.a<material.flags.x {discard;}
+    if material.flags.z>0.5 {
+        if rgba.a<=0.001 {discard;}
+        return vec4<f32>(0.);
+    }
+    if material.flags.y>0.5 || viewport_mode()>1u {return vec4<f32>(0.);}
+    let gn=in.normal/max(length(in.normal),1e-6)*select(-1.,1.,facing);
+    var base=rgba.rgb*in.color;
+    var attenuation=ao*(1.-in.selection*0.20);
+    if viewport_mode()==0u {
+        let wet=select(0.,ground_wetness(in.world,gn),material.flags.x<0.);
+        base=seasonal_leaf_albedo(base,material.flags.x>=0.,gn.y)*mix(1.,0.72,wet);
+        let delta=camera.eye.xyz-in.world;
+        let view=delta*inverseSqrt(max(dot(delta,delta),1e-8));
+        attenuation*=(1.-coat_weight(gn,view,material.clearcoat.x))*gi_fog_transmission(in);
+    }
+    let metal=clamp(material.params.x*mr.b,0.,1.);
+    return vec4<f32>(clamp(base,vec3<f32>(0.),vec3<f32>(1.))*0.96*(1.-metal)*clamp(attenuation,0.,1.),1.);
+}
+@fragment
+fn gi_surface_plain(in:Projected,@builtin(front_facing) facing:bool) -> @location(0) vec4<f32> {
+    return gi_diffuse_plain(in,facing);
+}
+@fragment
+fn gi_surface_textured(in:Projected,@builtin(front_facing) facing:bool) -> @location(0) vec4<f32> {
+    return gi_diffuse_textured(in,facing);
+}
+struct ScreenSurface {
+    @location(0) info:vec4<f32>,
+    @location(1) response:vec4<f32>,
+    @location(2) fallback:vec4<f32>,
+    @location(3) diffuse:vec4<f32>,
+};
+@fragment
+fn screen_surface_plain(in:Projected,@builtin(front_facing) facing:bool) -> ScreenSurface {
+    let ssr=no_ssr_surface();
+    return ScreenSurface(ssr.info,ssr.response,ssr.fallback,gi_diffuse_plain(in,facing));
+}
+@fragment
+fn screen_surface_textured(in:Projected,@builtin(front_facing) facing:bool) -> ScreenSurface {
+    let ssr=ssr_surface_impl(in,facing);
+    return ScreenSurface(ssr.info,ssr.response,ssr.fallback,gi_diffuse_textured(in,facing));
 }
 
 struct SkyVarying {

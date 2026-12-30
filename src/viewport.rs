@@ -1049,6 +1049,7 @@ struct Display { grade: vec4<f32>, lens: vec4<f32>, gate: vec4<f32>, finish: vec
 @group(0) @binding(5) var ssr_response: texture_2d<f32>;
 @group(0) @binding(6) var ssr_fallback: texture_2d<f32>;
 @group(0) @binding(7) var ssr_current: texture_2d<f32>;
+@group(0) @binding(8) var gi_diffuse: texture_2d<f32>;
 @group(1) @binding(0) var aces_lut: texture_3d<f32>;
 @group(1) @binding(1) var aces_sampler: sampler;
 @group(2) @binding(0) var bloom_pyramid: texture_2d<f32>;
@@ -1696,6 +1697,16 @@ fn ssgi(pixel: vec2<i32>, color: vec3<f32>) -> vec3<f32> {
     let center_depth = depth_at(pixel);
     if !valid_depth(center_depth) { return color; }
     let center = view_pos(pixel, center_depth);
+    var response=vec3<f32>(1.);
+    if !legacy {
+        let material=textureLoad(gi_diffuse,pixel,0);
+        let material_depth=textureLoad(ssr_surface_depth,pixel,0);
+        let footprint=2.*display.projection.y*select(-center.z,1.,display.midtones.w>0.5)/display.gate.w;
+        if material.a<=0. || !valid_depth(material_depth) ||
+            abs(outline_view_depth(material_depth)+center.z)>max(0.004,footprint*1.5) {return color;}
+        response=material.rgb;
+        if max(response.r,max(response.g,response.b))<=0. {return color;}
+    }
     let normal = view_normal(pixel, center);
     if dot(normal,normal) < 0.5 { return color; }
     let radius = clamp(display.extra2.y, 1.0, 64.0);
@@ -1756,7 +1767,7 @@ fn ssgi(pixel: vec2<i32>, color: vec3<f32>) -> vec3<f32> {
         total += weight;
     }
     if total <= 0.0001 { return color; }
-    return color + bounce / select(max(1.,total),total,legacy) * strength;
+    return color + response * bounce / select(max(1.,total),total,legacy) * strength;
 }
 
 /// Average frame luminance from a fixed 4x4 stratified sample. Every pixel
@@ -2133,7 +2144,7 @@ impl TemporalTarget {
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
-        let dummy=viewport_surface::Target::new(device,[1,1]);
+        let dummy=viewport_surface::Target::new(device,[1,1],[1,1]);
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shutter resolve source"),
             layout,
@@ -2155,6 +2166,7 @@ impl TemporalTarget {
                 wgpu::BindGroupEntry {binding:5,resource:wgpu::BindingResource::TextureView(&dummy.response)},
                 wgpu::BindGroupEntry {binding:6,resource:wgpu::BindingResource::TextureView(&dummy.fallback)},
                 wgpu::BindGroupEntry {binding:7,resource:wgpu::BindingResource::TextureView(&view)},
+                wgpu::BindGroupEntry{binding:8,resource:wgpu::BindingResource::TextureView(&dummy.diffuse)},
             ],
         });
         Self {
@@ -2218,7 +2230,7 @@ impl Target {
             ..desc
         });
         let depth_view = depth.create_view(&Default::default());
-        let surface = viewport_surface::Target::new(device,[1,1]);
+        let surface = viewport_surface::Target::new(device,[1,1],[1,1]);
         let grade_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("display-grade source"),
             layout,
@@ -2240,6 +2252,7 @@ impl Target {
                 wgpu::BindGroupEntry {binding:5,resource:wgpu::BindingResource::TextureView(&surface.response)},
                 wgpu::BindGroupEntry {binding:6,resource:wgpu::BindingResource::TextureView(&surface.fallback)},
                 wgpu::BindGroupEntry {binding:7,resource:wgpu::BindingResource::TextureView(&hdr_view)},
+                wgpu::BindGroupEntry{binding:8,resource:wgpu::BindingResource::TextureView(&surface.diffuse)},
             ],
         });
         Self {
@@ -3050,7 +3063,7 @@ pub struct Viewport {
     // captures use the embedded default without allocating a second source.
     custom_scene_shader: Option<Box<str>>,
     multisampled_target: Option<viewport_msaa::Target>,
-    surface_pass: Option<viewport_surface::Pass>,
+    surface_passes: [Option<viewport_surface::Pass>;3],
     pub(crate) occlusion_enabled: bool,
     gpu_instancing: bool,
     occlusion: Option<Occlusion>,
@@ -3533,6 +3546,8 @@ impl Viewport {
                     },
                     wgpu::BindGroupLayoutEntry {binding:7,visibility:wgpu::ShaderStages::FRAGMENT,count:None,
                         ty:wgpu::BindingType::Texture {sample_type:wgpu::TextureSampleType::Float{filterable:false},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false}},
+                    wgpu::BindGroupLayoutEntry {binding:8,visibility:wgpu::ShaderStages::FRAGMENT,count:None,
+                        ty:wgpu::BindingType::Texture {sample_type:wgpu::TextureSampleType::Float{filterable:false},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false}},
                 ],
             });
             let aces_lut_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -3761,7 +3776,7 @@ impl Viewport {
             msaa4_supported: viewport_msaa::supported(&state.adapter),
             previous_msaa4: false,
             multisampled_scene: None,
-            surface_pass: None,
+            surface_passes: [None,None,None],
             custom_scene_shader: (scene_shader != include_str!("shaders/viewport.wgsl"))
                 .then(|| scene_shader.into()),
             multisampled_target: None,
@@ -4725,9 +4740,13 @@ impl Viewport {
             self.temporal_target = None;
         }
         let surface_enabled = grade.ssr > 0.0001 && grade.ssr_max_roughness > 0. && !linear_capture;
+        let gi_enabled=grade.gi>0.0001 && !linear_capture;
+        let surface_needed=surface_enabled || gi_enabled;
+        let surface_index=usize::from(surface_enabled)+2*usize::from(gi_enabled);
         let surface_size=if surface_enabled { size } else { [1,1] };
-        if self.target.surface.size != surface_size {
-            self.target.surface=viewport_surface::Target::new(device,surface_size);
+        let gi_size=if gi_enabled { size } else { [1,1] };
+        if self.target.surface.size != surface_size || self.target.surface.diffuse_size != gi_size {
+            self.target.surface=viewport_surface::Target::new(device,surface_size,gi_size);
             self.target.grade_group=device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label:Some("SSR display source"),layout:&self.grade_layout,
                 entries:&[
@@ -4739,12 +4758,13 @@ impl Viewport {
                 wgpu::BindGroupEntry {binding:5,resource:wgpu::BindingResource::TextureView(&self.target.surface.response)},
                 wgpu::BindGroupEntry {binding:6,resource:wgpu::BindingResource::TextureView(&self.target.surface.fallback)},
                 wgpu::BindGroupEntry {binding:7,resource:wgpu::BindingResource::TextureView(&self.target.hdr_view)},
+                wgpu::BindGroupEntry{binding:8,resource:wgpu::BindingResource::TextureView(&self.target.surface.diffuse)},
                 ],
             });
         }
-        if surface_enabled && self.surface_pass.is_none() {
-            self.surface_pass=Some(viewport_surface::Pass::new(device,&self.lake_camera_layout,&self.materials.layout,
-                self.custom_scene_shader.as_deref().unwrap_or(include_str!("shaders/viewport.wgsl"))));
+        if surface_needed && self.surface_passes[surface_index-1].is_none() {
+            self.surface_passes[surface_index-1]=Some(viewport_surface::Pass::new(device,&self.lake_camera_layout,&self.materials.layout,
+                self.custom_scene_shader.as_deref().unwrap_or(include_str!("shaders/viewport.wgsl")),surface_enabled,gi_enabled));
         }
         self.last_linear_accumulated = linear_capture && temporal.is_some();
         if temporal.is_some() && self.temporal_target.as_ref().is_none_or(|t| t.size != size) {
@@ -4994,7 +5014,7 @@ impl Viewport {
                 }
                 work.mesh_draw_instanced(batch.vertices.end - batch.vertices.start,
                     batch.instances.end - batch.instances.start);
-                if surface_enabled || reprojection {surface_draws.push(viewport_surface::Draw {mesh:batch.mesh,material:batch.material,
+                if surface_needed || reprojection {surface_draws.push(viewport_surface::Draw {mesh:batch.mesh,material:batch.material,
                     vertices:batch.vertices.clone(),instances:batch.instances.clone(),translucent:false});}
                 pass.draw(batch.vertices.clone(), batch.instances.clone());
             }
@@ -5047,7 +5067,7 @@ impl Viewport {
                                 prim.first..prim.first + prim.count,
                                 instance_id..instance_id + 1,
                             );
-                            if surface_enabled || reprojection {surface_draws.push(viewport_surface::Draw {mesh:item.mesh,material:Some(prim.material),
+                            if surface_needed || reprojection {surface_draws.push(viewport_surface::Draw {mesh:item.mesh,material:Some(prim.material),
                                 vertices:prim.first..prim.first+prim.count,instances:instance_id..instance_id+1,translucent:false});}
                             work.mesh_draw(prim.count);
                         }
@@ -5060,14 +5080,14 @@ impl Viewport {
                     });
 
                     if item.mesh.draw_sections.is_empty() {
-                        if surface_enabled || reprojection {surface_draws.push(viewport_surface::Draw {mesh:item.mesh,material:None,
+                        if surface_needed || reprojection {surface_draws.push(viewport_surface::Draw {mesh:item.mesh,material:None,
                             vertices:0..item.mesh.count,instances:instance_id..instance_id+1,translucent:false});}
                         pass.draw(0..item.mesh.count, instance_id..instance_id + 1);
                         work.mesh_draw(item.mesh.count);
                     } else {
                         for (range, bounds) in &item.mesh.draw_sections {
                             if visible(*bounds) {
-                                if surface_enabled || reprojection {surface_draws.push(viewport_surface::Draw {mesh:item.mesh,material:None,
+                                if surface_needed || reprojection {surface_draws.push(viewport_surface::Draw {mesh:item.mesh,material:None,
                                     vertices:range.clone(),instances:instance_id..instance_id+1,translucent:false});}
                                 pass.draw(range.clone(), instance_id..instance_id + 1);
                                 work.mesh_draw(range.end - range.start);
@@ -5100,7 +5120,7 @@ impl Viewport {
                         pass.set_vertex_buffer(0, item.mesh.vertices.slice(..));
                         pass.set_vertex_buffer(2, mesh.uv.slice(..));
                         pass.set_bind_group(1, material, &[]);
-                        if surface_enabled || reprojection {surface_draws.push(viewport_surface::Draw {mesh:item.mesh,material:Some(prim.material),
+                        if surface_needed || reprojection {surface_draws.push(viewport_surface::Draw {mesh:item.mesh,material:Some(prim.material),
                             vertices:prim.first..prim.first+prim.count,instances:id..id+1,translucent:true});}
                         pass.draw(prim.first..prim.first + prim.count, id..id + 1);
                         work.mesh_draw(prim.count);
@@ -5108,8 +5128,8 @@ impl Viewport {
                 }
             }
         }
-        if surface_enabled {
-            self.surface_pass.as_ref().unwrap().encode(&mut encoder,&self.target.surface,gate,
+        if surface_needed {
+            self.surface_passes[surface_index-1].as_ref().unwrap().encode(&mut encoder,&self.target.surface,gate,
                 &self.camera_group,&self.instance_buffer,&surface_draws);
         }
         if let Some((scene, target)) = msaa_scene.zip(msaa_target) {
@@ -5192,6 +5212,7 @@ impl Viewport {
                 wgpu::BindGroupEntry{binding:5,resource:wgpu::BindingResource::TextureView(&self.target.surface.response)},
                 wgpu::BindGroupEntry{binding:6,resource:wgpu::BindingResource::TextureView(&self.target.surface.fallback)},
                 wgpu::BindGroupEntry{binding:7,resource:wgpu::BindingResource::TextureView(&self.target.hdr_view)},
+                wgpu::BindGroupEntry{binding:8,resource:wgpu::BindingResource::TextureView(&self.target.surface.diffuse)},
             ]}));
         let focus = self.focus_blur.filter(|_| !ortho && !mode.diagnostic());
         let gi_strength=grade.gi.clamp(0.,1.);
@@ -8616,6 +8637,85 @@ mod tests {
         assert!(stat[0][1]>1000 && stat[0][2]*100<stat[0][1]*10,"backside leakage not rejected");
         assert!(stat[1][2]>100 && stat[1][2]<stat[1][1],"facing source must provide bounded nonzero bounce");
         assert!(stat[2][2]<stat[1][2],"smaller source should illuminate less");
+        Ok(())
+    }
+
+
+    #[test]
+    #[ignore = "native GPU; material response in preview and SDR shutter samples"]
+    fn screen_space_gi_respects_receiver_material_and_coverage() -> anyhow::Result<()> {
+        use crate::mesh::{ImportedImage,Material,Primitive,TextureMap,Wrap};
+        let state=gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        eprintln!("SSGI material adapter: {:?}",state.adapter.get_info());
+        let mut v=Viewport::new_capture(&state);
+        v.show_grid=false;v.unlit=true;v.temporal_aa=false;v.fov_deg=40.;
+        v.near_clip=Some(0.05);v.far_clip=Some(20.);v.display_grade.gi_radius=40.;
+        v.display_grade.ssr_max_roughness=0.7;
+        let cam=OrbitCamera{target:Vec3::ZERO,distance:4.,yaw:0.,pitch:0.,roll:0.};let size=[200,128];
+        let quad=|p:[[f32;3];4],normal,color|Mesh{vertices:[0,1,2,0,2,3].map(|i|Vertex{position:p[i],normal,color}).to_vec(),..Default::default()};
+        let mut receiver=quad([[-2.,-1.4,0.],[2.,-1.4,0.],[2.,1.4,0.],[-2.,1.4,0.]],[0.,0.,1.],[1.;3]);
+        receiver.uvs=vec![TexCoords::default();6];
+        receiver.primitives=vec![Primitive{first:0,count:6,material:0}];
+        let mat=Material{name:"SSGI response".into(),base_color:[0.35,0.35,0.35,1.],metallic:0.,roughness:1.,
+            clearcoat:[0.;2],base_color_texture:None,metal_rough_texture:None,normal_texture:None,normal_scale:1.,
+            uv_tiling:[1.;2],alpha_cutoff:None,alpha_blend:false,emissive:[0.;3],emissive_texture:None,
+            occlusion_strength:0.,occlusion_texture:None,unlit:false};
+        let map=|rgba:[u8;4]|TextureMap{image:std::sync::Arc::new(ImportedImage{name:"SSGI texel".into(),width:1,height:1,rgba:rgba.to_vec()}),
+            tex_coord:0,uv_transform:glam::Affine2::IDENTITY,wrap_u:Wrap::Clamp,wrap_v:Wrap::Clamp,min_linear:false,mag_linear:false,mip_linear:None};
+        let variants=[
+            mat.clone(),
+            Material{base_color:[0.08,0.08,0.08,1.],..mat.clone()},
+            Material{base_color:[0.,0.,0.,1.],..mat.clone()},
+            Material{base_color_texture:Some(map([0,255,255,255])),..mat.clone()},
+            Material{metallic:1.,metal_rough_texture:Some(map([255,255,255,255])),..mat.clone()},
+            Material{metallic:1.,metal_rough_texture:Some(map([255,255,0,255])),..mat.clone()},
+            Material{occlusion_strength:1.,occlusion_texture:Some(map([0,0,0,255])),..mat.clone()},
+            Material{unlit:true,..mat.clone()},
+        ];
+        let receivers:Vec<_>=variants.into_iter().map(|material|{receiver.materials=vec![material];v.upload(&receiver)}).collect();
+        let facing=Vec3::new(0.65,0.,0.53).normalize().to_array();
+        let source=v.upload(&quad([[-0.68,-0.45,0.75],[-0.15,-0.45,0.10],[-0.15,0.45,0.10],[-0.68,0.45,0.75]],facing,[1.,0.,0.]));
+        let mut overlay=receiver.clone();
+        for vertex in &mut overlay.vertices {vertex.position[2]=0.02;}
+        overlay.materials=vec![Material{base_color:[1.,1.,1.,0.0],alpha_cutoff:Some(0.5),..mat.clone()}];
+        let holes=v.upload(&overlay);
+        overlay.materials=vec![Material{base_color:[1.,1.,1.,0.5],alpha_blend:true,..mat.clone()}];
+        let glass=v.upload(&overlay);
+        let capture=|v:&mut Viewport,receiver:&GpuMesh,extra:Option<&GpuMesh>,gi:f32,ssr:f32,samples:usize|->anyhow::Result<Vec<u8>>{
+            let mut instances=vec![Instance{mesh:receiver,transform:Mat4::IDENTITY,selected:false},Instance{mesh:&source,transform:Mat4::IDENTITY,selected:false}];
+            if let Some(mesh)=extra {instances.push(Instance{mesh,transform:Mat4::IDENTITY,selected:false});}
+            v.display_grade.gi=gi;v.display_grade.ssr=ssr;
+            if samples==1 {v.render(size,&cam,&instances);}
+            else {for i in 0..samples {v.render_movie_sample(size,&cam,&instances,Some((i,samples)));}}
+            assert_eq!(v.target.surface.diffuse_size,if gi>0.{size}else{[1,1]});
+            assert_eq!(v.target.surface.size,if ssr>0.{size}else{[1,1]});
+            let mut bytes=Vec::new();v.read_rgba(size,&mut None,&mut bytes)?;Ok(bytes)
+        };
+        let measure=|off:&[u8],on:&[u8]|->u64 {
+            (35..93).map(|y|(100..145).map(|x|{let k=(y*200+x)*4;u64::from(on[k].saturating_sub(off[k]))}).sum::<u64>()).sum()
+        };
+        for (msaa,samples) in [(false,1),(true,1),(true,4)] {
+            v.msaa4=msaa;
+            let mut result=Vec::new();
+            for receiver in &receivers {
+                let off=capture(&mut v,receiver,None,0.,0.,samples)?;
+                let on=capture(&mut v,receiver,None,1.,0.,samples)?;
+                result.push(measure(&off,&on));
+            }
+            eprintln!("SSGI material MSAA4={msaa} samples={samples}: white/dark/black/tinted-map/metal/map-dielectric/AO/unlit {result:?}");
+            assert!(result[0]>200);
+            assert!(result[1]>0 && result[1]<result[0],"dark material must receive less diffuse bounce");
+            for i in [2,3,4,6,7] {assert_eq!(result[i],0,"no red diffuse response for material {i}");}
+            assert_eq!(result[0],result[5],"metallic blue map must override metallic scalar");
+            let on=capture(&mut v,&receivers[0],None,1.,0.,samples)?;
+            let both=capture(&mut v,&receivers[0],None,1.,0.5,samples)?;
+            assert_eq!(on,both,"combined pass must preserve diffuse-only render on rough surface");
+            let cutout=capture(&mut v,&receivers[0],Some(&holes),1.,0.,samples)?;
+            assert_eq!(on,cutout,"masked hole must retain underlying diffuse response");
+            let glass_off=capture(&mut v,&receivers[0],Some(&glass),0.,0.,samples)?;
+            let glass_on=capture(&mut v,&receivers[0],Some(&glass),1.,0.,samples)?;
+            assert_eq!(measure(&glass_off,&glass_on),0,"translucent overlay must not receive opaque diffuse bounce");
+        }
         Ok(())
     }
 

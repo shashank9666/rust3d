@@ -1,0 +1,223 @@
+{
+  "adapter": "Quadro P1000 Vulkan 582.99",
+  "method": "Measured positive red SDR difference on controlled front-facing-source receiver, and absolute RGB display contribution in matched imported scene frames. Not offline-reference error. Geometry, settings, exposure, camera, and source radiance stayed fixed.",
+  "controlled": {
+    "size": [
+      200,
+      128
+    ],
+    "strength": 1,
+    "radius_px": 40,
+    "receiver_order": [
+      "gray dielectric 0.35",
+      "dark dielectric 0.08",
+      "black",
+      "cyan base-color texture",
+      "metal MR blue 1",
+      "MR blue 0",
+      "AO map 0",
+      "authored unlit"
+    ],
+    "red_increment_sum": {
+      "1x_preview": [
+        2776,
+        1445,
+        0,
+        0,
+        0,
+        2776,
+        0,
+        0
+      ],
+      "4x_preview": [
+        2849,
+        1431,
+        0,
+        0,
+        0,
+        2849,
+        0,
+        0
+      ],
+      "4x_4sample_movie": [
+        2765,
+        1412,
+        0,
+        0,
+        0,
+        2765,
+        0,
+        0
+      ]
+    },
+    "masked_hole_byte_exact": true,
+    "translucent_overlay_red_increment": 0,
+    "combined_ssr_gi_rough_receiver_byte_exact": true,
+    "source_support_regression": {
+      "backside": [
+        3198,
+        303738,
+        0
+      ],
+      "facing": [
+        3218,
+        304482,
+        1973
+      ],
+      "small_facing": [
+        3710,
+        66960,
+        147
+      ],
+      "fields": [
+        "receiver_pixels",
+        "legacy_unbounded_red",
+        "material_aware_red"
+      ]
+    }
+  },
+  "imported": {
+    "size": [
+      480,
+      270
+    ],
+    "strength": 0.25,
+    "radius_px": 12,
+    "msaa": 4,
+    "movie_samples": 4,
+    "classroom": {
+      "unaffected_byte_exact": 10,
+      "captures": [
+        {
+          "view": 0,
+          "mode": "preview",
+          "previous_new_abs_rgb": [
+            152371,
+            41859
+          ],
+          "new_changed_pixels": 644
+        },
+        {
+          "view": 0,
+          "mode": "movie",
+          "previous_new_abs_rgb": [
+            151105,
+            41046
+          ],
+          "new_changed_pixels": 622
+        },
+        {
+          "view": 1,
+          "mode": "preview",
+          "previous_new_abs_rgb": [
+            166169,
+            50380
+          ],
+          "new_changed_pixels": 793
+        },
+        {
+          "view": 1,
+          "mode": "movie",
+          "previous_new_abs_rgb": [
+            164525,
+            48832
+          ],
+          "new_changed_pixels": 766
+        }
+      ]
+    },
+    "sponza": {
+      "unaffected_byte_exact": 10,
+      "captures": [
+        {
+          "view": 0,
+          "mode": "preview",
+          "previous_new_abs_rgb": [
+            124091,
+            20285
+          ],
+          "new_changed_pixels": 851
+        },
+        {
+          "view": 0,
+          "mode": "movie",
+          "previous_new_abs_rgb": [
+            122965,
+            20174
+          ],
+          "new_changed_pixels": 780
+        },
+        {
+          "view": 1,
+          "mode": "preview",
+          "previous_new_abs_rgb": [
+            127649,
+            20842
+          ],
+          "new_changed_pixels": 840
+        },
+        {
+          "view": 1,
+          "mode": "movie",
+          "previous_new_abs_rgb": [
+            124454,
+            20322
+          ],
+          "new_changed_pixels": 754
+        }
+      ]
+    },
+    "classroom-room": {
+      "unaffected_byte_exact": 10,
+      "captures": [
+        {
+          "view": 0,
+          "mode": "preview",
+          "previous_new_abs_rgb": [
+            170869,
+            48489
+          ],
+          "new_changed_pixels": 1073
+        },
+        {
+          "view": 0,
+          "mode": "movie",
+          "previous_new_abs_rgb": [
+            171249,
+            48528
+          ],
+          "new_changed_pixels": 824
+        },
+        {
+          "view": 1,
+          "mode": "preview",
+          "previous_new_abs_rgb": [
+            182747,
+            55675
+          ],
+          "new_changed_pixels": 1215
+        },
+        {
+          "view": 1,
+          "mode": "movie",
+          "previous_new_abs_rgb": [
+            182131,
+            54883
+          ],
+          "new_changed_pixels": 935
+        }
+      ]
+    },
+    "total_unaffected_byte_exact": 30
+  },
+  "allocation_bytes_per_pixel": {
+    "gi_only": 8,
+    "ssr_only": 28,
+    "combined": 32
+  },
+  "standard_regressions": {
+    "passed": 404,
+    "failed": 0,
+    "ignored": 274
+  }
+}

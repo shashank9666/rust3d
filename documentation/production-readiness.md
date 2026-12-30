@@ -969,3 +969,43 @@ All 30 GI-disabled/SSR-only/raw HDR captures equal the previous files
 byte-for-byte; standard regressions and native display grade test pass.
 See [measurements](../tools/environment-lighting/ssgi-geometry-results.json).
 Reference: [Epic screen-space global illumination](https://dev.epicgames.com/documentation/unreal-engine/screen-space-global-illumination).
+
+### RN-02 / RN-03 follow-up: diffuse receiver response
+
+SSGI now multiplies bounded incident bounce by a linear RGB receiver response,
+rather than adding the same radiance to black, metal and white materials.
+The optional center-sampled material replay uses base color texture/factor
+and vertex color, metallic (including the glTF blue channel), material AO,
+clearcoat attenuation, weather tint/wetness and fog transmission. Its diffuse
+factor uses a conservative dielectric 0.96; this is not a complete
+angle-dependent BRDF. Plain and procedural terrain meshes receive their
+diffuse base color. Alpha masks keep holes, visible blended overlays and
+authored unlit materials reject opaque diffuse bounce, and resolved foreground
+depth must agree with the receiver. The geometric source/receiver facing
+test remains unchanged. No new authoring controls or source asset changes.
+
+GI alone allocates RGBA8 plus shared center depth (8 bytes/pixel, ~15.8 MiB
+at 1080p); SSR alone stays 28 bytes/pixel, both share one draw-list replay and
+32 bytes/pixel. Neither allocates full-size material targets when disabled
+or rendering raw scene-linear output. GPU frame-time impact is unmeasured.
+
+Native Quadro P1000 Vulkan (200x128, radius 40 px, strength 1, unlit beauty
+for material isolation): 1x preview red contribution sums were 2776 for a
+gray dielectric and 1445 for a dark dielectric; black, cyan base-color map,
+fully metallic, fully occluded (AO map) and authored unlit all reached zero.
+A metallic-factor-one surface with blue channel zero matched the dielectric
+exactly. Cutout holes preserved the underlying render byte-for-byte; visible
+glass suppressed the opaque bounce. Results also passed 4x MSAA preview and
+four-sample SDR shutter export, plus the combined SSR/GI pass on a rough
+receiver. The source-facing and display-grade witnesses still pass.
+
+Matched two-view Classroom, Sponza and baked Classroom (480x270, strength
+0.25, radius 12 px, 4x MSAA): 644-1215 preview and 622-935 movie pixels still
+changed by more than two codes, but the earlier overly uniform rebound is
+further reduced. All 30 GI-disabled, SSR-only and raw HDR captures remained
+byte-identical. 404 regular regressions passed. These are isolation tests,
+not proof of increased overall photorealism. Dynamic off-screen transport,
+mapped receiver normals, source diffuse/specular separation and temporal
+stability of the actual bounce gather remain open.
+See [measurements](../tools/environment-lighting/ssgi-material-results.json)
+and [Epic material inputs](https://dev.epicgames.com/documentation/unreal-engine/material-inputs-in-unreal-engine).

@@ -1265,3 +1265,32 @@ or count light below half-float precision. No global gain or threshold
 adjustment. Next: evaluate low-signal temporal stability on moving shots
 before choosing a display treatment. Hardware timing and matched offline
 accuracy remain open.
+
+### RN-03: Dense movie receiver edges
+
+A first experiment rotating the sampled receiver within each 2×2 cell
+worsened the mean absolute temporal reconstruction error in both scenes.
+It was rejected. Instead, dense half-resolution SDR movies with 4, 8 or
+16 samples now evaluate the original full trace for the current pixel
+when the bilinear neighborhood is incomplete or the local RGB spread
+exceeds both 0.001 and half the local peak. Uniform regions still use the
+existing gather. This targets changes in support at depth and visibility
+boundaries, not direct-shadow filtering. The cost is additional per-pixel
+tracing, potentially substantial in a detailed view. No new texture or
+history buffer. Default 16-source sampling, single-sample preview, full
+resolution, baked lighting and raw HDR retain their prior paths.
+
+[Matched motion test](../tools/environment-lighting/README.md#matched-camera-motion-residuals)
+and [measurements](../tools/environment-lighting/spot-motion-results.json).
+Errors are relative to the same renderer tracing all receivers; they
+exclude motion shared with that reference, not just visible flicker.
+Compare [Epic's temporal stability discussion](https://dev.epicgames.com/documentation/en-us/unreal-engine/temporal-super-resolution-in-unreal-engine)
+for context. This change is spatial, not temporal upscaling.
+
+On Linux software Vulkan, 160×90, 4× MSAA and 4 movie samples, temporal
+mean absolute SDR residual fell from 0.04191 to 0.01324 codes in Sponza
+and from 0.001779 to 0.000238 in Playset. Corresponding pre-grade errors
+fell 69.8% and 81.9%. Every return pose matched its first render and all
+72 control files matched across the two experiments. These small absolute
+errors measure reconstruction only. No inference about P1000 cost or
+motion artifacts shared by the full-resolution path.

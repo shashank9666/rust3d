@@ -61,7 +61,12 @@ light-space samples from 16 to 64, reducing misses on narrow reflectors.
 It defaults off and costs extra render time. The preview uses a fixed
 pattern. With 4, 8 or 16 movie samples the pattern cycles through four
 positions within each output frame, without reusing past frames. Other
-counts use the fixed preview pattern. Both quality settings can be
+counts use the fixed preview pattern. At 4, 8 or 16 movie samples with
+Dense Sources enabled and Full Resolution off, the renderer now retraces
+pixels at incomplete depth boundaries and sharp indirect-light changes
+instead of relying on neighboring pixels. This can increase export time,
+especially on intricate geometry. It does not allocate another render
+target or use previous frames. Both quality settings can be
 overridden on cameras and volumes.
 
 Open **Lit → Buffer Visualization → Spotlight Bounce (32×)** or type

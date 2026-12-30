@@ -24,7 +24,7 @@ impl SpotBounce {
     }
     pub(super) fn prepare(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,
         encoder:&mut wgpu::CommandEncoder,projection:Option<(Mat4,PreviewLight)>,basis:&ViewBasis,
-        exposure:f32,strength:f32,dense_sources:bool,source_phase:u32,layout:&wgpu::BindGroupLayout,materials:&wgpu::BindGroupLayout,
+        exposure:f32,strength:f32,dense_sources:bool,source_phase:u32,repair:bool,layout:&wgpu::BindGroupLayout,materials:&wgpu::BindGroupLayout,
         source:&str,instance_buffer:&wgpu::Buffer,instances:&[Instance<'_>])->bool {
         let Some((matrix,light))=projection else {
             if std::mem::take(&mut self.active) {queue.write_buffer(&self.params,0,bytemuck::cast_slice(&[[0f32;4];PARAM_VECS]));}return self.bvh.clear_gpu(device);
@@ -45,6 +45,7 @@ impl SpotBounce {
         params[12][0]=count as f32;
         params[12][1]=f32::from(dense_sources);
         params[12][2]=if dense_sources {source_phase as f32} else {0.};
+        params[12][3]=f32::from(repair);
         queue.write_buffer(&self.params,0,bytemuck::cast_slice(&params));
         let keys=||instances.iter().map(|i|(i.mesh.id,i.transform));
         if self.previous==Some(matrix)&&self.casters.iter().copied().eq(keys()){return dirty;}
@@ -77,11 +78,15 @@ impl SpotBounce {
     }
 }
 
+pub(super) fn dense_shutter(movie: bool, sample: Option<(usize, usize)>) -> bool {
+    movie && matches!(sample, Some((index, count @ (4 | 8 | 16))) if index < count)
+}
+
 // Repeat the same four strata every output frame. Never advance from
 // wall time, editor TAA history, or a preceding camera cut.
 pub(super) fn source_phase(movie: bool, sample: Option<(usize, usize)>) -> u32 {
     match sample {
-        Some((index, count)) if movie && matches!(count, 4 | 8 | 16) && index < count => (index % 4) as u32,
+        Some((index, _)) if dense_shutter(movie, sample) => (index % 4) as u32,
         _ => 0,
     }
 }
@@ -101,5 +106,17 @@ fn dense_spot_source_phases_are_frame_local() {
             used[phase as usize] += 1;
         }
         assert_eq!(used, [n / 4; 4]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dense_repair_requires_a_complete_movie_pattern() {
+    assert!(!dense_shutter(true, None));
+    for count in [0, 1, 2, 3, 4, 5, 8, 16, 32] {
+        for i in 0..=count {
+            assert!(!dense_shutter(false, Some((i, count))));
+            assert_eq!(dense_shutter(true, Some((i, count))), i < count && [4, 8, 16].contains(&count));
+        }
     }
 }

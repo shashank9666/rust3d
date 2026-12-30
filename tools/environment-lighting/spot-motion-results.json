@@ -1,0 +1,74 @@
+{
+  "adapter": "Linux llvmpipe LLVM 19.1.7, Mesa 25.0.7 Vulkan",
+  "method": "8 matched camera poses and an excluded repeat of pose zero. Four shutter samples, 4x MSAA. Absolute RGB residual versus dense full-resolution receivers with the same light-source pattern. Temporal error is first difference of that residual. SDR is measured in 8-bit codes. No physical GPU performance or path-traced accuracy claim.",
+  "scenes": {
+    "playset": {
+      "frames": 9,
+      "height": 90,
+      "samples": 4,
+      "width": 160,
+      "rgba16f": {
+        "legacy": {
+          "mae": 2.753878081286395e-06,
+          "temporal_mae": 3.0314796185367322e-06,
+          "temporal_peak": 0.00390625,
+          "temporal_rmse": 3.579485715089783e-05
+        },
+        "repair": {
+          "mae": 3.235152474156132e-07,
+          "temporal_mae": 5.482176624277912e-07,
+          "temporal_peak": 0.00048828125,
+          "temporal_rmse": 9.80934024065625e-06
+        }
+      },
+      "rgba8": {
+        "legacy": {
+          "mae": 0.0009722222222222222,
+          "temporal_mae": 0.001779100529100529,
+          "temporal_peak": 2.0,
+          "temporal_rmse": 0.042569582006044084
+        },
+        "repair": {
+          "mae": 0.00012152777777777777,
+          "temporal_mae": 0.0002380952380952381,
+          "temporal_peak": 1.0,
+          "temporal_rmse": 0.01543033499620919
+        }
+      }
+    },
+    "sponza": {
+      "frames": 9,
+      "height": 90,
+      "samples": 4,
+      "width": 160,
+      "rgba16f": {
+        "legacy": {
+          "mae": 3.1824922534050764e-05,
+          "temporal_mae": 4.19988731543223e-05,
+          "temporal_peak": 0.0040283203125,
+          "temporal_rmse": 0.00012652132913574626
+        },
+        "repair": {
+          "mae": 8.85250805704682e-06,
+          "temporal_mae": 1.2686198981350692e-05,
+          "temporal_peak": 0.001007080078125,
+          "temporal_rmse": 4.396266592882665e-05
+        }
+      },
+      "rgba8": {
+        "legacy": {
+          "mae": 0.023793402777777778,
+          "temporal_mae": 0.04190806878306878,
+          "temporal_peak": 3.0,
+          "temporal_rmse": 0.21149974670704186
+        },
+        "repair": {
+          "mae": 0.007152777777777778,
+          "temporal_mae": 0.013244047619047619,
+          "temporal_peak": 2.0,
+          "temporal_rmse": 0.11682245833951095
+        }
+      }
+    }
+  }
+}

@@ -2059,7 +2059,11 @@ fn spot_indirect(pixel:vec2<i32>,color:vec3<f32>)->vec3<f32>{
     // Geometry boundaries can leave partial bilinear support. Search
     // adjacent representatives only if the first footprint has too little.
     // Never reuse unrelated layers just to avoid a full trace.
-    if total<0.25{
+    // For dense shutter samples, reconstruct only from an intact
+    // neighbourhood. Compensating for missing samples on a moving depth
+    // edge can alternate between bright and dark from one frame to the next.
+    let repair=spot_bounce.occluders.w>0.5;
+    if !repair && total<0.25{
         total=0.;sum=vec3<f32>(0.);low=vec3<f32>(65500.);high=vec3<f32>(0.);dark_luma=1e20;
         let nearest=vec2<i32>(round(coord));
         for(var y=-1;y<=1;y+=1){for(var x=-1;x<=1;x+=1){
@@ -2074,12 +2078,16 @@ fn spot_indirect(pixel:vec2<i32>,color:vec3<f32>)->vec3<f32>{
             if lum<dark_luma{dark_luma=lum;darkest=sample.rgb;}
         }}
     }
-    if total<=0.0001{return color+response.rgb*spot_trace(pixel).rgb;}
     // At abrupt same-surface visibility changes prefer the darker compatible
     // sample: conservative one-pixel darkening is preferable to bright leaks.
     // The full-resolution option remains the reference without this bias.
     let spread=max(high.r-low.r,max(high.g-low.g,high.b-low.b));
     let peak=max(high.r,max(high.g,high.b));
+    // Reuse the existing exact fallback for depth breaks and strong
+    // visibility changes; do not spend extra rays on smooth gradients.
+    if total<=0.0001 || (repair && (total<0.999 || spread>max(0.001,peak*0.5))){
+        return color+response.rgb*spot_trace(pixel).rgb;
+    }
     let bias=smoothstep(max(0.02,peak*0.35),max(0.04,peak*0.65),spread);
     return color+response.rgb*mix(sum/max(total,0.0001),darkest,bias);
 }
@@ -3432,6 +3440,7 @@ pub struct Viewport {
     #[cfg(test)] taa_shadow_rejection:bool,
     #[cfg(test)] taa_reflection_rejection:bool,
     #[cfg(test)] legacy_ssgi:bool,
+    #[cfg(test)] legacy_spot_reconstruction:bool,
     camera_history: Option<viewport_camera_taa::History>,
     previous_reprojected_taa: bool,
     history_context: Option<(Option<usize>,Option<u32>,Option<u32>)>,
@@ -4161,6 +4170,7 @@ impl Viewport {
             #[cfg(test)] taa_shadow_rejection:true,
             #[cfg(test)] taa_reflection_rejection:true,
             #[cfg(test)] legacy_ssgi:false,
+            #[cfg(test)] legacy_spot_reconstruction:false,
             camera_history: None,
             previous_reprojected_taa: false,
             history_context:None,
@@ -5341,9 +5351,14 @@ impl Viewport {
             &self.instance_buffer,
             instances,
         );
+        let source_phase = viewport_spot_bounce::source_phase(movie_jitter, temporal);
+        let repair = half_spot && grade.spot_bounce_dense_sources
+            && viewport_spot_bounce::dense_shutter(movie_jitter, temporal);
+        #[cfg(test)]
+        let repair = repair && !self.legacy_spot_reconstruction;
         let bvh_binding_changed=self.target.spot.prepare(device,queue,&mut encoder,spot_projection.filter(|_|spot_bounce_enabled)
             .map(|(slot,matrix)|(matrix,self.scene_effects.lights[slot])),&basis,exposure,grade.spot_bounce.clamp(0.,1.),grade.spot_bounce_dense_sources,
-            viewport_spot_bounce::source_phase(movie_jitter,temporal),
+            source_phase, repair,
             &self.live_spot.programs.layout,&self.materials.layout,
             self.custom_scene_shader.as_deref().unwrap_or(include_str!("shaders/viewport.wgsl")),&self.instance_buffer,instances);
         if bvh_binding_changed{self.target.rebind_grade(device,&self.grade_layout,&self.grade_buffer);}

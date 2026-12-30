@@ -215,6 +215,45 @@ fn native_classroom_motion_capture() -> Result<()> {
     let instances = [Instance { mesh: &mesh, transform: Mat4::IDENTITY, selected: false }];
     let size = [setup.width, setup.height];
     let mut staging = None;
+    if std::env::var_os("RUST3D_SPOT_SEQUENCE").is_some() {
+        ensure!(probes.is_none() && setup.audit_spot_linear, "requires an unbaked spotlight audit");
+        viewport.set_scene_effects([(&spot, pose), (&sky, Mat4::IDENTITY)]);
+        viewport.apply_editor_show_flags(false, false, false, 0, 5);
+        viewport.display_grade.spot_bounce = 0.25;
+        viewport.display_grade.spot_bounce_dense_sources = true;
+        viewport.fov_deg = setup.frames[0].fov_y_deg;
+        // First save a matched full-size viewport pair for inspection.
+        if std::env::var_os("RUST3D_SPOT_PLATE").is_some() {
+            for (name, mode) in [("lit", ViewMode::Lit), ("bounce", ViewMode::SpotBounce)] {
+                viewport.set_view_mode(mode);
+                viewport.render([800,450], &frames[0], &instances);
+                viewport.read_rgba([800,450], &mut staging, fs::File::create(output.join(format!("{name}.rgba8")))?)?;
+                eprintln!("Saved plate {name}");
+            }
+        }
+        viewport.set_view_mode(ViewMode::Lit);
+        let mut linear = None;
+        for (index, (frame, camera)) in setup.frames.iter().zip(&frames).enumerate() {
+            viewport.fov_deg = frame.fov_y_deg;
+            for (name, full, fixed) in [("legacy",false,true), ("repair",false,false), ("reference",true,false)] {
+                viewport.display_grade.spot_bounce_full_res = full;
+                viewport.legacy_spot_reconstruction = fixed;
+                for i in 0..4 {
+                    viewport.render_movie_sample(size, camera, &instances, Some((i,4)));
+                }
+                let accum = viewport.temporal_target.as_ref().context("missing shutter")?;
+                viewport.read_capture(size, &accum.texture, 8, &mut linear,
+                    fs::File::create(output.join(format!("{index:04}-{name}.rgba16f")))?)?;
+                viewport.read_rgba(size, &mut staging,
+                    fs::File::create(output.join(format!("{index:04}-{name}.rgba8")))?)?;
+            }
+            eprintln!("Matched spotlight sequence frame {index}");
+        }
+        fs::write(output.join("sequence.json"), serde_json::to_vec(&serde_json::json!({
+            "width": size[0], "height": size[1], "frames": frames.len(), "samples": 4
+        }))?)?;
+        return Ok(());
+    }
     if setup.audit_spot_linear {
         ensure!(!setup.compare_spot_bounce && probes.is_none(), "use a separate unbaked linear audit");
         viewport.set_scene_effects([(&spot, pose), (&sky, Mat4::IDENTITY)]);

@@ -325,3 +325,29 @@ The same shutter is read after display conversion. This is not a raw
 EXR capture (raw excludes the effect). The separate 32× preview is a
 single-sample diagnostic and is not subtracted from movie frames. The
 regular test's >2-code SDR visibility requirement remains unchanged.
+
+## Matched camera-motion residuals
+
+Use the same GLBs as the linear audit and **fresh output folders**.
+Take the two endpoint poses in each spot-bounce JSON and generate eight
+camera positions by linear interpolation of eye and target at i/7, for
+i = 0…7. Append the first pose as a ninth sample, not a duplicate of
+the last. Keep up and FOV unchanged. Use 160×90 with audit_spot_linear
+true and compare_spot_bounce false. Use power input 5 (Playset) or 1800
+(Sponza). Set the three capture paths as above and run:
+
+    RUST3D_SPOT_SEQUENCE=1 cargo test --locked native_classroom_motion_capture -- --ignored --nocapture --test-threads=1
+    python tools/environment-lighting/compare_spot_motion.py <capture>
+
+The flag is checked by presence; unset it after testing. Also set
+RUST3D_SPOT_PLATE for an optional 800×450 matched Lit and 32× inspection
+pair at the first pose. These single viewport images are separate from
+the quantitative four-sample shutter comparison.
+
+The 4-sample movie path renders legacy and repaired half-resolution receiver
+grids plus a full-resolution reference, all using the same dense source
+samples. Report mean absolute error both directly and after differencing
+the per-frame residual against full resolution. This subtracts motion
+shared with the reference; it does not measure aliasing shared by all
+three paths. Replaying the first pose must recover the same RGB in each
+mode. The final return frame does not enter motion scores.

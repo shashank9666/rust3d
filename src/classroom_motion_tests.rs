@@ -74,6 +74,8 @@ struct Match {
     compare_screen_space: bool,
     #[serde(default)]
     compare_spot_bounce: bool,
+    #[serde(default)]
+    audit_spot_linear: bool,
     expect_ssr: Option<bool>,
     #[serde(default)]
     compare_moving_taa: bool,
@@ -213,6 +215,39 @@ fn native_classroom_motion_capture() -> Result<()> {
     let instances = [Instance { mesh: &mesh, transform: Mat4::IDENTITY, selected: false }];
     let size = [setup.width, setup.height];
     let mut staging = None;
+    if setup.audit_spot_linear {
+        ensure!(!setup.compare_spot_bounce && probes.is_none(), "use a separate unbaked linear audit");
+        viewport.set_scene_effects([(&spot, pose), (&sky, Mat4::IDENTITY)]);
+        viewport.apply_editor_show_flags(false, false, false, 0, 5);
+        let mut linear_staging = None;
+        for (index, (frame, camera)) in setup.frames.iter().zip(&frames).enumerate() {
+            viewport.fov_deg = frame.fov_y_deg;
+            for (name, strength, dense) in [("off", 0., false), ("standard", 0.25, false), ("dense", 0.25, true)] {
+                viewport.display_grade.spot_bounce = strength;
+                viewport.display_grade.spot_bounce_dense_sources = dense;
+                let path = |suffix: &str| output.join(format!("{index:04}-{name}.{suffix}"));
+                viewport.set_view_mode(ViewMode::SpotBounce);
+                viewport.render(size, camera, &instances);
+                viewport.read_rgba(size, &mut staging, fs::File::create(path("inspect.rgba8"))?)?;
+                viewport.set_view_mode(ViewMode::Lit);
+                for i in 0..4 {
+                    viewport.render_movie_sample(size, camera, &instances, Some((i,4)));
+                }
+                // Read the actual shutter accumulator. Raw EXR intentionally
+                // excludes these effects; toggling linear_capture would erase them.
+                let accumulation = viewport.temporal_target.as_ref().context("missing shutter samples")?;
+                viewport.read_capture(size, &accumulation.texture, 8, &mut linear_staging,
+                    fs::File::create(path("pregrade.rgba16f"))?)?;
+                viewport.read_rgba(size, &mut staging, fs::File::create(path("movie.rgba8"))?)?;
+            }
+            eprintln!("Captured linear spotlight audit pose {index}");
+        }
+        fs::write(output.join("spot-audit.json"), serde_json::to_vec(&serde_json::json!({
+            "width": size[0], "height": size[1], "frames": frames.len(), "shutter_samples": 4,
+            "power": setup.light.watts, "preview_gain": 32
+        }))?)?;
+        return Ok(());
+    }
     let start = Instant::now();
     // Keep identical scene/camera/bake and disable one contribution at a time.
     // The zero cube keeps the room reflection active (and global fallback off).
@@ -321,7 +356,9 @@ fn native_classroom_motion_capture() -> Result<()> {
             viewport.fov_deg=frame.fov_y_deg;
             let mut captures=Vec::new();
             for (name,strength,samples,full) in [("off",0.,1,false),("full",0.25,1,true),("on",0.25,1,false),
-                ("off-movie",0.,4,false),("full-movie",0.25,4,true),("on-movie",0.25,4,false)]{
+                ("off-movie",0.,4,false),("full-movie",0.25,4,true),("on-movie",0.25,4,false),
+                ("dense",0.25,1,false),("dense-movie",0.25,4,false)]{
+                viewport.display_grade.spot_bounce_dense_sources=name.starts_with("dense");
                 viewport.display_grade.spot_bounce=strength;viewport.display_grade.spot_bounce_full_res=full;
                 // Warm each mode (including upload/compilation), synchronize via
                 // readback, then force another submission for wall-clock timing.
@@ -340,16 +377,17 @@ fn native_classroom_motion_capture() -> Result<()> {
             }
             let changed=|a:usize,b:usize|captures[a].chunks_exact(4).zip(captures[b].chunks_exact(4))
                 .filter(|(x,y)|x[..3].iter().zip(&y[..3]).any(|(u,v)|u.abs_diff(*v)>2)).count();
-            let counts=[changed(0,1),changed(0,2),changed(3,4),changed(3,5)];
-            eprintln!("Spot bounce imported changed pixels full/half preview/full/half movie {counts:?}");
-            if probes.is_some(){ensure!(captures[0]==captures[1]&&captures[0]==captures[2]&&captures[3]==captures[4]&&captures[3]==captures[5],"room bake must not double count spotlight bounce");}
+            let counts=[changed(0,1),changed(0,2),changed(3,4),changed(3,5),changed(0,6),changed(3,7)];
+            eprintln!("Spot bounce imported changed pixels preview full/half, movie full/half, dense preview/movie {counts:?}");
+            if probes.is_some(){ensure!(captures[0]==captures[1]&&captures[0]==captures[2]&&captures[3]==captures[4]&&captures[3]==captures[5]&&captures[0]==captures[6]&&captures[3]==captures[7],"room bake must not double count spotlight bounce");}
             else{ensure!(counts.iter().all(|&n|n>0),"experimental spotlight bounce absent in imported view");}
         }
         if probes.is_none() {
             let first=&setup.frames[0];let last=&setup.frames[1];
             ensure!((first.fov_y_deg-last.fov_y_deg).abs()<0.0001,"fixed FOV required for spot bounce movement test");
             viewport.fov_deg=first.fov_y_deg;
-            for (name,strength,full) in [("off",0.,false),("full",0.25,true),("half",0.25,false)]{
+            for (name,strength,full) in [("off",0.,false),("full",0.25,true),("half",0.25,false),("dense",0.25,false)]{
+                viewport.display_grade.spot_bounce_dense_sources=name=="dense";
                 viewport.display_grade.spot_bounce=strength;viewport.display_grade.spot_bounce_full_res=full;
                 for index in 0..12 {
                     let t=index as f32/11.;

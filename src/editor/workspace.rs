@@ -41,6 +41,7 @@ fn parse_view_mode(input: &str) -> Option<crate::viewport::ViewMode> {
         "shadingmodel" => V::ShadingModel,
         "landscapenormal" => V::LandscapeNormal,
         "actorcolors" => V::ActorColors,
+        "spotbounce" => V::SpotBounce,
         _ => return None,
     })
 }
@@ -53,6 +54,7 @@ fn viewmode_console_only_accepts_native_modes() {
         parse_view_mode("viewmode lit_detaillighting"),
         Some(V::DetailLighting)
     );
+    assert_eq!(parse_view_mode("viewmode spotbounce"), Some(V::SpotBounce));
     assert!(parse_view_mode("viewmode lit extra").is_none());
     assert!(parse_view_mode("viewmode collisionpawn").is_none());
 }
@@ -869,6 +871,8 @@ impl Editor {
             );
         } else if mode == crate::viewport::ViewMode::LightComplexity {
             response.on_hover_text("Counts native direct lights reaching each surface, independent of shadows; not a GPU profiler.");
+        } else if mode == crate::viewport::ViewMode::SpotBounce {
+            response.on_hover_text("Only the experimental spotlight bounce, amplified 32× before grading. Black when disabled, baked, or no eligible spotlight. Does not affect movies.");
         } else if mode == crate::viewport::ViewMode::SceneDepth {
             response.on_hover_text(
                 "Logarithmic view-space depth. Near is white; 256 metres and beyond are black.",
@@ -913,6 +917,7 @@ impl Editor {
                 V::Specular,
                 V::WorldNormal,
                 V::AmbientOcclusion,
+                V::SpotBounce,
                 V::SceneDepth,
                 V::Opacity,
                 V::ShadingModel,

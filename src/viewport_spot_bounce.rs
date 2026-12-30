@@ -24,7 +24,7 @@ impl SpotBounce {
     }
     pub(super) fn prepare(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,
         encoder:&mut wgpu::CommandEncoder,projection:Option<(Mat4,PreviewLight)>,basis:&ViewBasis,
-        exposure:f32,strength:f32,layout:&wgpu::BindGroupLayout,materials:&wgpu::BindGroupLayout,
+        exposure:f32,strength:f32,dense_sources:bool,source_phase:u32,layout:&wgpu::BindGroupLayout,materials:&wgpu::BindGroupLayout,
         source:&str,instance_buffer:&wgpu::Buffer,instances:&[Instance<'_>])->bool {
         let Some((matrix,light))=projection else {
             if std::mem::take(&mut self.active) {queue.write_buffer(&self.params,0,bytemuck::cast_slice(&[[0f32;4];PARAM_VECS]));}return self.bvh.clear_gpu(device);
@@ -43,6 +43,8 @@ impl SpotBounce {
         let world_lamp=Vec3::from_array(light.position_kind[..3].try_into().unwrap());
         let (count,dirty)=self.bvh.prepare(device,queue,instances,world_lamp,view.inverse(),&mut params[13..]);
         params[12][0]=count as f32;
+        params[12][1]=f32::from(dense_sources);
+        params[12][2]=if dense_sources {source_phase as f32} else {0.};
         queue.write_buffer(&self.params,0,bytemuck::cast_slice(&params));
         let keys=||instances.iter().map(|i|(i.mesh.id,i.transform));
         if self.previous==Some(matrix)&&self.casters.iter().copied().eq(keys()){return dirty;}
@@ -72,5 +74,32 @@ impl SpotBounce {
         pass.encode(encoder,&self.target,[0.,0.,EDGE as f32,EDGE as f32],&group,instance_buffer,&draws);
         self.previous=Some(matrix);self.casters.clear();self.casters.extend(keys());
         dirty
+    }
+}
+
+// Repeat the same four strata every output frame. Never advance from
+// wall time, editor TAA history, or a preceding camera cut.
+pub(super) fn source_phase(movie: bool, sample: Option<(usize, usize)>) -> u32 {
+    match sample {
+        Some((index, count)) if movie && matches!(count, 4 | 8 | 16) && index < count => (index % 4) as u32,
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dense_spot_source_phases_are_frame_local() {
+    assert_eq!(source_phase(true, None), 0);
+    assert_eq!(source_phase(true, Some((1, 2))), 0);
+    assert_eq!(source_phase(true, Some((3, 5))), 0);
+    for n in [4, 8, 16] {
+        let mut used = [0; 4];
+        for i in 0..n {
+            assert_eq!(source_phase(false, Some((i, n))), 0);
+            let phase = source_phase(true, Some((i, n)));
+            assert_eq!(phase, (i % 4) as u32);
+            used[phase as usize] += 1;
+        }
+        assert_eq!(used, [n / 4; 4]);
     }
 }

@@ -56,7 +56,22 @@ the default half-resolution gather reconstructs incident light using
 geometry-aware upsampling and conservative edge handling; it leaves
 material texture and the final picture full resolution. Check **Spotlight
 Bounce Full Resolution** for the original full-resolution reference path.
-The same quality choice can be overridden on cameras and volumes.
+**Spotlight Bounce Dense Sources** independently raises the number of
+light-space samples from 16 to 64, reducing misses on narrow reflectors.
+It defaults off and costs extra render time. The preview uses a fixed
+pattern. With 4, 8 or 16 movie samples the pattern cycles through four
+positions within each output frame, without reusing past frames. Other
+counts use the fixed preview pattern. Both quality settings can be
+overridden on cameras and volumes.
+
+Open **Lit → Buffer Visualization → Spotlight Bounce (32×)** or type
+`viewmode spotbounce` to inspect the contribution to the receiver without
+direct light, tone mapping, bloom, or grading. The image is amplified
+32 times in linear space so weak reflections of diffuse light are visible;
+bright values can clip. Black is expected with the effect off, with a room
+bake, or without an eligible spotlight. The view uses a stationary pattern
+with temporal accumulation disabled. Return to **Lit** (Alt+4) to judge the
+real brightness. This diagnostic gain is never applied to movie samples.
 The same spotlight intensity (0–1, default off) is available in camera/volume
 **Global Illumination & Reflections**. It uses one selected shadow-casting
 spotlight with light-space surface capture, so some bounce can come from

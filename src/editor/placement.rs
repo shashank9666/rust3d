@@ -1874,7 +1874,7 @@ fn post_process_fields(
 
     let gi_ssr_labels = [
         "Global Illumination & Reflections", "Screen-Space GI", "GI Radius (px)", "Spotlight Bounce (Experimental)", "Spotlight Bounce Full Resolution",
-        "SSR", "SSR Max Roughness",
+        "Spotlight Bounce Dense Sources", "SSR", "SSR Max Roughness",
     ];
     if matches(&gi_ssr_labels) {
         let mut header = egui::CollapsingHeader::new("Global Illumination & Reflections").default_open(false);
@@ -1887,6 +1887,7 @@ fn post_process_fields(
                 ui.weak("One shadow-casting spotlight, diffuse bounce from light-visible surfaces. Not full GI; use with no baked room lighting.");
             }
             if show("Spotlight Bounce Full Resolution") { changed |= optional_bool(ui, "Spotlight Bounce Full Resolution", &mut post.spot_bounce_full_res, false); }
+            if show("Spotlight Bounce Dense Sources") { changed |= optional_bool(ui, "Spotlight Bounce Dense Sources", &mut post.spot_bounce_dense_sources, false); }
             if show("SSR") { changed |= optional_number(ui, "SSR", &mut post.ssr, 0.5, 0. ..=1., 0.01); }
             if show("SSR Max Roughness") { changed |= optional_number(ui, "SSR Max Roughness", &mut post.ssr_max_roughness, 0.6, 0. ..=1., 0.01); }
         });

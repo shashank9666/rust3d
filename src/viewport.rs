@@ -967,6 +967,7 @@ pub struct DisplayGrade {
     /// Experimental light-space single spotlight diffuse bounce.
     pub spot_bounce: f32,
     pub spot_bounce_full_res: bool,
+    pub spot_bounce_dense_sources: bool,
     /// Auto-exposure adaptation limits in stops around the metered value.
     pub exposure_min_ev: f32,
     pub exposure_max_ev: f32,
@@ -1018,6 +1019,7 @@ impl Default for DisplayGrade {
             gi_radius: 12.,
             spot_bounce: 0.,
             spot_bounce_full_res:false,
+            spot_bounce_dense_sources:false,
             exposure_min_ev: -2.,
             exposure_max_ev: 2.,
             edge_aa: false,
@@ -1900,14 +1902,22 @@ fn spot_trace(pixel:vec2<i32>)->vec4<f32>{
     let range=spot_bounce.direction_range.w;
     let reach=min(range,8.);
     let edge=vec2<i32>(textureDimensions(spot_depth));
-    let stride=edge/4;
+    let grid=select(4,8,spot_bounce.occluders.y>0.5);
+    let stride=edge/grid;
     var bounce=vec3<f32>(0.);
     var support=0.;
-    for(var y=0;y<4;y+=1){for(var x=0;x<4;x+=1){
-        let t=vec2<i32>(x,y)*stride+stride/2;
+    for(var y=0;y<grid;y+=1){for(var x=0;x<grid;x+=1){
+        // One source per cell; stagger both axes, clamping the outer
+        // ring for depth derivatives. No frame-varying jitter.
+        // Four deterministic strata for complete groups of movie samples.
+        // Zero phase preserves the preview for unpaired samples.
+        let frame_phase=i32(spot_bounce.occluders.z);
+        let tile_shift=vec2<i32>(4*(frame_phase%2),4*(frame_phase/2));
+        let phase=(vec2<i32>(7-y,x)+tile_shift)%vec2<i32>(8);
+        let t=clamp(vec2<i32>(x,y)*stride+select(stride/2,phase,grid==8),vec2<i32>(1),edge-2);
         let depth=textureLoad(spot_depth,t,0);
-        let albedo=textureLoad(spot_diffuse,t,0);
-        if !valid_depth(depth)||albedo.a<=0.||max(albedo.r,max(albedo.g,albedo.b))<=0.{continue;}
+        var albedo=textureLoad(spot_diffuse,t,0);
+        if !valid_depth(depth)||albedo.a<=0.||(grid==4&&max(albedo.r,max(albedo.g,albedo.b))<=0.){continue;}
         let p=spot_view_point(t,depth);
         let delta=p-center;let dist=length(delta);
         if dist<0.025||dist>=reach{continue;}
@@ -1939,6 +1949,30 @@ fn spot_trace(pixel:vec2<i32>)->vec4<f32>{
         if dot(n,toward)<0.{n=-n;}
         let outgoing=max(dot(n,-dir),0.);let incident=max(dot(n,toward),0.);
         if outgoing<=0.||incident<=0.{continue;}
+
+        // Filter source reflectance within the reconstructed light-space
+        // patch only. Do not cross a depth break or a masked hole.
+        if grid==8 {
+            var value=albedo.rgb;
+            var hits=1.;
+            for(var k=0;k<4;k+=1){
+                var offset=vec2<i32>(1,3);
+                if k==1{offset=vec2<i32>(-3,1);}
+                if k==2{offset=vec2<i32>(-1,-3);}
+                if k==3{offset=vec2<i32>(3,-1);}
+                let tap=t+offset;
+                if any(tap<vec2<i32>(0))||any(tap>=edge){continue;}
+                let zd=textureLoad(spot_depth,tap,0);
+                if !valid_depth(zd){continue;}
+                let point=spot_view_point(tap,zd);
+                if abs(dot(n,point-p))>max(0.0005,footprint*0.15) || length(point-p)>footprint*5.{continue;}
+                let surface=textureLoad(spot_diffuse,tap,0);
+                if surface.a<=0.{continue;}
+                value+=surface.rgb;hits+=1.;
+            }
+            albedo=vec4<f32>(value/hits,albedo.a);
+            if max(albedo.r,max(albedo.g,albedo.b))<=0.{continue;}
+        }
         let face=dot(-toward,spot_bounce.direction_range.xyz);
         let outer=spot_bounce.color_outer.w;let inner=spot_bounce.params.x;
         var cone=0.;
@@ -2162,9 +2196,15 @@ fn display_pixel(pixel: vec2<i32>) -> vec2<i32> {
 
 @fragment
 fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = display_pixel(vec2<i32>(p.xy));
-    let lit = ssgi(pixel, spatial_edge(pixel, scene_with_focus(pixel)));
-    let base = ssr(pixel, spot_indirect(pixel,lit));
+    // Negative highlights.w is the viewport-only inspection mode.
+    // Isolate before adding to the beauty signal, avoiding cancellation.
+    let inspect = display.highlights.w < 0.;
+    let pixel = select(display_pixel(vec2<i32>(p.xy)), vec2<i32>(p.xy), inspect);
+    var lit = vec3<f32>(0.);
+    if !inspect { lit = ssgi(pixel, spatial_edge(pixel, scene_with_focus(pixel))); }
+    let bounced = spot_indirect(pixel,lit);
+    if inspect { return vec4<f32>(bounced*32.,1.); }
+    let base = ssr(pixel, bounced);
     return apply_grade(with_depth_outline(pixel, base) + bloom_light(pixel) + lens_ghosts(pixel), vec2<f32>(pixel) + 0.5);
 }
 
@@ -2663,6 +2703,7 @@ pub enum ViewMode {
     ShadingModel = 15,
     LandscapeNormal = 16,
     ActorColors = 17,
+    SpotBounce = 18,
 }
 impl ViewMode {
     pub fn label(self) -> &'static str {
@@ -2686,6 +2727,7 @@ impl ViewMode {
             ShadingModel => "Shading Model",
             LandscapeNormal => "Landscape Normal",
             ActorColors => "Actor Colors",
+            SpotBounce => "Spotlight Bounce (32×)",
         }
     }
     fn diagnostic(self) -> bool {
@@ -3428,6 +3470,7 @@ pub struct Viewport {
     velocity_blur: Option<viewport_velocity_blur::VelocityBlur>,
     last_used_velocity_blur: bool,
     last_grade: Option<DisplayGrade>,
+    last_spot_inspection: bool,
     /// Bumped by [`Viewport::set_color_lut`] so cached frames are invalidated.
     lut_revision: u64,
     last_lut_revision: u64,
@@ -4153,6 +4196,7 @@ impl Viewport {
             velocity_blur: None,
             last_used_velocity_blur: false,
             last_grade: None,
+            last_spot_inspection: false,
             lut_revision: 0,
             last_lut_revision: 0,
             finish_frame: 0,
@@ -4876,7 +4920,11 @@ impl Viewport {
         debug_assert!(temporal.is_none_or(|(i, count)| count >= 2 && i < count));
         let size = self.drawable_size(size);
         let config = self.view_config();
-        let mode = self.active_view_mode();
+        // Inspect the actual Lit receiver and its active light, not the
+        // diagnostic geometry shader. Never apply the gain to an export.
+        let requested = self.active_view_mode();
+        let inspect_spot = requested == ViewMode::SpotBounce && !movie_jitter && temporal.is_none();
+        let mode = if requested == ViewMode::SpotBounce { ViewMode::Lit } else { requested };
         let grade = if mode.diagnostic() {
             DisplayGrade::default()
         } else {
@@ -4968,6 +5016,7 @@ impl Viewport {
         let static_view = size == self.target.size
             && self.previous_msaa4 == msaa
             && self.last_view == Some(view)
+            && self.last_spot_inspection == inspect_spot
             && self.last_grade == Some(grade)
             && self.last_lut_revision == self.lut_revision
             && (grade.film_grain == 0. || self.last_finish_frame == self.finish_frame)
@@ -4986,7 +5035,7 @@ impl Viewport {
                 previous == self.scene_effects
             });
         let motion = motion.filter(|_| temporal.is_none() && !mode.diagnostic());
-        let temporal_enabled=motion.is_none() && self.temporal_aa && self.texture.is_some() && temporal.is_none();
+        let temporal_enabled=!inspect_spot && motion.is_none() && self.temporal_aa && self.texture.is_some() && temporal.is_none();
         let limits=device.limits();
         // Extra instancing rows are bounded by Plan::MAX_EXTRA_RECORDS.
         let row_count=instances.len().saturating_add(16_385).checked_next_power_of_two();
@@ -5293,7 +5342,8 @@ impl Viewport {
             instances,
         );
         let bvh_binding_changed=self.target.spot.prepare(device,queue,&mut encoder,spot_projection.filter(|_|spot_bounce_enabled)
-            .map(|(slot,matrix)|(matrix,self.scene_effects.lights[slot])),&basis,exposure,grade.spot_bounce.clamp(0.,1.),
+            .map(|(slot,matrix)|(matrix,self.scene_effects.lights[slot])),&basis,exposure,grade.spot_bounce.clamp(0.,1.),grade.spot_bounce_dense_sources,
+            viewport_spot_bounce::source_phase(movie_jitter,temporal),
             &self.live_spot.programs.layout,&self.materials.layout,
             self.custom_scene_shader.as_deref().unwrap_or(include_str!("shaders/viewport.wgsl")),&self.instance_buffer,instances);
         if bvh_binding_changed{self.target.rebind_grade(device,&self.grade_layout,&self.grade_buffer);}
@@ -5591,7 +5641,7 @@ impl Viewport {
             [grade.film_toe, grade.film_shoulder, grade.film_black_clip, grade.film_white_clip],
             [grade.shadows[0], grade.shadows[1], grade.shadows[2], self.custom_lut.map_or(0.0, |size| size as f32)],
             [grade.midtones[0], grade.midtones[1], grade.midtones[2], f32::from(ortho)],
-            [grade.highlights[0], grade.highlights[1], grade.highlights[2], f32::from(linear_capture)],
+            [grade.highlights[0], grade.highlights[1], grade.highlights[2], if inspect_spot { -1. } else { f32::from(linear_capture) }],
             [gi_strength, grade.gi_radius, grade.exposure_min_ev, grade.exposure_max_ev],
             [grade.chromatic_aberration_start, grade.lens_dirt, grade.pixelation, grade.outline],
             // Inverse projection scales at unit depth (perspective) or
@@ -5706,6 +5756,7 @@ impl Viewport {
         }
         self.work = work;
         self.last_grade = Some(grade);
+        self.last_spot_inspection = inspect_spot;
         self.last_lut_revision = self.lut_revision;
         self.last_finish_frame = self.finish_frame;
         self.last_focus_blur = self.focus_blur;
@@ -9216,6 +9267,51 @@ mod tests {
         eprintln!("Thin foreground depth edge: peak SDR difference {edge_peak}, sum {edge_sum}, black pixels exact {checked}");
         assert!(edge_peak<=8,"depth-aware reconstruction must not smear indirect light across thin foreground");
 
+        // A narrow moving strip can sit entirely between the old 4x4 source
+        // rows. Its direct contribution stays outside the camera frustum.
+        v.display_grade.spot_bounce_dense_sources = true;
+        v.set_view_mode(ViewMode::SpotBounce);
+        let invisible = capture(&mut v,&red,None,8.,0.,1,false)?;
+        assert!(invisible.chunks_exact(4).all(|p| p[..3] == [0;3]));
+        let isolated = capture(&mut v,&red,None,8.,1.,1,false)?;
+        let channels = difference(&invisible,&isolated);
+        assert!(channels[0] > 500 && channels[1..] == [0,0]);
+        let export = capture(&mut v,&red,None,8.,1.,4,false)?;
+        let _ = capture(&mut v,&red,None,8.,1.,1,false)?;
+        v.set_view_mode(ViewMode::Lit);
+        let restored = capture(&mut v,&red,None,8.,1.,1,false)?;
+        assert!(restored != isolated, "inspection reused as beauty");
+        assert!(export == capture(&mut v,&red,None,8.,1.,4,false)?, "inspection leaked into movie");
+        let mut source_sums = [0u64; 2];
+        for y in [0.035, 0.055, 0.075, 0.095] {
+            let strip = v.upload(&quad([
+                [-2.45,y-0.032,0.4], [-2.45,y-0.032,2.35],
+                [-2.45,y+0.032,2.35], [-2.45,y+0.032,0.4],
+            ], [1.,0.,0.], [0.,0.9,0.]));
+            let direct = capture(&mut v,&strip,None,8.,0.,1,false)?;
+            for (i, sum) in source_sums.iter_mut().enumerate() {
+                v.display_grade.spot_bounce_dense_sources = i == 1;
+                let lit = capture(&mut v,&strip,None,8.,1.,1,false)?;
+                *sum += difference(&direct,&lit)[1];
+            }
+        }
+        eprintln!("Narrow green source sums (standard, dense): {source_sums:?}");
+        assert!(source_sums[1] > source_sums[0], "missed off-camera narrow source");
+        for full in [false, true] {
+            v.display_grade.spot_bounce_full_res = full;
+            let off = capture(&mut v,&red,None,8.,0.,4,false)?;
+            let on = capture(&mut v,&red,None,8.,1.,4,false)?;
+            let blocked = capture(&mut v,&red,Some(&dense),8.,1.,4,false)?;
+            let blocked_off = capture(&mut v,&red,Some(&dense),8.,0.,4,false)?;
+            let open = difference(&off,&on)[0];
+            assert!(open > 500 && difference(&blocked_off,&blocked)[0]*10 < open);
+            assert!(off == capture(&mut v,&black,None,8.,1.,4,false)?, "black source added light");
+            assert!(on == capture(&mut v,&red,None,8.,1.,4,false)?, "dense movie retained history");
+            v.display_grade.spot_bounce_dense_sources = false;
+            assert!(off == capture(&mut v,&red,None,8.,0.,4,false)?, "disabled bounce changed direct light");
+            v.display_grade.spot_bounce_dense_sources = true;
+        }
+        v.display_grade.spot_bounce_full_res = false;
         let off=capture(&mut v,&red,None,8.,0.,4,true)?;
         let on=capture(&mut v,&red,None,8.,1.,4,true)?;
         assert_eq!(off,on,"raw scene-linear export excludes this display effect");

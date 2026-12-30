@@ -291,3 +291,37 @@ Final high-detail comparison: 10,208 -> 4,736 mask errors. The real-scene
 overall fixed-gain reference error was mixed (Classroom 13.0085 -> 13.2280;
 Sponza 17.4330 -> 17.4292), so high detail is opt-in, not the 32px default.
 [Recorded results](reflection-resolution-results.json).
+
+## Dense spotlight sources and dim-light diagnostics
+
+Use the Sponza GLB above with `spot-bounce-sponza.json` or the original
+[Khronos PlaysetLightTest GLB](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/PlaysetLightTest)
+(SHA-256 `69bce5a89553139d0cb804213929009689178e977ec3839f7bf08d235d612371`)
+with `spot-bounce-playset.json`. Mesh import reports embedded lights; the
+test uses its own single spotlight rather than the embedded lights.
+
+Set RUST3D_CLASSROOM_GLB, RUST3D_CLASSROOM_MATCH and RUST3D_CLASSROOM_OUT
+to absolute paths; use a fresh output folder for each test. The two
+capture modes below have distinct purposes.
+
+    cargo test --locked native_classroom_motion_capture -- --ignored --nocapture --test-threads=1
+    python tools/environment-lighting/compare_spot_sources.py <capture> [--baseline <previous>]
+
+For the regular `compare_spot_bounce` mode, the optional baseline must use
+the same inputs, resolution and backend. It checks every legacy output,
+including the 12-pose sequences. Absolute second differences include
+parallax and cannot by themselves establish image quality.
+
+For a **linear audit**, copy the JSON, use 160×90, set
+`compare_spot_bounce` to false and `audit_spot_linear` to true. Set
+`light.watts` to 5 for dim Playset, 50 for bright Playset and 550 for
+dim Sponza. Run the same cargo command for each, then:
+
+    python tools/environment-lighting/compare_spot_linear.py <capture>
+
+This compares four-sample RGBA16F shutter accumulators at strength 0, 0.25
+and 0.25 dense. Each pixel is divided by its accumulated sample weight.
+The same shutter is read after display conversion. This is not a raw
+EXR capture (raw excludes the effect). The separate 32× preview is a
+single-sample diagnostic and is not subtracted from movie frames. The
+regular test's >2-code SDR visibility requirement remains unchanged.

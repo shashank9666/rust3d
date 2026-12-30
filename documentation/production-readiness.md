@@ -1207,3 +1207,61 @@ stability and matched offline lighting before claiming a visual improvement.
 Remaining production gaps include dynamic multi-light transport, masked and
 deformed occluders, offscreen reflections and temporal reuse. See the
 [matched measurements](../tools/environment-lighting/spot-sah-results.json).
+
+### RN-03 follow-up: optional dense light-space sources
+
+The 4×4 light-space grid can miss a narrow off-camera reflector.
+**Spotlight Bounce Dense Sources** uses an 8×8 staggered pattern and
+averages reflectance over the centre and up to four taps subject to alpha,
+depth, distance and local plane checks. It reuses the 64×64 light capture
+and per-ray BVH budget. This can cost four times as many visibility rays
+plus extra texture fetches. The default remains off. 4/8/16-sample movies
+repeat four strata inside each output frame; no feedback across cuts.
+
+Previous Linux software Vulkan comparison (Mesa 25.0.7, 160×90, 4× MSAA,
+0.25 strength, two preview/movie poses, twelve moving preview poses per
+scene): standard -> dense affected 163 -> 3,642 Sponza and 108 -> 133
+Playset pixels by more than two SDR codes in the first preview. In
+the earlier dense implementation all 50 legacy Sponza outputs matched
+d5c346c. Absolute RGB second-difference sums of the bounce increment
+rose 140,952 -> 402,314 and 15,646 -> 27,521 respectively while total
+absolute increments rose 109,364 -> 673,078 and 19,357 -> 28,201.
+These numbers include parallax and changes in coverage; they do not
+prove a reduction in flicker. The bright Playset fixture clips highlights;
+at one tenth power it failed the original >2-code movie check. Do not
+increase light intensity just to satisfy a display-space threshold.
+See [the capture guide](../tools/environment-lighting/README.md#dense-spotlight-sources-and-dim-light-diagnostics).
+
+### Separate the spotlight signal from display conversion
+
+The editor now has a **Spotlight Bounce (32×)** buffer view. The shader
+uses the active Lit geometry and receiver response with a zero base, then
+applies a fixed gain without grading; this is not the finished picture.
+Static viewport reuse distinguishes inspection from Lit. Movie readbacks
+from the controlled test matched with or without inspection. The narrow
+strip witness retained 0 vs 15,548 summed green codes. The new audit
+compares the linear shutter buffer before tone mapping with the same
+shutter's SDR output. Neither capture changes light intensity. See
+[Epic's before-tonemapping reference](https://dev.epicgames.com/documentation/en-us/unreal-engine/post-process-materials-in-unreal-engine).
+
+Cloud software Vulkan, 160×90, 4× MSAA, four accumulated samples, strength
+0.25. Counts below are pixels with positive RGB change in the half-float
+shutter buffer, then pixels with a change in the delivered sRGB frame:
+
+| Scene and spotlight power input | Pose | Standard linear / SDR | Dense linear / SDR |
+|---|---:|---:|---:|
+| Playset 5 | 0 | 346 / 148 | 664 / 217 |
+| Playset 5 | 1 | 335 / 131 | 710 / 224 |
+| Sponza 550 | 0 | 8,993 / 1,166 | 11,740 / 5,146 |
+| Sponza 550 | 1 | 8,605 / 1,055 | 11,816 / 4,722 |
+| Playset 50 | 0 | 389 / 281 | 1,197 / 360 |
+| Playset 50 | 1 | 378 / 276 | 1,232 / 358 |
+
+Dim Playset dense pose 0: 447 of 664 positive linear changes landed on
+the same SDR code. None exceeded two codes; the original visibility test
+therefore still fails even though bounce is present. The display path
+includes grading and quantization. This A/B cannot isolate either one,
+or count light below half-float precision. No global gain or threshold
+adjustment. Next: evaluate low-signal temporal stability on moving shots
+before choosing a display treatment. Hardware timing and matched offline
+accuracy remain open.

@@ -399,3 +399,15 @@ Native Details click, cache-key invalidation and save/reopen passed.
 
 RN-02/RN-03 stay open: this is static low-resolution probe transport,
 not per-pixel GI, dynamic updates, or full offline-reference equivalence.
+
+The matched Cycles comparison was completed on Quadro P1000 Vulkan (582.99),
+with the exact shared GLBs, two camera views each, 480x270 / 4x MSAA,
+fixed gains across bake variants and a Blender Cycles CPU 96 spp four-diffuse-
+bounce OIDN reference. Mean absolute displayed RGB-code error fell from
+11.1957 to 11.0747 in Sponza (1.08%) and from 13.3394 to 12.9908 in Classroom
+(2.61%). The debug CPU bake times were 69.08 s -> 210.12 s (Sponza) and
+42.32 s -> 109.23 s (Classroom). This is a modest measured improvement,
+not proof of physically identical light transport. Keep the feature
+experimental because coarse probe spatial resolution and approximate
+material/light sampling remain.
+[Matched environment data](../tools/environment-lighting/extended-bounce-results.json).

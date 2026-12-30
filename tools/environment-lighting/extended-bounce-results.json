@@ -1,0 +1,117 @@
+{
+  "note": "Matched geometry and camera, fixed gains before A/B. Lighting and BRDF approximations differ; error is not absolute physical calibration.",
+  "reference": "Blender Cycles CPU 96 spp, OIDN, four diffuse bounces, max five total",
+  "cases": [
+    {
+      "case": "Sponza",
+      "asset_sha256": "581b0eb4817fb92223412f1be15a39557c115d6555c099ce7f114885fce7f5bd",
+      "render": {
+        "aa": "4x MSAA",
+        "adapter": "Quadro P1000",
+        "base_color_maps": 0,
+        "capture_elapsed_s": 1.4170672,
+        "compare_extended_bounces": true,
+        "compare_soft_blockers": false,
+        "compare_spot_filter": false,
+        "compare_visibility": false,
+        "direct_light": "spot inverse square",
+        "fps": 16.0,
+        "frames": 2,
+        "height": 270,
+        "isolated_lighting": false,
+        "materials": 22,
+        "motion_blur": false,
+        "normal_maps": 0,
+        "notes": "Rust3D intensity is relative; division by 4pi is an approximation, not photometric calibration.",
+        "probe_visibility_disabled": true,
+        "rust3d_baked_room_sky_strength": 0.10999999940395355,
+        "rust3d_constant_fill": 0.10999999940395355,
+        "rust3d_inner_cone_deg": 15.0,
+        "rust3d_relative_power": 437.67608642578125,
+        "rust3d_spatial_diffuse": true,
+        "shadow_tier": "Cinematic",
+        "triangles": 227326,
+        "width": 480
+      },
+      "native_gain": 0.62,
+      "cycles_gain": 1.841397,
+      "calibration": {
+        "method": "previous fixed Sponza direct-floor registration"
+      },
+      "frames": [
+        {
+          "frame": 0,
+          "changed_pixels": 129507,
+          "mean_linear_rgb_increase": 0.0005152933299541473,
+          "mean_abs_linear_rgb_difference": 0.0005152933299541473,
+          "two_surface_mean_abs_rgb8": 11.171458333333334,
+          "four_surface_mean_abs_rgb8": 11.056352880658435
+        },
+        {
+          "frame": 1,
+          "changed_pixels": 129528,
+          "mean_linear_rgb_increase": 0.0005198796861805022,
+          "mean_abs_linear_rgb_difference": 0.0005198796861805022,
+          "two_surface_mean_abs_rgb8": 11.219953703703704,
+          "four_surface_mean_abs_rgb8": 11.093132716049382
+        }
+      ]
+    },
+    {
+      "case": "Classroom",
+      "asset_sha256": "624c0cd5846a21b528f337e4f833bc18f22759e2a59b10e7060434cf8a153227",
+      "render": {
+        "aa": "4x MSAA",
+        "adapter": "Quadro P1000",
+        "base_color_maps": 42,
+        "capture_elapsed_s": 1.3931366,
+        "compare_extended_bounces": true,
+        "compare_soft_blockers": false,
+        "compare_spot_filter": false,
+        "compare_visibility": false,
+        "direct_light": "spot inverse square",
+        "fps": 16.0,
+        "frames": 2,
+        "height": 270,
+        "isolated_lighting": false,
+        "materials": 76,
+        "motion_blur": false,
+        "normal_maps": 0,
+        "notes": "Rust3D intensity is relative; division by 4pi is an approximation, not photometric calibration.",
+        "probe_visibility_disabled": true,
+        "rust3d_baked_room_sky_strength": 0.1599999964237213,
+        "rust3d_constant_fill": 0.1599999964237213,
+        "rust3d_inner_cone_deg": null,
+        "rust3d_relative_power": 67.6408462524414,
+        "rust3d_spatial_diffuse": true,
+        "shadow_tier": "Cinematic",
+        "triangles": 606026,
+        "width": 480
+      },
+      "native_gain": 0.22422941029071808,
+      "cycles_gain": 1.0,
+      "calibration": {
+        "method": "median luminance ratio on common 80-98 percentile direct-only pixels",
+        "pixels": 18682
+      },
+      "frames": [
+        {
+          "frame": 0,
+          "changed_pixels": 129596,
+          "mean_linear_rgb_increase": 0.007557176984846592,
+          "mean_abs_linear_rgb_difference": 0.007557176984846592,
+          "two_surface_mean_abs_rgb8": 13.254341563786008,
+          "four_surface_mean_abs_rgb8": 12.980756172839506
+        },
+        {
+          "frame": 1,
+          "changed_pixels": 129599,
+          "mean_linear_rgb_increase": 0.008115912787616253,
+          "mean_abs_linear_rgb_difference": 0.008115912787616253,
+          "two_surface_mean_abs_rgb8": 13.424495884773663,
+          "four_surface_mean_abs_rgb8": 13.000789609053498
+        }
+      ]
+    }
+  ]
+}

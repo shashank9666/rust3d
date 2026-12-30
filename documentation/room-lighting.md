@@ -119,3 +119,31 @@ an unrelated HDRI no longer changes its reflection coefficient. No rebake
 or scene setting change is required for this shader correction.
 The constant-light furnace passed on Quadro P1000, but room reflection
 parallax and sparse-capture resolution still approximate the scene.
+
+## Experimental depth-corrected reflections
+
+Enable **Details > Room Lighting > Depth-Corrected Reflections (Experimental)**,
+then rebuild the room lighting. The centre capture records radial first-hit
+distance from the same static, opaque/masked geometry that supplies the
+reflection color. The glossy shader searches for the reflected ray's
+crossing of this captured depth shell, rather than assuming all reflected
+objects are on the Bounds Volume faces. This can retain an off-camera
+object's local parallax on a floor or wall mirror.
+
+The correction is strongest below roughness 0.18, fades to box projection
+by roughness 0.45, and falls back to box projection when the receiver is
+behind the captured shell or the hit has inconsistent depth. It uses
+24 bounded steps and up to five refinement steps, with a nearest depth
+sampler (no blending depth silhouettes). No new render target, cube
+texture or GPU pass is required. The existing level-zero HDR cube alpha
+stores normalized radial distance. The version-five derived cache includes
+an explicit depth flag and previous optional fields; older versions still
+load and disabled projects keep their original cache keys and format.
+The setting applies to both editor and headless baking.
+
+This is one static, low-resolution depth capture, not dynamic or multi-view
+ray tracing. Objects hidden from the capture and moving reflectors still
+cannot be recovered reliably; grazing/silhouette hits, very small blockers,
+and temporal motion need broader validation. Additional glossy shader
+samples have a cost; leave the option disabled when box projection is
+adequate. SSR remains a separate screen-space approximation.

@@ -453,3 +453,46 @@ multiple scattering, translucency, and clearcoat furnace validation remain
 outside this check. RN-11 remains open.
 References: [Fdez-Aguera, multiple-scattering IBL](https://jcgt.org/published/0008/01/03/),
 [Epic physically based materials](https://dev.epicgames.com/documentation/en-us/unreal-engine/physically-based-materials-in-unreal-engine).
+
+### RN-11 follow-up: static depth-corrected probe parallax
+
+Added opt-in radial depth in the centre probe's existing level-zero alpha,
+with a v5 cache depth flag and compatibility for v1-v4. The bounded
+nearest-depth query refines a bracketed ray crossing, rejects discontinuous
+or hidden-shell cases, and falls back to box projection. Fade with
+roughness, no extra render passes or textures. Editor/headless share bake,
+cache-key invalidation, and saved checkbox.
+
+P1000 Vulkan 582.99, 240x135, 4x MSAA: six analytically aligned camera
+positions spanning horizontal and vertical mirrors. Every actual emitting
+card vertex was outside the camera frustum. Identical radiance was used
+in both probe variants; at the predicted reflected source, old box
+projection measured zero red linear radiance, depth correction at least
+1.4226. The rough mirror centre (roughness 0.75) was identical between
+variants. SSR off/on at the offscreen witness both yielded display RGB
+[255, 27, 27], confirming fallback in these two controlled poses.
+Mixed v5 cache round trip, invalid depth rejection and native Details
+toggle/cache invalidation/save-reopen passed.
+
+RN-11 remains open for more complex static occluders, temporal stability,
+actual material-driven screen-space reflections and dynamic reflection
+geometry. The P1000 tests establish specific correctness, not full-scene
+frame-rate guarantees.
+Reference: [Epic reflection captures](https://dev.epicgames.com/documentation/unreal-engine/reflections-captures-in-unreal-engine).
+
+Imported geometry A/B on Quadro P1000 Vulkan, 480x270 / 4x MSAA,
+two registered views, identical single-centre/two-surface probes:
+Classroom changed 9,831 and 12,737 pixels of 129,600, with mean absolute
+display RGB-code error versus the fixed-gain Cycles reference decreasing
+13.1081 -> 13.0085 (0.76%). This is a small measured improvement, not
+physical equivalence; the reference uses different light transport.
+Rough-only Sponza (all material roughness 0.85) was exactly unchanged
+in both captures, confirming the roughness bypass on a real mesh.
+No changes to asset geometry, material settings, lights or exposure.
+Debug CPU centre bakes took 18.88 s (Classroom) and 28.51 s (Sponza).
+The v5 disk format adds at most 1,800 bytes per room relative to v1
+(or four bytes relative to v4) because it includes prior optional slots;
+GPU radiance payload and uniform size are unchanged. Previous 45-case
+white furnace and sealed-room native checks passed; 401 ordinary tests
+passed, zero failures (266 native/external fixtures ignored by default).
+[Recorded real environment result](../tools/environment-lighting/reflection-depth-results.json).

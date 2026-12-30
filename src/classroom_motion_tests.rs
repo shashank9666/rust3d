@@ -41,6 +41,8 @@ struct RoomBake {
     disable_probe_visibility: bool,
     #[serde(default)]
     extended_bounces: bool,
+    #[serde(default)]
+    reflection_depth: bool,
 }
 
 #[derive(Deserialize)]
@@ -64,6 +66,8 @@ struct Match {
     compare_soft_blockers: bool,
     #[serde(default)]
     compare_extended_bounces: bool,
+    #[serde(default)]
+    compare_reflection_depth: bool,
 }
 
 fn sample_camera(frame: &Frame) -> Result<OrbitCamera> {
@@ -164,7 +168,7 @@ fn native_classroom_motion_capture() -> Result<()> {
             &[Vec3::splat(room.sky_strength)],
             &[room.spatial_diffuse],
             room.geometry_aware.unwrap_or(true),
-            room.prior_spatial, &[room.extended_bounces],
+            room.prior_spatial, &[room.extended_bounces], &[room.reflection_depth],
         )?;
         if room.disable_probe_visibility {
             for probe in &mut probes.probes { probe.visibility = None; }
@@ -178,7 +182,7 @@ fn native_classroom_motion_capture() -> Result<()> {
                 &[MeshInput { mesh: &model, world: Mat4::IDENTITY, tint: Vec3::ONE }],
                 &[Light::from_actor(spot, pose).context("Expected a bakeable spotlight")?],
                 &[Vec3::splat(room.sky_strength)], &[room.spatial_diffuse],
-                room.geometry_aware.unwrap_or(true), room.prior_spatial, &[false],
+                room.geometry_aware.unwrap_or(true), room.prior_spatial, &[false], &[room.reflection_depth],
             )?;
             if room.disable_probe_visibility {
                 for probe in &mut legacy.probes { probe.visibility = None; }
@@ -199,12 +203,23 @@ fn native_classroom_motion_capture() -> Result<()> {
     if setup.compare_extended_bounces {
         variants.push(("legacy-transport", spot, Some(legacy_transport.context("Missing legacy room bake")?)));
     }
+    if setup.compare_reflection_depth {
+        use crate::room_light::{Probe, ProbeSet};
+        let original = probes.as_ref().context("Reflection depth comparison requires a room bake")?;
+        ensure!(original.probes.iter().all(|p| p.reflection_depth), "Capture depth before comparing");
+        let previous = ProbeSet { probes: original.probes.iter().map(|p| Probe {
+            bounds: p.bounds, sh: p.sh, spatial: p.spatial.clone(),
+            sample_origins: p.sample_origins, visibility: p.visibility.clone(),
+            reflection_depth: false, mips: p.mips.clone(),
+        }).collect() };
+        variants.push(("box-reflection", spot, Some(std::sync::Arc::new(previous))));
+    }
     if setup.compare_visibility {
         use crate::room_light::{Probe, ProbeSet};
         let original = probes.as_ref().context("Visibility comparison requires a room bake")?;
         let previous = ProbeSet { probes: original.probes.iter().map(|p| Probe {
             bounds: p.bounds, sh: p.sh, spatial: p.spatial.clone(),
-            sample_origins: p.sample_origins, visibility: None, mips: p.mips.clone(),
+            sample_origins: p.sample_origins, visibility: None, reflection_depth: p.reflection_depth, mips: p.mips.clone(),
         }).collect() };
         variants.push(("no-probe-visibility", spot, Some(std::sync::Arc::new(previous))));
     }
@@ -216,6 +231,7 @@ fn native_classroom_motion_capture() -> Result<()> {
                 bounds: p.bounds,
                 sample_origins: p.sample_origins,
                 visibility: p.visibility.clone(),
+                reflection_depth: diffuse && p.reflection_depth,
                 sh: if diffuse { [[0.; 4]; 9] } else { p.sh },
                 spatial: p.spatial.as_ref().map(|s| {
                     if diffuse { Box::new([[[0.; 4]; 9]; 8]) } else { s.clone() }
@@ -299,6 +315,7 @@ fn native_classroom_motion_capture() -> Result<()> {
         "compare_spot_filter": setup.compare_spot_filter,
         "compare_soft_blockers": setup.compare_soft_blockers,
         "compare_extended_bounces": setup.compare_extended_bounces,
+        "compare_reflection_depth": setup.compare_reflection_depth,
         "probe_visibility_disabled": setup.room_bake.as_ref().is_some_and(|r| r.disable_probe_visibility),
         "rust3d_spatial_diffuse": setup.room_bake.as_ref().is_some_and(|r| r.spatial_diffuse),
         "rust3d_baked_room_sky_strength": setup.room_bake.as_ref().map(|r| r.sky_strength),

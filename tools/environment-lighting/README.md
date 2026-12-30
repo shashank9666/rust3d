@@ -223,3 +223,41 @@ not proof of physically identical light transport. Keep the feature
 experimental because coarse probe spatial resolution and approximate
 material/light sampling remain.
 [Recorded numerical results](extended-bounce-results.json).
+
+## Static reflection depth A/B
+
+Run the existing native capture test with `reflection-depth-classroom.json`
+and `reflection-depth-sponza.json` using the documented shared GLBs.
+Both configs capture a single centre probe with two-surface transport and
+depth enabled. The `compare_reflection_depth` flag writes a box-only
+variant from exactly the same radiance and depth data with only the runtime
+depth flag disabled. Use `compare_reflection_depth.py` with the recorded
+Cycles frames and fixed display gains from the four-surface comparison.
+The untextured Sponza conversion has roughness 0.85 everywhere and provides
+a negative control: frames should be byte identical. Classroom exercises
+glossy dielectrics. These comparisons are not ground-truth depth or
+reflection calibrations.
+
+Controlled native verification:
+
+    cargo test --locked depth_corrected_room_probe_recovers_offscreen_reflection -- --ignored --nocapture
+    cargo test --locked depth_room_cache_preserves_mixed_legacy_and_depth_flags -- --nocapture
+
+The first test checks reflection of an analytically located, completely
+offscreen card on two mirror orientations at three camera poses each,
+including the SSR fallback and roughness cutoff.
+
+Imported geometry A/B on Quadro P1000 Vulkan, 480x270 / 4x MSAA,
+two registered views, identical single-centre/two-surface probes:
+Classroom changed 9,831 and 12,737 pixels of 129,600, with mean absolute
+display RGB-code error versus the fixed-gain Cycles reference decreasing
+13.1081 -> 13.0085 (0.76%). This is a small measured improvement, not
+physical equivalence; the reference uses different light transport.
+Rough-only Sponza (all material roughness 0.85) was exactly unchanged
+in both captures, confirming the roughness bypass on a real mesh.
+No changes to asset geometry, material settings, lights or exposure.
+Debug CPU centre bakes took 18.88 s (Classroom) and 28.51 s (Sponza).
+The v5 disk format adds at most 1,800 bytes per room relative to v1
+(or four bytes relative to v4) because it includes prior optional slots;
+GPU radiance payload and uniform size are unchanged.
+[Exact two-environment result](reflection-depth-results.json).

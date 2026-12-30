@@ -3064,6 +3064,7 @@ impl Viewport {
             ];
             camera_entries.extend(crate::room_light::gpu::Gpu::entries());
             camera_entries.extend(crate::environment_probe::Gpu::entries());
+            camera_entries.push(crate::room_light::gpu::Gpu::depth_entry());
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("viewport camera and effects"),
                 entries: &camera_entries,
@@ -3077,7 +3078,7 @@ impl Viewport {
             live_buffer.as_entire_binding(), wgpu::BindingResource::TextureView(&live_view),
             spot_buffer.as_entire_binding(), wgpu::BindingResource::TextureView(&spot_view),
             wgpu::BindingResource::TextureView(&contact_view),
-        ].into_iter().chain(room_light.resources()).chain(environment.bindings()));
+        ].into_iter().chain(room_light.resources()).chain(environment.bindings()).chain(std::iter::once(room_light.depth_resource())));
         let layout = seed.is_none().then(|| device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("viewport pipeline layout"),
             bind_group_layouts: &[&camera_layout],
@@ -3931,7 +3932,7 @@ impl Viewport {
             self.live_sun.buffer.as_entire_binding(), wgpu::BindingResource::TextureView(&self.live_sun.view),
             self.live_spot.buffer.as_entire_binding(), wgpu::BindingResource::TextureView(&self.live_spot.view),
             wgpu::BindingResource::TextureView(&self.contact_depth.view),
-                ].into_iter().chain(self.room_light.resources()).chain(self.environment.bindings()))
+                ].into_iter().chain(self.room_light.resources()).chain(self.environment.bindings()).chain(std::iter::once(self.room_light.depth_resource())))
     }
 
     pub(crate) fn set_baked_shadow(

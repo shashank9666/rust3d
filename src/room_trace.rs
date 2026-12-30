@@ -565,7 +565,7 @@ pub(crate) fn bake_with_sky(
     lights: &[Light],
     room_sky: &[Vec3],
 ) -> Result<ProbeSet> {
-    bake_spatial(bounds, inputs, lights, room_sky, &[], &[])
+    bake_spatial(bounds, inputs, lights, room_sky, &[], &[], &[])
 }
 
 pub(crate) fn bake_spatial(
@@ -575,8 +575,9 @@ pub(crate) fn bake_spatial(
     room_sky: &[Vec3],
     spatial_rooms: &[bool],
     extended_rooms: &[bool],
+    depth_rooms: &[bool],
 ) -> Result<ProbeSet> {
-    bake_impl(bounds, inputs, lights, SECONDARY_RAYS, room_sky, spatial_rooms, extended_rooms,
+    bake_impl(bounds, inputs, lights, SECONDARY_RAYS, room_sky, spatial_rooms, extended_rooms, depth_rooms,
         Placement::GeometryAware, &mut PlacementAudit::default())
 }
 
@@ -590,12 +591,13 @@ pub(crate) fn bake_spatial_comparison(
     geometry_aware: bool,
     prior_spatial: bool,
     extended_rooms: &[bool],
+    depth_rooms: &[bool],
 ) -> Result<(ProbeSet, PlacementAudit)> {
     let mut audit = PlacementAudit::default();
     let placement = if !geometry_aware { Placement::Fixed } else if prior_spatial {
         Placement::PriorGeometryAware
     } else { Placement::GeometryAware };
-    let probes = bake_impl(bounds, inputs, lights, SECONDARY_RAYS, room_sky, spatial_rooms, extended_rooms,
+    let probes = bake_impl(bounds, inputs, lights, SECONDARY_RAYS, room_sky, spatial_rooms, extended_rooms, depth_rooms,
         placement, &mut audit)?;
     Ok((probes, audit))
 }
@@ -607,7 +609,7 @@ pub(super) fn bake_with_secondary_rays(
     lights: &[Light],
     secondary_rays: u32,
 ) -> Result<ProbeSet> {
-    bake_impl(bounds, inputs, lights, secondary_rays, &[], &[], &[],
+    bake_impl(bounds, inputs, lights, secondary_rays, &[], &[], &[], &[],
         Placement::GeometryAware, &mut PlacementAudit::default())
 }
 
@@ -619,9 +621,12 @@ fn bake_impl(
     room_sky: &[Vec3],
     spatial_rooms: &[bool],
     extended_rooms: &[bool],
+    depth_rooms: &[bool],
     placement: Placement,
     audit: &mut PlacementAudit,
 ) -> Result<ProbeSet> {
+    ensure!(depth_rooms.is_empty() || depth_rooms.len() == bounds.len(),
+        "Invalid per-room reflection depth flags");
     ensure!(extended_rooms.is_empty() || extended_rooms.len() == bounds.len(),
         "Invalid per-room extended bounce flags");
     ensure!(spatial_rooms.is_empty() || spatial_rooms.len() == bounds.len(),
@@ -694,18 +699,29 @@ fn bake_impl(
         .map(|(i, &bounds)| {
             let sky = room_sky.get(i).copied().unwrap_or(Vec3::ZERO);
             let extended = extended_rooms.get(i).copied().unwrap_or(false);
-            let capture = |edge, origin| Cube::capture(edge, |ray| {
+            let reflection_depth = depth_rooms.get(i).copied().unwrap_or(false);
+            let distance_scale = bounds.half.length() + 0.01;
+            let evaluate = |origin, ray| {
                 let Some((p, n, color, glow)) = surface_hit(&bvh, bounds, origin, ray) else {
-                    return escaped_sky(&bvh, origin, ray, sky);
+                    return (escaped_sky(&bvh, origin, ray, sky), 1.);
                 };
+                // Keep miss=1 distinct after binary16 rounding; normalize so
+                // very large rooms cannot overflow the existing cube payload.
+                let depth = (p.distance(origin) / distance_scale).clamp(0.000001, 0.999);
                 if color == Vec3::ZERO {
-                    return glow;
+                    return (glow, depth);
                 }
                 let irradiance = direct(&bvh, lights, p, n);
                 let indirect = secondary_gather(&bvh, bounds, lights, p, n, secondary_rays, sky, extended);
-                glow + color * (irradiance + indirect)
+                (glow + color * (irradiance + indirect), depth)
+            };
+            let mut distances = Vec::new();
+            let cap = Cube::capture(EDGE, |ray| {
+                let (rgb, depth) = evaluate(bounds.centre, ray);
+                if reflection_depth { distances.push(super::cube::to_f16(depth)); }
+                rgb
             });
-            let cap = capture(EDGE, bounds.centre);
+            let capture = |edge, origin| Cube::capture(edge, |ray| evaluate(origin, ray).0);
             let sh = cap.diffuse();
             let mut origins = [[0.; 4]; 8];
             let spatial = spatial_rooms.get(i).copied().unwrap_or(false).then(|| {
@@ -744,7 +760,14 @@ fn bake_impl(
             let sample_origins = (spatial.is_some() && matches!(placement, Placement::GeometryAware))
                 .then_some(origins);
             let visibility = sample_origins.as_ref().map(|o| visibility_grid(&bvh, bounds, o));
-            Probe { bounds, sh, spatial, sample_origins, visibility, mips: cap.mips() }
+            let mut mips = cap.mips();
+            if reflection_depth {
+                debug_assert_eq!(mips[0].1.len() / 4, distances.len());
+                for (rgba, distance) in mips[0].1.chunks_exact_mut(4).zip(distances) {
+                    rgba[3] = distance;
+                }
+            }
+            Probe { bounds, sh, spatial, sample_origins, visibility, reflection_depth, mips }
         })
         .collect();
     let set = ProbeSet { probes };

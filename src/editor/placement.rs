@@ -1330,6 +1330,11 @@ impl Editor {
                     let sky_control = ui.checkbox(&mut volume.room_sky, "Bake Skylight Through Openings")
                         .on_hover_text("Uses visible Static Sky Lights. Solid geometry blocks the sky; rebuild room lighting after changes.");
                     changed |= sky_control.changed();
+                    let reflection_control = ui.checkbox(&mut volume.room_reflection_depth, "Depth-Corrected Reflections (Experimental)")
+                        .on_hover_text("Records static probe hit distances for improved glossy parallax, including off-screen objects. Rebuild room lighting.");
+                    changed |= reflection_control.changed();
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-room-reflection-depth"), reflection_control.rect));
                     let extended_control = ui.checkbox(&mut volume.room_extended_bounces, "Extended Diffuse Bounces (Experimental)")
                         .on_hover_text("Allows up to four surface reflections instead of two. Longer CPU bake; no added GPU passes. Rebuild room lighting.");
                     changed |= extended_control.changed();

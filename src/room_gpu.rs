@@ -25,6 +25,7 @@ pub(crate) struct Gpu {
     uniform: wgpu::Buffer,
     cube: wgpu::TextureView,
     sampler: wgpu::Sampler,
+    depth_sampler: wgpu::Sampler,
     active: Option<Arc<ProbeSet>>,
 }
 
@@ -42,6 +43,10 @@ impl Gpu {
                 min_filter: wgpu::FilterMode::Linear,
                 mag_filter: wgpu::FilterMode::Linear,
                 mipmap_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            }),
+            depth_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("Nearest static reflection depth"),
                 ..Default::default()
             }),
             active: None,
@@ -77,6 +82,17 @@ impl Gpu {
         ]
     }
 
+    pub(crate) fn depth_entry() -> wgpu::BindGroupLayoutEntry {
+        wgpu::BindGroupLayoutEntry {
+            binding: 16, visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering), count: None,
+        }
+    }
+
+    pub(crate) fn depth_resource(&self) -> wgpu::BindingResource<'_> {
+        wgpu::BindingResource::Sampler(&self.depth_sampler)
+    }
+
     pub(crate) fn resources(&self) -> [wgpu::BindingResource<'_>; 3] {
         [
             self.uniform.as_entire_binding(),
@@ -109,7 +125,7 @@ impl Gpu {
                 if let Some(origins) = probe.sample_origins {
                     uniforms.sample_origins = origins;
                 }
-                uniforms.high = probe.bounds.max().extend(0.).to_array();
+                uniforms.high = probe.bounds.max().extend(f32::from(probe.reflection_depth)).to_array();
                 uniforms.diffuse_sh = probe.sh;
                 if let Some(grid) = &probe.spatial {
                     uniforms.spatial_sh = **grid;

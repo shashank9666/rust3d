@@ -192,7 +192,7 @@ fn environment_multiscatter_white_furnace_and_tinted_energy() -> Result<()> {
     let room = Arc::new(ProbeSet { probes: vec![Probe {
         bounds: Bounds { centre:Vec3::ZERO,half:Vec3::splat(5.) },
         sh: cube.diffuse(), spatial: None, sample_origins: None, visibility: None,
-        mips: cube.mips(),
+        reflection_depth: false, mips: cube.mips(),
     }] });
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/material-panels.glb");
     let mut clean = crate::import::load(&path)?.materials.remove(0);

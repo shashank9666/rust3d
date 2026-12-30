@@ -942,6 +942,64 @@ fn room_diffuse(world: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(environment_sh(n, sh), 1.);
 }
 
+@group(0) @binding(16) var room_depth_sampler: sampler;
+
+// Optional radial depth captured from the same static geometry as radiance.
+// Point sampling avoids inventing a surface by interpolating across a
+// silhouette. A miss stores 1.0; the distance scale encloses the room.
+fn room_depth_gap(point: vec3<f32>, slot: i32, distance_scale: f32) -> vec2<f32> {
+    let radius = length(point);
+    if radius < 1e-5 { return vec2<f32>(distance_scale, 0.0); }
+    let z = textureSampleLevel(room_cube, room_depth_sampler, point, slot, 0.0).a;
+    if z >= 0.9995 { return vec2<f32>(distance_scale, 0.0); }
+    return vec2<f32>(z * distance_scale - radius, 1.0);
+}
+
+// Intersect the captured radial depth shell by a bounded bracket and refine.
+// This is static, single-origin visibility, not a ray query against all scene
+// geometry. If a receiver is hidden from the probe or the depth transition
+// is discontinuous, use the original box approximation instead.
+fn room_depth_intersection(local_start: vec3<f32>, ray: vec3<f32>, limit: f32,
+                           distance_scale: f32, slot: i32) -> vec3<f32> {
+    if limit <= 0.001 { return vec3<f32>(0.0); }
+    let bias = max(0.006, distance_scale * 0.0015);
+    let initial = room_depth_gap(local_start, slot, distance_scale);
+    if initial.x < -max(bias, 0.06 * length(local_start)) { return vec3<f32>(0.0); }
+    var previous = 0.0;
+    var entered = initial.x > bias;
+    for (var j = 1u; j <= 24u; j += 1u) {
+        let t = limit * f32(j) / 24.0;
+        let point = local_start + ray * t;
+        let gap = room_depth_gap(point, slot, distance_scale);
+        if gap.x > 0.0 {
+            previous = t;
+            entered = entered || gap.x > bias;
+            continue;
+        }
+        if !entered { continue; }
+        var lo = previous;
+        var hi = t;
+        for (var k = 0u; k < 5u; k += 1u) {
+            let mid = (lo + hi) * 0.5;
+            if room_depth_gap(local_start + ray * mid, slot, distance_scale).x > 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let hit = local_start + ray * hi;
+        let residual = room_depth_gap(hit, slot, distance_scale);
+        // A depth edge can cross the bracket without containing an actual
+        // intersection. Reject giant jumps and no-hit texels.
+        let tolerance = max(2.0 * bias, 0.065 * length(hit));
+        if residual.y > 0.5 && abs(residual.x) <= tolerance && dot(hit, hit) > 1e-8 {
+            return hit;
+        }
+        return vec3<f32>(0.0);
+    }
+    return vec3<f32>(0.0);
+}
+
 fn room_reflection(world: vec3<f32>, ray: vec3<f32>, roughness: f32) -> vec4<f32> {
     let i = room_index(world);
     if i < 0 { return vec4<f32>(0.); }
@@ -952,10 +1010,22 @@ fn room_reflection(world: vec3<f32>, ray: vec3<f32>, roughness: f32) -> vec4<f32
     let safe_direction = select(-vec3<f32>(1.), vec3<f32>(1.), ray >= vec3<f32>(0.)) * max(abs(ray), vec3<f32>(1e-6));
     let times = select(vec3<f32>(1e20), (boundary - start) / safe_direction, abs(ray) > vec3<f32>(1e-6));
     let d = min(times.x, min(times.y, times.z));
-    let look = start + ray * max(0., d) - (low + high) * 0.5;
-    let valid = dot(look, look) > 1e-8;
+    let centre = (low + high) * 0.5;
+    let box_look = start + ray * max(0., d) - centre;
+    var look = select(ray, box_look, dot(box_look, box_look) > 1e-8);
+    if room_lights.probes[i].high.w > 0.5 && roughness < 0.45 {
+        let scale = length((high - low) * 0.5) + 0.01;
+        let hit = room_depth_intersection(start - centre, ray, d, scale, i);
+        if dot(hit, hit) > 1e-8 {
+            // Fade to the box-projected approximation as the specular lobe
+            // broadens; one narrow depth ray cannot describe a rough cone.
+            let blend = 1.0 - smoothstep(0.18, 0.45, roughness);
+            let direction = mix(normalize(look), normalize(hit), blend);
+            if dot(direction, direction) > 1e-8 { look = direction; }
+        }
+    }
     let mip = clamp(roughness, 0., 1.) * f32(textureNumLevels(room_cube) - 1u);
-    return vec4<f32>(textureSampleLevel(room_cube, room_sampler, select(ray, look, valid), i, mip).rgb, 1.);
+    return vec4<f32>(textureSampleLevel(room_cube, room_sampler, look, i, mip).rgb, 1.);
 }
 
 struct HdriProbe {

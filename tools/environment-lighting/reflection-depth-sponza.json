@@ -1,0 +1,85 @@
+{
+  "width": 480,
+  "height": 270,
+  "fps": 16,
+  "near_clip": 0.05,
+  "far_clip": 75,
+  "frames": [
+    {
+      "eye": [
+        -6.8,
+        5.8,
+        0.4
+      ],
+      "target": [
+        2,
+        4.2,
+        0.0
+      ],
+      "up": [
+        0,
+        1,
+        0
+      ],
+      "fov_y_deg": 58
+    },
+    {
+      "eye": [
+        -6.8,
+        5.8,
+        0.68
+      ],
+      "target": [
+        2,
+        4.2,
+        0.28
+      ],
+      "up": [
+        0,
+        1,
+        0
+      ],
+      "fov_y_deg": 58
+    }
+  ],
+  "world_strength": 0.11,
+  "light": {
+    "position": [
+      -2,
+      12.25,
+      0.1
+    ],
+    "target": [
+      0,
+      1,
+      0
+    ],
+    "color": [
+      1,
+      0.95,
+      0.88
+    ],
+    "cone_deg": 38,
+    "radius_m": 0.2,
+    "watts": 5500,
+    "spot_inner_cone_deg": 15
+  },
+  "room_bake": {
+    "centre": [
+      0,
+      6.2,
+      0
+    ],
+    "half": [
+      14.93,
+      6.24,
+      9.18
+    ],
+    "sky_strength": 0.11,
+    "spatial_diffuse": false,
+    "disable_probe_visibility": true,
+    "extended_bounces": false,
+    "reflection_depth": true
+  },
+  "compare_reflection_depth": true
+}

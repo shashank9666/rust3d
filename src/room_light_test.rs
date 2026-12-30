@@ -417,7 +417,7 @@ fn spatial_fixture() -> Result<(ProbeSet, ProbeSet)> {
     let local = Light::from_actor(SceneActor::PointLight(light), pose).unwrap();
     let legacy = bake(&bounds, &inputs, &[local])?;
     let local = Light::from_actor(SceneActor::PointLight(light), pose).unwrap();
-    let spatial = bake_spatial(&bounds, &inputs, &[local], &[], &[true, true], &[])?;
+    let spatial = bake_spatial(&bounds, &inputs, &[local], &[], &[true, true], &[], &[])?;
     Ok((legacy, spatial))
 }
 
@@ -533,7 +533,7 @@ fn native_probe_visibility_rejects_a_blocked_bright_sample() -> Result<()> {
     }));
     let make = |visibility| Arc::new(ProbeSet { probes: vec![Probe {
         bounds, sh: raw.diffuse(), spatial: Some(coefficients.clone()), sample_origins: Some(origins),
-        visibility, mips: raw.mips(),
+        visibility, reflection_depth: false, mips: raw.mips(),
     }] });
     let mut view = Viewport::new_capture(&gpu);
     view.show_grid = false;
@@ -591,9 +591,9 @@ fn extended_diffuse_matches_emissive_cavity_series_and_sealed_room() -> Result<(
     ];
     mesh.uvs = vec![TexCoords::default(); 72];
     let inputs = [MeshInput { mesh: &mesh, world: Mat4::IDENTITY, tint: Vec3::ONE }];
-    let legacy = bake_spatial(&bounds, &inputs, &[], &[], &[], &[])?;
-    let disabled = bake_spatial(&bounds, &inputs, &[], &[], &[], &[false, false])?;
-    let extended = bake_spatial(&bounds, &inputs, &[], &[], &[], &[true, true])?;
+    let legacy = bake_spatial(&bounds, &inputs, &[], &[], &[], &[], &[])?;
+    let disabled = bake_spatial(&bounds, &inputs, &[], &[], &[], &[false, false], &[])?;
+    let extended = bake_spatial(&bounds, &inputs, &[], &[], &[], &[true, true], &[])?;
     for i in 0..2 {
         assert_eq!(legacy.probes[i].sh, disabled.probes[i].sh);
         assert_eq!(legacy.probes[i].mips, disabled.probes[i].mips);
@@ -611,6 +611,140 @@ fn extended_diffuse_matches_emissive_cavity_series_and_sealed_room() -> Result<(
         assert!(set.probes[1].sh.iter().flatten().all(|&v| v == 0.));
         assert!(set.probes[1].mips.iter().flat_map(|(_,v)| v.chunks_exact(4)).all(|rgba| rgba[..3] == [0,0,0]));
     }
-    assert!(bake_spatial(&bounds, &inputs, &[], &[], &[], &[true]).is_err());
+    assert!(bake_spatial(&bounds, &inputs, &[], &[], &[], &[true], &[]).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "native GPU: geometric off-screen reflection witness for horizontal and vertical mirrors"]
+fn depth_corrected_room_probe_recovers_offscreen_reflection() -> Result<()> {
+    let gpu = crate::editor::tests::offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;
+    eprintln!("Off-screen reflection adapter: {:?}", gpu.adapter.get_info());
+    let c=Vec3::new(0.,1.5,0.);
+    let bounds=Bounds{centre:c,half:Vec3::new(3.,1.5,4.)};
+    let mut shell=Mesh::default();
+    for (normal,u,v,d) in [
+        (Vec3::Y,Vec3::X*3.,-Vec3::Z*4.,1.5),
+        (-Vec3::Y,Vec3::X*3.,Vec3::Z*4.,1.5),
+        (Vec3::X,Vec3::Y*1.5,Vec3::Z*4.,3.),
+        (-Vec3::X,Vec3::Y*1.5,-Vec3::Z*4.,3.),
+        (Vec3::Z,Vec3::Y*1.5,-Vec3::X*3.,4.),
+        (-Vec3::Z,Vec3::Y*1.5,Vec3::X*3.,4.),
+    ] { shell.vertices.extend(quad(c-normal*d,u,v,Vec3::ZERO)); }
+    let source=Vec3::new(0.9,0.95,-1.36);
+    let mut card=pad(Vec3::ZERO,0.,1.)?;
+    card.vertices=quad(source,Vec3::X*0.38,Vec3::Y*0.38,Vec3::ONE).collect();
+    card.materials[0].base_color=[0.,0.,0.,1.];
+    card.materials[0].emissive=[2.,0.015,0.015];
+    card.materials[0].unlit=true;
+    let mirror=pad(Vec3::new(0.9,0.018,0.),1.,0.07)?;
+    let rough=pad(Vec3::new(0.9,0.018,0.),1.,0.75)?;
+    let mut view=Viewport::new_capture(&gpu);
+    view.show_grid=false;
+    view.outdoor=false;
+    view.fov_deg=18.;
+    view.near_clip=Some(0.05);
+    view.far_clip=Some(20.);
+    view.msaa4=true;
+    view.temporal_aa=false;
+    let [shell_gpu,card_gpu,mirror_gpu,rough_gpu]=[&shell,&card,&mirror,&rough].map(|m|view.upload(m));
+    let size=[240,135];
+    let mut staging=None;
+    let half=|x:u16| {
+        let e=(x>>10)&31; let m=(x&1023) as f32 / 1024.;
+        if e==0 { m*2f32.powi(-14) } else { (1.+m)*2f32.powi(e as i32-15) }
+    };
+    let center=|rgba:&[u8]| -> Vec3 {
+        let mut sum=Vec3::ZERO;
+        for row in size[1]/2-2..=size[1]/2+2 {
+            for col in size[0]/2-2..=size[0]/2+2 {
+                let index=((row*size[0]+col)*8) as usize;
+                sum+=Vec3::from_array(std::array::from_fn(|i| half(u16::from_le_bytes(
+                    rgba[index+2*i..index+2*i+2].try_into().unwrap()))));
+            }
+        }
+        sum/25.
+    };
+    let mut max_old=0_f32;
+    let mut min_new=f32::INFINITY;
+    let mut count=0;
+    for layout in 0..2 {
+        let world=if layout==0 { Mat4::IDENTITY } else { Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2) };
+        let b=Bounds { centre:world.transform_point3(bounds.centre),
+            half:if layout==0 { bounds.half } else { Vec3::new(bounds.half.y,bounds.half.x,bounds.half.z) } };
+        let inputs=[MeshInput{mesh:&shell,world,tint:Vec3::ONE},MeshInput{mesh:&card,world,tint:Vec3::ONE}];
+        let mut corrected=bake_spatial(&[b],&inputs,&[],&[],&[],&[],&[true])?;
+        assert!(corrected.probes[0].reflection_depth);
+        let dir=tempfile::tempdir()?;
+        let cache=dir.path().join("reflection.re5cache");
+        corrected.save(&cache,53)?;
+        let restored=ProbeSet::load(&cache,53)?.unwrap();
+        assert!(restored.probes[0].reflection_depth);
+        assert_eq!(corrected.probes[0].mips,restored.probes[0].mips);
+        let enhanced=Arc::new(restored);
+        // Disable only the depth query, not the baked color, energy or geometry.
+        corrected.probes[0].reflection_depth=false;
+        let legacy=Arc::new(corrected);
+        let capture=|view:&mut Viewport, cam:&OrbitCamera, mat:&crate::viewport::GpuMesh,
+                       staging:&mut Option<wgpu::Buffer>| -> Result<Vec<u8>> {
+            let actors=[&shell_gpu,&card_gpu,mat].map(|mesh|Instance {mesh,transform:world,selected:false});
+            view.render(size,cam,&actors);
+            let mut rgba=Vec::new();
+            view.read_linear_rgba(size,staging,&mut rgba)?;
+            Ok(rgba)
+        };
+        for x in [0.65,0.9,1.15] {
+            let eye=Vec3::new(x,1.4,2.);
+            let virtual_eye=Vec3::new(eye.x,2.*0.018-eye.y,eye.z);
+            // Analytic planar reflection point: join source to reflected eye.
+            let t=(0.018-virtual_eye.y)/(source.y-virtual_eye.y);
+            let target=virtual_eye.lerp(source,t);
+            let target=world.transform_point3(target);
+            let delta=world.transform_point3(eye)-target;
+            let cam=OrbitCamera{target,distance:delta.length(),yaw:delta.x.atan2(delta.z),
+                pitch:(delta.y/delta.length()).asin(),roll:0.};
+            view.set_room_lighting(Some(legacy.clone()));
+            let a=capture(&mut view,&cam,&mirror_gpu,&mut staging)?;
+            let clip=cam.matrix_for(size[0] as f32/size[1] as f32,view.view_config());
+            // Verify every direct source vertex is outside the same half of
+            // the camera frustum; red on the mirror cannot be direct visibility.
+            let projected=card.vertices.iter().map(|v|clip.project_point3(world.transform_point3(Vec3::from_array(v.position)))).collect::<Vec<_>>();
+            assert!([0,1].iter().any(|&axis|projected.iter().all(|p|p[axis]>1.) || projected.iter().all(|p|p[axis] < -1.)),
+                "source must be entirely offscreen: {projected:?}");
+            view.set_room_lighting(Some(enhanced.clone()));
+            let b=capture(&mut view,&cam,&mirror_gpu,&mut staging)?;
+            let a=center(&a); let b=center(&b);
+            eprintln!("Offscreen layout {layout}, camera {x}: box {a:?}, depth {b:?}");
+            max_old=max_old.max(a.x);
+            min_new=min_new.min(b.x);
+            assert!(b.x>0.5 && b.x>a.x+0.3 && b.x>5.*b.y.max(b.z),
+                "the analytic reflected marker did not recover");
+            count+=1;
+            if x == 0.9 {
+                let offset=((size[1]/2*size[0]+size[0]/2)*4) as usize;
+                let rgba = |v: &Viewport| -> Result<[u8;3]> {
+                    let mut bytes=Vec::new();
+                    v.read_rgba(size,&mut None,&mut bytes)?;
+                    Ok(bytes[offset..offset+3].try_into().unwrap())
+                };
+                let off = rgba(&view)?;
+                view.display_grade.ssr=1.;
+                capture(&mut view,&cam,&mirror_gpu,&mut staging)?;
+                let on = rgba(&view)?;
+                eprintln!("Offscreen fallback layout {layout}: SSR off {off:?}, on {on:?}");
+                assert!(on[0]>50 && on[0]>on[1].saturating_add(20),
+                    "the offscreen probe fallback must remain visible with SSR active");
+                view.display_grade.ssr=0.;
+            }
+            view.set_room_lighting(Some(legacy.clone()));
+            let a=capture(&mut view,&cam,&rough_gpu,&mut staging)?;
+            view.set_room_lighting(Some(enhanced.clone()));
+            let b=capture(&mut view,&cam,&rough_gpu,&mut staging)?;
+            // The comparison includes shell and source, whose own roughness
+            // is unrelated. Compare the verified rough mirror centre only.
+            assert_eq!(center(&a),center(&b),"rough mirror must retain ordinary box projection");
+        }
+    }
+    eprintln!("{count} offscreen reflection witnesses, maximum box red {max_old:.4}, minimum depth red {min_new:.4}");
     Ok(())
 }

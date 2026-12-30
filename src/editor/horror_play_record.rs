@@ -43,6 +43,7 @@ fn horror_sprint_is_heard_then_quiet_retry_escapes() -> anyhow::Result<()> {
                 step(-2.05, -5.5, "Restore exit power. Walk quietly.", "Throw breaker"),
             ],
             exit_prompt: "Open the exit".into(),
+            focus_height: None,
             failed: "Lockdown. You ran out of time.".into(),
             success_motion: Some(SuccessMotion { actor: "Exit shutter".into(), offset: Vec3::Y * 2.42, seconds: 0.68 }),
             noise: Some(Noise {
@@ -101,7 +102,7 @@ fn horror_sprint_is_heard_then_quiet_retry_escapes() -> anyhow::Result<()> {
         let run = play.course.as_ref().unwrap();
         let phase = run.phase;
         let feet = play.session.feet();
-        let prompt = run.interaction_prompt(feet).map(str::to_owned);
+        let prompt = run.interaction_prompt(feet, |target| play.session.can_focus(target)).map(str::to_owned);
         let sprint = !retried && run.remaining().is_some() && phase == Phase::Playing;
         let modifiers = Modifiers { shift: sprint, ..Modifiers::NONE };
         let mut events = Vec::new();

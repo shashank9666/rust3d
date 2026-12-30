@@ -287,7 +287,8 @@ impl Editor {
                         let interact = enabled && play.keys.allowed(Key::E) && pressed(i, Key::E);
                         if let Some(run) = &mut play.course {
                             let running = sprint && play.session.ground_speed() > run.running_threshold();
-                            run.update_play(play.session.feet(), interact, running, i.stable_dt);
+                            run.update_play(play.session.feet(), interact, running, i.stable_dt,
+                                |target| play.session.can_focus(target));
                         }
                         let contact = play.session.take_step_contact();
                         if let Some(audio) = &mut play.footsteps {
@@ -376,7 +377,7 @@ impl Editor {
                             painter.text(left + Vec2::new(0., 8.), egui::Align2::LEFT_TOP,
                                 "RUNNING NOISE", egui::FontId::monospace(11.), C::WHITE);
                         }
-                        if let Some(prompt) = run.interaction_prompt(play.session.feet()) {
+                        if let Some(prompt) = run.interaction_prompt(play.session.feet(), |target| play.session.can_focus(target)) {
                             let at = center + Vec2::new(0., 36.);
                             painter.rect_filled(Rect::from_center_size(at, Vec2::new(
                                 rect.width().min(prompt.chars().count() as f32 * 9. + 52.), 34.)),
@@ -436,7 +437,7 @@ fn play_test_capture_pause_and_focus_restore_authoring_safely() -> anyhow::Resul
         spawn_eye: Vec3::new(0., 1.6, 0.), spawn_look_at: Vec3::new(0., 1.6, -1.),
         goal: Vec3::new(0., 0., -20.), goal_radius: 0.7,
         challenge: Some(Challenge { seconds: 14., steps: vec![step(0.), step(-10.)],
-            failed: "Time ran out".into(), exit_prompt: "Exit".into(), noise: None, success_motion: None }),
+            failed: "Time ran out".into(), exit_prompt: "Exit".into(), focus_height: None, noise: None, success_motion: None }),
         movement: None, footstep_gain: None, intro: vec![], outro: vec![],
     };
     std::fs::write(project.root.join(Course::FILE), serde_json::to_vec_pretty(&course)?)?;

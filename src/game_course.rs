@@ -42,6 +42,9 @@ pub(crate) struct Challenge {
     pub seconds: f32,
     pub steps: Vec<Interaction>,
     pub exit_prompt: String,
+    /// Optional eye-level aim point above each foot-position zone, in metres.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_height: Option<f32>,
     pub failed: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub success_motion: Option<SuccessMotion>,
@@ -85,6 +88,7 @@ impl Challenge {
     fn valid(&self) -> bool {
         (2. ..=900.).contains(&self.seconds)
             && (2..=16).contains(&self.steps.len())
+            && self.focus_height.is_none_or(|h| (0.1..=3.).contains(&h))
             && valid_text(&self.exit_prompt) && valid_text(&self.failed)
             && self.success_motion.as_ref().is_none_or(|motion| valid_text(&motion.actor)
                 && motion.offset.is_finite() && motion.offset.length() <= 20.
@@ -261,14 +265,21 @@ impl Run {
         self.time_left
     }
 
-    pub(crate) fn interaction_prompt(&self, feet: Vec3) -> Option<&str> {
+    /// The prompt and activation use the same range and visibility predicate.
+    /// Legacy courses do not request a focus ray.
+    pub(crate) fn interaction_prompt(&self, feet: Vec3, can_focus: impl FnOnce(Vec3) -> bool) -> Option<&str> {
         let challenge = self.course.challenge.as_ref()?;
         if self.phase != Phase::Playing { return None; }
-        if let Some(step) = challenge.steps.get(self.completed_steps) {
-            (feet.distance(step.center) <= step.radius).then_some(&step.prompt)
+        let (center, radius, prompt) = if let Some(step) = challenge.steps.get(self.completed_steps) {
+            (step.center, step.radius, step.prompt.as_str())
         } else {
-            (feet.distance(self.course.goal) <= self.course.goal_radius).then_some(&challenge.exit_prompt)
+            (self.course.goal, self.course.goal_radius, challenge.exit_prompt.as_str())
+        };
+        if !(feet.distance(center) <= radius) { return None; }
+        if let Some(height) = challenge.focus_height {
+            if !can_focus(center + Vec3::Y * height) { return None; }
         }
+        Some(prompt)
     }
 
     pub(crate) fn noise_level(&self) -> Option<f32> {
@@ -293,7 +304,7 @@ impl Run {
         else { Some(&challenge.failed) }
     }
 
-    pub(crate) fn update_play(&mut self, feet: Vec3, interact: bool, running: bool, dt: f32) {
+    pub(crate) fn update_play(&mut self, feet: Vec3, interact: bool, running: bool, dt: f32, can_focus: impl FnOnce(Vec3) -> bool) {
         if self.phase != Phase::Playing { return; }
         let Some(challenge) = &self.course.challenge else {
             if feet.distance(self.course.goal) <= self.course.goal_radius { self.finish(); }
@@ -311,7 +322,7 @@ impl Run {
                 if self.noise_level == 1. { self.heard = true; self.phase = Phase::Failed; return; }
             }
         }
-        if interact && self.interaction_prompt(feet).is_some() {
+        if interact && self.interaction_prompt(feet, can_focus).is_some() {
             if self.completed_steps < challenge.steps.len() {
                 self.completed_steps += 1;
                 self.time_left.get_or_insert(challenge.seconds);
@@ -357,7 +368,7 @@ mod tests {
             spawn_eye: Vec3::new(0., 1.6, 3.), spawn_look_at: Vec3::new(0., 1.6, 0.),
             goal: Vec3::new(0., 0., -10.), goal_radius: 0.8, movement: None, footstep_gain: None, intro: vec![], outro: vec![],
             challenge: Some(Challenge {
-                seconds: 3., steps: vec![step(1.), step(-5.)], exit_prompt: "Open door".into(),
+                seconds: 3., steps: vec![step(1.), step(-5.)], focus_height: None, exit_prompt: "Open door".into(),
                 failed: "Out of time".into(),
                 success_motion: Some(SuccessMotion { actor: "Door".into(), offset: Vec3::Y * 2., seconds: 0.5 }),
                 noise: Some(Noise {
@@ -368,25 +379,73 @@ mod tests {
     }
 
     #[test]
+    fn focused_interactions_share_visibility_with_activation_and_preserve_legacy_courses() {
+        use crate::{gameplay::PlaySession, physics::{Body, PhysicsSettings}};
+        use glam::Mat4;
+        let mut course = challenge_course();
+        let legacy = serde_json::to_value(&course).unwrap();
+        assert!(legacy["challenge"].get("focus_height").is_none());
+        assert_eq!(serde_json::from_value::<Course>(legacy).unwrap(), course);
+        course.spawn_eye = Vec3::Y * 1.6;
+        course.spawn_look_at = Vec3::new(0., 1.6, -1.);
+        let challenge = course.challenge.as_mut().unwrap();
+        challenge.focus_height = Some(1.6);
+        challenge.steps[0].center = Vec3::NEG_Z;
+        challenge.steps[0].radius = 1.5;
+        // Nearby but out-of-order step must not distract from the active marker.
+        challenge.steps[1].center = Vec3::new(1., 0., 0.);
+        challenge.steps[1].radius = 1.5;
+        assert!(course.validate().is_ok());
+        assert_eq!(serde_json::from_value::<Course>(serde_json::to_value(&course).unwrap()).unwrap(), course);
+        let wall = Body {
+            transform: Mat4::from_translation(Vec3::new(0., 1., -0.65)),
+            bounds_min: Vec3::new(-0.25, -1., -0.06),
+            bounds_max: Vec3::new(0.25, 1., 0.06),
+            settings: PhysicsSettings::default(),
+        };
+        let blocked = PlaySession::new(course.spawn(), [wall], None);
+        let mut run = Run::new(course.clone());
+        assert!(run.interaction_prompt(blocked.feet(), |p| blocked.can_focus(p)).is_none());
+        run.update_play(blocked.feet(), true, false, 0.01, |p| blocked.can_focus(p));
+        assert_eq!(run.completed_steps, 0);
+        assert_eq!(run.remaining(), None);
+        let mut clear = PlaySession::new(course.spawn(), [], None);
+        assert!(run.interaction_prompt(clear.feet(), |p| clear.can_focus(p)).is_some());
+        assert!(!clear.can_focus(Vec3::new(0., 1.6, 1.)));
+        clear.tick(0., 0., 0., glam::Vec2::new(700., 0.), false, false);
+        assert!(run.interaction_prompt(clear.feet(), |p| clear.can_focus(p)).is_none());
+        run.update_play(clear.feet(), true, false, 0.01, |p| clear.can_focus(p));
+        assert_eq!(run.completed_steps, 0);
+        clear.reset();
+        run.update_play(clear.feet(), true, false, 0.01, |p| clear.can_focus(p));
+        assert_eq!(run.completed_steps, 1);
+        assert!(run.interaction_prompt(clear.feet(), |p| clear.can_focus(p)).is_none());
+        // A disabled focus rule must never query visibility.
+        course.challenge.as_mut().unwrap().focus_height = None;
+        let legacy = Run::new(course);
+        assert!(legacy.interaction_prompt(blocked.feet(), |_| panic!("legacy focus query")).is_some());
+    }
+
+    #[test]
     fn ordered_interactions_and_a_distinct_exit_are_required() {
         let mut run = Run::new(challenge_course());
         let first = Vec3::Z;
         let next = Vec3::Z * -5.;
         let exit = run.course.goal;
-        run.update_play(exit, true, false, 0.01);
-        run.update_play(next, true, false, 0.01);
-        run.update_play(first, false, false, 0.01);
+        run.update_play(exit, true, false, 0.01, |_| true);
+        run.update_play(next, true, false, 0.01, |_| true);
+        run.update_play(first, false, false, 0.01, |_| true);
         assert_eq!(run.remaining(), None);
-        assert!(run.interaction_prompt(first).is_some());
-        assert!(run.interaction_prompt(next).is_none());
-        run.update_play(first, true, false, 0.01);
+        assert!(run.interaction_prompt(first, |_| true).is_some());
+        assert!(run.interaction_prompt(next, |_| true).is_none());
+        run.update_play(first, true, false, 0.01, |_| true);
         assert_eq!(run.remaining(), Some(3.));
-        run.update_play(exit, true, false, 0.01);
+        run.update_play(exit, true, false, 0.01, |_| true);
         assert_eq!(run.phase, Phase::Playing);
-        run.update_play(next, true, false, 0.01);
-        run.update_play(exit, false, false, 0.01);
+        run.update_play(next, true, false, 0.01, |_| true);
+        run.update_play(exit, false, false, 0.01, |_| true);
         assert_eq!(run.phase, Phase::Playing);
-        run.update_play(exit, true, false, 0.01);
+        run.update_play(exit, true, false, 0.01, |_| true);
         assert_eq!(run.phase, Phase::Complete);
         assert_eq!(run.success_offset(), Vec3::Y * 2.);
         run.restart();
@@ -396,20 +455,20 @@ mod tests {
     #[test]
     fn running_exposure_and_timeout_fail_separately_and_retry_clears_state() {
         let mut run = Run::new(challenge_course());
-        run.update_play(Vec3::Z, true, false, 0.);
-        for _ in 0..3 { run.update_play(Vec3::ZERO, false, true, 0.1); }
+        run.update_play(Vec3::Z, true, false, 0., |_| true);
+        for _ in 0..3 { run.update_play(Vec3::ZERO, false, true, 0.1, |_| true); }
         let loud = run.noise_level().unwrap();
-        run.update_play(Vec3::ZERO, false, false, 0.1);
+        run.update_play(Vec3::ZERO, false, false, 0.1, |_| true);
         assert!(run.noise_level().unwrap() < loud);
-        for _ in 0..5 { run.update_play(Vec3::ZERO, false, true, 0.1); }
+        for _ in 0..5 { run.update_play(Vec3::ZERO, false, true, 0.1, |_| true); }
         assert_eq!(run.phase, Phase::Failed);
         assert_eq!(run.failure_text(), Some("It heard you"));
-        assert!(run.interaction_prompt(Vec3::Z).is_none());
+        assert!(run.interaction_prompt(Vec3::Z, |_| true).is_none());
         run.restart();
         assert_eq!(run.remaining(), None);
         assert_eq!(run.noise_level(), None);
-        run.update_play(Vec3::Z, true, false, 0.);
-        for _ in 0..31 { run.update_play(Vec3::ZERO, false, false, 0.1); }
+        run.update_play(Vec3::Z, true, false, 0., |_| true);
+        for _ in 0..31 { run.update_play(Vec3::ZERO, false, false, 0.1, |_| true); }
         assert_eq!(run.phase, Phase::Failed);
         assert_eq!(run.failure_text(), Some("Out of time"));
     }
@@ -511,7 +570,7 @@ mod tests {
             intro: vec![shot.clone(), next.clone()], outro: vec![shot],
         });
         let start = run.shot_camera().unwrap().eye();
-        run.update_play(Vec3::ZERO, false, false, 0.);
+        run.update_play(Vec3::ZERO, false, false, 0., |_| true);
         assert_eq!(run.phase, Phase::Intro);
         run.update_shot(0.1, false);
         assert!(run.shot_camera().unwrap().eye().distance(start) > 0.1);
@@ -519,7 +578,7 @@ mod tests {
         assert!(run.shot_camera().unwrap().eye().distance(next.eye_from) < 0.001);
         run.update_shot(0., true);
         assert_eq!(run.phase, Phase::Playing);
-        run.update_play(Vec3::ZERO, false, false, 0.);
+        run.update_play(Vec3::ZERO, false, false, 0., |_| true);
         assert_eq!(run.phase, Phase::Outro);
         run.update_shot(0.1, false);
         run.update_shot(0.1, false);

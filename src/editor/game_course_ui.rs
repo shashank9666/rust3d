@@ -28,6 +28,7 @@ fn initial_challenge(course: &Course) -> Challenge {
         steps: [0.25, 0.65].into_iter().enumerate()
             .map(|(i, t)| interaction(start.lerp(course.goal, t), i + 1)).collect(),
         exit_prompt: "Use the exit".into(),
+        focus_height: None,
         failed: "Time is up. Try again.".into(),
         success_motion: None,
         noise: None,
@@ -262,6 +263,17 @@ fn mission_fields(ui: &mut egui::Ui, setup: &mut MissionSetup) {
         ui.add(egui::DragValue::new(&mut challenge.seconds).speed(0.2).range(2. ..=900.))
             .labelled_by(label.id);
     });
+    let mut focused = challenge.focus_height.is_some();
+    let toggle = ui.checkbox(&mut focused, "Require clear view and aim");
+    note_test_control(ui, "interaction-focus", &toggle);
+    if toggle.changed() { challenge.focus_height = focused.then_some(1.6); }
+    if let Some(height) = &mut challenge.focus_height {
+        ui.horizontal(|ui| {
+            ui.label("Aim height above zone (m)");
+            ui.add(egui::DragValue::new(height).speed(0.05).range(0.1..=3.));
+        });
+        ui.small("Look toward the active marker. Static colliders block interaction; place the aim point in open space.");
+    }
     text_field(ui, "Exit prompt", &mut challenge.exit_prompt);
     text_field(ui, "Failure message", &mut challenge.failed);
     if challenge.noise.is_some() || challenge.success_motion.is_some() {
@@ -379,6 +391,7 @@ mod tests {
         action(&mut app, "use-goal-actor");
         assert_eq!(app.mission_setup.as_ref().unwrap().draft.goal, Vec3::new(1., 0., -3.));
         action(&mut app, "timed");
+        action(&mut app, "interaction-focus");
         assert_eq!(app.mission_setup.as_ref().unwrap().draft.challenge.as_ref().unwrap().steps.len(), 2);
         {
             let setup = app.mission_setup.as_mut().unwrap();
@@ -396,6 +409,7 @@ mod tests {
         assert_eq!(saved.title, "Real save click");
         assert_eq!(saved.goal, Vec3::new(1., 0., -3.));
         assert_eq!(saved.goal_radius, 1.25);
+        assert_eq!(saved.challenge.as_ref().unwrap().focus_height, Some(1.6));
 
         open(&mut app);
         app.mission_setup.as_mut().unwrap().draft.success = "Reopened and edited".into();
@@ -406,6 +420,7 @@ mod tests {
         assert_eq!(reopened.success, "Reopened and edited");
         assert_eq!(reopened.footstep_gain, Some(0.6));
         assert_eq!(reopened.movement.unwrap().walk_mps, 1.65);
+        assert_eq!(reopened.challenge.as_ref().unwrap().focus_height, Some(1.6));
         assert_eq!(reopened.challenge.unwrap().noise.unwrap().failure, "Heard you");
         assert_eq!(std::fs::read(root.join(Project::MANIFEST))?, main_before);
         Ok(())

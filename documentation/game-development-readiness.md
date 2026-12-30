@@ -212,3 +212,7 @@ Do not count one controlled sun-edge improvement as completion of all motion
 stability or as a new photorealism score.
 
 **Latest count:** 15 verified checks, 105 open, 120 total.
+
+### 03 - Collision-aware ordered interactions (partial GP-02)
+
+Opt-in Mission Setup focus rule: range, a 30-degree aim cone and the static collision ray must all pass for both prompt and E activation. The setting survives save/reopen; older missions remain proximity-only. Windows: 399 ordinary tests, plus native Mission Setup and control-event tests passed (control fixture Intel Vulkan). A wall blocks a test interaction; looking away blocks it; the active ordered step remains authoritative. Arbitrary adjacent unordered targets, dynamic blockers and collision channels are still open, so GP-02 remains unchecked. Reference: [Epic trace overview](https://dev.epicgames.com/documentation/unreal-engine/traces-in-unreal-engine---overview).

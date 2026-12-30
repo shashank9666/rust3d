@@ -215,6 +215,27 @@ impl PlaySession {
 
     pub(crate) fn feet(&self) -> Vec3 { self.position }
 
+    /// Query the same static collision world as movement, from the stable
+    /// (unbobbed) player eye. The authored target must be in free space.
+    pub(crate) fn can_focus(&self, target: Vec3) -> bool {
+        let eye = self.position + Vec3::Y * EYE_HEIGHT;
+        let delta = target - eye;
+        let distance = delta.length();
+        if !distance.is_finite() { return false; }
+        // At the exact marker there is no meaningful aim direction.
+        if distance <= 0.001 { return true; }
+        let direction = delta / distance;
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = self.pitch.sin_cos();
+        let forward = -Vec3::new(sy * cp, sp, cy * cp);
+        // 30 degree cone around the center of the view.
+        if direction.dot(forward) < 0.8660254 { return false; }
+        let ray = Ray::new(Point::new(eye.x, eye.y, eye.z),
+            Vector::new(direction.x, direction.y, direction.z));
+        self.queries.cast_ray(&self.bodies, &self.colliders, &ray, distance,
+            true, QueryFilter::default()).is_none()
+    }
+
     pub(crate) fn camera(&self) -> crate::viewport::OrbitCamera {
         let mut camera = crate::viewport::OrbitCamera {
             target: Vec3::ZERO, distance: 1., yaw: self.yaw, pitch: self.pitch, roll: 0.,

@@ -51,7 +51,16 @@ zones with a world-space `center`, `radius`, `objective`, and `prompt`;
 `exit_prompt` and `failed` describe the final interaction and timeout.
 Walk into a zone and press **E**. The clock starts with the first interaction
 and pauses when the viewport loses focus. Holding E does not repeat an action.
-The exit needs its own E press after the other steps. Press **R** after failure
+The exit needs its own E press after the other steps. In Mission Setup, enable
+**Require clear view and aim** to require both range and a clear collision ray
+within 30 degrees of the stable player view. **Aim height above zone** is in
+metres (0.1–3); choose a point in open space just in front of the intended
+object, not inside its collider. This applies to the current ordered step and
+exit, and both the E prompt and activation use the same check. Walls need
+authored static colliders; render-only surfaces and moving geometry do not
+block this query. Existing courses remain proximity-only unless enabled.
+The optional JSON field is `challenge.focus_height` (for example, 1.6).
+Press **R** after failure
 to reset the full attempt.
 
 Optional `noise` fields are `exposure_seconds` of running, the meter's quiet

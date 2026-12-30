@@ -108,13 +108,34 @@ struct Header {
     ext: String,
 }
 
+// A close alone does not always release flock: a concurrent fork or a
+// duplicate descriptor can keep the same open-file description alive.
+// Explicitly unlock on every exit, including failed metadata validation;
+// never construct this guard unless the exclusive lock was acquired.
+struct CheckpointLock(File);
+
+impl CheckpointLock {
+    fn acquire(marker: &Path) -> Result<Self> {
+        let file = File::options().read(true).write(true).open(marker)?;
+        file.try_lock().context("Another process is using the frame checkpoint")?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for CheckpointLock {
+    fn drop(&mut self) {
+        // Closing the file remains the fallback if an OS-level unlock fails.
+        let _ = self.0.unlock();
+    }
+}
+
 pub(super) struct Checkpoint {
     dest: PathBuf,
     records: PathBuf,
     header: Header,
     next: u32,
     // Held for the entire render. Concurrent workers cannot resume this folder.
-    _guard: File,
+    _guard: CheckpointLock,
 }
 
 impl Checkpoint {
@@ -140,9 +161,8 @@ impl Checkpoint {
         ensure!(records.canonicalize()? == dest_real.join(DIR)
             && marker.canonicalize()? == dest_real.join(DIR).join("job.json"),
             "Cannot resume through redirected checkpoint metadata");
-        let mut guard = File::options().read(true).write(true).open(&marker)?;
-        guard.try_lock().context("Another process is using the frame checkpoint")?;
-        let found: Header = serde_json::from_reader((&mut guard).take(4096))
+        let mut guard = CheckpointLock::acquire(&marker)?;
+        let found: Header = serde_json::from_reader((&mut guard.0).take(4096))
             .context("Read supported frame checkpoint")?;
         ensure!(found == header,
             "Cannot resume {}: saved scene, render settings, or renderer changed. Choose a new output folder.",
@@ -243,6 +263,33 @@ mod tests {
         assert_eq!(fs::read(&first)?, b"defaced first image!");
         fs::remove_file(&first)?;
         assert!(Checkpoint::open(&output, "original-input", 12, 15, "png").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_unlocks_even_with_a_duplicated_file_descriptor() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("take");
+        let mut job = Checkpoint::open(&output, "original-input", 0, 3, "png")?;
+        let first = stage(&job, b"completed frame")?;
+        job.store(0, first)?;
+        // On Unix, dup/fork retains the same open-file description. This
+        // deterministic witness reproduces the close-only lock lifetime bug
+        // without relying on a concurrent process or a timing coincidence.
+        let inherited = job._guard.0.try_clone()?;
+        let err = Checkpoint::open(&output, "original-input", 0, 3, "png").err().unwrap();
+        assert!(err.to_string().contains("Another process"));
+        drop(job);
+        // The extra handle is still open, but the logical owner exited.
+        let resumed = Checkpoint::open(&output, "original-input", 0, 3, "png")?;
+        assert_eq!(resumed.next(), 1);
+        assert_eq!(fs::read(resumed.frame(0))?, b"completed frame");
+        // Dropping an old descriptor must not release the new owner's lock.
+        drop(inherited);
+        let err = Checkpoint::open(&output, "original-input", 0, 3, "png").err().unwrap();
+        assert!(err.to_string().contains("Another process"));
+        drop(resumed);
+        assert_eq!(Checkpoint::open(&output, "original-input", 0, 3, "png")?.next(), 1);
         Ok(())
     }
 

@@ -308,6 +308,10 @@ missing one. It fingerprints the saved scene plus Content, settings, LUT and
 light caches, jobs' render overrides, the executable, and the graphics adapter.
 If any of those change, or an existing frame fails verification, choose a new
 output folder. Keep the receipt folder as long as you may need to resume.
+The renderer holds an exclusive checkpoint lock while validating and writing
+frames. It explicitly releases that lock on success or error, even if a
+duplicated file descriptor is still open. Another active worker remains
+excluded; never remove the checkpoint metadata to bypass a live lock.
 
 This applies to the saved main level in headless mode. No resume for MP4 or
 unsaved editor state. Existing non-checkpoint folders are never adopted. Keep

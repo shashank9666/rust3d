@@ -261,3 +261,7 @@ The v5 disk format adds at most 1,800 bytes per room relative to v1
 (or four bytes relative to v4) because it includes prior optional slots;
 GPU radiance payload and uniform size are unchanged.
 [Exact two-environment result](reflection-depth-results.json).
+
+Set the optional `RUST3D_DEPTH_REFLECTION_QA` environment variable to a fresh
+output directory to retain all twelve native linear RGBA16F mirror witness
+frames (240x135) for before/after visual inspection.

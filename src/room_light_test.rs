@@ -665,6 +665,8 @@ fn depth_corrected_room_probe_recovers_offscreen_reflection() -> Result<()> {
         }
         sum/25.
     };
+    let output = std::env::var_os("RUST3D_DEPTH_REFLECTION_QA").map(std::path::PathBuf::from);
+    if let Some(path) = &output { std::fs::create_dir(path)?; }
     let mut max_old=0_f32;
     let mut min_new=f32::INFINITY;
     let mut count=0;
@@ -713,6 +715,10 @@ fn depth_corrected_room_probe_recovers_offscreen_reflection() -> Result<()> {
                 "source must be entirely offscreen: {projected:?}");
             view.set_room_lighting(Some(enhanced.clone()));
             let b=capture(&mut view,&cam,&mirror_gpu,&mut staging)?;
+            if let Some(path) = &output {
+                std::fs::write(path.join(format!("layout-{layout}-camera-{count}-box.rgba16f")), &a)?;
+                std::fs::write(path.join(format!("layout-{layout}-camera-{count}-depth.rgba16f")), &b)?;
+            }
             let a=center(&a); let b=center(&b);
             eprintln!("Offscreen layout {layout}, camera {x}: box {a:?}, depth {b:?}");
             max_old=max_old.max(a.x);

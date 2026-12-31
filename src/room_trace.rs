@@ -701,15 +701,17 @@ fn spatial_origin(bvh: &Bvh<'_>, bounds: Bounds, octant: Vec3, expanded: bool) -
 }
 
 // Sample static line-of-sight independently of captured radiance. The bounded
-// 8³ grid is deliberately coarse: it cannot represent thin or moving occluders.
-fn visibility_grid(bvh: &Bvh<'_>, bounds: Bounds, origins: &super::SampleOrigins) -> Box<super::VisibilityGrid> {
-    use super::VIS_EDGE;
-    let mut grid = Box::new([[0u32; 4]; VIS_EDGE * VIS_EDGE * VIS_EDGE / 16]);
-    for z in 0..VIS_EDGE {
-        for y in 0..VIS_EDGE {
-            for x in 0..VIS_EDGE {
+// grid still cannot represent moving occluders. Only bake it on request.
+fn visibility_grid(bvh: &Bvh<'_>, bounds: Bounds, origins: &super::SampleOrigins, edge: usize) -> Box<super::VisibilityGrid> {
+    debug_assert!(edge == super::VIS_EDGE || edge == super::LEGACY_EDGE);
+    let height = super::VIS_HEIGHT;
+    let dims = Vec3::new(edge as f32, height as f32, edge as f32);
+    let mut grid = vec![[0u32; 4]; edge * height * edge / 16].into_boxed_slice();
+    for z in 0..edge {
+        for y in 0..height {
+            for x in 0..edge {
                 let p = bounds.min() + 2. * bounds.half *
-                    ((Vec3::new(x as f32, y as f32, z as f32) + 0.5) / VIS_EDGE as f32);
+                    ((Vec3::new(x as f32, y as f32, z as f32) + 0.5) / dims);
                 let mut visible = 0u32;
                 for (i, o) in origins.iter().enumerate() {
                     let delta = p - Vec3::new(o[0], o[1], o[2]);
@@ -719,7 +721,7 @@ fn visibility_grid(bvh: &Bvh<'_>, bounds: Bounds, origins: &super::SampleOrigins
                         visible |= 1 << i;
                     }
                 }
-                let linear = x + VIS_EDGE * (y + VIS_EDGE * z);
+                let linear = x + edge * (y + height * z);
                 grid[linear / 16][linear / 4 % 4] |= visible << (8 * (linear % 4));
             }
         }
@@ -728,8 +730,9 @@ fn visibility_grid(bvh: &Bvh<'_>, bounds: Bounds, origins: &super::SampleOrigins
 }
 
 #[derive(Clone, Copy)]
-enum Placement {
-    GeometryAware,
+enum Placement<'a> {
+    // Empty flags keep the spatial bake test helpers' original defaults.
+    GeometryAware(&'a [bool]),
     #[cfg(test)]
     Fixed,
     #[cfg(test)]
@@ -762,6 +765,7 @@ pub(crate) fn bake_with_sky(
     bake_spatial(bounds, inputs, lights, room_sky, &[], &[], &[], &[])
 }
 
+#[cfg(test)]
 pub(crate) fn bake_spatial(
     bounds: &[Bounds],
     inputs: &[MeshInput<'_>],
@@ -772,8 +776,24 @@ pub(crate) fn bake_spatial(
     depth_rooms: &[bool],
     hires_rooms: &[bool],
 ) -> Result<ProbeSet> {
+    bake_configured(bounds, inputs, lights, room_sky, spatial_rooms, extended_rooms, depth_rooms, hires_rooms, &[])
+}
+
+pub(crate) fn bake_configured(
+    bounds: &[Bounds],
+    inputs: &[MeshInput<'_>],
+    lights: &[Light],
+    room_sky: &[Vec3],
+    spatial_rooms: &[bool],
+    extended_rooms: &[bool],
+    depth_rooms: &[bool],
+    hires_rooms: &[bool],
+    visibility_rooms: &[bool],
+) -> Result<ProbeSet> {
+    ensure!(visibility_rooms.is_empty() || visibility_rooms.len() == bounds.len(),
+        "Invalid per-room probe visibility flags");
     bake_impl(SkyRule::Interleaved, bounds, inputs, lights, LocalRule::Guided, room_sky, spatial_rooms, extended_rooms, depth_rooms, hires_rooms,
-        Placement::GeometryAware, &mut PlacementAudit::default())
+        Placement::GeometryAware(visibility_rooms), &mut PlacementAudit::default())
 }
 
 #[cfg(test)]
@@ -792,7 +812,7 @@ pub(crate) fn bake_spatial_comparison(
     let mut audit = PlacementAudit::default();
     let placement = if !geometry_aware { Placement::Fixed } else if prior_spatial {
         Placement::PriorGeometryAware
-    } else { Placement::GeometryAware };
+    } else { Placement::GeometryAware(&[]) };
     let probes = bake_impl(SkyRule::Interleaved, bounds, inputs, lights, LocalRule::Guided, room_sky, spatial_rooms, extended_rooms, depth_rooms, hires_rooms,
         placement, &mut audit)?;
     Ok((probes, audit))
@@ -810,7 +830,7 @@ pub(crate) fn sky_comparison(
         _ => anyhow::bail!("unknown comparison path: {variant}"),
     };
     bake_impl(rule, &[bounds], inputs, &[], LocalRule::Fixed, &[sky], &[], &[], &[], &[],
-        Placement::GeometryAware, &mut PlacementAudit::default())
+        Placement::GeometryAware(&[]), &mut PlacementAudit::default())
 }
 
 #[test]
@@ -894,7 +914,7 @@ pub(super) fn bake_without_secondary_rays(
     bounds: &[Bounds], inputs: &[MeshInput<'_>], lights: &[Light],
 ) -> Result<ProbeSet> {
     bake_impl(SkyRule::Interleaved, bounds, inputs, lights, LocalRule::Disabled, &[], &[], &[], &[], &[],
-        Placement::GeometryAware, &mut PlacementAudit::default())
+        Placement::GeometryAware(&[]), &mut PlacementAudit::default())
 }
 
 #[cfg(test)]
@@ -906,7 +926,7 @@ pub(crate) fn local_comparison(
         LocalRule::Reference(if dense { 1024 } else { 128 })
     } else if variant == "tiled" { LocalRule::Tiled } else { LocalRule::Fixed };
     bake_impl(SkyRule::Interleaved, &[bounds], inputs, lights, local, &[], &[], &[], &[], &[],
-        Placement::GeometryAware, &mut PlacementAudit::default())
+        Placement::GeometryAware(&[]), &mut PlacementAudit::default())
 }
 
 #[cfg(test)]
@@ -915,7 +935,7 @@ pub(super) fn bake_reflection_resolution(
 ) -> Result<ProbeSet> {
     ensure!(edge == EDGE || edge == HIGH_EDGE, "Unsupported reflection resolution");
     bake_impl(SkyRule::Interleaved, bounds, inputs, &[], LocalRule::Guided, &[], &[], &[], &vec![true; bounds.len()],
-        &vec![edge == HIGH_EDGE; bounds.len()], Placement::GeometryAware, &mut PlacementAudit::default())
+        &vec![edge == HIGH_EDGE; bounds.len()], Placement::GeometryAware(&[]), &mut PlacementAudit::default())
 }
 
 fn bake_impl(
@@ -929,7 +949,7 @@ fn bake_impl(
     extended_rooms: &[bool],
     depth_rooms: &[bool],
     hires_rooms: &[bool],
-    placement: Placement,
+    placement: Placement<'_>,
     audit: &mut PlacementAudit,
 ) -> Result<ProbeSet> {
     ensure!(hires_rooms.is_empty() || hires_rooms.len() == bounds.len(), "Invalid per-room reflection resolution flags");
@@ -1043,7 +1063,7 @@ fn bake_impl(
                     );
                     let nominal = bounds.centre + bounds.half * (octant * 0.5);
                     let recommended = match placement {
-                        Placement::GeometryAware => spatial_origin(&bvh, bounds, octant, true),
+                        Placement::GeometryAware(_) => spatial_origin(&bvh, bounds, octant, true),
                         #[cfg(test)]
                         Placement::PriorGeometryAware => spatial_origin(&bvh, bounds, octant, false),
                         #[cfg(test)]
@@ -1067,9 +1087,19 @@ fn bake_impl(
                     capture(EDGE / 2, origin).diffuse()
                 }))
             });
-            let sample_origins = (spatial.is_some() && matches!(placement, Placement::GeometryAware))
+            let sample_origins = (spatial.is_some() && matches!(placement, Placement::GeometryAware(_)))
                 .then_some(origins);
-            let visibility = sample_origins.as_ref().map(|o| visibility_grid(&bvh, bounds, o));
+            let visibility = match (sample_origins.as_ref(), placement) {
+                (Some(o), Placement::GeometryAware(flags)) if flags.get(i).copied().unwrap_or(true) => {
+                    let edge = super::VIS_EDGE;
+                    #[cfg(test)]
+                    let edge = if std::env::var_os("RUST3D_LEGACY_ROOM_GRID").is_some() {
+                        super::LEGACY_EDGE
+                    } else { edge };
+                    Some(visibility_grid(&bvh, bounds, o, edge))
+                }
+                _ => None,
+            };
             #[cfg(test)]
             if std::env::var_os("RUST3D_AUDIT_RECEIVER_VISIBILITY").is_some() {
                 if let (Some(o), Some(grid)) = (&sample_origins, &visibility) {
@@ -1167,7 +1197,7 @@ fn spatial_visibility_masks_do_not_pass_through_an_opaque_divider() {
         if i & 2 == 0 { -1. } else { 1. },
         if i & 4 == 0 { -1. } else { 1. }, 1.
     ]);
-    let grid = visibility_grid(&bvh, bounds, &origins);
+    let grid = visibility_grid(&bvh, bounds, &origins, super::LEGACY_EDGE);
     for z in 0..8 {
         for y in 0..8 {
             for x in 0..8 {
@@ -1234,7 +1264,9 @@ fn audit_receiver_visibility(
     grid: &super::VisibilityGrid,
     offset: Vec3,
 ) {
-    use super::VIS_EDGE;
+    let edge = if grid.len() == super::FINE_BYTES / 16 { super::VIS_EDGE } else { super::LEGACY_EDGE };
+    let height = super::VIS_HEIGHT;
+    let dims = Vec3::new(edge as f32, height as f32, edge as f32);
     let mut error = [[0.0f64; 2]; 3];
     let origin = bounds.centre + offset * bounds.half;
     let mut counts = [0usize; 2];
@@ -1247,9 +1279,10 @@ fn audit_receiver_visibility(
         let Some((p, n, _, _, _)) = surface_hit(bvh, bounds, origin, ray) else {
             continue;
         };
-        let pos = ((p - bounds.min()) / (2. * bounds.half) * VIS_EDGE as f32 - 0.5)
-            .clamp(Vec3::ZERO, Vec3::splat((VIS_EDGE - 1) as f32));
-        let grid_n = (n * bounds.half).normalize();
+        let pos = ((p - bounds.min()) / (2. * bounds.half) * dims - 0.5)
+            .clamp(Vec3::ZERO, dims - 1.);
+        let grid_n = (n * bounds.half / dims).normalize();
+        let fade = if edge == super::LEGACY_EDGE { 0.25 } else { 0.1 + 0.15 * grid_n.y.abs() };
         let mut estimate = [[0.0f32; 8]; 2];
         let mut sum = [0.0f32; 2];
         for corner in 0usize..8 {
@@ -1260,8 +1293,8 @@ fn audit_receiver_visibility(
             if w == 0. {
                 continue;
             }
-            let a = (1. + 4. * grid_n.dot(d)).clamp(0., 1.);
-            let k = cell.x as usize + VIS_EDGE * (cell.y as usize + VIS_EDGE * cell.z as usize);
+            let a = (1. + grid_n.dot(d) / fade).clamp(0., 1.);
+            let k = cell.x as usize + edge * (cell.y as usize + height * cell.z as usize);
             let mask = grid[k / 16][k / 4 % 4] >> (8 * (k % 4));
             for (j, weight) in [w, w * a * a * (3. - 2. * a)].into_iter().enumerate() {
                 sum[j] += weight;
@@ -1286,7 +1319,7 @@ fn audit_receiver_visibility(
         }
     }
     eprintln!(
-        "Probe {offset:?} [blocked, visible] counts {counts:?}; absolute error sums [raw, sided, refined] {error:?}"
+        "Probe {edge}×{height}×{edge} {offset:?} [blocked, visible] counts {counts:?}; absolute error sums [raw, sided, refined] {error:?}"
     );
 }
 
@@ -1317,4 +1350,40 @@ fn mixed_visibility_fades_behind_the_wall_without_clipping_open_probes() {
     }
     assert!(receiver_confidence(0.5, -1.) < 0.15);
     assert!(receiver_confidence(0.5, 0.) > 0.5);
+}
+
+#[test]
+fn fine_visibility_resolves_a_thin_opening_between_legacy_cells() {
+    let bounds = Bounds { centre: Vec3::ZERO, half: Vec3::splat(2.) };
+    let panel = |lo, hi| {
+        let a = Vec3::new(0., -2., lo);
+        let b = Vec3::new(0., -2., hi);
+        let c = Vec3::new(0., 2., hi);
+        let d = Vec3::new(0., 2., lo);
+        [[a, b, c], [a, c, d]].map(|p| Face {
+            p, color: [Vec3::ONE; 3], uvs: &[], material: None,
+        })
+    };
+    // The ray to (9/8, 1/4, 1/8) crosses x=0 at z=1/17 m.
+    let origins = [[-1., 0., 0., 1.]; 8];
+    let bvh = Bvh::new(panel(-2., 0.045).into_iter().chain(panel(0.07, 2.)).collect());
+    let mask = |grid: &super::VisibilityGrid, edge: usize, x: usize, y: usize, z: usize| {
+        let i: usize = x + edge * (y + super::VIS_HEIGHT * z);
+        (grid[i / 16][i / 4 % 4] >> (8 * (i % 4))) & 255
+    };
+    let coarse = visibility_grid(&bvh, bounds, &origins, 8);
+    for x in 5..=6 {
+        for y in 3..=4 {
+            for z in 3..=4 {
+                assert_eq!(mask(&coarse, 8, x, y, z), 0);
+            }
+        }
+    }
+    let fine = visibility_grid(&bvh, bounds, &origins, 16);
+    assert_eq!(mask(&fine, 16, 12, 4, 8), 255);
+    assert_eq!(mask(&fine, 16, 12, 4, 7), 0);
+    assert_eq!(mask(&fine, 16, 12, 4, 9), 0);
+    let closed = Bvh::new(panel(-2., 2.).to_vec());
+    let sealed = visibility_grid(&closed, bounds, &origins, 16);
+    assert_eq!(mask(&sealed, 16, 12, 4, 8), 0);
 }

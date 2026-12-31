@@ -576,3 +576,22 @@ This is not a path-traced reference or an image-quality score.
 
 Check for finite linear frames, exact repeat poses, identical cache bytes
 and unchanged `no-probe-visibility` and `no-baked-diffuse` controls.
+
+### Probe grid resolution
+
+Use the [receiver-side visibility](#receiver-side-visibility) inputs above.
+For an A/B, run the native capture once with `RUST3D_LEGACY_ROOM_GRID=1`
+and again with it **unset**. The override is test-only; keep both audit
+variables on. Use separate output directories. The first run uses an
+8³ grid and the legacy addressing mode. The other uses 16×8×16. Compare the
+**refined** columns at each origin; raw and sided are older interpolation
+rules, not different grid sizes. Keep the blocked and visible subsets
+separate. The grid only affects visibility, so the coefficients, probe
+positions, reflection data, and captures with probe visibility or baked
+diffuse removed should not change.
+
+The ordinary test `fine_visibility_resolves_a_thin_opening_between_legacy_cells`
+traces through a 25 mm slot at a known alignment and repeats with the
+opening sealed. This tests an example missed by the old spacing, not a
+minimum feature size. The native divider check also switches between the
+two GPU layouts, with a single bright cell in a non-cubic room.

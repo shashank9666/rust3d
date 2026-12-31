@@ -13,9 +13,9 @@ use std::{
     io::{Read, Write},
     path::Path,
 };
-pub(crate) use trace::{bake_spatial, Light, MeshInput};
+pub(crate) use trace::{bake_configured, Light, MeshInput};
 #[cfg(test)]
-pub(crate) use trace::{bake_spatial_comparison, bake_with_sky, local_comparison, sky_comparison};
+pub(crate) use trace::{bake_spatial, bake_spatial_comparison, bake_with_sky, local_comparison, sky_comparison};
 #[cfg(test)]
 pub(crate) use trace::bake;
 
@@ -30,11 +30,15 @@ const REFLECTION_DEPTH_MAGIC: &[u8; 8] = b"R3DRL005";
 const REFLECTION_FLAG_BYTES: usize = 4;
 const REFLECTION_HIRES_MAGIC: &[u8; 8] = b"R3DRL006";
 const RESOLUTION_BYTES: usize = 4;
-// 8³ cells; one eight-bit mask per cell, four masks per u32.
-pub(crate) const VIS_EDGE: usize = 8;
-pub(crate) type VisibilityGrid = [[u32; 4]; VIS_EDGE * VIS_EDGE * VIS_EDGE / 16];
-const VIS_BYTES: usize = VIS_EDGE * VIS_EDGE * VIS_EDGE;
-const EMPTY_VIS: VisibilityGrid = [[0; 4]; VIS_EDGE * VIS_EDGE * VIS_EDGE / 16];
+// V7 retains all V6 fields, with a larger visibility slot. Mode 3
+// still addresses the original 8³ grid, including in mixed cache files.
+const FINE_MAGIC: &[u8; 8] = b"R3DRL007";
+const LEGACY_EDGE: usize = 8;
+const VIS_EDGE: usize = 16;
+const VIS_HEIGHT: usize = 8;
+const VIS_BYTES: usize = LEGACY_EDGE.pow(3);
+const FINE_BYTES: usize = VIS_EDGE * VIS_HEIGHT * VIS_EDGE;
+type VisibilityGrid = [[u32; 4]];
 pub(crate) const DIFFUSE_SAMPLES: usize = 8;
 pub(crate) type DiffuseGrid = [[[f32; 4]; 9]; DIFFUSE_SAMPLES];
 const EMPTY_GRID: DiffuseGrid = [[[0.; 4]; 9]; DIFFUSE_SAMPLES];
@@ -103,6 +107,15 @@ pub(crate) struct Probe {
 }
 
 impl Probe {
+    fn spatial_mode(&self) -> u32 {
+        match &self.visibility {
+            Some(grid) if grid.len() == FINE_BYTES / 16 => 4,
+            Some(_) => 3,
+            None if self.sample_origins.is_some() => 2,
+            None => u32::from(self.spatial.is_some()),
+        }
+    }
+
     pub(crate) fn edge(&self) -> u32 {
         self.mips.first().map_or(0, |(edge, _)| *edge)
     }
@@ -130,7 +143,8 @@ impl ProbeSet {
                         v.cmpge(p.bounds.min()).all() && v.cmple(p.bounds.max()).all()
                             && (o[3] == 0. || o[3] == 1.)
                     }))
-                && (p.visibility.is_none() || p.sample_origins.is_some())
+                && p.visibility.as_ref().is_none_or(|grid| p.sample_origins.is_some()
+                    && (grid.len() == VIS_BYTES / 16 || grid.len() == FINE_BYTES / 16))
                 && (!p.reflection_depth || p.mips.first().is_some_and(|(_, rgba)|
                     rgba.chunks_exact(4).all(|v| v[3] > 0 && v[3] <= 0x3c00)))
                 && p.mips.len() == (base_edge.ilog2() + 1) as usize
@@ -147,7 +161,9 @@ impl ProbeSet {
 
     pub(crate) fn save(&self, path: &Path, key: u64) -> Result<()> {
         self.validate()?;
-        let has_hires = self.probes.iter().any(|p| p.edge() == HIGH_EDGE);
+        let fine = self.probes.iter().any(|p| p.spatial_mode() == 4);
+        let vis_bytes = if fine { FINE_BYTES } else { VIS_BYTES };
+        let has_hires = fine || self.probes.iter().any(|p| p.edge() == HIGH_EDGE);
         let has_depth = has_hires || self.probes.iter().any(|p| p.reflection_depth);
         // Version five contains the previous optional slots plus a per-room
         // depth flag. Versions one through four are written as before.
@@ -156,12 +172,12 @@ impl ProbeSet {
         let has_visibility = has_depth || self.probes.iter().any(|p| p.visibility.is_some());
         let header_bytes = BASE_HEADER_BYTES + if has_spatial { GRID_BYTES } else { 0 }
             + if has_origins { ORIGIN_BYTES } else { 0 }
-            + if has_visibility { VIS_BYTES } else { 0 }
+            + if has_visibility { vis_bytes } else { 0 }
             + if has_depth { REFLECTION_FLAG_BYTES } else { 0 }
             + if has_hires { RESOLUTION_BYTES } else { 0 };
         let mut bytes = Vec::with_capacity(24 + self.probes.iter()
             .map(|p| header_bytes + cube_bytes(p.edge())).sum::<usize>());
-        bytes.extend_from_slice(if has_hires { REFLECTION_HIRES_MAGIC } else if has_depth { REFLECTION_DEPTH_MAGIC } else if has_visibility { VISIBILITY_MAGIC } else if has_origins { ORIGINS_MAGIC } else if has_spatial { SPATIAL_MAGIC } else { MAGIC });
+        bytes.extend_from_slice(if fine { FINE_MAGIC } else if has_hires { REFLECTION_HIRES_MAGIC } else if has_depth { REFLECTION_DEPTH_MAGIC } else if has_visibility { VISIBILITY_MAGIC } else if has_origins { ORIGINS_MAGIC } else if has_spatial { SPATIAL_MAGIC } else { MAGIC });
         bytes.extend_from_slice(&key.to_le_bytes());
         bytes.extend_from_slice(&(self.probes.len() as u32).to_le_bytes());
         for p in &self.probes {
@@ -176,7 +192,7 @@ impl ProbeSet {
                 bytes.extend_from_slice(&x.to_le_bytes());
             }
             if has_spatial {
-                let mode = u32::from(p.spatial.is_some()) + u32::from(p.sample_origins.is_some()) + u32::from(p.visibility.is_some());
+                let mode = p.spatial_mode();
                 bytes.extend_from_slice(&mode.to_le_bytes());
                 for &f in p.spatial.as_deref().unwrap_or(&EMPTY_GRID).iter().flatten().flatten() {
                     bytes.extend_from_slice(&f.to_le_bytes());
@@ -188,9 +204,11 @@ impl ProbeSet {
                 }
             }
             if has_visibility {
-                for &word in p.visibility.as_deref().unwrap_or(&EMPTY_VIS).iter().flatten() {
+                let slot_end = bytes.len() + vis_bytes;
+                for &word in p.visibility.as_deref().unwrap_or(&[]).iter().flatten() {
                     bytes.extend_from_slice(&word.to_le_bytes());
                 }
+                bytes.resize(slot_end, 0);
             }
             if has_depth { bytes.extend_from_slice(&u32::from(p.reflection_depth).to_le_bytes()); }
             if has_hires { bytes.extend_from_slice(&p.edge().to_le_bytes()); }
@@ -222,22 +240,24 @@ impl ProbeSet {
         );
         let mut bytes = Vec::new();
         std::fs::File::open(path)?
-            .take((25 + MAX * (MAX_PROBE_BYTES + GRID_BYTES + ORIGIN_BYTES + VIS_BYTES + REFLECTION_FLAG_BYTES + RESOLUTION_BYTES)) as u64)
+            .take((25 + MAX * (MAX_PROBE_BYTES + GRID_BYTES + ORIGIN_BYTES + FINE_BYTES + REFLECTION_FLAG_BYTES + RESOLUTION_BYTES)) as u64)
             .read_to_end(&mut bytes)?;
         ensure!(
-            bytes.len() >= 24 && [MAGIC, SPATIAL_MAGIC, ORIGINS_MAGIC, VISIBILITY_MAGIC, REFLECTION_DEPTH_MAGIC, REFLECTION_HIRES_MAGIC].iter().any(|m| &bytes[..8] == *m),
+            bytes.len() >= 24 && [MAGIC, SPATIAL_MAGIC, ORIGINS_MAGIC, VISIBILITY_MAGIC, REFLECTION_DEPTH_MAGIC, REFLECTION_HIRES_MAGIC, FINE_MAGIC].iter().any(|m| &bytes[..8] == *m),
             "Unsupported room lighting cache"
         );
         let read_u32 = |i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
         let count = read_u32(16) as usize;
-        let has_hires = &bytes[..8] == REFLECTION_HIRES_MAGIC;
+        let fine = &bytes[..8] == FINE_MAGIC;
+        let vis_bytes = if fine { FINE_BYTES } else { VIS_BYTES };
+        let has_hires = fine || &bytes[..8] == REFLECTION_HIRES_MAGIC;
         let has_depth = has_hires || &bytes[..8] == REFLECTION_DEPTH_MAGIC;
         let has_visibility = has_depth || &bytes[..8] == VISIBILITY_MAGIC;
         let has_origins = has_visibility || &bytes[..8] == ORIGINS_MAGIC;
         let has_spatial = has_origins || &bytes[..8] == SPATIAL_MAGIC;
         let header_bytes = BASE_HEADER_BYTES + if has_spatial { GRID_BYTES } else { 0 }
             + if has_origins { ORIGIN_BYTES } else { 0 }
-            + if has_visibility { VIS_BYTES } else { 0 }
+            + if has_visibility { vis_bytes } else { 0 }
             + if has_depth { REFLECTION_FLAG_BYTES } else { 0 }
             + if has_hires { RESOLUTION_BYTES } else { 0 };
         ensure!((1..=MAX).contains(&count), "Wrong room lighting probe count");
@@ -273,7 +293,7 @@ impl ProbeSet {
             };
             let (spatial, mode) = if has_spatial {
                 let mode = read_u32(offset);
-                ensure!(mode <= if has_visibility { 3 } else if has_origins { 2 } else { 1 }, "Invalid spatial room cache flag");
+                ensure!(mode <= if fine { 4 } else if has_visibility { 3 } else if has_origins { 2 } else { 1 }, "Invalid spatial room cache flag");
                 offset += 4;
                 let grid = (mode > 0).then(|| Box::new(std::array::from_fn(|i|
                     std::array::from_fn(|j| std::array::from_fn(|k| {
@@ -291,9 +311,12 @@ impl ProbeSet {
                 origins
             } else { None };
             let visibility = if has_visibility {
-                let grid = (mode == 3).then(|| Box::new(std::array::from_fn(|i|
-                    std::array::from_fn(|j| read_u32(offset + (i * 4 + j) * 4)))));
-                offset += VIS_BYTES;
+                let grid = (mode >= 3).then(|| {
+                    let size = if mode == 4 { FINE_BYTES } else { VIS_BYTES };
+                    (0..size / 16).map(|i| std::array::from_fn(|j|
+                        read_u32(offset + (i * 4 + j) * 4))).collect::<Box<VisibilityGrid>>()
+                });
+                offset += vis_bytes;
                 grid
             } else { None };
             let reflection_depth = if has_depth {

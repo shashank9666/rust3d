@@ -74,19 +74,23 @@ caches; single-sample projects do not need to rebuild.
 ## Experimental static probe visibility
 
 With Spatial Diffuse Bounce enabled, turn on **Probe Visibility
-(Experimental)** and rebuild. Each room stores a coarse 8×8×8 static
-visibility grid. The baker traces segments from all eight actual sample
-origins to each cell center (4,096 bounded rays per room). The shader blends
-adjacent cell masks and downweights blocked samples. Where the grid has no
-reliable visible sample it fades back to the ordinary normal-aware blend.
+(Experimental)** and choose **Build > Bake Room Lighting**. New bakes use
+a 16×8×16 visibility grid (X, Y, Z). This makes it easier to distinguish openings
+from the solid wall beside them without increasing the number of light
+probes. The baker traces from eight sample origins to each cell centre
+(up to 16,384 segments per room, previously 4,096). The editor and
+headless baker skip this step for rooms with visibility disabled.
 
-This adds 512 bytes per room to the version-four cache, and 2,048 bytes to
-the four-room uniform (7,888 bytes total, below a 16 KiB uniform limit).
-No additional reflection textures or render passes are required. Older
-cache versions remain readable, and projects with this option off preserve
-the previous spatial cache key and rendering behavior. The toggle is
-saved and applies to both the editor and headless bake; no scene-specific
-lighting changes are necessary.
+At render time, the shader still reads eight neighbouring masks. It
+downweights samples hidden behind the receiving surface and falls back
+to normal-aware blending when too little evidence remains. No extra
+reflection textures or passes are required. The four-room uniform uses
+14,032 bytes, below the 16 KiB limit.
+
+Saved scenes and cache keys are unchanged. Existing 8×8×8 caches render
+at their original resolution until you rebake. A cache containing a new
+grid uses format 7, with a 2,048-byte visibility slot per room instead of
+512 bytes. Earlier engine builds need to rebake such a cache.
 
 The approximation does not resolve sub-cell occluders, moving objects or
 multi-bounce paths behind corners. Leave it off when a large volume has

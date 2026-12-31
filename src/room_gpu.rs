@@ -1,4 +1,4 @@
-use super::{DiffuseGrid, ProbeSet, SampleOrigins, VisibilityGrid, MAX};
+use super::{DiffuseGrid, ProbeSet, SampleOrigins, FINE_BYTES, MAX};
 use bytemuck::{Pod, Zeroable};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
@@ -11,7 +11,7 @@ struct ProbeUniform {
     diffuse_sh: [[f32; 4]; 9],
     spatial_sh: DiffuseGrid,
     sample_origins: SampleOrigins,
-    visibility: VisibilityGrid,
+    visibility: [[u32; 4]; FINE_BYTES / 16],
 }
 
 #[repr(C)]
@@ -20,6 +20,8 @@ struct Uniform {
     count: [u32; 4],
     probes: [ProbeUniform; MAX],
 }
+
+const _: () = assert!(std::mem::size_of::<Uniform>() <= 16 * 1024);
 
 pub(crate) struct Gpu {
     uniform: wgpu::Buffer,
@@ -122,8 +124,10 @@ impl Gpu {
             let texture = make_cube_array(device, max_edge, count, max_edge.ilog2()+1);
             for (slot, probe) in set.probes.iter().enumerate() {
                 let uniforms = &mut data.probes[slot];
-                let mode = f32::from(probe.spatial.is_some()) + f32::from(probe.sample_origins.is_some()) + f32::from(probe.visibility.is_some());
-                if let Some(grid) = &probe.visibility { uniforms.visibility = **grid; }
+                let mode = probe.spatial_mode() as f32;
+                if let Some(grid) = &probe.visibility {
+                    uniforms.visibility[..grid.len()].copy_from_slice(grid);
+                }
                 uniforms.low = probe.bounds.min().extend(mode).to_array();
                 if let Some(origins) = probe.sample_origins {
                     uniforms.sample_origins = origins;

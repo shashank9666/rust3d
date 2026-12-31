@@ -866,7 +866,7 @@ struct RoomLightProbe {
     diffuse_sh: array<vec4<f32>, 9>,
     spatial_sh: array<array<vec4<f32>, 9>, 8>,
     sample_origins: array<vec4<f32>, 8>,
-    visibility: array<vec4<u32>, 32>,
+    visibility: array<vec4<u32>, 128>,
 };
 struct RoomLights {
     count: vec4<u32>,
@@ -923,24 +923,32 @@ fn room_diffuse(world: vec3<f32>, n: vec3<f32>, plane_n: vec3<f32>) -> vec4<f32>
         var blocked_fraction = 0.;
         let use_visibility = room_lights.probes[i].low.w > 2.5;
         if use_visibility {
-            let pos = clamp(8. * (world - low) / width - 0.5, vec3<f32>(0.), vec3<f32>(7.));
+            // Mode 3: original 8³ cache. Mode 4: 16×8×16 bake, same eight taps.
+            let fine = room_lights.probes[i].low.w > 3.5;
+            let dims = select(vec3<u32>(8u), vec3<u32>(16u,8u,16u), fine);
+            let pos = clamp(vec3<f32>(dims) * (world - low) / width - 0.5,
+                vec3<f32>(0.), vec3<f32>(dims) - 1.);
             let base = vec3<u32>(floor(pos));
             let f = fract(pos);
             // Opposite faces of a thin wall share almost the same grid
-            // position. Fade taps behind the receiving triangle over a
-            // quarter cell. Transform its normal into grid coordinates
-            // (cells need not be cubic); normal maps still steer SH only.
-            let scaled = plane_n * width;
+            // position. Use a narrower rear transition on the finer grid
+            // so a sample just behind a wall cannot dominate its front.
+            // Transform the plane normal to cell coordinates; normal maps
+            // still steer the SH lobe rather than visibility.
+            let scaled = plane_n * width / vec3<f32>(dims);
             let grid_n = scaled * inverseSqrt(max(dot(scaled, scaled), 1e-12));
+            // Vertical spacing did not change. Retain the original
+            // transition on floors and ceilings; blend on slopes.
+            let fade = select(0.25, 0.10 + 0.15 * abs(grid_n.y), fine);
             var support = 0.;
             for (var c = 0u; c < 8u; c += 1u) {
                 let corner = vec3<bool>((c & 1u) != 0u, (c & 2u) != 0u, (c & 4u) != 0u);
-                let xyz = min(base + select(vec3<u32>(0), vec3<u32>(1), corner), vec3<u32>(7));
-                let linear = xyz.x + 8u * (xyz.y + 8u * xyz.z);
+                let xyz = min(base + select(vec3<u32>(0), vec3<u32>(1), corner), dims - 1u);
+                let linear = xyz.x + dims.x * (xyz.y + dims.y * xyz.z);
                 let word = room_lights.probes[i].visibility[linear / 16u][linear / 4u % 4u];
                 masks[c] = (word >> (8u * (linear % 4u))) & 255u;
                 let blend = select(1. - f, f, corner);
-                let side = smoothstep(-0.25, 0., dot(grid_n, vec3<f32>(xyz) - pos));
+                let side = smoothstep(-fade, 0., dot(grid_n, vec3<f32>(xyz) - pos));
                 cell_weights[c] = blend.x * blend.y * blend.z * side;
                 support += cell_weights[c];
                 blocked_fraction += select(cell_weights[c], 0., masks[c] == 255u);

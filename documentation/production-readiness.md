@@ -1653,3 +1653,47 @@ Playset. The peak Playset change was 1.390625 in a bright HDR pixel
 (blue 18.96875 → 17.578125); only one of 115,200 pixels changed by more
 than 1.0. Check bright details in longer moving shots before judging
 temporal stability. Windows/P1000 verification remains outstanding.
+
+### RN-03: resolve smaller horizontal openings in static visibility
+
+New experimental Probe Visibility bakes sample 16×8×16 cells. X and Z
+spacing is halved; Y spacing is unchanged so the floor samples stay at
+the same height. On the fine grid the rear-side fade spans 0.10 cell
+on vertical walls, blending back to 0.25 on horizontal surfaces. Baking
+now skips visibility work entirely for disabled rooms. Enabled rooms use
+up to 16,384 segments, previously 4,096, with no extra render passes
+and the same eight visibility taps. The 14,032-byte uniform has a compile
+time 16 KiB cap. Old 8³ caches remain readable at their original spacing;
+rebake to opt into the finer data. No change to project fields.
+
+[Reproduction](../tools/environment-lighting/README.md#probe-grid-resolution)
+on software Vulkan (Mesa llvmpipe 25.0.7). Visibility MAE vs line-of-sight
+rays, old → new; before final SH weights and fallback:
+
+| Scene / origin | Blocked | Visible | All |
+| --- | --- | --- | --- |
+| Sponza centre | 0.07782 → 0.06618 | 0.43504 → 0.40973 | 0.13610 → 0.12223 |
+| Sponza offset | 0.07985 → 0.06253 | 0.40773 → 0.36874 | 0.13425 → 0.11334 |
+| Playset centre | 0.23420 → 0.20958 | 0.03428 → 0.02980 | 0.05886 → 0.05190 |
+| Playset offset | 0.27347 → 0.21321 | 0.03028 → 0.02732 | 0.05885 → 0.04916 |
+
+A 12³ candidate substantially worsened Playset centre MAE (0.42416);
+a 16×8×16 candidate with a uniform 0.10-cell fade increased blocked
+Sponza centre error to 0.08110. Neither was retained. These environments
+informed the choice, so verify on further scenes before generalizing.
+
+A 25 mm vertical slot passed the CPU ray check where the old adjacent
+cells were blocked. In the independent GPU addressing check the isolated
+fine cell changed linear red from 0.01833 to 0.73047; sealing it returned
+0.01833. Mixed-wall excess remained 0.00064. This does not establish a
+minimum feature size or fix moving occluders. The grid still misses
+some open paths, notably in Sponza. Windows and hardware cost remain
+unverified for this change.
+
+All 60 native 320×180, 4× MSAA captures were finite. Repeat poses and
+both controls (visibility removed or baked diffuse removed) matched
+byte-for-byte, as did the non-visibility lighting payloads. Full-frame
+absolute linear RGB change, mean / peak: Sponza 0.000321 / 0.00758,
+Playset 0.001437 / 2.01563. These are differences, not reference errors.
+Check the largest HDR changes in motion. The standard Linux suite passed
+428 tests, plus native divider, spatial gradient and editor reopen checks.

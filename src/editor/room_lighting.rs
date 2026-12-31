@@ -80,10 +80,10 @@ pub(crate) fn run_headless_room_bake(project_path: &std::path::Path) -> Result<(
     let cache_key = inputs.cache_key(&editor.project.root, &editor.project.assets);
     let geometry = inputs.meshes.into_iter().map(|(_, mesh)| mesh).collect::<Vec<_>>();
     let start = std::time::Instant::now();
-    let mut probes = room_light::bake_spatial(&inputs.bounds, &geometry, &inputs.lights, &inputs.room_sky, &inputs.spatial_rooms, &inputs.extended_rooms, &inputs.depth_rooms, &inputs.hires_rooms)?;
-    for (probe, enabled) in probes.probes.iter_mut().zip(inputs.visibility_rooms) {
-        if !enabled { probe.visibility = None; }
-    }
+    let probes = room_light::bake_configured(
+        &inputs.bounds, &geometry, &inputs.lights, &inputs.room_sky, &inputs.spatial_rooms,
+        &inputs.extended_rooms, &inputs.depth_rooms, &inputs.hires_rooms, &inputs.visibility_rooms,
+    )?;
     let path = editor.project.level_cache_path("room-lighting.re5cache");
     probes.save(&path, cache_key)?;
     let adapter = state.adapter.get_info();
@@ -372,12 +372,10 @@ impl Editor {
                         tint: *tint,
                     })
                     .collect::<Vec<_>>();
-                let probes = room_light::bake_spatial(&bounds, &geometry, &lights, &room_sky, &spatial_rooms, &extended_rooms, &depth_rooms, &hires_rooms).map(|mut set| {
-                    for (probe, enabled) in set.probes.iter_mut().zip(visibility_rooms) {
-                        if !enabled { probe.visibility = None; }
-                    }
-                    set
-                });
+                let probes = room_light::bake_configured(
+                    &bounds, &geometry, &lights, &room_sky, &spatial_rooms,
+                    &extended_rooms, &depth_rooms, &hires_rooms, &visibility_rooms,
+                );
                 let _ = tx.send(JobResult {
                     live_key,
                     cache_key,

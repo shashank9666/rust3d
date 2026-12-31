@@ -416,7 +416,11 @@ fn spatial_fixture() -> Result<(ProbeSet, ProbeSet)> {
     let local = Light::from_actor(SceneActor::PointLight(light), pose).unwrap();
     let legacy = bake(&bounds, &inputs, &[local])?;
     let local = Light::from_actor(SceneActor::PointLight(light), pose).unwrap();
-    let spatial = bake_spatial(&bounds, &inputs, &[local], &[], &[true, true], &[], &[], &[])?;
+    let spatial = bake_configured(&bounds, &inputs, &[local], &[], &[true, true],
+        &[], &[], &[], &[true, false])?;
+    assert!(spatial.probes[0].visibility.is_some());
+    assert!(spatial.probes[1].visibility.is_none());
+    assert!(spatial.probes[1].sample_origins.is_some());
     Ok((legacy, spatial))
 }
 
@@ -437,7 +441,7 @@ fn spatial_room_bake_varies_diffuse_without_changing_reflection_cubes() -> Resul
     let path = dir.path().join("spatial.re5cache");
     spatial.save(&path, 5)?;
     let bytes = std::fs::read(&path)?;
-    assert_eq!(&bytes[..8], b"R3DRL004");
+    assert_eq!(&bytes[..8], FINE_MAGIC);
     let opened = ProbeSet::load(&path, 5)?.unwrap();
     assert!(ProbeSet::load(&path, 6).is_err());
     for (a, b) in spatial.probes.iter().zip(&opened.probes) {
@@ -446,6 +450,24 @@ fn spatial_room_bake_varies_diffuse_without_changing_reflection_cubes() -> Resul
         assert_eq!(a.visibility, b.visibility);
         assert_eq!(a.mips, b.mips);
     }
+    spatial.probes[1].visibility = spatial.probes[0].visibility.clone();
+    // Mixed sizes round-trip without resampling old masks or shifting
+    // the second probe's header. All-legacy sets still emit V4.
+    for i in 0..2 {
+        spatial.probes[i].visibility = Some(vec![[0x12345678; 4]; VIS_BYTES / 16].into_boxed_slice());
+        spatial.save(&path, 5)?;
+        let magic = if i == 0 { FINE_MAGIC } else { VISIBILITY_MAGIC };
+        assert_eq!(&std::fs::read(&path)?[..8], magic);
+        let restored = ProbeSet::load(&path, 5)?.unwrap();
+        for (a, b) in spatial.probes.iter().zip(&restored.probes) {
+            assert_eq!(a.visibility, b.visibility);
+            assert_eq!(a.mips, b.mips);
+        }
+    }
+    spatial.probes[1].visibility = Some(vec![[0; 4]; 33].into_boxed_slice());
+    assert!(spatial.save(&path, 5).is_err());
+    assert!(ProbeSet::load(&path, 5).is_ok());
+
     // Prior cache version still loads and keeps the exact same origins/SH.
     for p in &mut spatial.probes { p.visibility = None; }
     spatial.save(&path, 5)?;
@@ -519,18 +541,18 @@ fn native_probe_visibility_rejects_a_blocked_bright_sample() -> Result<()> {
     ]);
     // Constant bright/dark SH values isolate the interpolation itself.
     // CPU mask production is separately checked by the opaque divider test.
-    let grid = Box::new(std::array::from_fn(|i| std::array::from_fn(|j| {
+    let grid: Box<VisibilityGrid> = (0..FINE_BYTES/16).map(|i| std::array::from_fn(|j| {
         let n = 16*i + 4*j;
         (0..4).fold(0u32, |word, k| {
-            word | (if (n+k)%8 < 4 { 0x55 } else { 0xaa }) << (8*k)
+            word | (if (n+k)%VIS_EDGE < VIS_EDGE/2 { 0x55 } else { 0xaa }) << (8*k)
         })
-    })));
+    })).collect();
     let coefficients = Box::new(std::array::from_fn(|i| {
         let mut sh = [[0.; 4]; 9];
         sh[0] = [if i & 1 == 0 { 4. } else { 0.1 }; 4];
         sh
     }));
-    let make = |visibility| Arc::new(ProbeSet { probes: vec![Probe {
+    let make = |visibility: Option<Box<VisibilityGrid>>| Arc::new(ProbeSet { probes: vec![Probe {
         bounds, sh: raw.diffuse(), spatial: Some(coefficients.clone()), sample_origins: Some(origins),
         visibility, reflection_depth: false, mips: raw.mips(),
     }] });
@@ -574,14 +596,17 @@ fn native_probe_visibility_rejects_a_blocked_bright_sample() -> Result<()> {
     let mut worst = 0.0f32;
     for sign in [-1.0f32, 1.] {
         let expected = if sign < 0. { 0x55555555 } else { 0xaaaaaaaa };
-        let side = make(Some(Box::new([[expected; 4]; VIS_EDGE.pow(3) / 16])));
+        let side = make(Some(Box::new([[expected; 4]; FINE_BYTES / 16])));
         let split = make(Some(grid.clone()));
         let wall = view.upload(&Mesh {
             vertices: quad(Vec3::ZERO, Vec3::Y, Vec3::Z * sign, Vec3::splat(0.65)).collect(),
             ..Default::default()
         });
-        for x in [-0.1, 0., 0.1] {
-            let target = Vec3::X * x;
+        // Also sample the centre of fine cell (12,4,8) in this
+        // non-cubic room: it lies beyond the old divider checks.
+        let aperture = Vec3::new(1.125, 0.1875, 0.125);
+        for target in [-0.1 * Vec3::X, Vec3::ZERO, 0.1 * Vec3::X, aperture] {
+            let x = target.x;
             let camera = OrbitCamera {
                 target,
                 distance: 2.,
@@ -609,6 +634,23 @@ fn native_probe_visibility_rejects_a_blocked_bright_sample() -> Result<()> {
                 ])))
             };
             let reference = sample(side.clone())?;
+            if target == aperture {
+                if sign < 0. {
+                    // Isolate addressing from the CPU line-of-sight test.
+                    // Only this one fine voxel can see the bright side.
+                    let old = vec![[0xaaaaaaaa; 4]; VIS_BYTES / 16].into_boxed_slice();
+                    let dark = sample(make(Some(old)))?;
+                    let mut fine = vec![[0xaaaaaaaa; 4]; FINE_BYTES / 16].into_boxed_slice();
+                    let k = 12 + VIS_EDGE * (4 + VIS_HEIGHT * 8);
+                    fine[k / 16][k / 4 % 4] ^= 255 << (8 * (k % 4));
+                    let lit = sample(make(Some(fine.clone())))?;
+                    fine[k / 16][k / 4 % 4] ^= 255 << (8 * (k % 4));
+                    let closed = sample(make(Some(fine)))?;
+                    eprintln!("Aperture cell, legacy / fine / sealed: {dark} / {lit} / {closed}");
+                    assert!(dark < 0.05 && lit > 0.5 && closed == dark);
+                }
+                continue;
+            }
             let actual = sample(split.clone())?;
             eprintln!("Divider normal {sign}, x={x}: linear red {actual} vs {reference}");
             assert!(if sign < 0. {
@@ -622,9 +664,9 @@ fn native_probe_visibility_rejects_a_blocked_bright_sample() -> Result<()> {
                 // A coarse cell above the dark side can see the bright
                 // probes over the wall. The receiver itself cannot.
                 let mut partial = grid.clone();
-                for (i, words) in partial.iter_mut().enumerate() {
-                    if (i * 16 / VIS_EDGE) % VIS_EDGE >= VIS_EDGE / 2 {
-                        words.fill(u32::MAX);
+                for (i, word) in partial.iter_mut().flatten().enumerate() {
+                    if (i * 4 / VIS_EDGE) % VIS_HEIGHT >= VIS_HEIGHT / 2 {
+                        *word = u32::MAX;
                     }
                 }
                 let leaked = sample(make(Some(partial)))? - reference;

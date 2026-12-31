@@ -987,7 +987,26 @@ fn game_graph_ui_wires_and_runs_key_exit() -> anyhow::Result<()> {
         frame(app, vec![key(Key::E, true)]);
         assert_eq!(app.graph_test_run().phase, Phase::Complete);
     };
+    frame(&mut app, vec![key(Key::F3, true)]);
+    frame(&mut app, vec![key(Key::F3, false)]);
+    assert_eq!(
+        ctx.data(|d| d.get_temp::<bool>(Id::new("play-logic-visible"))),
+        Some(true)
+    );
     play(&mut app);
+    settle(&mut app);
+    let state = &app.graph_test_run().logic;
+    assert!(state.flag("HasKey"));
+    let trace = state.trace().expect("editor trace");
+    assert_eq!(trace.back().unwrap().id, 7);
+    assert!(trace
+        .iter()
+        .any(|row| row.id == 6 && row.branch == Some(true)));
+    assert!(trace.iter().any(|row| row.id == 9 && row.score == 10));
+    if let Some(path) = std::env::var_os("RUST3D_LOGIC_TRACE_CAPTURE") {
+        let shapes = frame(&mut app, vec![]);
+        crate::editor::tests::snapshot(&gpu, &ctx, shapes, textures.take(), [1360, 840], path)?;
+    }
     app.stop_play_test(&ctx);
     app.open_game_logic();
     assert_eq!(graph(&app), expected);
@@ -1030,6 +1049,7 @@ fn game_graph_ui_wires_and_runs_key_exit() -> anyhow::Result<()> {
         step(vec![key(Key::E, true)]);
         assert_eq!(game.test_editor().graph_test_run().phase, Phase::Complete);
         assert_eq!(game.test_editor().graph_test_run().logic.score, 10);
+        assert!(game.test_editor().graph_test_run().logic.trace().is_none());
         eprintln!(
             "Completed packaged graph via standalone input; launcher {} bytes",
             std::fs::metadata(&launcher)?.len()

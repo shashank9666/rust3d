@@ -60,6 +60,16 @@ one-shot state. Pause suspends logic. Simultaneous events execute in
 node order until a terminal outcome. Each output has one target; several
 links may share a destination. Actions can end a chain without a wire.
 
+**Debugging in Play Test.** Press **F3** or click **Logic (F3)** to
+show a resizable panel with the current score, flags, remaining timers
+and the last 64 executed nodes. Node numbers match the canvas. The
+newest entries appear first; the branch result and score on a row are
+the values when it ran, not the current values. For example, interact
+at the exit before and after collecting the key to compare the False
+and True paths. The trace is collected from the start of editor play
+even when hidden. Restart clears it. It is not saved to disk or
+collected by the standalone runtime.
+
 **Limits.** Up to 64 nodes within the existing 32 KiB course budget.
 Saving rejects cycles, missing event or branch outputs, unknown flag
 reads, disconnected action nodes, and graphs without a reachable Win.

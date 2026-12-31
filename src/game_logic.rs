@@ -327,8 +327,20 @@ impl Graph {
     }
 }
 
+// A short, opt-in trace. Record IDs and scalar results rather than allocating
+// node labels on each trigger. The immutable course owns all display text.
+const TRACE_LIMIT: usize = 64;
+#[derive(Clone, Copy, Debug)]
+pub struct TraceEntry {
+    pub id: usize,
+    pub at: f32,
+    pub branch: Option<bool>,
+    pub score: i32,
+}
+
 #[derive(Default)]
 pub struct State {
+    trace: Option<std::collections::VecDeque<TraceEntry>>,
     flags: BTreeSet<String>,
     pub score: i32,
     pub objective: Option<String>,
@@ -346,6 +358,38 @@ pub enum Outcome {
 }
 
 impl State {
+    pub fn enable_trace(&mut self) {
+        self.trace
+            .get_or_insert_with(|| std::collections::VecDeque::with_capacity(TRACE_LIMIT));
+    }
+
+    pub fn trace(&self) -> Option<&std::collections::VecDeque<TraceEntry>> {
+        self.trace.as_ref()
+    }
+
+    pub fn elapsed(&self) -> f32 {
+        self.elapsed
+    }
+
+    pub fn flag(&self, name: &str) -> bool {
+        self.flags.contains(name)
+    }
+
+    fn record(&mut self, id: usize, branch: Option<bool>) {
+        let Some(log) = &mut self.trace else {
+            return;
+        };
+        if log.len() == TRACE_LIMIT {
+            log.pop_front();
+        }
+        log.push_back(TraceEntry {
+            id,
+            at: self.elapsed,
+            branch,
+            score: self.score,
+        });
+    }
+
     // Same nearest-zone choice for the HUD and execution. Ties use node order.
     pub fn interaction<'a>(&self, g: &'a Graph, feet: Vec3) -> Option<(usize, &'a str)> {
         g.nodes
@@ -412,10 +456,14 @@ impl State {
             if once {
                 self.spent |= bit;
             }
+            self.record(id, None);
             let mut next = event.next[0];
             // At most LIMIT events x LIMIT operations even for malformed in-memory graphs.
             for _ in 0..LIMIT {
-                let Some(node) = next.and_then(|i| g.nodes.get(i)) else {
+                let Some(index) = next else {
+                    break;
+                };
+                let Some(node) = g.nodes.get(index) else {
                     break;
                 };
                 let mut port = 0;
@@ -431,13 +479,18 @@ impl State {
                     Add { points } => self.score = self.score.saturating_add(*points),
                     AtLeast { points } => port = usize::from(self.score < *points),
                     Objective { text } => self.objective = Some(text.clone()),
-                    Win => return Outcome::Won,
+                    Win => {
+                        self.record(index, None);
+                        return Outcome::Won;
+                    }
                     Fail { text } => {
                         self.failure = Some(text.clone());
+                        self.record(index, None);
                         return Outcome::Lost;
                     }
                     _ => break,
                 }
+                self.record(index, (node.kind.outputs() == 2).then_some(port == 0));
                 next = node.next[port];
             }
         }
@@ -475,6 +528,37 @@ mod tests {
         press(&mut r, exit);
         assert_eq!(r.phase, Phase::Playing);
         assert!(r.objective().starts_with("Locked"));
+        Ok(())
+    }
+    #[test]
+    fn game_graph_trace_is_bounded_and_never_persists() -> Result<()> {
+        let mut c = course();
+        c.logic = Some(Graph::starter(&c));
+        let exit = c.goal;
+        let mut r = Run::new(c);
+        let press = |run: &mut Run, p| run.update_play(p, true, false, 0.05, |_| true);
+        press(&mut r, exit);
+        assert!(r.logic.trace().is_none());
+        r.logic.enable_trace();
+        for _ in 0..100 {
+            press(&mut r, exit);
+        }
+        let log = r.logic.trace().unwrap();
+        assert_eq!(log.len(), TRACE_LIMIT);
+        assert_eq!(log[TRACE_LIMIT - 2].branch, Some(false));
+        assert!(!r.logic.flag("HasKey"));
+        press(&mut r, Vec3::ZERO);
+        let key_time = r.logic.trace().unwrap().back().unwrap().at;
+        press(&mut r, Vec3::ZERO);
+        assert_eq!(r.logic.trace().unwrap().back().unwrap().at, key_time);
+        assert!(r.logic.flag("HasKey"));
+        press(&mut r, exit);
+        let log = r.logic.trace().unwrap();
+        assert_eq!(log[TRACE_LIMIT - 2].branch, Some(true));
+        assert_eq!(log.back().unwrap().id, 7);
+        r.restart();
+        assert!(r.logic.trace().is_none() && !r.logic.flag("HasKey"));
+        assert_eq!(r.logic.elapsed(), 0.);
         Ok(())
     }
     #[test]

@@ -79,7 +79,11 @@ fn game_button(ui: &mut egui::Ui, id: &'static str, label: &str) -> egui::Respon
     button
 }
 
+#[path = "game_logic_monitor.rs"]
+mod game_logic_monitor;
+
 pub(super) struct PlayTest {
+    show_logic: bool,
     session: crate::gameplay::PlaySession,
     old_view_mode: crate::viewport::ViewMode,
     fov: f32,
@@ -183,7 +187,7 @@ impl Editor {
             .filter(|gain| *gain > 0.).map(crate::audio::steps::StepPlayer::new);
         self.transport.pause();
         self.dialogue_preview.stop();
-        self.play_test = Some(PlayTest { session, old_view_mode: self.gpu.active_view_mode(), fov: config.fov_deg, course: course.map(Run::new), success_actor, camera_sway, footsteps,
+        self.play_test = Some(PlayTest { show_logic: false, session, old_view_mode: self.gpu.active_view_mode(), fov: config.fov_deg, course: course.map(Run::new), success_actor, camera_sway, footsteps,
             paused: false, captured: false, keys: PlayKeys::default() });
         self.gpu.set_view_mode(crate::viewport::ViewMode::Lit);
     }
@@ -206,6 +210,10 @@ impl Editor {
         let (focused, lost_focus, escape) = ctx.input(|i| (i.focused,
             i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))),
             pressed(i, Key::Escape)));
+        let debug_graph = !standalone && play.course.as_ref().is_some_and(|r| r.course.logic.is_some());
+        if debug_graph && focused && !lost_focus && ctx.input(|i| pressed(i,Key::F3)) {
+            play.show_logic = !play.show_logic;
+        }
         let mut skip_input = false;
         let mut stop = false;
         if !focused || lost_focus {
@@ -224,6 +232,13 @@ impl Editor {
             ui.add_enabled_ui(!play.paused, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if !standalone { ui.strong("Play Test"); }
+                    if debug_graph {
+                        let monitor=ui.toggle_value(&mut play.show_logic,"Logic (F3)")
+                            .on_hover_text("Watch flags, timers and the last 64 executed nodes");
+                        #[cfg(test)]
+                        ctx.data_mut(|d|d.insert_temp(egui::Id::new("play-logic-visible"),play.show_logic));
+                        let _=monitor;
+                    }
                     stop |= game_button(ui, "stop", if standalone { "Quit" } else { "Stop Play Test" }).clicked();
                     if game_button(ui, "pause", "Pause (Esc)").clicked() {
                         play.set_paused(ctx, true);
@@ -278,6 +293,12 @@ impl Editor {
             return;
         }
 
+        if debug_graph {
+            if let Some(run)=&mut play.course {
+                run.logic.enable_trace();
+                if play.show_logic { game_logic_monitor::show(ctx,run); }
+            }
+        }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(BG)).show(ctx, |ui| {
             let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
             #[cfg(test)]

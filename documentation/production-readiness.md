@@ -1428,3 +1428,33 @@ Absolute changes are small; no perceptual, hardware speed or FPS claim.
 Tests also cover thin screen occlusion with analytically known visibility,
 open slopes, blocked skylight, and stable 16/32/64-pixel cube addressing
 in serial and parallel capture.
+
+### RN-03: parallel CPU capture for room bakes
+
+Previously the regular centre probe and the eight spatial captures
+traced rays serially. Depth-enabled reflection captures divided a cube
+into static chunks, so expensive interior directions could end up on
+one worker. All these room captures now share 64-ray tiles among at
+most four CPUs including the bake thread. A worker writes only its own
+slice. Projection, mip filtering and all sums keep the same order.
+Single-lane and small (<16px) captures stay serial. Image-based environment
+map conversion is unchanged. No new settings, cache version or GPU work.
+
+[Reproduction and parity check](../tools/environment-lighting/README.md#cpu-room-bake-parity-and-timing)
+against 875eade, with only the test cache dump added to the baseline.
+One matched run per build after warm-up, Linux debug test profile on a
+9-logical-CPU cloud host. CPU bake time includes geometry preparation
+and filtering but not cache writes, renderer initialization or readback.
+
+| Scene | Original | Tiled | Cache and 12 linear frames |
+| --- | ---: | ---: | --- |
+| Playset, 64px reflection depth + spatial | 3.14 s | 1.88 s | identical |
+| Sponza, 32px without depth + spatial | 75.17 s | 21.60 s | identical |
+
+Both full caches and all 24 matching 320×180 RGBA16F frames compared
+byte for byte on Mesa llvmpipe Vulkan. The no-baked-diffuse and
+no-room-reflections captures differ from the fully lit versions in both
+scenes, so the comparisons exercised the affected paths. The opening
+pose also reproduced exactly after the second pose. These timings
+describe CPU baking, not realtime rendering speed, release performance
+or results on Windows/P1000. This is not a change in lighting quality.

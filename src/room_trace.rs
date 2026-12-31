@@ -927,14 +927,14 @@ fn bake_impl(
             let (cap, distances) = if reflection_depth {
                 Cube::capture_with_distance(depth_edge, |ray| evaluate(bounds.centre, ray, depth_edge))
             } else {
-                (Cube::capture(EDGE, |ray| evaluate(bounds.centre, ray, EDGE).0), Vec::new())
+                (Cube::capture_room(EDGE, |ray| evaluate(bounds.centre, ray, EDGE).0), Vec::new())
             };
-            let capture = |edge, origin| Cube::capture(edge, |ray| evaluate(origin, ray, edge).0);
+            let capture = |edge, origin| Cube::capture_room(edge, |ray| evaluate(origin, ray, edge).0);
             // Refining the glossy cube must not silently change the room
             // irradiance sampling grid or its centre fallback. In hi-res
             // mode gather the original 32px diffuse witness separately.
             let sh = if reflection_depth && depth_edge != EDGE {
-                Cube::capture_with_distance(EDGE, |ray| evaluate(bounds.centre, ray, EDGE)).0.diffuse()
+                capture(EDGE, bounds.centre).diffuse()
             } else { cap.diffuse() };
             let mut origins = [[0.; 4]; 8];
             let spatial = spatial_rooms.get(i).copied().unwrap_or(false).then(|| {

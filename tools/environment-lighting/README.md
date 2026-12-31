@@ -404,3 +404,39 @@ cosine-disk check in the same baker, **not** a path-traced reference.
 Older captures with no interleaved files still yield two rows; require
 all three rows for a new run. Errors shared with the reference, such as low
 probe density, are outside the comparison.
+
+## CPU room bake parity and timing
+
+Use the scene inputs, two camera poses plus opening repeat, size, sky and
+room dimensions from [Baked sky visibility](#baked-sky-visibility), but
+**unset** `RUST3D_SKY_VISIBILITY` to keep the original spotlights active.
+Set `isolate_lighting: true` and `room_bake.spatial_diffuse: true` on both.
+Use default 32px reflections without depth on Sponza; set
+`room_bake.reflection_depth` and `room_bake.high_detail_reflections` true
+on Playset. Run the native capture with the same adapter, compilation
+profile and JSON, writing to a new output directory each time.
+
+    RUST3D_AUDIT_ROOM_CACHE=1 cargo test --locked native_classroom_motion_capture -- --ignored --nocapture --test-threads=1
+
+The capture writes a test-only `audit.re5cache` with a fixed zero key
+after printing `Room bake took`. Never install it into a project. For
+comparisons to 875eade, backport **only** the cache dump in
+`src/classroom_motion_tests.rs`. Compare all four lighting variants and
+the full cache, not just the visible camera pixels. Example from the
+directory containing the before and after captures for one scene:
+
+```python
+from pathlib import Path
+a, b = Path("before"), Path("after")
+assert (a / "audit.re5cache").read_bytes() == (b / "audit.re5cache").read_bytes()
+for variant in ("", "no-spotlight", "no-baked-diffuse", "no-room-reflections"):
+    frames = [(a / variant / f"{i:04}.rgba16f").read_bytes() for i in range(3)]
+    assert frames[0] == frames[2] and frames[0] != frames[1]
+    for i, frame in enumerate(frames):
+        assert len(frame) == 320 * 180 * 8
+        assert frame == (b / variant / f"{i:04}.rgba16f").read_bytes()
+```
+
+Use the logged CPU bake interval, not the test duration (which includes
+viewport startup, shader compilation, rendering and readback). Keep
+other build and benchmark jobs idle during timed runs.

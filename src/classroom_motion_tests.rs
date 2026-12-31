@@ -224,6 +224,11 @@ fn native_classroom_motion_capture() -> Result<()> {
             for probe in &mut probes.probes { probe.visibility = None; }
         }
         eprintln!("Room bake took {:.2}s, diffuse DC {:?}, {audit:?}", start.elapsed().as_secs_f32(), probes.probes[0].sh[0]);
+        // Cache parity is stronger than a few camera poses: this includes
+        // hidden faces, spatial samples, visibility, depth and glossy mips.
+        if std::env::var_os("RUST3D_AUDIT_ROOM_CACHE").is_some() {
+            probes.save(&output.join("audit.re5cache"), 0)?;
+        }
         if setup.compare_extended_bounces {
             ensure!(room.extended_bounces, "Extended bounce A/B needs extended room transport");
             let start = Instant::now();

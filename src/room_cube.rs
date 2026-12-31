@@ -64,6 +64,51 @@ fn grid(edge: u32) -> impl Iterator<Item = (Vec3, f32)> {
     })
 }
 
+/// CPU room rays vary greatly in cost: a sky miss is cheap; following
+/// several diffuse bounces through an interior is not. Share short tiles
+/// rather than assigning a mostly blocked cube face to one worker. Each
+/// tile owns its output slice; floating-point reductions stay serial.
+fn room_samples<T: Default + Clone + Send>(
+    edge: u32,
+    workers: usize,
+    lookup: impl Fn(Vec3) -> T + Sync,
+) -> Vec<T> {
+    debug_assert!(edge.is_power_of_two());
+    if edge < 16 || workers <= 1 {
+        return grid(edge).map(|(ray, _)| lookup(ray)).collect();
+    }
+
+    const TILE: usize = 64;
+    let directions: Vec<_> = grid(edge).map(|(ray, _)| ray).collect();
+    let mut out = vec![T::default(); directions.len()];
+    let tiles = std::sync::Mutex::new(
+        directions.chunks(TILE).zip(out.chunks_mut(TILE)),
+    );
+    let work = || loop {
+        // Release the lock before tracing or other lanes can't progress.
+        let next = tiles.lock().expect("room capture tiles").next();
+        let Some((rays, pixels)) = next else { break };
+        for (&ray, pixel) in rays.iter().zip(pixels) {
+            *pixel = lookup(ray);
+        }
+    };
+    std::thread::scope(|scope| {
+        // The bake thread participates. If another thread can't be created
+        // the existing workers can finish all remaining tiles.
+        for _ in 1..workers.min(4) {
+            if std::thread::Builder::new().spawn_scoped(scope, &work).is_err() {
+                break;
+            }
+        }
+        work();
+    });
+    out
+}
+
+fn room_workers() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
 /// One CPU capture in linear radiance units.
 pub(crate) struct Cube {
     edge: u32,
@@ -81,24 +126,21 @@ impl Cube {
         }
     }
 
-    /// Capture glossy radiance and radial depth together, with a bounded CPU
-    /// worker count. Each ray is independent and joining ordered chunks
-    /// preserves the serial cube face/texel layout exactly.
+    /// Only for the expensive ray-traced room bake. HDR image lookups
+    /// and stateful callbacks continue to use the serial capture above.
+    pub(super) fn capture_room(edge: u32, lookup: impl Fn(Vec3) -> Vec3 + Sync) -> Self {
+        let values = room_samples(edge, room_workers(), |ray| {
+            lookup(ray).clamp(Vec3::ZERO, Vec3::splat(65504.))
+        });
+        Self { edge, values }
+    }
+
     pub(crate) fn capture_with_distance(
         edge: u32, lookup: impl Fn(Vec3) -> (Vec3, f32) + Sync,
     ) -> (Self, Vec<u16>) {
-        let directions: Vec<_> = grid(edge).map(|(ray, _)| ray).collect();
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4);
-        let chunk = directions.len().div_ceil(workers);
-        let samples = std::thread::scope(|scope| {
-            let tasks: Vec<_> = directions.chunks(chunk).map(|rays| {
-                let lookup = &lookup;
-                scope.spawn(move || rays.iter().map(|&ray| {
-                    let (rgb, depth) = lookup(ray);
-                    (rgb.clamp(Vec3::ZERO, Vec3::splat(65504.)), to_f16(depth))
-                }).collect::<Vec<_>>())
-            }).collect();
-            tasks.into_iter().flat_map(|task| task.join().expect("room capture worker")).collect::<Vec<_>>()
+        let samples = room_samples(edge, room_workers(), |ray| {
+            let (rgb, depth) = lookup(ray);
+            (rgb.clamp(Vec3::ZERO, Vec3::splat(65504.)), to_f16(depth))
         });
         let (values, distances) = samples.into_iter().unzip();
         (Self { edge, values }, distances)
@@ -311,6 +353,32 @@ pub(crate) fn to_f16(x: f32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn room_tiles_keep_every_direction_in_order_with_or_without_workers() {
+        for edge in [8, 16, 32, 64] {
+            let expected: Vec<_> = grid(edge).map(|(ray, _)| ray).collect();
+            for workers in [1, 2, 3, 4, 9] {
+                let calls = std::sync::atomic::AtomicUsize::new(0);
+                let actual = room_samples(edge, workers, |ray| {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    ray
+                });
+                assert_eq!(actual, expected);
+                assert_eq!(calls.into_inner(), expected.len());
+            }
+        }
+    }
+
+    #[test]
+    fn room_radiance_keeps_serial_hdr_clamping_and_irradiance() {
+        let lookup = |d: Vec3| Vec3::new(d.x, d.y + 1., (d.z + 1.) * 65504.);
+        let serial = Cube::capture(32, lookup);
+        let tiled = Cube::capture_room(32, lookup);
+        assert_eq!(serial.values, tiled.values);
+        assert_eq!(serial.diffuse(), tiled.diffuse());
+        assert_eq!(serial.mips(), tiled.mips());
+    }
 
     #[test]
     fn parallel_depth_cube_respects_serial_face_order() {

@@ -53,7 +53,82 @@ fn coverage_scale(rgba: &[u8], cutoff: u8, fraction: f32) -> f32 {
     best
 }
 
-fn remap_coverage(rgba: &mut [u8], cutoff: u8, fraction: f32) {
+fn tie_hash(index: u32) -> u32 {
+    let mut key = index.wrapping_add(0x352c_3e53);
+    key = (key ^ (key >> 16)).wrapping_mul(0x45d9_f3b);
+    key = (key ^ (key >> 16)).wrapping_mul(0x45d9_f3b);
+    key ^ (key >> 16)
+}
+
+// Only a flat block of equal, ambiguous samples is eligible. Keep
+// distinct foliage edges and all clear texels on the old per-texel path.
+// A shuffled rank per 2x2 patch keeps neighbouring decisions coherent;
+// the four patches in a tile occupy different quartiles. This avoids
+// large holes and the rapid flips produced by independent white noise.
+fn remap_ties(rgba: &mut [u8], width: usize, cutoff: u8, alpha: u8, gain: f32, keep: u64) {
+    let height = rgba.len() / 4 / width;
+    #[cfg(test)]
+    let independent = std::env::var_os("RUST3D_INDEPENDENT_MASK_TIES").is_some();
+    #[cfg(not(test))]
+    let independent = false;
+    let high = cutoff.saturating_add(16);
+    let low = cutoff.saturating_sub(16);
+    // Bilinear filtering erodes the minority side of a binary split.
+    // Shift the two levels together without changing which centres pass.
+    let fraction = keep as f32 / 4294967296.;
+    let bias = ((0.5 - fraction) * 8.).round() as i16;
+    let above = (i16::from(cutoff) + 16 + bias).min(255) as u8;
+    let below = (i16::from(cutoff) - 16 + bias).max(0) as u8;
+    for y in (0..height).step_by(4) {
+        for x in (0..width).step_by(4) {
+            let origin = y * width + x;
+            let flat = !independent
+                && x + 4 <= width
+                && y + 4 <= height
+                && (0..4).all(|j| {
+                    let row = 4 * (origin + j * width);
+                    rgba[row..row + 16].chunks_exact(4).all(|p| p[3] == alpha)
+                });
+            if flat {
+                let seed = tie_hash(origin as u32);
+                // Two different nonzero two-bit vectors form a basis.
+                let a = 1 + (seed >> 2) % 3;
+                let b = 1 + (a + ((seed >> 6) & 1)) % 3;
+                // Round the fractional remainder per tile rather than
+                // losing an entire 2x2 patch at non-quarter densities.
+                let quota = ((keep * 16 + u64::from(tie_hash(seed))) >> 32) as u32;
+                for block in 0..4 {
+                    let rank = (seed & 3) ^ ((block & 1) * a) ^ ((block >> 1) * b);
+                    let start = origin + 2 * ((block & 1) as usize + (block >> 1) as usize * width);
+                    let flip = (seed >> (8 + 2 * block)) & 3;
+                    for (i, index) in [start, start + 1, start + width, start + width + 1]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let order = 4 * rank + (i as u32 ^ flip);
+                        rgba[4 * index + 3] = if order < quota { above } else { below };
+                    }
+                }
+            } else {
+                for j in y..(y + 4).min(height) {
+                    for i in x..(x + 4).min(width) {
+                        let index = j * width + i;
+                        let v = &mut rgba[4 * index + 3];
+                        *v = if *v != alpha {
+                            scaled(*v, gain)
+                        } else if u64::from(tie_hash(index as u32)) < keep {
+                            high
+                        } else {
+                            low
+                        };
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn remap_coverage(rgba: &mut [u8], width: u32, cutoff: u8, fraction: f32) {
     let gain = coverage_scale(rgba, cutoff, fraction);
     let desired = (fraction * (rgba.len() / 4) as f32).round() as usize;
     let mut histogram = [0usize; 256];
@@ -88,24 +163,12 @@ fn remap_coverage(rgba: &mut [u8], cutoff: u8, fraction: f32) {
             above += count;
         }
     }
-    for (i, p) in rgba.chunks_exact_mut(4).enumerate() {
-        p[3] = if let Some((alpha, gain, keep)) = split {
-            if p[3] == alpha {
-                let mut key = (i as u32).wrapping_add(0x352c_3e53);
-                key = (key ^ (key >> 16)).wrapping_mul(0x45d9_f3b);
-                key = (key ^ (key >> 16)).wrapping_mul(0x45d9_f3b);
-                let sample = u64::from(key ^ (key >> 16));
-                if sample < keep {
-                    cutoff.saturating_add(16)
-                } else {
-                    cutoff.saturating_sub(16)
-                }
-            } else {
-                scaled(p[3], gain)
-            }
-        } else {
-            scaled(p[3], gain)
-        };
+    if let Some((alpha, threshold_gain, keep)) = split {
+        remap_ties(rgba, width as usize, cutoff, alpha, threshold_gain, keep);
+    } else {
+        for p in rgba.chunks_exact_mut(4) {
+            p[3] = scaled(p[3], gain);
+        }
     }
 }
 
@@ -154,7 +217,7 @@ pub(super) fn chain(mut width: u32, mut height: u32, rgba: &[u8], cutoff: u8) ->
         }
         let start = output.len();
         output.extend_from_slice(&result);
-        remap_coverage(&mut output[start..], cutoff, threshold_fraction);
+        remap_coverage(&mut output[start..], w, cutoff, threshold_fraction);
         // Build lower levels from the true averages, not from the adjusted masks.
         storage = result;
         source = &storage;
@@ -227,6 +290,76 @@ mod tests {
             assert_eq!(levels, n);
             assert_eq!(masked.len(), reference.len());
             assert!(masked.iter().zip(reference).all(|(&a, b)| a.abs_diff(b) <= 1));
+        }
+    }
+
+    #[test]
+    fn dense_quarter_masks_keep_area_in_each_flat_tile() {
+        for count in [1usize, 2, 3] {
+            let mut source = Vec::new();
+            for y in 0..64 {
+                for x in 0..64 {
+                    let alpha = if x % 2 + 2 * (y % 2) < count { 255 } else { 0 };
+                    source.extend([5, 111, 19, alpha]);
+                }
+            }
+            let (_, pyramid) = chain(64, 64, &source, 153);
+            assert_eq!(&pyramid[..source.len()], source);
+            let mut offset = source.len();
+            for edge in [32, 16, 8, 4] {
+                for y in (0..edge).step_by(4) {
+                    for x in (0..edge).step_by(4) {
+                        let mut passed = 0;
+                        for j in 0..4 {
+                            for i in 0..4 {
+                                let pos = offset + ((y + j) * edge + x + i) * 4;
+                                assert_eq!(&pyramid[pos..pos + 3], &[5, 111, 19]);
+                                passed += usize::from(pyramid[pos + 3] >= 153);
+                            }
+                        }
+                        assert_eq!(passed, 4 * count, "density {count}/4 at {edge}");
+                    }
+                }
+                offset += 4 * edge * edge;
+            }
+        }
+    }
+
+    #[test]
+    fn every_sixteenth_of_a_tied_tile_is_representable() {
+        for cutoff in [1, 128, 153, 255] {
+            for count in 1..16 {
+                let mut data = [128u8; 64];
+                remap_ties(&mut data, 4, cutoff, 128, 1., count << 28);
+                let passed = data.chunks_exact(4).filter(|p| p[3] >= cutoff).count();
+                assert_eq!(passed, count as usize);
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_and_incomplete_tiles_keep_individual_edge_decisions() {
+        for (width, height) in [(7, 5), (1, 32), (16, 7)] {
+            let mut pixels = vec![[12u8, 17, 94, 128]; width * height].concat();
+            for (i, texel) in pixels.chunks_exact_mut(4).enumerate() {
+                if i % 4 == 0 {
+                    texel[3] = 0;
+                }
+                if i % 4 == 1 {
+                    texel[3] = 255;
+                }
+            }
+            let original = pixels.clone();
+            remap_ties(&mut pixels, width, 153, 128, 153. / 128., 1 << 31);
+            for (i, p) in pixels.chunks_exact(4).enumerate() {
+                assert_eq!(&p[..3], &original[i * 4..i * 4 + 3]);
+                let expected = match original[i * 4 + 3] {
+                    128 if tie_hash(i as u32) < 1 << 31 => 169,
+                    128 => 137,
+                    other => other,
+                };
+                assert_eq!(p[3], expected);
+            }
         }
     }
 

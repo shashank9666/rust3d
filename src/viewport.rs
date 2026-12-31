@@ -8244,6 +8244,198 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "native GPU: dense minified cutouts and directional shadows"]
+    fn dense_mask_motion_and_cast_shadow() -> anyhow::Result<()> {
+        use crate::project::{LightSettings, SceneActor};
+        let state = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        eprintln!("Dense mask adapter {:?}", state.adapter.get_info());
+        let mut v = Viewport::new_capture(&state);
+        v.show_grid = false;
+        v.screen_ambient_occlusion = false;
+        v.temporal_aa = false;
+        v.fov_deg = 42.;
+        let plane = |r: f32| Mesh {
+            vertices: [
+                [-r, -r, 0.],
+                [r, -r, 0.],
+                [r, r, 0.],
+                [-r, -r, 0.],
+                [r, r, 0.],
+                [-r, r, 0.],
+            ]
+            .into_iter()
+            .map(|position| Vertex {
+                position,
+                normal: [0., 0., 1.],
+                color: [1.; 3],
+            })
+            .collect(),
+            ..Mesh::default()
+        };
+        let receiver = v.upload(&plane(5.));
+        let solid = v.upload(&plane(1.));
+        let asset =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/material-panels.glb");
+        let mut mat = crate::import::load(&asset)?.materials[0].clone();
+        mat.base_color = [1.; 4];
+        mat.alpha_cutoff = Some(0.6);
+        mat.alpha_blend = false;
+        mat.unlit = true;
+        mat.emissive = [0.; 3];
+        mat.emissive_texture = None;
+        let mut card = plane(1.);
+        card.uvs = [[0., 0.], [1., 0.], [1., 1.], [0., 0.], [1., 1.], [0., 1.]]
+            .into_iter()
+            .map(|base| TexCoords {
+                base,
+                ..Default::default()
+            })
+            .collect();
+        card.primitives = vec![Primitive {
+            first: 0,
+            count: 6,
+            material: 0,
+        }];
+        card.materials = vec![mat];
+        let sun = Vec3::new(0.74, 0.26, 0.62).normalize();
+        let light = SceneActor::DirectionalLight(LightSettings {
+            color: [1.; 3],
+            intensity: 1.2,
+            range: 25.,
+            cone_deg: 45.,
+            width: 1.,
+            height: 1.,
+            atmosphere_sun: false,
+            live_shadows: Some(true),
+            shadow_source_size: None,
+            contact_shadow_length: None,
+            temperature_kelvin: None,
+            spot_inner_cone_deg: None,
+            inverse_square_falloff: false,
+        });
+        let pose = Mat4::from_quat(glam::Quat::from_rotation_arc(Vec3::Z, sun));
+        v.set_scene_effects([(&light, pose)]);
+        v.apply_shadow_tier(4);
+        let camera = OrbitCamera {
+            target: Vec3::ZERO,
+            distance: 4.,
+            yaw: 0.,
+            pitch: 0.,
+            roll: 0.,
+        };
+        // For shadow measurements the caster is outside the measured
+        // patch and its shadow covers it. Use open and solid controls.
+        let mut staging = None;
+        let mut draw = |view: &mut Viewport,
+                        camera: &OrbitCamera,
+                        mesh: &GpuMesh,
+                        offset: Vec3,
+                        cast: bool|
+         -> anyhow::Result<Vec<f32>> {
+            let draws = [
+                Instance {
+                    mesh: &receiver,
+                    transform: Mat4::IDENTITY,
+                    selected: false,
+                },
+                Instance {
+                    mesh,
+                    transform: Mat4::from_translation(offset),
+                    selected: false,
+                },
+            ];
+            view.render([64, 64], camera, &draws[usize::from(!cast)..]);
+            let mut data = vec![];
+            view.read_linear_rgba([64, 64], &mut staging, &mut data)?;
+            Ok((20..44)
+                .flat_map(|y| (20..44).map(move |x| (64 * y + x) * 8))
+                .map(|i| crate::exr::f16_to_f32(u16::from_le_bytes([data[i], data[i + 1]])))
+                .collect())
+        };
+        let legacy = std::env::var_os("RUST3D_INDEPENDENT_MASK_TIES").is_some();
+        for (population, period) in [(1, 2), (2, 2), (3, 2), (3, 4), (5, 4)] {
+            let mut bytes = Vec::with_capacity(512 * 512 * 4);
+            for y in 0..512 {
+                for x in 0..512 {
+                    let filled = x % period + period * (y % 2) < population;
+                    bytes.extend([0, 240, 0, if filled { 255 } else { 0 }]);
+                }
+            }
+            card.materials[0].base_color_texture = Some(TextureMap {
+                image: std::sync::Arc::new(ImportedImage {
+                    name: "dense leaf mask".into(),
+                    width: 512,
+                    height: 512,
+                    rgba: bytes,
+                }),
+                tex_coord: 0,
+                uv_transform: glam::Affine2::IDENTITY,
+                wrap_u: Wrap::Clamp,
+                wrap_v: Wrap::Clamp,
+                min_linear: true,
+                mag_linear: true,
+                mip_linear: Some(true),
+            });
+            let leaves = v.upload(&card);
+            for (distance, tier) in [(4., 4), (5.4, 5)] {
+                v.apply_shadow_tier(tier);
+                let camera = OrbitCamera { distance, ..camera };
+                let lit = draw(&mut v, &camera, &solid, Vec3::X * 12., true)?;
+                let dark = draw(&mut v, &camera, &solid, sun * 3., true)?;
+                assert!(lit.iter().zip(&dark).all(|(a, b)| a - b > 0.1));
+                for cast in [false, true] {
+                    let mut last: Vec<f32> = Vec::new();
+                    let mut motion = 0.;
+                    let mut means = vec![];
+                    for frame in 0..16 {
+                        let p = Vec3::new(0.009, 0.004, 0.) * (frame as f32 - 7.5);
+                        let pixels = draw(
+                            &mut v,
+                            &camera,
+                            &leaves,
+                            if cast { sun * 3. + p } else { p },
+                            cast,
+                        )?;
+                        let coverage: Vec<f32> = pixels
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &x)| {
+                                if cast {
+                                    ((lit[i] - x) / (lit[i] - dark[i])).clamp(0., 1.)
+                                } else {
+                                    f32::from(x < 0.001)
+                                }
+                            })
+                            .collect();
+                        means.push(coverage.iter().sum::<f32>() / coverage.len() as f32);
+                        motion += coverage
+                            .iter()
+                            .zip(&last)
+                            .map(|(a, b)| (a - b).abs())
+                            .sum::<f32>()
+                            / coverage.len() as f32;
+                        last = coverage;
+                    }
+                    let mean = means.iter().sum::<f32>() / 16.;
+                    let spread = (means.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / 16.).sqrt();
+                    let total = 2 * period;
+                    let expected = population as f32 / total as f32;
+                    eprintln!("Dense {population}/{total} tier={tier} cast={cast} mean={mean:.5} stdev={spread:.5} motion={:.5}",motion/15.);
+                    if !legacy {
+                        assert!(
+                            (mean - expected).abs() < 0.08,
+                            "cutout or shadow lost its authored density"
+                        );
+                        assert!(spread < 0.04, "coverage changed abruptly");
+                        assert!(motion / 15. < 0.12, "excessive temporal variation");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires a real wgpu adapter; compares native alpha-cutout sampling"]
     fn masked_mips_reduce_cutout_coverage_jitter() {
         let asset = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -1910,3 +1910,31 @@ Cloud: 447 standard tests passed. Odd centre strips, a single opaque
 centre texel, transparent colour rejection and agreement with opaque
 sRGB mips are covered. Dense foliage in motion, coverage tie patterns,
 and alpha-tested distant shadows still need independent validation.
+
+### RN-05 / RN-06: dense alpha-tested coverage and live sun shadows
+
+[Reproduction and limits](native-foliage.md#dense-masks-at-a-distance).
+Windows, Quadro P1000 Vulkan. Compared 42e70a5's independent threshold
+decisions against locally balanced ties. Five patterns, two distance/tier
+pairs and 16 positions per pattern, separately for the visible surface and
+its cast shadow (320 measured frames per implementation plus controls).
+
+| Measure | Previous | Balanced |
+| --- | ---: | ---: |
+| Mean visible coverage error, percentage points | 5.665 | 1.109 |
+| Mean shadow coverage error, percentage points | 6.112 | 0.948 |
+| Mean visible pixel change per step | 0.07391 | 0.05263 |
+| Mean shadow change per step, tier 4 at 4.0 | 0.05087 | 0.04186 |
+| Mean shadow change per step, tier 5 at 5.4 | 0.05713 | 0.05776 |
+
+The quarter-density mask in the first setup went from 13.05% to 23.85%
+visible and from 15.14% to 24.16% shadow against a 25% target. Mean
+coverage error fell in all ten visible cases and nine shadow cases.
+The second setup's half-density shadow went from 50.03% to 50.51%.
+Average shadow motion rose 1.1% in that setup, despite improved coverage.
+These controlled tests do not prove stability in wind-blown tree canopies,
+other viewing angles, indirect bakes, or spotlight cutouts.
+
+All 448 standard Windows tests and eight native checks passed. On the
+separate 512x512 mixed cutout fixture, interior flips went from 185 at
+42e70a5 to 133 here. The odd cutout's mirrored UV delta remained zero.

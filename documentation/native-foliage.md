@@ -13,3 +13,41 @@ RGB for lower levels is averaged in linear light with alpha weighting, then enco
 ## Verify
 
 Run cargo test --locked, then cargo test --locked masked_mips_reduce_cutout_coverage_jitter -- --ignored --nocapture with a hardware adapter. The camera sweep compares legacy non-mipmapped sampling with the new chain on a synthetic cutout material. It measures variation in visible area, not performance or full-scene photorealism.
+
+## Dense masks at a distance
+
+When many subpixel leaves collapse to exactly the same alpha, a single
+multiplier cannot keep just some of them visible. In a full 4x4 block
+of those tied texels, the mip builder assigns a local coverage quota,
+shuffles four 2x2 patches, then splits the last patch if needed. The
+ranking is fixed in texture space. A small bounded adjustment compensates
+for the loss of minority coverage during linear filtering. Blocks with
+distinct edge values or incomplete rows keep the previous per-texel
+decision. It is still a binary cutout, not translucent foliage.
+
+This only runs on lower mips when the gain correction cannot represent
+the requested density. It does not change source pixels, material cutoffs,
+texture allocation, shader samples or the non-mipmapped path. The same
+base map is sampled in the visible and live shadow passes. The bounded CPU
+work on upload has not been timed. Very small final mips cannot reproduce
+arbitrary coverage, and spatial grouping can leave a coarser pattern.
+
+### Motion and directional shadow check
+
+Run `cargo test --locked dense_mask_motion_and_cast_shadow -- --ignored --nocapture`.
+For the baseline, set `RUST3D_INDEPENDENT_MASK_TIES=1` for this test only.
+Unset it for the candidate and normal test suite. This is a test-only
+switch, not an editor setting. The 512x512 synthetic mask has 25%, 37.5%,
+50%, 62.5% or 75% opacity coverage. Two setups pair 4.0 and 5.4 camera
+distance with tiers 4 and 5 (1024 and 2048 sun depth respectively on the
+test adapter). The changes in distance and tier are paired, so these are
+not measurements of a resolution change in isolation.
+
+Each setup moves a card in 16 steps. A 24x24 patch inside the 64x64
+capture measures visible coverage, then shadow coverage separately with
+the caster outside the measured patch. Shadow red is normalized between
+unobstructed and solid-caster controls. Mean absolute coverage error is
+the absolute difference between each run's mean and its authored density,
+averaged equally over cases. Motion is the mean absolute per-pixel change
+between consecutive frames; it includes true movement, not just aliasing.
+Do not treat it as a perceptual score.

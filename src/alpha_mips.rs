@@ -65,7 +65,15 @@ fn tie_hash(index: u32) -> u32 {
 // A shuffled rank per 2x2 patch keeps neighbouring decisions coherent;
 // the four patches in a tile occupy different quartiles. This avoids
 // large holes and the rapid flips produced by independent white noise.
-fn remap_ties(rgba: &mut [u8], width: usize, cutoff: u8, alpha: u8, gain: f32, keep: u64) {
+fn remap_ties(
+    rgba: &mut [u8],
+    width: usize,
+    cutoff: u8,
+    alpha: u8,
+    gain: f32,
+    keep: u64,
+    sparse: bool,
+) {
     let height = rgba.len() / 4 / width;
     #[cfg(test)]
     let independent = std::env::var_os("RUST3D_INDEPENDENT_MASK_TIES").is_some();
@@ -73,10 +81,10 @@ fn remap_ties(rgba: &mut [u8], width: usize, cutoff: u8, alpha: u8, gain: f32, k
     let independent = false;
     // In sparse mixed tiles the adjacent texels can be fully clear.
     // A small margin over the cutoff disappears during interpolation.
-    // Let the selected minority reach full opacity in this case only.
-    let sparse = u16::from(alpha) * 4 < u16::from(cutoff);
+    // With a clear neighbour, twice the threshold puts the crossing at
+    // the midpoint of the pair, limited by the alpha channel's range.
     let high = if sparse {
-        255
+        cutoff.saturating_mul(2)
     } else {
         cutoff.saturating_add(16)
     };
@@ -161,10 +169,19 @@ fn remap_coverage(rgba: &mut [u8], width: u32, cutoff: u8, fraction: f32) {
         && width >= 4
         && rgba.len() / 4 / width as usize >= 4
     {
-        let unreachable = cutoff.saturating_sub(1) / 4;
-        if let Some(alpha) = (1..=unreachable).find(|&a| histogram[a as usize] == nonzero) {
+        // Keep thin lattices on the same interpolation path even if 4x
+        // just reaches the cutoff. Otherwise a stricter cutoff can make
+        // *more* of the shadow visible. Two hits per 4x4 tile average
+        // to 32/255. Only admit a single, below-cutoff nonzero bin.
+        let below = cutoff.saturating_sub(1);
+        let sparse_limit = if fraction <= 2. / 16. {
+            (below / 4).max(below.min(32))
+        } else {
+            below / 4
+        };
+        if let Some(alpha) = (1..=sparse_limit).find(|&a| histogram[a as usize] == nonzero) {
             let keep = ((desired as u64) << 32) / nonzero as u64;
-            remap_ties(rgba, width as usize, cutoff, alpha, 1., keep);
+            remap_ties(rgba, width as usize, cutoff, alpha, 1., keep, true);
             return;
         }
     }
@@ -191,7 +208,7 @@ fn remap_coverage(rgba: &mut [u8], width: u32, cutoff: u8, fraction: f32) {
         }
     }
     if let Some((alpha, threshold_gain, keep)) = split {
-        remap_ties(rgba, width as usize, cutoff, alpha, threshold_gain, keep);
+        remap_ties(rgba, width as usize, cutoff, alpha, threshold_gain, keep, false);
     } else {
         for p in rgba.chunks_exact_mut(4) {
             p[3] = scaled(p[3], gain);
@@ -352,6 +369,30 @@ mod tests {
     }
 
     #[test]
+    fn sparse_linear_filtering_does_not_collapse_at_default_cutoff() {
+        // Each occupied column borders a clear column at this mip.
+        // The fourfold gain boundary for byte 32 is exactly 128.
+        for cutoff in [102u8, 127, 128, 129, 131, 153] {
+            let mut pixels = [0u8; 16 * 16 * 4];
+            for texel in pixels.chunks_exact_mut(4).step_by(2) {
+                texel[3] = 32;
+            }
+            remap_coverage(&mut pixels, 16, cutoff, 1. / 16.);
+            let mut hits = 0;
+            for pair in pixels.chunks_exact(8) {
+                assert_eq!(pair[7], 0);
+                if pair[3] >= cutoff {
+                    hits += 1;
+                    // A sample 1/3 of the way toward the clear texel
+                    // must still pass linear filtering.
+                    assert!(2 * u16::from(pair[3]) >= 3 * u16::from(cutoff));
+                }
+            }
+            assert!(hits > 0);
+        }
+    }
+
+    #[test]
     fn sparse_rescue_respects_clear_texels_and_skips_mixed_alpha() {
         let mut pixels = [[20, 33, 44, 32]; 32].concat();
         pixels[64..].fill(0);
@@ -405,7 +446,7 @@ mod tests {
         for cutoff in [1, 128, 153, 255] {
             for count in 1..16 {
                 let mut data = [128u8; 64];
-                remap_ties(&mut data, 4, cutoff, 128, 1., count << 28);
+                remap_ties(&mut data, 4, cutoff, 128, 1., count << 28, false);
                 let passed = data.chunks_exact(4).filter(|p| p[3] >= cutoff).count();
                 assert_eq!(passed, count as usize);
             }
@@ -425,7 +466,7 @@ mod tests {
                 }
             }
             let original = pixels.clone();
-            remap_ties(&mut pixels, width, 153, 128, 153. / 128., 1 << 31);
+            remap_ties(&mut pixels, width, 153, 128, 153. / 128., 1 << 31, false);
             for (i, p) in pixels.chunks_exact(4).enumerate() {
                 assert_eq!(&p[..3], &original[i * 4..i * 4 + 3]);
                 let expected = match original[i * 4 + 3] {

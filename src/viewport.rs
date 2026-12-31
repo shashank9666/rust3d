@@ -8246,16 +8246,25 @@ mod tests {
     #[test]
     #[ignore = "native GPU: dense minified cutouts and directional shadows"]
     fn dense_mask_motion_and_cast_shadow() -> anyhow::Result<()> {
-        check_mask_motion(&[(1, 2), (2, 2), (3, 2), (3, 4), (5, 4)])
+        check_mask_motion(&[(1, 2), (2, 2), (3, 2), (3, 4), (5, 4)], 0.6)
     }
 
     #[test]
     #[ignore = "native GPU: sparse minified cutouts and directional shadows"]
     fn sparse_mask_motion_and_cast_shadow() -> anyhow::Result<()> {
-        check_mask_motion(&[(1, 4), (1, 8)])
+        check_mask_motion(&[(1, 4), (1, 8)], 0.6)
     }
 
-    fn check_mask_motion(patterns: &[(usize, usize)]) -> anyhow::Result<()> {
+    #[test]
+    #[ignore = "native GPU: sparse cutouts at default and nearby thresholds"]
+    fn sparse_mask_cutoff_sweep() -> anyhow::Result<()> {
+        for cutoff in [0.4, 0.5, 0.51] {
+            check_mask_motion(&[(1, 4), (1, 8)], cutoff)?;
+        }
+        Ok(())
+    }
+
+    fn check_mask_motion(patterns: &[(usize, usize)], cutoff: f32) -> anyhow::Result<()> {
         use crate::project::{LightSettings, SceneActor};
         let state = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
         eprintln!("Cutout mask adapter {:?}", state.adapter.get_info());
@@ -8288,7 +8297,7 @@ mod tests {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/material-panels.glb");
         let mut mat = crate::import::load(&asset)?.materials[0].clone();
         mat.base_color = [1.; 4];
-        mat.alpha_cutoff = Some(0.6);
+        mat.alpha_cutoff = Some(cutoff);
         mat.alpha_blend = false;
         mat.unlit = true;
         mat.emissive = [0.; 3];
@@ -8430,7 +8439,7 @@ mod tests {
                     let spread = (means.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / 16.).sqrt();
                     let total = 2 * period;
                     let expected = population as f32 / total as f32;
-                    eprintln!("Cutout {population}/{total} tier={tier} cast={cast} mean={mean:.5} stdev={spread:.5} motion={:.5}",motion/15.);
+                    eprintln!("Cutout {population}/{total} threshold={cutoff} tier={tier} cast={cast} mean={mean:.5} stdev={spread:.5} motion={:.5}",motion/15.);
                     if !legacy {
                         // An 8 percentage point tolerance alone would allow
                         // a 1/16 mask to disappear entirely.

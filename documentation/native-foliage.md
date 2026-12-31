@@ -75,3 +75,24 @@ above with one opaque texel in each 4x2 or 8x2 cell. To reproduce the
 previous behaviour, run the same harness with only `src/alpha_mips.rs`
 from 87c07da in a clean comparison build. The independent-tie switch
 is for the earlier dense comparison, not this baseline.
+
+### Sparse cutoffs at the gain boundary
+
+A lattice averaging to alpha byte 32 used to enter the sparse path at
+cutoff byte 129, but not at 128 (the usual 0.5 setting). Interpolating
+against clear neighbours then erased nearly the whole shadow at 0.5.
+The mip builder also applies the sparse rule to masks covering at most
+two texels per 4x4 on average if the only nonzero bin is at most 32 and
+lies below the cutoff. In non-flat tiles it gives chosen texels twice
+the cutoff, capped at 255, so a linear sample toward a clear neighbour
+can pass up to the midpoint when representable. Other alpha gradients
+keep their previous treatment. This changes CPU mip construction, not
+the shader, sampler, material setting or level zero.
+
+Run `cargo test --locked sparse_mask_cutoff_sweep -- --ignored --nocapture`
+with the independent-tie switch unset. This repeats both sparse patterns
+and both distance/tier setups at 0.40, 0.50 and 0.51. To measure b9638aa
+with this harness, use its alpha_mips.rs in a separate comparison build
+and collect the printed measurements before applying the coverage bounds.
+The old code fails the sparse coverage assertion. This is not a guarantee
+of exact or monotonic coverage at every cutoff and distance.

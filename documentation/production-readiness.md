@@ -1968,3 +1968,32 @@ Playset and Sponza were negative controls: two camera poses plus a repeat
 in each, 160x90, 4x MSAA, linear RGBA16F, byte-identical before and after.
 Use the first/last/first frames of the spot-bounce presets with comparison
 disabled. Neither environment validates real sparse foliage.
+
+### RN-05 / RN-06: sparse shadows at the default cutoff
+
+[Cutoff sweep](native-foliage.md#sparse-cutoffs-at-the-gain-boundary),
+b9638aa versus consistent sparse filtering. Cloud Vulkan, Mesa 25.0.7
+llvmpipe. Three cutoffs, two mask densities, two paired distance/tier
+settings, 16 positions, surface and cast shadow: 384 measured frames per
+build plus controls. The 6.25% mask at distance 5.4, tier 5 had 0.319%
+shadow at cutoff 0.50 but 5.444% at 0.51. The corresponding new results
+are 5.500% and 5.444%. Coverage is still approximate.
+
+| Absolute density error (percentage points) | b9638aa | Updated |
+| --- | ---: | ---: |
+| Mean shadow | 2.438 | 1.081 |
+| Worst shadow | 5.931 | 2.064 |
+| Mean visible | 1.526 | 1.365 |
+| Worst visible | 3.472 | 2.517 |
+
+Six of twelve shadow cases improved and six were unchanged. The two
+12.5% tier 5 visible cases at 0.40 and 0.50 overshot more than before.
+Mean absolute per-pixel change rose from 0.02437 to 0.03353 for shadows
+and 0.02846 to 0.03010 for surfaces. This includes the reappearance of
+moving detail and is not proof of smoother motion. Wind-driven foliage,
+dense cinematic shadow stability and P1000 testing remain open.
+
+453 standard Linux tests and nine native software Vulkan checks passed.
+All six 160x90 linear HDR control frames (Playset and Sponza, two poses
+plus repeat each) matched b9638aa byte for byte. These scenes check for
+unintended changes, not foliage quality.

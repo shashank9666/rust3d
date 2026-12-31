@@ -1,0 +1,63 @@
+{
+  "method": "Mean absolute, peak and RMS linear RGB errors; 320x180, two distinct poses and repeat on llvmpipe Vulkan. Production guided vs previous tiled, both with 16 cosine rays. Guided adds up to eight emitter targets. Reference uses only cosine sampling in same baker.",
+  "scenes": {
+    "playset_mapped_1024": {
+      "fixed": {
+        "mean_absolute": 0.00047377636466451264,
+        "rmse": 0.003929198282752711,
+        "peak_absolute": 0.463623046875,
+        "pose_mae": [
+          0.0004840996475131423,
+          0.00046345308181588296
+        ]
+      },
+      "tiled": {
+        "mean_absolute": 0.00011342586069885227,
+        "rmse": 0.001034033559433814,
+        "peak_absolute": 0.0625,
+        "pose_mae": [
+          0.00011646711164050632,
+          0.00011038460975719823
+        ]
+      },
+      "guided": {
+        "mean_absolute": 6.0920393163407293e-05,
+        "rmse": 0.0006258829081472437,
+        "peak_absolute": 0.0625,
+        "pose_mae": [
+          6.138057068542197e-05,
+          6.04602156413926e-05
+        ]
+      }
+    },
+    "sponza_no_map_128": {
+      "fixed": {
+        "mean_absolute": 0.00025661451397118745,
+        "rmse": 0.0004360141376902545,
+        "peak_absolute": 0.001953125,
+        "pose_mae": [
+          0.0002546089666861075,
+          0.0002586200612562674
+        ]
+      },
+      "tiled": {
+        "mean_absolute": 0.00011533655502178051,
+        "rmse": 0.00016823700302632098,
+        "peak_absolute": 0.001953125,
+        "pose_mae": [
+          0.00011558212615825511,
+          0.0001150909838853059
+        ]
+      },
+      "guided": {
+        "mean_absolute": 0.00011533655502178051,
+        "rmse": 0.00016823700302632098,
+        "peak_absolute": 0.001953125,
+        "pose_mae": [
+          0.00011558212615825511,
+          0.0001150909838853059
+        ]
+      }
+    }
+  }
+}

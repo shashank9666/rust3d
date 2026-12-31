@@ -7,6 +7,10 @@ use crate::{
 use anyhow::{ensure, Result};
 use glam::{Mat4, Vec2, Vec3};
 
+#[path = "room_emission.rs"]
+mod emission;
+use emission::Emitters;
+
 const BIAS: f32 = 0.002;
 const FAR: f32 = 50_000.;
 
@@ -282,7 +286,7 @@ impl<'a> Bvh<'a> {
         Self { nodes, faces }
     }
 
-    fn trace(&self, o: Vec3, ray: Vec3, far: f32, any: bool) -> Option<(Face<'a>, f32, Vec3)> {
+    fn trace(&self, o: Vec3, ray: Vec3, far: f32, any: bool) -> Option<(usize, f32, Vec3)> {
         let inv = ray.map(|x| if x.abs() > 1e-20 { x.recip() } else { 1e20 });
         let mut closest = far;
         let mut hit = None;
@@ -301,7 +305,8 @@ impl<'a> Bvh<'a> {
                 stack[size + 1] = n.children[1];
                 size += 2;
             } else {
-                for &f in &self.faces[n.start..n.start + n.count] {
+                for index in n.start..n.start + n.count {
+                    let f = self.faces[index];
                     if let Some((t, w)) = f.intersect(o, ray, closest) {
                         if f.material.is_some_and(|m| m.alpha_cutoff.is_some())
                             && f.optics(w).is_none()
@@ -309,10 +314,10 @@ impl<'a> Bvh<'a> {
                             continue;
                         }
                         if any {
-                            return Some((f, t, w));
+                            return Some((index, t, w));
                         }
                         closest = t;
-                        hit = Some((f, t, w));
+                        hit = Some((index, t, w));
                     }
                 }
             }
@@ -332,6 +337,8 @@ const EXTENDED_SECONDARY_HITS: u32 = 3;
 // hit but distribute 16 sub-patterns across neighbouring probe texels.
 #[derive(Clone, Copy)]
 enum LocalRule {
+    Guided,
+    #[cfg(test)]
     Tiled,
     #[cfg(test)]
     Fixed,
@@ -355,7 +362,9 @@ impl LocalRule {
     fn sample(self, i: u32, phase: usize) -> (f32, f32, u32) {
         let radical = (i.reverse_bits() as f64 / 4_294_967_296.) as f32;
         match self {
-            Self::Tiled => {
+            #[cfg(test)]
+            Self::Tiled => Self::Guided.sample(i, phase),
+            Self::Guided => {
                 let k = phase as u32;
                 let phases = PROBE_PHASES as u32;
                 let radial = ((k * 5 % phases) as f32 + 0.5) / phases as f32;
@@ -412,7 +421,7 @@ fn local_gather_recovers_light_between_fixed_directions() {
     }];
     let gather = |rule, phase| secondary_gather(
         &bvh, bounds, &lights, Vec3::ZERO, Vec3::Y, rule,
-        Vec3::ZERO, false, SkyRule::Interleaved, phase,
+        Vec3::ZERO, false, SkyRule::Interleaved, phase, &Emitters::default(),
     );
     assert_eq!(gather(LocalRule::Fixed, 0), Vec3::ZERO);
     let mean = (0..PROBE_PHASES).map(|k| gather(LocalRule::Tiled, k)).sum::<Vec3>()
@@ -454,7 +463,7 @@ fn continue_diffuse(
         if throughput == Vec3::ZERO { break; }
         let origin = p + n * BIAS;
         let ray = continuation_direction(n, sample, bounce);
-        let Some((q, qn, color, glow)) = surface_hit(bvh, bounds, origin, ray) else {
+        let Some((q, qn, color, glow, _)) = surface_hit(bvh, bounds, origin, ray) else {
             incoming += throughput * escaped_sky(bvh, origin, ray, sky);
             break;
         };
@@ -474,18 +483,19 @@ fn surface_hit(
     bounds: Bounds,
     origin: Vec3,
     ray: Vec3,
-) -> Option<(Vec3, Vec3, Vec3, Vec3)> {
+) -> Option<(Vec3, Vec3, Vec3, Vec3, usize)> {
     // All probe rays start inside the padded bounds. Stop each ray at its
     // own exit so a bounce beside a wall cannot see a neighboring room.
     let exit = ((bounds.half - (origin - bounds.centre) * ray.signum())
         / ray.abs().max(Vec3::splat(1e-7)))
     .min_element()
         + 0.01;
-    let (face, t, bary) = bvh.trace(origin, ray, exit, false)?;
+    let (index, t, bary) = bvh.trace(origin, ray, exit, false)?;
+    let face = bvh.faces[index];
     let (color, glow) = face.optics(bary)?;
     let normal = face.normal();
     let n = if normal.dot(ray) > 0. { -normal } else { normal };
-    Some((origin + ray * t, n, color, glow))
+    Some((origin + ray * t, n, color, glow, index))
 }
 
 fn direct(bvh: &Bvh<'_>, lights: &[Light], p: Vec3, n: Vec3) -> Vec3 {
@@ -540,11 +550,14 @@ enum SkyRule {
 const PROBE_PHASES: usize = 16;
 type SkyDisk = [(f32, f32, f32); SKY_RAYS];
 
-fn probe_phase(ray: Vec3, edge: u32) -> usize {
+fn probe_sample(ray: Vec3, edge: u32) -> usize {
     let (face, uv) = super::cube::from_direction(ray);
     let pixel = (uv * edge as f32).as_uvec2();
     let tile = (pixel.x & 3) + 4 * (pixel.y & 3);
-    (tile as usize + face * 5) % PROBE_PHASES
+    let phase = (tile as usize + face * 5) % PROBE_PHASES;
+    let side = edge as usize / 4;
+    let group = (face * side + pixel.y as usize / 4) * side + pixel.x as usize / 4;
+    group * PROBE_PHASES + phase
 }
 
 fn sky_disk(radial: f32, angular: f32) -> SkyDisk {
@@ -613,8 +626,10 @@ fn secondary_gather(
     sky: Vec3,
     extended: bool,
     sky_rule: SkyRule,
-    phase: usize,
+    sample: usize,
+    emitters: &Emitters,
 ) -> Vec3 {
+    let phase = sample % PROBE_PHASES;
     let sample_count = local.count();
     if sample_count == 0 {
         return Vec3::ZERO;
@@ -623,15 +638,17 @@ fn secondary_gather(
     let tangent = reference.cross(n).normalize();
     let bitangent = n.cross(tangent);
     let origin = p + n * BIAS;
-    let mut incoming = Vec3::ZERO;
+    let mut incoming = emitters.gather(bvh, bounds, origin, n, sample);
     // Deterministic low-discrepancy samples: no frame-dependent noise or
     // extra runtime GPU work. The finite ray count is an offline bake budget.
     for i in 0..sample_count {
         let (r2, phi, seed) = local.sample(i, phase);
         let (sin, cos) = phi.sin_cos();
         let ray = (tangent * cos + bitangent * sin) * r2.sqrt() + n * (1. - r2).sqrt();
-        if let Some((q, qn, color, glow)) = surface_hit(bvh, bounds, origin, ray) {
-            incoming += glow;
+        if let Some((q, qn, color, glow, index)) = surface_hit(bvh, bounds, origin, ray) {
+            if glow != Vec3::ZERO {
+                incoming += glow * emitters.weight(bvh, index, q - origin, n, qn);
+            }
             if color != Vec3::ZERO {
                 incoming += color * direct(bvh, lights, q, qn);
                 if extended {
@@ -789,7 +806,7 @@ pub(crate) fn bake_spatial(
     depth_rooms: &[bool],
     hires_rooms: &[bool],
 ) -> Result<ProbeSet> {
-    bake_impl(SkyRule::Interleaved, bounds, inputs, lights, LocalRule::Tiled, room_sky, spatial_rooms, extended_rooms, depth_rooms, hires_rooms,
+    bake_impl(SkyRule::Interleaved, bounds, inputs, lights, LocalRule::Guided, room_sky, spatial_rooms, extended_rooms, depth_rooms, hires_rooms,
         Placement::GeometryAware, &mut PlacementAudit::default())
 }
 
@@ -810,7 +827,7 @@ pub(crate) fn bake_spatial_comparison(
     let placement = if !geometry_aware { Placement::Fixed } else if prior_spatial {
         Placement::PriorGeometryAware
     } else { Placement::GeometryAware };
-    let probes = bake_impl(SkyRule::Interleaved, bounds, inputs, lights, LocalRule::Tiled, room_sky, spatial_rooms, extended_rooms, depth_rooms, hires_rooms,
+    let probes = bake_impl(SkyRule::Interleaved, bounds, inputs, lights, LocalRule::Guided, room_sky, spatial_rooms, extended_rooms, depth_rooms, hires_rooms,
         placement, &mut audit)?;
     Ok((probes, audit))
 }
@@ -852,9 +869,12 @@ fn sky_phases_cover_every_probe_tile_independent_of_capture_order() {
     for edge in [EDGE / 2, EDGE, HIGH_EDGE] {
         let mut phases = Vec::new();
         Cube::capture(edge, |ray| {
-            phases.push(probe_phase(ray, edge));
+            phases.push(probe_sample(ray, edge));
             Vec3::ZERO
         });
+        let mut sorted = phases.clone();
+        sorted.sort_unstable();
+        assert!(sorted.iter().copied().eq(0..sorted.len()));
         let edge = edge as usize;
         for face in phases.chunks_exact(edge * edge) {
             for y in (0..edge).step_by(4) {
@@ -862,7 +882,7 @@ fn sky_phases_cover_every_probe_tile_independent_of_capture_order() {
                     let mut used = [false; PROBE_PHASES];
                     for row in y..y + 4 {
                         for column in x..x + 4 {
-                            used[face[row * edge + column]] = true;
+                            used[face[row * edge + column] % PROBE_PHASES] = true;
                         }
                     }
                     assert!(used.into_iter().all(|flag| flag));
@@ -870,11 +890,11 @@ fn sky_phases_cover_every_probe_tile_independent_of_capture_order() {
             }
         }
         let (_, depth) = Cube::capture_with_distance(edge as u32, |ray| {
-            let index = probe_phase(ray, edge as u32);
+            let index = probe_sample(ray, edge as u32) % PROBE_PHASES;
             (Vec3::ZERO, index as f32 / PROBE_PHASES as f32)
         });
         for (index, bits) in phases.into_iter().zip(depth) {
-            assert_eq!(bits, super::cube::to_f16(index as f32 / PROBE_PHASES as f32));
+            assert_eq!(bits, super::cube::to_f16((index % PROBE_PHASES) as f32 / PROBE_PHASES as f32));
         }
     }
 }
@@ -913,12 +933,12 @@ pub(super) fn bake_without_secondary_rays(
 
 #[cfg(test)]
 pub(crate) fn local_comparison(
-    bounds: Bounds, inputs: &[MeshInput<'_>], lights: &[Light], reference: bool,
+    bounds: Bounds, inputs: &[MeshInput<'_>], lights: &[Light], variant: &str,
 ) -> Result<ProbeSet> {
-    let local = if reference {
+    let local = if variant == "reference" {
         let dense = std::env::var_os("RUST3D_LOCAL_DENSE_CHECK").is_some();
         LocalRule::Reference(if dense { 1024 } else { 128 })
-    } else { LocalRule::Fixed };
+    } else if variant == "tiled" { LocalRule::Tiled } else { LocalRule::Fixed };
     bake_impl(SkyRule::Interleaved, &[bounds], inputs, lights, local, &[], &[], &[], &[], &[],
         Placement::GeometryAware, &mut PlacementAudit::default())
 }
@@ -928,7 +948,7 @@ pub(super) fn bake_reflection_resolution(
     bounds: &[Bounds], inputs: &[MeshInput<'_>], edge: u32,
 ) -> Result<ProbeSet> {
     ensure!(edge == EDGE || edge == HIGH_EDGE, "Unsupported reflection resolution");
-    bake_impl(SkyRule::Interleaved, bounds, inputs, &[], LocalRule::Tiled, &[], &[], &[], &vec![true; bounds.len()],
+    bake_impl(SkyRule::Interleaved, bounds, inputs, &[], LocalRule::Guided, &[], &[], &[], &vec![true; bounds.len()],
         &vec![edge == HIGH_EDGE; bounds.len()], Placement::GeometryAware, &mut PlacementAudit::default())
 }
 
@@ -1017,8 +1037,11 @@ fn bake_impl(
             let reflection_depth = depth_rooms.get(i).copied().unwrap_or(false);
             let depth_edge = if hires_rooms.get(i).copied().unwrap_or(false) { HIGH_EDGE } else { EDGE };
             let distance_scale = bounds.half.length() + 0.01;
+            let emitters = if matches!(local, LocalRule::Guided) {
+                Emitters::new(&bvh, bounds)
+            } else { Emitters::default() };
             let evaluate = |origin, ray, edge| {
-                let Some((p, n, color, glow)) = surface_hit(&bvh, bounds, origin, ray) else {
+                let Some((p, n, color, glow, _)) = surface_hit(&bvh, bounds, origin, ray) else {
                     return (escaped_sky(&bvh, origin, ray, sky), 1.);
                 };
                 // Keep miss=1 distinct after binary16 rounding; normalize so
@@ -1028,8 +1051,8 @@ fn bake_impl(
                     return (glow, depth);
                 }
                 let irradiance = direct(&bvh, lights, p, n);
-                let phase = probe_phase(ray, edge);
-                let indirect = secondary_gather(&bvh, bounds, lights, p, n, local, sky, extended, sky_rule, phase);
+                let sample = probe_sample(ray, edge);
+                let indirect = secondary_gather(&bvh, bounds, lights, p, n, local, sky, extended, sky_rule, sample, &emitters);
                 (glow + color * (irradiance + indirect), depth)
             };
             let (cap, distances) = if reflection_depth {

@@ -1519,3 +1519,41 @@ fixed 16-ray comparison scored 0.000474. The nine Sponza captures
 byte-for-byte. This comparison uses the same engine, not a path tracer.
 It does not resolve all variance from small bright emitters, and is
 not a visual-quality percentage or a Windows GPU benchmark.
+
+### RN-03: target small HDR emitters in baked diffuse transport
+
+A 16-ray cosine gather can miss a small luminous panel completely. The
+baker now builds an area × peak-emission distribution for each room's
+overlapping triangles with an authored emission channel above 1. It
+uses up to eight additional directions per first reflector and combines
+the two sampling methods with the balance heuristic. Only emission at
+the secondary hit is weighted: the same ray's reflected light, longer
+paths, direct lighting, sky, exposure and grading retain their normal
+weights. The first visible triangle must be the selected source, with
+the same room exit and alpha mask as other rays. No change to GPU passes
+or serialized scene fields. Rebuild Room Lighting for scenes with HDR
+emitters. No targeting rays are launched for an empty distribution.
+
+[Analytic and native checks](../tools/environment-lighting/README.md#guided-emissive-bounce):
+a 4 cm square at 1 m, red radiance 16, contributed zero across a
+4×4 tile before. It now yields 0.0081362 (analytic 0.0081444). A 2 m
+square at the same distance yielded 8.8215 (analytic 8.8660). A solid
+blocker, a fully cut-out source, an emitter behind the surface and one
+outside the volume each returned zero.
+
+[Matched native measurements](../tools/environment-lighting/guided-emission-results.json):
+Playset's mean absolute linear RGB error relative to a 1,024-ray
+cosine-only check fell from 0.00011343 to 0.00006092 (46%).
+RMSE fell 39%; peak channel error stayed 0.0625. Both poses improved,
+and the opening pose reproduced exactly. In this concurrent debug run
+the Playset CPU bake took 1.98 s before and 2.54 s with targeting; this
+is not a release speed estimate. The Sponza control had no qualifying
+HDR emitter and gave byte-identical previous and guided captures.
+All renders used Linux llvmpipe Vulkan at 320×180, not a P1000.
+These small absolute errors compare two estimates in Rust3D, not live
+footage or a path tracer. Textured sources use their authored peak
+rather than the actual luminous area for selection; tiny bright islands
+on large dark triangles and deeper paths can still be undersampled.
+
+References: [Epic's emissive lighting discussion](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-global-illumination-and-reflections-in-unreal-engine)
+and [PBRT's multiple importance sampling discussion](https://pbr-book.org/4ed/Monte_Carlo_Integration/Improving_Efficiency).

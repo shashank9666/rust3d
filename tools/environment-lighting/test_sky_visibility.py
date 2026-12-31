@@ -19,6 +19,14 @@ class SkyVisibilityReport(unittest.TestCase):
             self.assertEqual(report["fixed"]["peak_absolute"], 0.25)
             self.assertEqual(report["tiled"]["peak_absolute"], 0.0625)
 
+            self.assertNotIn("guided", report)
+            for i, x in enumerate(args["frames"]):
+                np.array([0.03125, x, 0, 1], "<f2").tofile(root / f"{i:04}-guided.rgba16f")
+            self.assertEqual(measure(root, args, local=True)["guided"]["peak_absolute"], 0.03125)
+            (root / "0001-guided.rgba16f").unlink()
+            with self.assertRaises(FileNotFoundError):
+                measure(root, args, local=True)
+
     def test_scores_and_bad_captures(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

@@ -502,3 +502,23 @@ viewport's derivative-based filtering. The controlled material test
 `diffuse_transport_uses_linear_metallic_blue_and_its_own_coordinates`
 also checks partial metals and untextured fallback without relying on
 a reference rendered by the same code.
+
+## Guided emissive bounce
+
+Use [Local diffuse bounce sampling](#local-diffuse-bounce-sampling)
+with the [denser reference](#material-aware-bounce-check) enabled on
+Playset only. The new `guided` capture uses the production baker, and
+`tiled` retains the previous disk-only path. The reference path does
+not use guided rays. Use a new output directory; the script accepts
+old captures but fails if only some guided frames are present.
+
+    python tools/environment-lighting/compare_sky_visibility.py --local <capture> <match.json>
+    cargo test --locked room_light::trace::emission::tests -- --nocapture
+
+Sponza has no eligible emitter: compare all three `guided` files
+byte-for-byte to `tiled`. Check that the old fixed and tiled results
+are still identical to metallic-bounce-results.json at matching ray
+counts. The independent analytic tests use an unobstructed square of
+half-width h one unit above a parallel receiver, with exact normalized
+irradiance 4t atan(t)/π where t = h / sqrt(1 + h²). They also test a
+solid blocker, alpha rejection, the wrong hemisphere and the room limit.

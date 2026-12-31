@@ -29,7 +29,9 @@ def measure(folder, setup, *, local=False):
     reference = read("reference")
     report = {}
     variants = ["fixed", "tiled"] if local else ["legacy", "projected"]
-    # Old captures lack the interleaved path; partial new ones must fail.
+    # Old captures predate these paths; partial new ones must fail.
+    if local and any(folder.glob("*-guided.rgba16f")):
+        variants.append("guided")
     if not local and any(folder.glob("*-interleaved.rgba16f")):
         variants.append("interleaved")
     for name in variants:

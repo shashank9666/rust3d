@@ -14,6 +14,7 @@ pub(super) struct AssetModes {
     paint_selection: Option<(usize, usize, [u8; 3])>,
     paint_draft: [u8; 3],
     painted: HashMap<PaintKey, GpuMesh>,
+    class_meshes: HashMap<usize, (u64, crate::actor_classes::Look, GpuMesh)>,
     fracture_subject: Option<(usize, usize, String)>,
     fracture_draft: f32,
     fracture_amount: f32,
@@ -174,6 +175,29 @@ impl Editor {
         }
         state.painted.retain(|key, _| used.contains(key));
 
+        let project = &self.project;
+        state.class_meshes.retain(|&i, _| project.actors.get(i)
+            .is_some_and(|a| a.visible && a.world.class.is_some()));
+        for (i,actor) in project.actors.iter().enumerate() {
+            let Some(binding) = actor.world.class.as_ref().filter(|_| actor.visible) else {continue;};
+            let Some(class) = project.world.classes.get(&binding.class) else {continue;};
+            if class.materials.is_empty() && binding.materials.is_empty() {
+                state.class_meshes.remove(&i);
+                continue;
+            }
+            let key = (actor.asset, tint_bytes(actor.material_tint));
+            let base = state.painted.get(&key).unwrap_or(&self.meshes[actor.asset]);
+            if state.class_meshes.get(&i).is_some_and(|(rev,look,_)| {
+                *rev == base.revision()
+                && look.len() == class.materials.len() + binding.materials.keys().filter(|k|!class.materials.contains_key(k)).count()
+                && look.iter().all(|(&slot,factors)| project.class_surface(actor,slot) == Some(factors))
+            }) { continue; }
+            let mut look = class.materials.clone();
+            look.extend(binding.materials.clone());
+            let variant = self.gpu.class_variant(base, &look);
+            state.class_meshes.insert(i,(base.revision(),look,variant));
+        }
+
         if !fracture_active || state.fracture_amount <= 0. {
             return;
         }
@@ -212,6 +236,7 @@ impl Editor {
 impl AssetModes {
     pub(super) fn invalidate_asset(&mut self, asset: usize) {
         self.painted.retain(|&(i, _), _| i != asset);
+        self.class_meshes.clear();
         if self
             .fracture_subject
             .as_ref()
@@ -238,6 +263,9 @@ impl AssetModes {
             if let Some(mesh) = self.fracture_gpu.as_ref() {
                 return Some(mesh);
             }
+        }
+        if let Some((_,_,mesh)) = self.class_meshes.get(&index) {
+            return Some(mesh);
         }
         self.painted
             .get(&(actor.asset, tint_bytes(actor.material_tint)))

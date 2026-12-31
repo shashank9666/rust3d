@@ -34,7 +34,7 @@ struct Inputs<'a> {
     extended_rooms: Vec<bool>,
     depth_rooms: Vec<bool>,
     hires_rooms: Vec<bool>,
-    meshes: Vec<(usize, MeshInput<'a>)>,
+    meshes: Vec<(usize, MeshInput<'a>, usize)>,
     lights: Vec<Light>,
     live_key: u64,
 }
@@ -44,7 +44,7 @@ impl Inputs<'_> {
         let mut key = Fingerprint::new();
         key.integer(self.live_key);
         let mut checked = std::collections::BTreeSet::new();
-        for (index, _) in &self.meshes {
+        for (index, _, _) in &self.meshes {
             if !checked.insert(*index) {
                 continue;
             }
@@ -78,7 +78,12 @@ pub(crate) fn run_headless_room_bake(project_path: &std::path::Path) -> Result<(
     let editor = Editor::from_project(Viewport::new_capture(&state), project)?;
     let inputs = editor.room_lighting_inputs()?.context("Enable Room Lighting on a Bounds Volume first")?;
     let cache_key = inputs.cache_key(&editor.project.root, &editor.project.assets);
-    let geometry = inputs.meshes.into_iter().map(|(_, mesh)| mesh).collect::<Vec<_>>();
+    let adjusted = inputs.meshes.iter().map(|(_,m,i)| {
+        editor.class_bake_mesh(*i,m.mesh)
+    }).collect::<Vec<_>>();
+    let geometry = inputs.meshes.iter().zip(&adjusted).map(|((_, m,_),overrides)| MeshInput {
+        mesh: overrides.as_ref().unwrap_or(m.mesh), world:m.world, tint:m.tint,
+    }).collect::<Vec<_>>();
     let start = std::time::Instant::now();
     let probes = room_light::bake_configured(
         &inputs.bounds, &geometry, &inputs.lights, &inputs.room_sky, &inputs.spatial_rooms,
@@ -93,6 +98,21 @@ pub(crate) fn run_headless_room_bake(project_path: &std::path::Path) -> Result<(
 }
 
 impl Editor {
+    // Resolve slot factors only during real bakes. Ordinary cache lookups
+    // below hash these factors without copying vertex or texture buffers.
+    fn class_bake_mesh(&self, index:usize, original:&crate::mesh::Mesh) -> Option<crate::mesh::Mesh> {
+        let actor = self.project.actors.get(index)?;
+        let link = actor.world.class.as_ref()?;
+        if link.materials.is_empty() && self.project.world.classes.get(&link.class)?.materials.is_empty() {
+            return None;
+        }
+        let mut mesh = original.clone();
+        for (slot,m) in mesh.materials.iter_mut().enumerate() {
+            if let Some(factors)=self.project.class_surface(actor,slot){ factors.apply(m); }
+        }
+        Some(mesh)
+    }
+
     fn room_lighting_inputs(&self) -> Result<Option<Inputs<'_>>> {
         let animated = |i| {
             self.project.blueprint.affects_actor(i)
@@ -217,7 +237,13 @@ impl Editor {
             for x in world.to_cols_array().into_iter().chain(tint.to_array()) {
                 hash.float(x);
             }
-            for m in &asset.mesh.materials {
+            for (slot,base) in asset.mesh.materials.iter().enumerate() {
+                let mut edited;
+                let m = if let Some(factors) = self.project.class_surface(a,slot) {
+                    edited = base.clone();
+                    factors.apply(&mut edited);
+                    &edited
+                } else { base };
                 for f in m
                     .base_color
                     .into_iter()
@@ -250,7 +276,7 @@ impl Editor {
                     hash.integer(0x4d52_5f42_4c55_4531);
                 }
             }
-            meshes.push((a.asset, input));
+            meshes.push((a.asset, input, i));
         }
         let room_sky = use_sky.iter().map(|&enabled| if enabled { sky } else { Vec3::ZERO })
             .collect::<Vec<_>>();
@@ -347,7 +373,7 @@ impl Editor {
         let work = inputs
             .meshes
             .iter()
-            .map(|(_, input)| (input.mesh.clone(), input.world, input.tint))
+            .map(|(_, input,i)| (self.class_bake_mesh(*i,input.mesh).unwrap_or_else(||input.mesh.clone()), input.world, input.tint))
             .collect::<Vec<_>>();
         let live_key = inputs.live_key;
         let cache_key = inputs.cache_key(&self.project.root, &self.project.assets);

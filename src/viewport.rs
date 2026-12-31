@@ -471,11 +471,13 @@ struct TexturedMesh {
     primitives: Vec<Primitive>,
     blend_centers: Vec<Option<Vec3>>,
     materials: std::sync::Arc<[wgpu::BindGroup]>,
+    bindings: std::sync::Arc<[MaterialBinding]>,
     _texture_lease: Option<std::sync::Arc<crate::texture_telemetry::TextureLease>>,
 }
 
 #[derive(Clone)]
 struct MaterialPalette {
+    bindings: std::sync::Arc<[MaterialBinding]>,
     groups: std::sync::Arc<[wgpu::BindGroup]>,
     texture_lease: Option<std::sync::Arc<crate::texture_telemetry::TextureLease>>,
 }
@@ -542,6 +544,13 @@ struct MaterialData {
     flags: [f32; 4],  // alpha cutoff (negative when off), unlit, alpha blend, AO strength
     emissive: [f32; 4],
     clearcoat: [f32; 4],
+}
+
+// Keep handles, not a second set of texture pixels. A class changes
+// scalar factors by replacing only the affected uniform/bind group.
+struct MaterialBinding {
+    params: MaterialData,
+    maps: [(wgpu::TextureView, wgpu::Sampler); 5],
 }
 
 impl MaterialResources {
@@ -672,6 +681,7 @@ impl MaterialResources {
                 })
                 .collect(),
             materials: palette.groups,
+            bindings: palette.bindings,
             _texture_lease: palette.texture_lease,
         })
     }
@@ -684,10 +694,11 @@ impl MaterialResources {
     ) -> MaterialPalette {
         let mut textures = std::collections::HashMap::new();
         let mut footprint = crate::texture_telemetry::TextureFootprint::default();
-        let groups = materials.iter()
+        let bindings: std::sync::Arc<[MaterialBinding]> = materials.iter()
             .map(|mat| self.bind_material(device, queue, mat, &mut textures, &mut footprint))
             .collect();
-        MaterialPalette { groups, texture_lease: self.texture_meter.track(footprint) }
+        let groups = bindings.iter().map(|b| self.material_group(device, b, b.params)).collect();
+        MaterialPalette { bindings, groups, texture_lease: self.texture_meter.track(footprint) }
     }
 
     fn bind_material(
@@ -697,7 +708,7 @@ impl MaterialResources {
         mat: &Material,
         textures: &mut std::collections::HashMap<(*const ImportedImage, bool, MipKind), wgpu::TextureView>,
         footprint: &mut crate::texture_telemetry::TextureFootprint,
-    ) -> wgpu::BindGroup {
+    ) -> MaterialBinding {
         let mut upload_map = |map: Option<&TextureMap>,
                           srgb,
                           kind: MipKind,
@@ -787,59 +798,31 @@ impl MaterialResources {
             emissive: Vec3::from_array(mat.emissive).extend(0.).to_array(),
             clearcoat: [mat.clearcoat[0], mat.clearcoat[1], 0., 0.],
         };
+        MaterialBinding {
+            params,
+            maps: [(base,base_sampler), (mr,mr_sampler), (normal,normal_sampler),
+                   (emissive,emissive_sampler), (occlusion,occlusion_sampler)],
+        }
+    }
+
+    fn material_group(&self, device:&wgpu::Device, binding:&MaterialBinding, params:MaterialData) -> wgpu::BindGroup {
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some(&mat.name),
+            label: Some("PBR factors"),
             contents: bytemuck::bytes_of(&params),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let entries = [
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(&base),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::Sampler(&base_sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::TextureView(&mr),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: wgpu::BindingResource::Sampler(&mr_sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: wgpu::BindingResource::TextureView(&normal),
-            },
-            wgpu::BindGroupEntry {
-                binding: 6,
-                resource: wgpu::BindingResource::Sampler(&normal_sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 7,
-                resource: wgpu::BindingResource::TextureView(&emissive),
-            },
-            wgpu::BindGroupEntry {
-                binding: 8,
-                resource: wgpu::BindingResource::Sampler(&emissive_sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 9,
-                resource: wgpu::BindingResource::TextureView(&occlusion),
-            },
-            wgpu::BindGroupEntry {
-                binding: 10,
-                resource: wgpu::BindingResource::Sampler(&occlusion_sampler),
-            },
-        ];
+        let entries: [_;11] = std::array::from_fn(|i| {
+            let resource = if i == 0 {
+                buffer.as_entire_binding()
+            } else if i % 2 == 1 {
+                wgpu::BindingResource::TextureView(&binding.maps[(i-1)/2].0)
+            } else {
+                wgpu::BindingResource::Sampler(&binding.maps[(i-1)/2].1)
+            };
+            wgpu::BindGroupEntry { binding:i as u32, resource }
+        });
         device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(&mat.name),
+            label: Some("PBR slot"),
             layout: &self.layout,
             entries: &entries,
         })
@@ -4371,6 +4354,25 @@ impl Viewport {
         gpu
     }
 
+    pub(crate) fn class_variant(&self, base: &GpuMesh, look: &crate::actor_classes::Look) -> GpuMesh {
+        let mut mesh = base.clone();
+        if let Some(materials) = mesh.textured.as_mut() {
+            let mut groups = materials.materials.to_vec();
+            for (&slot, surface) in look {
+                if let Some(binding) = materials.bindings.get(slot) {
+                    let mut factors = binding.params;
+                    factors.base[..3].copy_from_slice(&surface.color);
+                    factors.params[0] = surface.metallic;
+                    factors.params[1] = surface.roughness;
+                    groups[slot] = self.materials.material_group(&self.state.device, binding, factors);
+                }
+            }
+            materials.materials = groups.into();
+            mesh.id = next_mesh_id();
+        }
+        mesh
+    }
+
     pub(crate) fn rig_mesh_key(&self, original: &GpuMesh) -> u64 {
         original.id
     }
@@ -7490,6 +7492,40 @@ mod tests {
         );
     }
 
+
+    #[test]
+    #[ignore="native GPU: shared-texture class material vs physical material upload"]
+    fn actor_classes_material_pixels_share_source_textures() -> anyhow::Result<()>{
+        use crate::actor_classes::{Look,Surface};
+        let asset=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/material-panels.glb");
+        let mut mesh=crate::import::load(&asset)?;
+        let state=gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        let mut view=Viewport::new(&state);
+        let camera=OrbitCamera{target:Vec3::ZERO,distance:4.4,yaw:0.,pitch:0.,roll:0.};
+        let source=view.upload(&mesh);
+        let prior=view.texture_memory();
+        let mut slot=Surface::from_material(&mesh.materials[0]);
+        slot.color=[0.08,0.34,0.16];
+        slot.metallic=0.35;
+        slot.roughness=0.2;
+        let variant=view.class_variant(&source,&Look::from([(0,slot.clone())]));
+        assert_eq!(view.texture_memory(),prior);
+        slot.apply(&mut mesh.materials[0]);
+        let expected=view.upload(&mesh);
+        let draw=|v:&mut Viewport,m:&GpuMesh|{
+            v.draw([64,64],&camera,&[Instance{mesh:m,transform:Mat4::IDENTITY,selected:false}]);
+            read64(&state,v)
+        };
+        let a=draw(&mut view,&source);
+        let b=draw(&mut view,&variant);
+        let c=draw(&mut view,&expected);
+        assert_eq!(b,c,"Class factors must match the directly authored PBR slot");
+        assert_eq!(a,draw(&mut view,&source),"Class must not change its source");
+        let changes=a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(p,q)|p!=q).count();
+        eprintln!("Class material changed {changes} pixels; upload bytes before/after variant: {}",prior.uploaded_bytes);
+        assert!(changes>64);
+        Ok(())
+    }
     #[test]
     #[ignore = "needs a wgpu adapter and verifies actual material pixels"]
     fn imported_glb_maps_and_material_slots_render() {

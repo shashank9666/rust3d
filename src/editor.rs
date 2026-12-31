@@ -2,6 +2,7 @@ mod add_menu;
 mod animation_workspace;
 mod asset_editors;
 mod asset_modes;
+mod class_ui;
 mod asset_tools;
 mod autosave;
 mod baked_lighting;
@@ -299,6 +300,7 @@ pub struct Editor {
     camera_menu: camera_menu::CameraMenu,
     asset_modes: asset_modes::AssetModes,
     asset_editors: asset_editors::AssetEditors,
+    class_panel: Option<class_ui::Panel>,
     terrain_mode: terrain_mode::TerrainMode,
     set_dressing: set_dressing::SetDressing,
     gizmo: gizmo::Gizmo,
@@ -950,6 +952,7 @@ impl Editor {
             camera_menu: Default::default(),
             asset_modes: Default::default(),
             asset_editors: Default::default(),
+            class_panel: None,
             terrain_mode: Default::default(),
             set_dressing: Default::default(),
             gizmo: Default::default(),
@@ -1254,6 +1257,14 @@ impl Editor {
             self.status = (false, "Physics body limit reached".into());
             return false;
         }
+        if actor.world.class.as_ref().is_some_and(|b| {
+            self.project.world.classes.get(&b.class).is_none_or(|d| {
+                self.project.assets.get(actor.asset).is_none_or(|a| a.file != d.file)
+            })
+        }) {
+            self.status = (false, "The copied class or mesh no longer exists. Copy the actor again.".into());
+            return false;
+        }
         let placed = if let Some(scene) = actor.scene {
             self.project.place_scene_actor(scene.kind(), actor.position)
         } else {
@@ -1267,6 +1278,7 @@ impl Editor {
                 let mut dup = actor;
                 dup.name = name;
                 dup.asset = asset;
+                dup.world.uid = self.project.actors[index].world.uid;
                 dup.outliner_order = None;
                 if dup
                     .outliner_folder
@@ -1402,17 +1414,26 @@ impl Editor {
     }
 
     fn refresh_rig_poses_at_eye(&mut self, selected: Option<usize>, camera_eye: Vec3, allow_skeletal_lod: bool) -> usize {
+        self.refresh_rigs(selected, camera_eye, allow_skeletal_lod, None)
+    }
+
+    // Game classes use the same GPU/CPU skin caches, never the parked
+    // Sequencer frame, pose drafts, or animation graph.
+    fn refresh_rigs(&mut self, selected: Option<usize>, camera_eye: Vec3, allow_skeletal_lod: bool, game_seconds: Option<f32>) -> usize {
         let frame = self.transport.frame();
         let fps = self.project.sequence.fps;
         let mut active = [usize::MAX; crate::rig::ACTIVE_RIGS];
         // Keep the character being edited live in both previews. The asset-mode
         // mesh selection is independent (the animation workspace passes None).
-        let priority = self.selected_actor;
+        let priority = self.selected_actor.filter(|_|game_seconds.is_none());
         let entries = priority
             .into_iter()
             .chain((0..self.project.actors.len()).filter(|&i| Some(i) != priority))
             .filter_map(|i| {
                 let actor = self.project.actors.get(i)?;
+                if game_seconds.is_some() && (actor.world.class.is_none() || actor.playback.is_none() || !actor.visible) {
+                    return None;
+                }
                 let rig = animated_rig(&self.project, i, actor).or_else(|| {
                     if self.fk_draft(i, frame).is_none() && !self.has_ik_draft(i, frame) { return None; }
                     self.project.assets.get(actor.asset)?.mesh.rig.as_ref()
@@ -1431,16 +1452,21 @@ impl Editor {
                 continue;
             }
             let actor = &self.project.actors[i];
-            let world = self.widget_ui.actor_transform(i, self.actor_visual_transform(i, actor));
-            let mut sample = self.project.character_pose_sample(i, actor, rig, frame as f32, fps, world, Some(camera_eye));
-            if let Some((owner, weight)) = self.paused_blink_sample.filter(|(owner, _)| *owner == i) {
-                debug_assert_eq!(i, owner);
-                actor.apply_face_animation(&mut sample, rig, frame as f32, fps, Some(weight));
-            }
-            self.apply_ik_draft(i, frame, world, &mut sample);
-            if let Some((channel, value)) = self.fk_draft(i, frame) {
-                sample.body_offsets[channel as usize] = value;
-            }
+            let (world, mut sample) = if let Some(seconds) = game_seconds {
+                (actor.transform(), rig.sample(actor.playback, &[], seconds * fps as f32, fps))
+            } else {
+                let world = self.widget_ui.actor_transform(i, self.actor_visual_transform(i, actor));
+                let mut sample = self.project.character_pose_sample(i, actor, rig, frame as f32, fps, world, Some(camera_eye));
+                if let Some((owner, weight)) = self.paused_blink_sample.filter(|(owner, _)| *owner == i) {
+                    debug_assert_eq!(i, owner);
+                    actor.apply_face_animation(&mut sample, rig, frame as f32, fps, Some(weight));
+                }
+                self.apply_ik_draft(i, frame, world, &mut sample);
+                if let Some((channel, value)) = self.fk_draft(i, frame) {
+                    sample.body_offsets[channel as usize] = value;
+                }
+                (world, sample)
+            };
             if allow_skeletal_lod {
                 crate::skeleton::apply_bone_lod(&self.project.sequence.skeletons, rig, camera_eye, world, &mut sample);
             }
@@ -1638,6 +1664,13 @@ impl Editor {
                 let active_pilot = self.pilot_camera == Some(index);
                 if actor.scene.is_none() {
                     ui.add(egui::Label::new(&self.project.assets[actor.asset].name).truncate());
+                    if self.project.assets[actor.asset].builtin.is_none() {
+                        let caption = actor.world.class.as_ref().map_or_else(|| "Create / link class".to_owned(), |b|format!("Class: {}",b.class));
+                        if ui.button(caption).clicked() {
+                            self.select_actor(index);
+                            self.open_class_panel(Some(actor.asset),0);
+                        }
+                    }
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .add_enabled(
@@ -3178,7 +3211,7 @@ impl Editor {
                 let cinematic = clean_view || (self.cinematic_viewport() && !paint_tool);
                 let modal_blocks_view = self.model_export.is_some()
                     || self.show_import
-                    || self.mission_setup.is_some()
+                    || self.mission_setup.is_some() || self.class_panel.is_some()
                     || self.media_plate_request.is_some()
                     || self.preferences.is_some()
                     || self.exit_prompt
@@ -3799,7 +3832,10 @@ impl Editor {
     }
 
     pub(crate) fn draw(&mut self, ctx: &egui::Context) {
-        if self.mission_setup.is_some() && ctx.input(|i| i.viewport().close_requested()) {
+        if self.class_panel.is_some() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.status = (false, "Apply or cancel class edits before exiting.".into());
+        } else if self.mission_setup.is_some() && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.notify_mission_close();
         } else if self.has_unsaved_changes() && ctx.input(|i| i.viewport().close_requested()) {
@@ -3826,7 +3862,7 @@ impl Editor {
             && self.project_prompt.is_none()
             && self.model_export.is_none()
             && self.media_plate_request.is_none()
-            && self.mission_setup.is_none()
+            && self.mission_setup.is_none() && self.class_panel.is_none()
             && !self.file_ui.modal_open();
         if drawer_shortcuts
             && self.drawer_open
@@ -3850,7 +3886,7 @@ impl Editor {
             self.viewport_insert_key_shortcut(ctx);
         }
         if !self.exit_prompt && self.project_prompt.is_none() && !self.movie.is_open()
-            && !self.file_ui.modal_open() && self.mission_setup.is_none()
+            && !self.file_ui.modal_open() && self.mission_setup.is_none() && self.class_panel.is_none()
         {
             if self.project_settings.open
                 && !ctx.wants_keyboard_input()
@@ -4017,6 +4053,7 @@ impl Editor {
             self.draw_workspace_windows(ctx);
             if !self.file_ui.modal_open() { self.draw_mission_setup(ctx); }
         }
+        self.class_window(ctx);
         self.tick_autosave(ctx, std::time::Instant::now());
     }
 

@@ -735,7 +735,7 @@ impl Editor {
                     if fx.clicked() {
                         self.open_post_effects(ctx);
                     }
-                    if ui.available_width() < 775. {
+                    if ui.available_width() < 855. {
                         ui.menu_button("Character", |ui| self.character_toolbar(ui, true));
                     } else {
                         self.character_toolbar(ui, false);
@@ -796,6 +796,12 @@ impl Editor {
     }
 
     fn character_toolbar(&mut self, ui: &mut egui::Ui, in_menu: bool) {
+        let classes = ui.button("Classes").on_hover_text("Shared materials and animation cycles");
+        record(ui,"toolbar-classes",&classes);
+        if classes.clicked() {
+            self.open_class_panel(None,0);
+            if in_menu {ui.close_menu();}
+        }
         let rig = ui.button("Rig & Face").on_hover_text("Open bones, IK and facial expression controls");
         record(ui, "test-toolbar-rig-face", &rig);
         if rig.clicked() {

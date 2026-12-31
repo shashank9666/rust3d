@@ -2520,6 +2520,7 @@ impl Project {
         for actor in &manifest_actors {
             project.validate_actor(actor)?;
         }
+        project.validate_classes(&manifest_actors)?;
         manifest.sequence.validate(&manifest_actors)?;
         manifest.blueprint.validate(manifest_actors.len())?;
         project.sequence = manifest.sequence;
@@ -2624,6 +2625,8 @@ impl Project {
             (asset.file.clone(), asset.builtin, asset.name.clone())
         };
         ensure!(builtin.is_none(), "Built-in assets cannot be reimported");
+        ensure!(!self.world.classes.values().any(|d| d.file == file),
+            "This mesh provides class slots and cycles. Import a separate copy instead.");
         let content = self.root.join("Content").canonicalize()?;
         let dest = content.join(&file);
         let load_from = match source_override {
@@ -2706,6 +2709,8 @@ impl Project {
     pub fn remove_unused_asset(&mut self, index: usize) -> Result<String> {
         let asset = self.assets.get(index).context("invalid asset index")?;
         ensure!(asset.builtin.is_none(), "Built-in assets cannot be removed");
+        ensure!(!self.world.classes.values().any(|d| d.file == asset.file),
+            "Asset is still used by a class in this level");
         ensure!(
             self.actors.iter().all(|a| a.asset != index),
             "Asset is still placed in the current level"
@@ -3490,6 +3495,7 @@ impl Project {
         for actor in &self.actors {
             self.validate_actor(actor)?;
         }
+        self.validate_classes(&self.actors)?;
         self.sequence.validate(&self.actors)?;
         self.blueprint.validate(self.actors.len())?;
         self.widget_blueprint.validate()?;

@@ -326,7 +326,8 @@ pub(super) fn audit_project_assets(project: &Project) -> AssetAuditReport {
                 .retargeted()
                 .iter()
                 .any(|r| r.source == i || r.target == i);
-            if !used_by_actor && !used_by_retarget {
+            let used_by_class = project.world.classes.values().any(|d| d.file == asset.file);
+            if !used_by_actor && !used_by_retarget && !used_by_class {
                 unused_assets.push(i);
             }
             if !project.root.join("Content").join(&asset.file).is_file() {

@@ -49,6 +49,7 @@ impl Editor {
                     if button.clicked() {
                         self.animation_workspace.detached = false;
                     }
+                    if ui.button("Actor Classes").clicked() { self.open_class_panel(None,0); }
                     if ui.button("Blueprint Graph…").clicked() {
                         self.open_blueprints();
                     }
@@ -299,6 +300,7 @@ impl Editor {
         };
         grade.edge_aa = performance.edge_aa;
         grade.fxaa = performance.fxaa;
+        self.prepare_asset_modes(false);
         self.refresh_rig_poses_at_eye(None, camera.ray_for(1., glam::Vec2::ZERO, config).0, false);
         let cine_settings = shot
             .filter(|&i| matches!(self.project.actors[i].scene, Some(crate::project::SceneActor::CineCamera(_))))

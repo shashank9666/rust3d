@@ -16,6 +16,8 @@ use std::{
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ActorWorldMeta {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub class: Option<crate::actor_classes::Binding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub uid: Option<u64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub layer_ids: Vec<u32>,
@@ -181,6 +183,8 @@ pub(crate) struct VariantSet {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct WorldMetadata {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub classes: BTreeMap<String,crate::actor_classes::Definition>,
     #[serde(skip_serializing_if = "is_false")]
     pub ofpa_enabled: bool,
     #[serde(skip_serializing_if = "is_zero_u64")]

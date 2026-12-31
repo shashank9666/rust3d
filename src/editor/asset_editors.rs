@@ -286,6 +286,7 @@ impl Editor {
         let mut next = None;
         let mut discard = false;
         let mut apply_and_close = false;
+        let mut open_class = false;
         let material_dirty = state.dirty_draft();
         let screen = ctx.screen_rect().size();
         let preferred = egui::vec2(
@@ -346,6 +347,8 @@ impl Editor {
                                 state.invalidate_generated = true;
                             }
                         }
+                        open_class = ui.add_enabled(!material_dirty, egui::Button::new("Actor Classes"))
+                            .on_disabled_hover_text("Apply or reset the material draft first.").clicked();
                         if ui.button("Open Static Mesh").clicked() {
                             next = Some(Target::Mesh(index));
                         }
@@ -464,6 +467,7 @@ impl Editor {
             state.request_close(discard);
         }
         self.asset_editors = state;
+        if open_class {self.open_class_panel(Some(index),slot.unwrap_or(0));}
         if save {
             self.save();
         }

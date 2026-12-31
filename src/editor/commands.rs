@@ -391,6 +391,7 @@ impl Editor {
             &self.project.outliner_folders,
             widgets,
             &self.project.pose_library,
+            &self.project.world.classes,
         ))
         .ok()?;
         (data.len() <= MAX_SNAPSHOT).then_some(Snapshot {
@@ -536,7 +537,7 @@ impl Editor {
             }
         }
         let goal = cursor.expect("nonempty transaction path");
-        let Ok((actors, sequence, blueprint, folders, widgets, pose_library)) =
+        let Ok((actors, sequence, blueprint, folders, widgets, pose_library, classes)) =
             serde_json::from_slice(&goal.data) else {
             self.status = (false, "Could not restore that history state.".into());
             return;
@@ -552,6 +553,7 @@ impl Editor {
         if self.project.widget_blueprint != widgets { self.widget_ui.reset_after_history(); }
         self.project.widget_blueprint = widgets;
         self.project.pose_library = pose_library;
+        self.project.world.classes = classes;
         self.posed_meshes.clear();
         self.physics_preview = Default::default();
         if restore_animation {
@@ -762,7 +764,7 @@ impl Editor {
         let ctx = ui.ctx();
         let editing_text = ctx.memory(|m| m.focused())
             .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
-        if self.mission_setup.is_some() || self.command_ui.shortcuts_open || self.blueprint_ui.is_open() || self.widget_ui.open
+        if self.class_panel.is_some() || self.mission_setup.is_some() || self.command_ui.shortcuts_open || self.blueprint_ui.is_open() || self.widget_ui.open
             || self.movie.is_open() || self.show_import || self.exit_prompt
             || self.project_prompt.is_some() || self.model_export.is_some() || self.file_ui.modal_open()
             || self.project_settings.open || self.preferences.is_some()

@@ -84,6 +84,7 @@ mod game_logic_monitor;
 
 pub(super) struct PlayTest {
     show_logic: bool,
+    class_seconds: f32,
     session: crate::gameplay::PlaySession,
     old_view_mode: crate::viewport::ViewMode,
     fov: f32,
@@ -124,6 +125,7 @@ impl PlayTest {
 
     fn restart(&mut self, ctx: &egui::Context) {
         self.session.reset();
+        self.class_seconds = 0.;
         if let Some(run) = &mut self.course { run.restart(); }
         self.set_paused(ctx, false);
     }
@@ -187,8 +189,12 @@ impl Editor {
             .filter(|gain| *gain > 0.).map(crate::audio::steps::StepPlayer::new);
         self.transport.pause();
         self.dialogue_preview.stop();
-        self.play_test = Some(PlayTest { show_logic: false, session, old_view_mode: self.gpu.active_view_mode(), fov: config.fov_deg, course: course.map(Run::new), success_actor, camera_sway, footsteps,
+        self.play_test = Some(PlayTest { show_logic: false, class_seconds: 0., session, old_view_mode: self.gpu.active_view_mode(), fov: config.fov_deg, course: course.map(Run::new), success_actor, camera_sway, footsteps,
             paused: false, captured: false, keys: PlayKeys::default() });
+        if !self.project.world.classes.is_empty() {
+            self.prepare_asset_modes(false);
+            self.posed_meshes.clear();
+        }
         self.gpu.set_view_mode(crate::viewport::ViewMode::Lit);
     }
 
@@ -316,6 +322,7 @@ impl Editor {
                         i.pointer.motion().unwrap_or_else(|| i.pointer.delta())
                     } else { Vec2::ZERO };
                     if play.player_active() {
+                        play.class_seconds += crate::gameplay::simulation_dt(i.stable_dt);
                         let (x, z, sprint) = play.keys.update(i, enabled);
                         let jump = enabled && play.keys.allowed(Key::Space) && pressed(i, Key::Space);
                         play.session.tick(i.stable_dt, x, z, glam::Vec2::new(delta.x, delta.y), jump, sprint);
@@ -377,13 +384,20 @@ impl Editor {
                 Some((scene, actor.transform()))
             }));
             self.gpu.apply_shadow_tier(performance.shadow_tier);
+            if !self.project.world.classes.is_empty() {
+                self.refresh_rigs(None,view.eye(),false,Some(play.class_seconds));
+            }
             let offset = play.course.as_ref().map_or(Vec3::ZERO, Run::success_offset);
             let instances: Vec<_> = self.project.actors.iter().enumerate().filter_map(|(index, actor)| {
                 if !actor.visible || actor.scene.is_some() { return None; }
                 let transform = if Some(index) == play.success_actor {
                     glam::Mat4::from_translation(offset) * actor.transform()
                 } else { actor.transform() };
-                Some(Instance { mesh: self.meshes.get(actor.asset)?, transform, selected: false })
+                let mesh = if actor.world.class.is_some() {
+                    self.posed_meshes.get(&index).map(|p| &p.mesh)
+                        .or_else(||self.asset_modes.mesh_for(&self.project,None,index))
+                } else { None };
+                Some(Instance { mesh: mesh.or_else(||self.meshes.get(actor.asset))?, transform, selected: false })
             }).collect();
             let scale = ctx.pixels_per_point();
             let px = performance.scaled([

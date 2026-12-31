@@ -25,6 +25,7 @@ mod particles;
 mod physics;
 mod gameplay;
 mod game_course;
+mod actor_classes;
 mod play_package;
 mod pose_ik;
 mod pose_library;

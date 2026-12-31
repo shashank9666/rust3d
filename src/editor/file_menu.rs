@@ -200,8 +200,14 @@ impl Editor {
                 }
             }
         }
-        if m("PLAY", "Mission Setup") || m("PLAY", "Game Logic") {
+        if m("PLAY", "Mission Setup") || m("PLAY", "Game Logic") || m("PLAY", "Actor Classes") {
             menu_section(ui, "PLAY");
+        }
+        if m("PLAY", "Actor Classes") {
+            let button=ui.button("Actor Classes...");
+            #[cfg(test)]
+            ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("file-classes"),button.rect));
+            if button.clicked() {ui.close_menu(); self.open_class_panel(None,0);}
         }
         if m("PLAY", "Game Logic") {
             let button = ui.add_enabled(self.project.level == Level::Main, egui::Button::new("Game Logic..."))

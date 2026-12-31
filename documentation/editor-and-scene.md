@@ -21,6 +21,17 @@ Use **Q/W/E/R** to select, move, rotate and scale. Drag a handle, and press **Es
 
 Use a copy for destructive geometry experiments. Full history-based mesh editing, arbitrary material graphs, and open-world streaming should not be assumed.
 
+## Actor Classes: shared materials and character loops
+
+1. Place an imported mesh or rig, select it and choose **File > Actor Classes** (also available through **Classes** in the character toolbar). The Material Editor opens the same dialog at its current slot after you apply/reset any draft.
+2. Name the class, e.g. **Scout**. Use **Library > New from this mesh** when a class already exists. Enable **Override source slot** for each material you want to control. Change base colour, roughness and metallic together; the mesh and texture maps stay shared.
+3. For a rig, assign embedded or retargeted clips to **Idle**, **Walk** and **Run**. Pick the default loop with the radio button. Unassigned cycles use the bind pose. These are explicit loop choices, not automatic movement transitions.
+4. Choose **Create & link**, then reopen the class and use **Place instance**. For an existing actor with the same asset choose the class from **Library**, open **Instance overrides** and use **Link selected**. If no actor is selected, **Create class** just adds a definition.
+5. Under **Instance overrides**, choose a different cycle, speed or phase, or override a whole slot for this actor. Disable that override to follow the class again. **Apply defaults** updates linked instances; custom single clips are preserved unless you opt to replace them. Sequencer sections and keyframes stay separate. Play Test uses the single clip on the gameplay clock, not the parked timeline.
+6. Save the level. Classes belong to that level, not to a global asset library. Unlinking restores source material factors but leaves the current single clip. Unlink all instances and delete the unused class before replacing/removing its source, or import a separate copy.
+
+Limits: 128 definitions per level, 32 overridden slots per definition or instance and the existing eight live rig budget. No class inheritance tree, script methods or automatic locomotion controller.
+
 ## Viewport bookmarks and speed
 
 In the Perspective menu, open **Bookmarks** to set, jump to, or clear a slot.

@@ -325,7 +325,7 @@ pub fn mesh_with(
             base_color: [1., 1., 1., (i + 1) as f32 / FADE_STEPS as f32],
             metallic: 0.,
             roughness: 1.,
-            clearcoat: [0.; 2],
+            clearcoat: [0.; 2], transmission: 0.,
             base_color_texture: Some(sprite.clone()),
             metal_rough_texture: None,
             normal_texture: None,

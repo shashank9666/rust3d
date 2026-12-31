@@ -20,7 +20,7 @@ pub(super) fn opaque_triangles(mesh:&Mesh,textured:bool)->std::sync::Arc<[Triang
     if !textured {append(&mesh.vertices);}
     else {
         for p in &mesh.primitives {
-            if p.first%3!=0 || p.count%3!=0 || mesh.materials.get(p.material).is_none_or(|m|m.alpha_blend||m.alpha_cutoff.is_some()){continue;}
+            if p.first%3!=0 || p.count%3!=0 || mesh.materials.get(p.material).is_none_or(|m|m.uses_blending()||m.alpha_cutoff.is_some()){continue;}
             if let Some(end)=p.first.checked_add(p.count){
                 if let Some(v)=mesh.vertices.get(p.first as usize..end as usize){append(v);}
             }

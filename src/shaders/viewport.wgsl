@@ -1610,8 +1610,49 @@ fn neutral_lighting(in: Projected, n: vec3<f32>) -> vec4<f32> {
     return exposed(select_color(vec3<f32>(0.46)*value,in.selection));
 }
 
+// clearcoat.z holds scalar thin transmission. Coverage is independent:
+// opaque/masked glass uses the sorted pass but not base-map alpha as opacity.
+fn coverage(alpha: f32) -> f32 {
+    return select(1., clamp(alpha, 0., 1.), material.clearcoat.w > 0.5);
+}
+
+fn glass_through(in: Projected, metal: f32) -> f32 {
+    if material.clearcoat.z <= 0. { return 0.; }
+    let n = in.normal / max(length(in.normal), 1e-6);
+    let delta = camera.eye.xyz - in.world;
+    let view = delta * inverseSqrt(max(dot(delta, delta), 1e-8));
+    let f = coat_weight(n, view, 1.);
+    return material.clearcoat.z * (1. - metal) * (1. - f) * (1. - f * material.clearcoat.x);
+}
+
+// Factor per-channel transmittance into a destination tint and scalar
+// source-over. Uncovered samples must not be tinted, including alpha BLEND.
+fn glass_tint(in: Projected) -> vec4f {
+    let rgba = textureSample(base_map, base_sampler, in.uv_base) * material.base;
+    var metal = material.params.x;
+    if camera.view_settings.w < 1.5 {
+        metal *= textureSample(mr_map, mr_sampler, in.uv_mr).b;
+    }
+    if material.flags.x >= 0. && rgba.a < material.flags.x { discard; }
+    let c = coverage(rgba.a);
+    let transmitted = c * glass_through(in, clamp(metal, 0., 1.));
+    let tint = clamp(rgba.rgb * in.color, vec3f(0.), vec3f(1.));
+    return vec4f(mix(vec3f(1.), tint, transmitted / max(1. - c + transmitted, 1e-7)), 1.);
+}
+
+@fragment
+fn glass_filter(in: Projected) -> @location(0) vec4f { return glass_tint(in); }
+
 fn material_output(color: vec3<f32>, alpha: f32) -> vec4<f32> {
-    return vec4<f32>(exposed(color).rgb, select(1.0, clamp(alpha, 0.0, 1.0), material.flags.z > 0.5));
+    return vec4<f32>(exposed(color).rgb, coverage(alpha));
+}
+
+fn surface_output(in: Projected, color: vec3f, alpha: f32, through: f32) -> vec4f {
+    // Straight-alpha blending would attenuate specular and emission twice.
+    // Dielectric Fresnel keeps the denominator >= 0.04.
+    let opacity = 1. - through;
+    let surface = select_color(color / opacity, in.selection);
+    return vec4f(exposed(authored_fog(surface, in.world)).rgb, coverage(alpha) * opacity);
 }
 
 fn emission(in: Projected) -> vec3<f32> {
@@ -1702,12 +1743,14 @@ fn shade_textured(in: Projected, facing: bool, rgba: vec4f) -> vec4<f32> {
     let opaque_ground = material.flags.z <= 0.5 && material.flags.x < 0.0;
     let wet = select(0.0, ground_wetness(in.world, geometry_normal), opaque_ground);
     let base = seasonal_leaf_albedo(authored_base, material.flags.x >= 0.0, geometry_normal.y) * mix(1.0, 0.72, wet);
+    let metal = clamp(material.params.x * mr.b, 0.0, 1.0);
+    let through = glass_through(in, metal);
+    let diffuse_base = base * (1. - material.clearcoat.z);
     if quality > 2.5 {
         var light = vec3<f32>(0.34 + 0.82 * max(dot(n, normalize(vec3<f32>(0.5, 0.9, 0.65))), 0.0));
         if has_authored_lighting(in.world) { light = authored_light_on_plane(n, in.world, in.room_world, ao, receiver_plane); }
-        return material_output(authored_fog(select_color(base * light + glow, in.selection), in.world), rgba.a);
+        return surface_output(in, base * (1. - material.clearcoat.z * (1. - metal)) * light + glow, rgba.a, through);
     }
-    let metal = clamp(material.params.x * mr.b, 0.0, 1.0);
     let rough_dry = clamp(material.params.y * mr.g, 0.07, 1.0);
     let rough = mix(rough_dry, min(rough_dry, 0.18), wet * 0.72);
     if has_authored_lighting(in.world) {
@@ -1720,7 +1763,7 @@ fn shade_textured(in: Projected, facing: bool, rgba: vec4f) -> vec4<f32> {
         let f0 = mix(vec3<f32>(0.04), reflectance_color, metal);
         let analytic_sky=analytic_base_specular(reflection,rough,f0,dot(n,view_dir));
         let weight = coat_weight(geometry_normal, view_dir, material.clearcoat.x);
-        let direct = authored_direct_pbr(reflectance_color, f0, metal, rough, n, geometry_normal, view_dir, in.world, receiver_plane,
+        let direct = authored_direct_pbr(reflectance_color * (1. - material.clearcoat.z), f0, metal, rough, n, geometry_normal, view_dir, in.world, receiver_plane,
             vec2<f32>(weight, material.clearcoat.y));
         var ambient_visibility = 1.0;
         let plane_n = contact_plane_normal(geometry_normal, receiver_plane);
@@ -1728,7 +1771,7 @@ fn shade_textured(in: Projected, facing: bool, rgba: vec4f) -> vec4<f32> {
         let nv = clamp(dot(n,view_dir),0.,1.);
         let irradiance = ambient_at(n,in.room_world,plane_n) * ambient_visibility;
         let ibl = probe_specular(in.world,reflection,nv,rough,f0,analytic_sky,irradiance,false);
-        let diffuse = reflectance_color * ((1.0 - metal) * ibl.diffuse_weight);
+        let diffuse = reflectance_color * ((1.0 - metal) * ibl.diffuse_weight) * (1. - material.clearcoat.z);
         let emissive_diffuse = (diffuse * irradiance + ibl.radiance) * ao + glow;
         var shaded = direct + emissive_diffuse;
         if weight > 0.0 {
@@ -1743,7 +1786,7 @@ fn shade_textured(in: Projected, facing: bool, rgba: vec4f) -> vec4<f32> {
             let coat_environment = probe_specular(in.world,coat_ray,coat_nv,coat_rough,vec3<f32>(0.04),coat_sky,vec3<f32>(0.),true).radiance;
             shaded = direct + mix(emissive_diffuse, coat_environment * ao, weight);
         }
-        return material_output(authored_fog(select_color(shaded, in.selection), in.world), rgba.a);
+        return surface_output(in, shaded, rgba.a, through);
     }
     let v = normalize(camera.eye.xyz - in.world);
     let l = normalize(vec3<f32>(0.50, 0.90, 0.65));
@@ -1760,19 +1803,19 @@ fn shade_textured(in: Projected, facing: bool, rgba: vec4f) -> vec4<f32> {
     let vis = (nl / (nl * (1.0 - k) + k)) * (nv / (nv * (1.0 - k) + k));
     let f0 = mix(vec3<f32>(0.04), base, metal);
     let fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - vh, 5.0);
-    let diffuse = (vec3<f32>(1.0) - fresnel) * (1.0 - metal) * base / 3.14159;
+    let diffuse = (vec3<f32>(1.0) - fresnel) * (1.0 - metal) * diffuse_base / 3.14159;
     let specular = fresnel * distribution * vis / max(4.0 * nl * nv, 1e-4);
-    let ambient = base * mix(0.36, 0.20, metal);
+    let ambient = base * mix(0.36, 0.20, metal) * (1. - material.clearcoat.z * (1. - metal));
     var ambient_visibility = 1.0;
     if material.flags.z <= 0.5 { ambient_visibility = screen_ambient_visibility(in.world, contact_plane_normal(geometry_normal, receiver_plane)); }
-    var shaded = (ambient + base * storm_fill(n)) * ao * ambient_visibility + (diffuse + specular) * nl * 1.55 + glow;
+    var shaded = (ambient + base * (1. - material.clearcoat.z * (1. - metal)) * storm_fill(n)) * ao * ambient_visibility + (diffuse + specular) * nl * 1.55 + glow;
     if material.clearcoat.x > 0.0 {
         let weight = coat_weight(geometry_normal, v, material.clearcoat.x);
         let highlight = coat_brdf_pi(geometry_normal, v, l, material.clearcoat.y) *
             max(dot(geometry_normal, l), 0.0) * (1.55 / 3.14159);
         shaded = mix(shaded, vec3<f32>(highlight), weight);
     }
-    return material_output(authored_fog(select_color(shaded, in.selection), in.world), rgba.a);
+    return surface_output(in, shaded, rgba.a, through);
 }
 
 // Antiderivative of a unit checker wave, integrated over a pixel footprint.
@@ -1970,7 +2013,7 @@ fn ssr_surface_impl(in: Projected, facing: bool) -> SsrSurface {
     if material.flags.x >= 0. && rgba.a < material.flags.x { discard; }
     if material.flags.z > 0.5 {
         // Suppress opaque SSR beneath visible transparent overlays.
-        if rgba.a <= 0.001 { discard; }
+        if coverage(rgba.a) <= 0.001 { discard; }
         return no_ssr_surface();
     }
     if material.flags.y > 0.5 || quality > 2.5 || viewport_mode()>1u { return no_ssr_surface(); }
@@ -2060,7 +2103,7 @@ fn gi_diffuse_textured(in:Projected,facing:bool) -> vec4<f32> {
     }
     if material.flags.x>=0. && rgba.a<material.flags.x {discard;}
     if material.flags.z>0.5 {
-        if rgba.a<=0.001 {discard;}
+        if coverage(rgba.a)<=0.001 {discard;}
         return vec4<f32>(0.);
     }
     if material.flags.y>0.5 || viewport_mode()>1u {return vec4<f32>(0.);}
@@ -2453,6 +2496,10 @@ struct ShadowBeauty {
     @location(0) color:vec4f,
     @location(1) visibility:vec4f,
 };
+@fragment
+fn taa_glass_filter(in: Projected) -> ShadowBeauty {
+    return ShadowBeauty(glass_tint(in), vec4f(1.));
+}
 @fragment
 fn taa_shadow_mesh(in:Projected,@builtin(front_facing) facing:bool)->ShadowBeauty {
     taa_light_visibility=vec4f(1.);

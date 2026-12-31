@@ -323,3 +323,177 @@ fn hdri_background_detail_and_lighting_parity() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "native linear HDR thin glass coverage, tint and reflection checks"]
+fn transmission_thin_pane_linear_energy() -> Result<()> {
+    use crate::mesh::{Mesh, Primitive, TexCoords, Vertex};
+    let gpu = state()?;
+    let mut view = Viewport::new_capture(&gpu);
+    view.show_grid = false;
+    view.outdoor = false;
+    view.temporal_aa = false;
+    view.screen_ambient_occlusion = false;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/material-panels.glb");
+    let mut clean = crate::import::load(&path)?.materials.remove(0);
+    clean.base_color_texture = None;
+    clean.metal_rough_texture = None;
+    clean.normal_texture = None;
+    clean.emissive_texture = None;
+    clean.occlusion_texture = None;
+    clean.emissive = [0.; 3];
+    clean.clearcoat = [0.; 2];
+    clean.alpha_cutoff = None;
+    clean.alpha_blend = false;
+    clean.unlit = false;
+    clean.metallic = 0.;
+    clean.roughness = 0.18;
+    clean.base_color = [1.; 4];
+    let card = |mat| Mesh {
+        vertices: [[-2.,-2.,0.],[2.,-2.,0.],[2.,2.,0.],[-2.,-2.,0.],[2.,2.,0.],[-2.,2.,0.]]
+            .map(|position| Vertex{position,normal:[0.,0.,1.],color:[1.;3]}).into(),
+        uvs: vec![TexCoords::default();6],
+        primitives: vec![Primitive{first:0,count:6,material:0}],
+        materials: vec![mat],
+        ..Default::default()
+    };
+    let back = [0., 1.].map(|gray| {
+        let mut m = clean.clone();
+        m.unlit = true;
+        m.base_color = [gray, gray, gray, 1.];
+        view.upload(&card(m))
+    });
+    let cam = OrbitCamera { target:Vec3::ZERO,distance:4.,yaw:0.,pitch:0.,roll:0. };
+    let size = [64,64];
+    let draw = |v: &mut Viewport, mat| -> Result<(Vec3, Vec3)> {
+        let glass = v.upload(&card(mat));
+        let mut result = [Vec3::ZERO; 2];
+        for (mesh, pixel) in back.iter().zip(&mut result) {
+            let actors = [
+                Instance {mesh:&glass, transform:Mat4::IDENTITY, selected:false},
+                Instance {mesh, transform:Mat4::from_translation(-Vec3::Z), selected:false},
+            ];
+            *pixel = read_center(&render_linear(v,&cam,size,&actors)?,size);
+        }
+        Ok((result[0], result[1] - result[0]))
+    };
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("white.hdr");
+    image::codecs::hdr::HdrEncoder::new(fs::File::create(&path)?)
+        .encode(&vec![image::Rgb([1., 1., 1.]); 32*16], 32, 16)?;
+    let env = Resolved {
+        settings: Settings { asset:"white.hdr".into(),label:"White".into(),
+            strength:1.,yaw_degrees:0.,background:false },
+        data: Data::load(&path)?,
+    };
+    for msaa in [false,true] {
+        view.msaa4 = msaa;
+        view.set_environment(Some(&env));
+        let mut pane = clean.clone();
+        pane.transmission = 1.;
+        pane.base_color[3] = 0.; // OPAQUE means full surface coverage even here.
+        let (reflection, pass) = draw(&mut view,pane.clone())?;
+        eprintln!("MSAA {msaa} reflection {reflection:?}, straight-through {pass:?}");
+        assert!(reflection.abs_diff_eq(Vec3::splat(0.04),0.003));
+        assert!(pass.abs_diff_eq(Vec3::splat(0.96),0.003));
+        pane.base_color = [1.,0.5,0.25,0.5];
+        let (highlight, tint) = draw(&mut view,pane.clone())?;
+        assert!(highlight.abs_diff_eq(reflection,0.001));
+        assert!(tint.abs_diff_eq(Vec3::new(0.96,0.48,0.24),0.003),"{tint:?}");
+        pane.alpha_blend = true;
+        let (half, blend) = draw(&mut view,pane.clone())?;
+        assert!(half.abs_diff_eq(reflection*0.5,0.001));
+        assert!(blend.abs_diff_eq(Vec3::ONE*0.5+tint*0.5,0.003),"{blend:?}");
+        pane.alpha_blend = false;
+        pane.alpha_cutoff = Some(0.7);
+        let (mask, open) = draw(&mut view,pane.clone())?;
+        assert_eq!(mask,Vec3::ZERO);
+        assert_eq!(open,Vec3::ONE);
+        pane.alpha_cutoff = None;
+        pane.metallic = 1.;
+        assert_eq!(draw(&mut view,pane.clone())?.1,Vec3::ZERO);
+        pane.metallic = 0.;
+        pane.transmission = 0.;
+        assert_eq!(draw(&mut view,pane.clone())?.1,Vec3::ZERO);
+        view.set_environment(None);
+        pane.transmission = 0.5;
+        assert!(draw(&mut view,pane)?.1.abs_diff_eq(tint*0.5,0.003));
+        if msaa { assert!(view.multisampled_target.is_some()); }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "native GPU: supply Khronos FlightHelmet and TransmissionTest glTF folders"]
+fn transmission_imported_scene_check() -> Result<()> {
+    use image::ImageEncoder;
+    let folder = std::env::var_os("RUST3D_GLASS_FIXTURES").context("set RUST3D_GLASS_FIXTURES")?;
+    let root = Path::new(&folder);
+    let mut view = Viewport::new_capture(&state()?);
+    view.show_grid = false;
+    view.temporal_aa = false;
+    view.screen_ambient_occlusion = false;
+    let size = [480,320];
+    for name in ["FlightHelmet","TransmissionTest"] {
+        let path = root.join(format!("{name}.gltf"));
+        let mut source = crate::import::load(&path)?;
+        let count = source.materials.iter().filter(|m| m.thin_transmission()>0.).count();
+        assert!(count>0);
+        let (lo,hi) = source.bounds().context("bounds")?;
+        let span = hi-lo;
+        let cam = OrbitCamera { target:(lo+hi)*0.5, distance:span.y.max(span.x/1.5)*1.55 + span.z*0.42,
+            yaw:0.,pitch:0.,roll:0. };
+        let glass = view.upload(&source);
+        for m in &mut source.materials { m.transmission = 0.; }
+        let before = view.upload(&source);
+        view.outdoor = name == "FlightHelmet";
+        for msaa in [false,true] {
+            view.msaa4 = msaa;
+            for angle in [0,1,2,3] {
+                let mut cam = cam;
+                cam.yaw = (angle as f32 - 1.)*0.12;
+                // Fixed close-ups in source coordinates: lenses and the first
+                // two columns of Adobe's material chart, without altering assets.
+                if angle == 3 {
+                    cam.yaw = 0.;
+                    if name == "FlightHelmet" {
+                        cam.target = Vec3::new(0., 0.562, 0.12);
+                        cam.distance = 0.28;
+                    } else {
+                        cam.target = Vec3::new(-0.25, 0.23, 0.);
+                        cam.distance = 0.50;
+                    }
+                }
+                let mut capture = |mesh: &GpuMesh| -> Result<Vec<u8>> {
+                    let actors = [Instance{mesh,transform:Mat4::IDENTITY,selected:false}];
+                    view.render(size,&cam,&actors);
+                    let mut frame=vec![];
+                    view.read_rgba(size,&mut None,&mut frame)?;
+                    Ok(frame)
+                };
+                let a = capture(&before)?;
+                let b = capture(&glass)?;
+                assert!(a==capture(&before)?,"glass state leaked to another draw");
+                let change = a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(x,y)|
+                    (0..3).any(|i|x[i].abs_diff(y[i])>=3)).count();
+                eprintln!("{name} {count} materials, msaa={msaa} angle={angle}: {change} changed pixels");
+                assert!(change > 100 && change < (size[0]*size[1]) as usize/2);
+                let actors = [Instance { mesh:&glass,transform:Mat4::IDENTITY,selected:false }];
+                view.render_movie_sample(size,&cam,&actors,None);
+                let mut movie = vec![];
+                view.read_rgba(size,&mut None,&mut movie)?;
+                assert!(movie == b, "movie and preview diverged for {name} at {angle}");
+                if msaa && angle==3 {
+                    if let Some(out) = std::env::var_os("RUST3D_GLASS_OUT") {
+                        for (suffix,data) in [("off",a),("on",b)] {
+                            let path = Path::new(&out).join(format!("{name}-{suffix}.png"));
+                            image::codecs::png::PngEncoder::new(fs::File::create_new(path)?)
+                                .write_image(&data,size[0],size[1],image::ExtendedColorType::Rgba8)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}

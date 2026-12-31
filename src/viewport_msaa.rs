@@ -38,7 +38,7 @@ impl Target {
 }
 
 pub(super) struct Scene {
-    pub(super) pipelines: [wgpu::RenderPipeline; 8],
+    pub(super) pipelines: [wgpu::RenderPipeline; 9],
     pub(super) depth_layout: wgpu::BindGroupLayout,
     depth_resolve: wgpu::RenderPipeline,
 }
@@ -62,6 +62,7 @@ impl Scene {
             ("mesh_textured_unlit", false, false, true),
             ("sky_fs", false, true, false),
             ("grid_fs", false, false, false),
+            ("glass_filter", false, false, true),
         ].map(|(frag, writes, sky, tex)| scene_pipeline(
             device, &shader, &plain, &textured, "4x MSAA viewport", wgpu::PrimitiveTopology::TriangleList,
             frag, writes, sky, tex, COUNT,
@@ -153,8 +154,24 @@ pub(super) fn scene_pipeline_targets(
     if sky || grid {
         buffers.clear();
     }
+    let blend = if fragment == "glass_filter" || fragment == "taa_glass_filter" {
+        Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::Src,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        })
+    } else {
+        (grid || textured && !writes_depth).then_some(wgpu::BlendState::ALPHA_BLENDING)
+    };
     let mut targets=vec![Some(wgpu::ColorTargetState{
-        format:HDR_FORMAT,blend:(grid||textured&&!writes_depth).then_some(wgpu::BlendState::ALPHA_BLENDING),
+        format:HDR_FORMAT,blend,
         write_mask:wgpu::ColorWrites::ALL,
     })];
     if signature {

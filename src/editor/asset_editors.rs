@@ -706,6 +706,10 @@ fn material_inspector(ui: &mut egui::Ui, material: &Material, state: &mut AssetE
                     egui::Slider::new(strength, 0. ..=1.).text("Baked AO Strength"))
                     .on_disabled_hover_text("Requires an imported ambient occlusion texture.");
             }
+            if let Some(t) = &mut draft.value.transmission {
+                ui.add(egui::Slider::new(t, 0. ..=1.).text("Thin Transmission"))
+                    .on_hover_text("Pass background light through a thin surface. Base color filters the light. No refraction or rough blur. Independent of alpha coverage.");
+            }
             if let Some([factor, roughness]) = &mut draft.value.clearcoat {
                 ui.add(egui::Slider::new(factor, 0. ..=1.).text("Clearcoat"));
                 ui.add(egui::Slider::new(roughness, 0. ..=1.).text("Clearcoat Roughness"));
@@ -933,6 +937,10 @@ mod tests {
         draft.emissive = Some([1.5, 0.5, 0.25]);
         draft.occlusion_strength = Some(0.45);
         draft.clearcoat = Some([0.6, 0.25]);
+        assert!(legacy.transmission.is_none());
+        draft.transmission = Some(f32::NAN);
+        assert!(!draft.valid());
+        draft.transmission = Some(0.73);
         let project_source = project.root.join("Content").join(&project.assets[asset].file);
         let original_bytes = std::fs::read(&project_source)?;
         project.edit_material(asset, 0, draft)?;

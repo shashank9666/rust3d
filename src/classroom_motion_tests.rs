@@ -668,7 +668,7 @@ fn native_classroom_motion_capture() -> Result<()> {
         plane.uvs=vec![TexCoords::default();6];
         plane.primitives=vec![crate::mesh::Primitive{first:0,count:6,material:0}];
         plane.materials=vec![crate::mesh::Material{name:"SSR motion witness".into(),base_color:[1.;4],metallic:0.,roughness:0.07,
-            clearcoat:[0.;2],base_color_texture:None,metal_rough_texture:None,normal_texture:None,normal_scale:1.,uv_tiling:[1.;2],
+            clearcoat:[0.;2], transmission: 0.,base_color_texture:None,metal_rough_texture:None,normal_texture:None,normal_scale:1.,uv_tiling:[1.;2],
             alpha_cutoff:None,alpha_blend:false,emissive:[0.;3],emissive_texture:None,occlusion_strength:0.,occlusion_texture:None,unlit:false}];
         let receiver=viewport.upload(&plane);
         let mut stripes=crate::mesh::Mesh::default();

@@ -2088,3 +2088,43 @@ the independently evaluated dented export byte for byte. This checks geometry
 parity, not interactive window capture, real crash accuracy or hardware speed.
 The collider stays rigid. A scripted rollover without simulated contact does
 not trigger the effect. See [setup and limits](rigid-body-physics.md#impact-dents-optional).
+
+### Scalar thin transmission | 2027-01-01
+
+- [x] Import scalar KHR_materials_transmission, edit **Thin Transmission**
+  without replacing coverage, preserve overrides on reopen, export the
+  scalar to GLB, and check lit viewport/movie parity.
+- [ ] Transmission maps, rough transmitted light, refraction, thickness,
+  colored shadows and reliable ordering of overlapping surfaces.
+  See [thin glass limits](material-texture-filtering.md#thin-glass-in-the-material-editor).
+
+Linux llvmpipe (Mesa 25.0.7, LLVM 19, Vulkan). 459 standard tests passed
+(288 ignored). Six targeted native checks passed: transmission_thin_pane_linear_energy,
+transmission_imported_scene_check, emissive_ao_and_sorted_translucency_reach_the_gpu,
+dedicated_editors_preview_and_keep_material_changes,
+warm_movie_preserves_pixels_and_fresh_histories and
+temporal_shadow_visibility_rejects_moving_shadow_trails. The last four are
+regression controls, not a moving glass test.
+
+A smooth white dielectric pane against alternating black and white cards in
+a white HDR environment measured 0.03998 reflected and 0.96002 transmitted
+at normal incidence (linear RGB, 64x64, both 1x and 4x MSAA). A tinted
+pane passed RGB (0.96, 0.48, 0.24) within 0.003 per channel. Partial
+coverage, mask rejection, zero transmission, metal and studio lighting
+controls passed. This is not a path-traced reference match.
+
+The external CC0 [FlightHelmet](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/FlightHelmet)
+and [Adobe TransmissionTest](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/TransmissionTest)
+glTF fixtures used outdoor and studio lighting respectively. For each, four
+fixed cameras at 480x320 with MSAA off and 4x gave 16/16 byte-identical
+preview vs single-sample movie comparisons. All 16 opaque control repeats
+matched after switching back. Versus the scalar disabled, the 4x close-ups
+changed 12,539 and 48,098 pixels respectively by at least three SDR levels
+in one channel. These are visibility checks, not accuracy scores. The chart's
+mapped red/blue samples still use fallback; the tinted helmet interior remains
+dark. No Windows hardware or performance claim.
+
+To reproduce, point RUST3D_GLASS_FIXTURES at a directory with FlightHelmet.gltf
+and TransmissionTest.gltf plus their original relative resources. Optionally
+set RUST3D_GLASS_OUT to an empty directory for the four close-up PNGs.
+Run `cargo test --locked transmission_ -- --include-ignored --nocapture --test-threads=1`.

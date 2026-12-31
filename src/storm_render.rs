@@ -96,7 +96,7 @@ fn material(mesh: &mut Mesh, first: usize, label: &str, texture: TextureMap, opa
     mesh.materials.push(Material {
         name: label.into(),
         base_color: [0.83, 0.90, 1.0, opacity],
-        metallic: 0., roughness: 1., clearcoat: [0.; 2],
+        metallic: 0., roughness: 1., clearcoat: [0.; 2], transmission: 0.,
         base_color_texture: Some(texture), metal_rough_texture: None,
         normal_texture: None, normal_scale: 1.,
         uv_tiling: crate::mesh::identity_tiling(), alpha_cutoff: None, alpha_blend: true,

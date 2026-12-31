@@ -987,7 +987,7 @@ fn bake_impl(
                 .peek()
                 .filter(|p| p.first as usize <= first)
                 .and_then(|p| mesh.materials.get(p.material));
-            if material.is_some_and(|m| m.alpha_blend) {
+            if material.is_some_and(|m| m.uses_blending()) {
                 continue;
             }
             let face = Face {

@@ -70,6 +70,7 @@ pub struct Material {
     pub base_color: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,
+    pub transmission: f32, // thin dielectric; independent of coverage
     pub clearcoat: [f32; 2], // factor, perceptual roughness
     pub base_color_texture: Option<TextureMap>,
     pub metal_rough_texture: Option<TextureMap>,
@@ -129,6 +130,8 @@ pub(crate) struct MaterialParams {
     pub occlusion_strength: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clearcoat: Option<[f32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transmission: Option<f32>,
 }
 
 pub(crate) fn identity_tiling() -> [f32; 2] {
@@ -152,6 +155,7 @@ impl MaterialParams {
             emissive: Some(material.emissive),
             occlusion_strength: Some(material.occlusion_strength),
             clearcoat: Some(material.clearcoat),
+            transmission: Some(material.transmission),
         }
     }
 
@@ -165,6 +169,7 @@ impl MaterialParams {
             && !matches!(self.alpha, Some(MaterialAlpha::Masked(v)) if !(0. ..=1.).contains(&v))
             && self.emissive.is_none_or(|rgb| rgb.into_iter().all(|v| (0. ..=64.).contains(&v)))
             && self.occlusion_strength.is_none_or(|v| (0. ..=1.).contains(&v))
+            && self.transmission.is_none_or(|v| (0. ..=1.).contains(&v))
             && self.clearcoat.is_none_or(|coat| coat.into_iter().all(|v| (0. ..=1.).contains(&v)))
     }
 
@@ -184,11 +189,21 @@ impl MaterialParams {
         }
         if let Some(emissive) = self.emissive { material.emissive = emissive; }
         if let Some(strength) = self.occlusion_strength { material.occlusion_strength = strength; }
+        if let Some(t) = self.transmission { material.transmission = t; }
         if let Some(coat) = self.clearcoat { material.clearcoat = coat; }
     }
 }
 
 impl Material {
+    pub(crate) fn thin_transmission(&self) -> f32 {
+        if self.unlit { 0. } else { self.transmission.clamp(0., 1.) }
+    }
+
+    // Coverage (including alpha MASK) is independent of light transmission.
+    pub(crate) fn uses_blending(&self) -> bool {
+        self.alpha_blend || self.thin_transmission() > 0.
+    }
+
     pub fn tile_uv(&self, uv: [f32; 2]) -> [f32; 2] {
         [uv[0] * self.uv_tiling[0], uv[1] * self.uv_tiling[1]]
     }

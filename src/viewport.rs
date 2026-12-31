@@ -661,7 +661,7 @@ impl MaterialResources {
                 .primitives
                 .iter()
                 .map(|p| {
-                    if !mesh.materials.get(p.material)?.alpha_blend {
+                    if !mesh.materials.get(p.material)?.uses_blending() {
                         return None;
                     }
                     let vertices = mesh
@@ -788,7 +788,7 @@ impl MaterialResources {
             flags: [
                 mat.alpha_cutoff.unwrap_or(-1.),
                 f32::from(u8::from(mat.unlit)),
-                f32::from(u8::from(mat.alpha_blend)),
+                f32::from(u8::from(mat.uses_blending())),
                 if has_occlusion {
                     mat.occlusion_strength
                 } else {
@@ -796,7 +796,7 @@ impl MaterialResources {
                 },
             ],
             emissive: Vec3::from_array(mat.emissive).extend(0.).to_array(),
-            clearcoat: [mat.clearcoat[0], mat.clearcoat[1], 0., 0.],
+            clearcoat: [mat.clearcoat[0], mat.clearcoat[1], mat.thin_transmission(), f32::from(u8::from(mat.alpha_blend))],
         };
         MaterialBinding {
             params,
@@ -3377,6 +3377,7 @@ pub(crate) struct CapturePipelineSeed {
     unlit_meshes: wgpu::RenderPipeline,
     textured_meshes: wgpu::RenderPipeline,
     textured_unlit: wgpu::RenderPipeline,
+    glass_filter: wgpu::RenderPipeline,
     blended_meshes: wgpu::RenderPipeline,
     blended_unlit: wgpu::RenderPipeline,
     sky: wgpu::RenderPipeline,
@@ -3473,6 +3474,7 @@ pub struct Viewport {
     unlit_meshes: wgpu::RenderPipeline,
     textured_meshes: wgpu::RenderPipeline,
     textured_unlit: wgpu::RenderPipeline,
+    glass_filter: wgpu::RenderPipeline,
     blended_meshes: wgpu::RenderPipeline,
     blended_unlit: wgpu::RenderPipeline,
     materials: MaterialResources,
@@ -3611,6 +3613,7 @@ impl Viewport {
             unlit_meshes: self.unlit_meshes.clone(),
             textured_meshes: self.textured_meshes.clone(),
             textured_unlit: self.textured_unlit.clone(),
+            glass_filter: self.glass_filter.clone(),
             blended_meshes: self.blended_meshes.clone(),
             blended_unlit: self.blended_unlit.clone(),
             sky: self.sky.clone(),
@@ -4176,6 +4179,10 @@ impl Viewport {
                 false,
                 true,
             )),
+            glass_filter: seed.map(|s| s.glass_filter.clone()).unwrap_or_else(|| pipeline(
+                "thin glass filter", wgpu::PrimitiveTopology::TriangleList,
+                "glass_filter", false, false, true,
+            )),
             blended_meshes: seed.map(|s| s.blended_meshes.clone()).unwrap_or_else(|| pipeline(
                 "viewport translucent",
                 wgpu::PrimitiveTopology::TriangleList,
@@ -4344,7 +4351,7 @@ impl Viewport {
         gpu.bounce_triangles=viewport_spot_bvh::opaque_triangles(mesh,gpu.textured.is_some());
         if gpu.textured.is_some() && mesh.rig.is_none() && mesh.primitives.len() > 1 {
             gpu.opaque_section_bounds = mesh.primitives.iter().map(|prim| {
-                if mesh.materials.get(prim.material)?.alpha_blend {
+                if mesh.materials.get(prim.material)?.uses_blending() {
                     return None;
                 }
                 let end = prim.first.checked_add(prim.count)?;
@@ -5613,16 +5620,27 @@ impl Viewport {
             }
             if !transparent.is_empty() {
                 transparent.sort_by(|a, b| b.0.total_cmp(&a.0));
-                pass.set_pipeline(if self.unlit {
+                let blend_pipeline = if self.unlit {
                     msaa_scene.map_or(&self.blended_unlit, |s| &s.pipelines[5])
                 } else {
                     shadow_scene.map_or_else(||msaa_scene.map_or(&self.blended_meshes, |s| &s.pipelines[4]),|s|&s.pipelines[2])
-                });
+                };
+                pass.set_pipeline(blend_pipeline);
                 for (_, id, item, mesh, prim) in transparent {
                     if let Some(material) = mesh.materials.get(prim.material) {
                         pass.set_vertex_buffer(0, item.mesh.vertices.slice(..));
                         pass.set_vertex_buffer(2, mesh.uv.slice(..));
                         pass.set_bind_group(1, material, &[]);
+                        // Tint only the background behind this sorted layer, before
+                        // adding its reflections. No scene copy or dual-source blending.
+                        if mode == ViewMode::Lit && !self.unlit && mesh.bindings[prim.material].params.clearcoat[2] > 0. {
+                            pass.set_pipeline(shadow_scene.map_or_else(
+                                || msaa_scene.map_or(&self.glass_filter, |s| &s.pipelines[8]),
+                                |s| &s.pipelines[4]));
+                            pass.draw(prim.first..prim.first + prim.count, id..id + 1);
+                            work.mesh_draw(prim.count);
+                            pass.set_pipeline(blend_pipeline);
+                        }
                         if surface_needed || reprojection {surface_draws.push(viewport_surface::Draw {mesh:item.mesh,material:Some(prim.material),
                             vertices:prim.first..prim.first+prim.count,instances:id..id+1,translucent:true});}
                         pass.draw(prim.first..prim.first + prim.count, id..id + 1);
@@ -9050,7 +9068,7 @@ mod tests {
         view.temporal_aa = false;
         let opaque = Material {
             name: "opaque".into(), base_color: [0.85, 0.2, 0.1, 1.], metallic: 0.,
-            roughness: 1., clearcoat: [0.; 2], base_color_texture: None,
+            roughness: 1., clearcoat: [0.; 2], transmission: 0., base_color_texture: None,
             metal_rough_texture: None, normal_texture: None, normal_scale: 1., uv_tiling: [1.; 2],
             alpha_cutoff: None, alpha_blend: false, emissive: [0.; 3], emissive_texture: None,
             occlusion_strength: 0., occlusion_texture: None, unlit: true,
@@ -9288,7 +9306,7 @@ mod tests {
         glass_data.uvs=vec![TexCoords::default();6];
         glass_data.primitives=vec![crate::mesh::Primitive{first:0,count:6,material:0}];
         glass_data.materials=vec![crate::mesh::Material{name:"translucent test".into(),base_color:[0.9,0.,0.,0.9],
-            metallic:0.,roughness:0.5,clearcoat:[0.;2],base_color_texture:None,metal_rough_texture:None,
+            metallic:0.,roughness:0.5,clearcoat:[0.;2], transmission: 0.,base_color_texture:None,metal_rough_texture:None,
             normal_texture:None,normal_scale:1.,uv_tiling:[1.;2],alpha_cutoff:None,alpha_blend:true,
             emissive:[0.;3],emissive_texture:None,occlusion_strength:0.,occlusion_texture:None,unlit:true}];
         let glass=view.upload(&glass_data);
@@ -9563,7 +9581,7 @@ mod tests {
         receiver.uvs=vec![TexCoords::default();6];
         receiver.primitives=vec![Primitive{first:0,count:6,material:0}];
         let mat=Material{name:"SSGI response".into(),base_color:[0.35,0.35,0.35,1.],metallic:0.,roughness:1.,
-            clearcoat:[0.;2],base_color_texture:None,metal_rough_texture:None,normal_texture:None,normal_scale:1.,
+            clearcoat:[0.;2], transmission: 0.,base_color_texture:None,metal_rough_texture:None,normal_texture:None,normal_scale:1.,
             uv_tiling:[1.;2],alpha_cutoff:None,alpha_blend:false,emissive:[0.;3],emissive_texture:None,
             occlusion_strength:0.,occlusion_texture:None,unlit:false};
         let map=|rgba:[u8;4]|TextureMap{image:std::sync::Arc::new(ImportedImage{name:"SSGI texel".into(),width:1,height:1,rgba:rgba.to_vec()}),
@@ -9933,7 +9951,7 @@ mod tests {
         floor.uvs=vec![TexCoords::default();6];
         floor.primitives=vec![crate::mesh::Primitive{first:0,count:6,material:0}];
         floor.materials=vec![crate::mesh::Material{name:"rough SSR fixture".into(),base_color:[1.;4],metallic:0.,roughness:0.07,
-            clearcoat:[0.;2],base_color_texture:None,metal_rough_texture:None,normal_texture:None,normal_scale:1.,
+            clearcoat:[0.;2], transmission: 0.,base_color_texture:None,metal_rough_texture:None,normal_texture:None,normal_scale:1.,
             uv_tiling:[1.;2],alpha_cutoff:None,alpha_blend:false,emissive:[0.;3],emissive_texture:None,
             occlusion_strength:0.,occlusion_texture:None,unlit:false}];
         let mirror=view.upload(&floor);
@@ -10144,7 +10162,7 @@ mod tests {
         let mut floor_data=quad([[-5.,0.,-5.],[-5.,0.,5.],[5.,0.,5.],[5.,0.,-5.]], [0.,1.,0.], [0.;3]);
         floor_data.uvs=vec![TexCoords::default();6];
         floor_data.materials=vec![crate::mesh::Material {name:"glossy dielectric".into(),base_color:[1.;4],metallic:0.,roughness:0.07,
-            clearcoat:[0.;2],base_color_texture:None,metal_rough_texture:None,normal_texture:None,normal_scale:1.,
+            clearcoat:[0.;2], transmission: 0.,base_color_texture:None,metal_rough_texture:None,normal_texture:None,normal_scale:1.,
             uv_tiling:[1.;2],alpha_cutoff:None,alpha_blend:false,emissive:[0.;3],emissive_texture:None,
             occlusion_strength:0.,occlusion_texture:None,unlit:false}];
         floor_data.primitives=vec![crate::mesh::Primitive{first:0,count:6,material:0}];

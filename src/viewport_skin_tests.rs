@@ -143,7 +143,7 @@ fn deformed_taa_uses_previous_cpu_and_gpu_vertices() -> Result<()> {
     mesh.uvs=vec![TexCoords::default();mesh.vertices.len()];
     mesh.primitives=vec![Primitive{first:0,count:mesh.vertices.len() as u32,material:0}];
     mesh.materials=vec![Material{name:"TAA skin test".into(),base_color:[1.;4],metallic:0.,roughness:1.,
-        clearcoat:[0.;2],base_color_texture:None,metal_rough_texture:None,normal_texture:None,normal_scale:1.,
+        clearcoat:[0.;2], transmission: 0.,base_color_texture:None,metal_rough_texture:None,normal_texture:None,normal_scale:1.,
         uv_tiling:[1.;2],alpha_cutoff:None,alpha_blend:false,emissive:[0.;3],emissive_texture:None,
         occlusion_strength:0.,occlusion_texture:None,unlit:true}];
     let base=view.upload(&mesh);

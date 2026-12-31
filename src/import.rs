@@ -236,6 +236,7 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
                 | "VRMC_springBone"
                 | "VRMC_node_constraint"
                 | "KHR_materials_unlit"
+                | TRANSMISSION
                 | UV_TRANSFORM
         )
     });
@@ -730,6 +731,31 @@ impl ImageCache {
     }
 }
 
+const TRANSMISSION: &str = "KHR_materials_transmission";
+
+fn scalar_transmission(value: Option<&serde_json::Value>, name: &str, warnings: &mut Vec<String>) -> f32 {
+    let Some(value) = value else { return 0. };
+    let Some(extension) = value.as_object() else {
+        warnings.push(format!("Material {name}: malformed {TRANSMISSION}; using 0."));
+        return 0.;
+    };
+    // A missing map must not turn an opaque frame around glass into glass too.
+    if extension.contains_key("transmissionTexture") {
+        warnings.push(format!("Material {name}: {TRANSMISSION}.transmissionTexture is unsupported; transmission disabled."));
+        return 0.;
+    }
+    match extension.get("transmissionFactor") {
+        None => 0.,
+        Some(v) => match v.as_f64() {
+            Some(t) if (0. ..=1.).contains(&t) => t as f32,
+            _ => {
+                warnings.push(format!("Material {name}: invalid {TRANSMISSION}.transmissionFactor; using 0."));
+                0.
+            }
+        },
+    }
+}
+
 const CLEARCOAT: &str = "KHR_materials_clearcoat";
 
 fn scalar_clearcoat(
@@ -816,6 +842,7 @@ fn read_material(
             warnings.push(format!("Material {name}: invalid emissiveStrength; using 1."));
         }
     }
+    let transmission = scalar_transmission(material.extension_value(TRANSMISSION), &name, warnings);
     let clearcoat = scalar_clearcoat(material.extension_value(CLEARCOAT), &name, material.unlit(), warnings);
     Material {
         name,
@@ -823,6 +850,7 @@ fn read_material(
         metallic: pbr.metallic_factor(),
         roughness: pbr.roughness_factor(),
         clearcoat,
+        transmission,
         base_color_texture,
         metal_rough_texture,
         normal_texture,
@@ -1173,6 +1201,35 @@ mod tests {
         assert_eq!(mesh.vertices.len(), expected);
         assert!(mesh.warnings.is_empty(), "{:?}", mesh.warnings);
         assert!(mesh.materials.iter().any(|m| m.base_color_texture.is_some()));
+        Ok(())
+    }
+
+    #[test]
+    fn transmission_import_keeps_alpha_mode_and_reports_unusable_inputs() -> Result<()> {
+        use serde_json::json;
+        let fixture = transformed_material_fixture();
+        let mut container = gltf::binary::Glb::from_slice(&fixture)?;
+        let mut doc: serde_json::Value = serde_json::from_slice(&container.json)?;
+        doc["extensionsUsed"] = json!([super::TRANSMISSION, super::UV_TRANSFORM]);
+        doc["extensionsRequired"] = json!([super::TRANSMISSION]);
+        doc["materials"][0]["alphaMode"] = json!("MASK");
+        for (ext, expected, warn) in [
+            (json!({}), 0., false),
+            (json!({"transmissionFactor": 0.8}), 0.8, false),
+            (json!({"transmissionFactor": -0.1}), 0., true),
+            (json!({"transmissionFactor": 1.2}), 0., true),
+            (json!({"transmissionFactor": 1,"transmissionTexture":{"index":0}}), 0., true),
+        ] {
+            doc["materials"][0]["extensions"][super::TRANSMISSION] = ext;
+            container.json = std::borrow::Cow::Owned(serde_json::to_vec(&doc)?);
+            let mut mesh = crate::mesh::Mesh::default();
+            super::glb(&container.to_vec()?, &mut mesh)?;
+            let m = &mesh.materials[0];
+            assert_eq!(m.transmission, expected);
+            assert_eq!(m.uses_blending(), expected > 0.);
+            assert!(m.alpha_cutoff.is_some() && !m.alpha_blend);
+            assert_eq!(mesh.warnings.iter().any(|s| s.contains(super::TRANSMISSION)), warn);
+        }
         Ok(())
     }
 

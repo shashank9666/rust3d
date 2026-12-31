@@ -637,7 +637,7 @@ impl Editor {
                     if mesh
                         .materials
                         .get(p.material)
-                        .is_some_and(|m| m.alpha_blend)
+                        .is_some_and(|m| m.uses_blending())
                     {
                         continue;
                     }

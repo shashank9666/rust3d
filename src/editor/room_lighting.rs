@@ -253,13 +253,13 @@ impl Editor {
                 {
                     hash.float(f);
                 }
-                hash.integer(u64::from(m.alpha_blend) | u64::from(m.unlit) << 1);
-                if !m.alpha_blend && Vec3::from_array(m.emissive).max_element() > 1. {
+                hash.integer(u64::from(m.uses_blending()) | u64::from(m.unlit) << 1);
+                if !m.uses_blending() && Vec3::from_array(m.emissive).max_element() > 1. {
                     hash.integer(0x454d_4954_4d49_5331);
                 }
                 // Level-zero filtering changes the derived cache only for
                 // relevant linear samplers. Retain all-nearest cache keys.
-                if !m.alpha_blend {
+                if !m.uses_blending() {
                     let filters = [
                         m.base_color_texture.as_ref(),
                         m.emissive_texture.as_ref(),
@@ -272,7 +272,7 @@ impl Editor {
                     }
                 }
                 // Only invalidate older scalar-only bakes that can use the map.
-                if !m.alpha_blend && !m.unlit && m.metallic != 0. && m.metal_rough_texture.is_some() {
+                if !m.uses_blending() && !m.unlit && m.metallic != 0. && m.metal_rough_texture.is_some() {
                     hash.integer(0x4d52_5f42_4c55_4531);
                 }
             }

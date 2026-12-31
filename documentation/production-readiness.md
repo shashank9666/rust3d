@@ -1882,3 +1882,31 @@ zero instead of the open ambient contribution of 0.00437. This tests a
 specific source of edge shimmer, not path-traced lighting, every pixel,
 other MSAA adapters, or a long cinematic sequence. Sponza's worst diffuse
 temporal error did not change.
+
+### RN-06: remove directional bias in odd-sized cutout mips
+
+When reducing a masked image from 5 texels to 2, rounding the split to
+an integer assigned the whole middle texel to the right. Now both sides
+get half. Filter premultiplied colour in linear space and weight opacity
+by the same overlap before the existing coverage correction. The source
+level, alpha threshold, tie policy, GPU bindings and texture sizes are
+unchanged. No new per-frame work. Odd dimensions can require extra CPU
+reads on upload. No speedup measured.
+
+Reproduce with `cargo test --locked alpha_mips` and
+`cargo test --locked masked_mips_reduce_cutout_coverage_jitter -- --ignored --nocapture`.
+The 65x65 fixture compares the same cutout stored in reverse with a
+compensating UV flip. It moves 16 times along each axis at mip 1 and
+sums absolute red-channel code differences over the central 20x20
+pixels per frame. On P1000 Vulkan the previous 29fff3e filter scored
+302,100 per axis (47.2 codes/sample); the corrected filter scored zero
+on both axes. The 512x512 foliage control preserved the same 185 interior
+changes across the pan. This is an alignment test, not a percentage
+reduction in all temporal aliasing.
+
+Windows: 445 standard tests and four native checks passed (masked and
+opaque motion, seasonal ground/foliage and imported material panels).
+Cloud: 447 standard tests passed. Odd centre strips, a single opaque
+centre texel, transparent colour rejection and agreement with opaque
+sRGB mips are covered. Dense foliage in motion, coverage tie patterns,
+and alpha-tested distant shadows still need independent validation.

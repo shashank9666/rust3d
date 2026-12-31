@@ -120,16 +120,28 @@ pub(super) fn chain(mut width: u32, mut height: u32, rgba: &[u8], cutoff: u8) ->
     while width > 1 || height > 1 {
         let (w, h) = ((width / 2).max(1), (height / 2).max(1));
         let mut result = Vec::with_capacity((w * h) as usize * 4);
+        // Measure overlap in integer subtexels, just like opaque material
+        // mips. A 5 -> 2 reduction gives each half of the middle texel
+        // to its neighbour instead of rounding the boundary to the left.
+        // Even axes and one-texel strips need only whole source pixels.
+        let units = |src: u32, dst: u32| {
+            if src % dst == 0 { (src / dst, 1) } else { (src, dst) }
+        };
+        let (step_x, unit_x) = units(width, w);
+        let (step_y, unit_y) = units(height, h);
+        let area = (step_x * step_y) as f32;
         for y in 0..h {
-            let (y0, y1) = (y * height / h, (y + 1) * height / h);
+            let (y0, y1) = (y * step_y, (y + 1) * step_y);
             for x in 0..w {
-                let (x0, x1) = (x * width / w, (x + 1) * width / w);
+                let (x0, x1) = (x * step_x, (x + 1) * step_x);
                 let mut rgb = [0.; 3];
                 let mut alpha = 0.;
-                for sy in y0..y1 {
-                    for sx in x0..x1 {
+                for sy in y0 / unit_y..y1.div_ceil(unit_y) {
+                    let dy = y1.min((sy + 1) * unit_y) - y0.max(sy * unit_y);
+                    for sx in x0 / unit_x..x1.div_ceil(unit_x) {
+                        let dx = x1.min((sx + 1) * unit_x) - x0.max(sx * unit_x);
                         let i = (sy * width + sx) as usize * 4;
-                        let a = f32::from(source[i + 3]);
+                        let a = f32::from(source[i + 3]) * (dx * dy) as f32;
                         alpha += a;
                         for c in 0..3 {
                             rgb[c] += encode_lut[source[i + c] as usize] * a;
@@ -137,7 +149,7 @@ pub(super) fn chain(mut width: u32, mut height: u32, rgba: &[u8], cutoff: u8) ->
                     }
                 }
                 result.extend(rgb.map(|c| srgb(c / alpha.max(1e-10))));
-                result.push((alpha / ((x1 - x0) * (y1 - y0)) as f32).round() as u8);
+                result.push((alpha / area).round() as u8);
             }
         }
         let start = output.len();
@@ -178,6 +190,44 @@ mod tests {
         assert!(first.chunks_exact(4).all(|p| p[..3] == [175, 200, 40]));
         let visible = first.chunks_exact(4).filter(|p| p[3] >= 153).count();
         assert!((visible as i32 - 24).abs() < 10, "coverage: {visible}/64");
+    }
+
+    #[test]
+    fn cutout_mips_split_odd_centre_texels_without_background_bleed() {
+        for (w, h) in [(5, 1), (1, 5), (5, 5), (5, 2), (2, 5)] {
+            let mut pixels = vec![];
+            for y in 0..h {
+                for x in 0..w {
+                    let rib = (w != 5 || x == 2) && (h != 5 || y == 2);
+                    pixels.extend(if rib { [48, 151, 7, 255] } else { [250, 0, 255, 0] });
+                }
+            }
+            let (count, mips) = chain(w, h, &pixels, 128);
+            assert_eq!(count, 3);
+            assert_eq!(&mips[..pixels.len()], pixels.as_slice());
+            // All footprints see 1/5 or 1/25 opacity. Gain 1 already
+            // matches the closest available count in these small mips.
+            let alpha = if w == 5 && h == 5 { 10 } else { 51 };
+            for pixel in mips[pixels.len()..].chunks_exact(4) {
+                assert_eq!(pixel, [48, 151, 7, alpha], "{w} x {h}");
+            }
+        }
+    }
+
+    #[test]
+    fn masked_opaque_colors_follow_linear_area_at_every_level() {
+        for (w, h) in [(65, 33), (64, 64), (18, 3), (1, 15)] {
+            let pixels: Vec<u8> = (0..w * h)
+                .flat_map(|i| [(i * 31) as u8, (i * 13) as u8, (i * 17) as u8, 255])
+                .collect();
+            let (levels, masked) = chain(w, h, &pixels, 128);
+            let (n, reference) = crate::material_mips::chain(
+                w, h, &pixels, crate::material_mips::MipKind::Srgb,
+            );
+            assert_eq!(levels, n);
+            assert_eq!(masked.len(), reference.len());
+            assert!(masked.iter().zip(reference).all(|(&a, b)| a.abs_diff(b) <= 1));
+        }
     }
 
     #[test]

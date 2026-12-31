@@ -8324,6 +8324,63 @@ mod tests {
         eprintln!("Interior temporal pixel changes: before={}, after={}", flips[0], flips[1]);
         assert!(flips[1] < flips[0] * 3 / 4, "screen mask is still shimmering");
         assert!((new_mean - old_mean).abs() < old_mean * 0.22, "mask density changed too much");
+
+        // A vertical or horizontal cutout can be stored reversed if the
+        // UVs are reversed too. Both representations must render the same
+        // moving ribs at mip 1, not shift by half a source texel.
+        viewport.fov_deg = 45.;
+        for axis in 0..2 {
+            let upload = |v: &mut Viewport, reversed: bool| {
+                let mut card = mesh.clone();
+                let map = card.materials[0].base_color_texture.as_mut().unwrap();
+                let mut rgba = Vec::with_capacity(65 * 65 * 4);
+                for y in 0..65 {
+                    for x in 0..65 {
+                        let s = [x, y][axis];
+                        let k = if reversed { 64 - s } else { s };
+                        let color = if !(4..=60).contains(&k) {
+                            [255, 0, 255, 0]
+                        } else if k % 5 == 0 {
+                            [220, 200, 50, 255]
+                        } else {
+                            [25, 85, 12, 255]
+                        };
+                        rgba.extend_from_slice(&color);
+                    }
+                }
+                map.image = std::sync::Arc::new(ImportedImage {
+                    name: "odd cutout".into(), width: 65, height: 65, rgba,
+                });
+                map.mip_linear = Some(false);
+                if reversed {
+                    for uv in &mut card.uvs { uv.base[axis] = 1. - uv.base[axis]; }
+                }
+                v.upload(&card)
+            };
+            let pair = [upload(&mut viewport, false), upload(&mut viewport, true)];
+            let mut delta = 0u64;
+            let mut span = 0;
+            for frame in 0..16 {
+                camera.target = Vec3::ZERO;
+                camera.target[axis] = (frame as f32 - 7.5) * 0.018;
+                let [a,b] = pair.each_ref().map(|m| {
+                    viewport.render([64,64], &camera, &[Instance {
+                        mesh: m, transform: Mat4::IDENTITY, selected: false,
+                    }]);
+                    read64(&state, &viewport)
+                });
+                for y in 22..42 {
+                    for x in 22..42 {
+                        let i = (y * 64 + x) * 4;
+                        span = span.max(a[i].abs_diff(a[i+1]));
+                        delta += u64::from(a[i].abs_diff(b[i]));
+                    }
+                }
+            }
+            eprintln!("Odd cutout axis {axis}: reversed UV absolute red delta {delta}, contrast {span}");
+            assert!(span > 20, "fixture needs visible detail");
+            assert!(delta <= 16 * 400, "odd mip spatial bias exceeded one code on average");
+        }
     }
 
     #[test]

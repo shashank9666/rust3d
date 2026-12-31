@@ -1665,9 +1665,13 @@ fn seasonal_leaf_albedo(base: vec3<f32>, masked: bool, up: f32) -> vec3<f32> {
 }
 
 fn mesh_textured_impl(in: Projected, facing: bool) -> vec4<f32> {
+    let rgba = textureSample(base_map, base_sampler, in.uv_base) * material.base;
+    return shade_textured(in, facing, rgba);
+}
+
+fn shade_textured(in: Projected, facing: bool, rgba: vec4f) -> vec4<f32> {
     // Directional depth taps follow the actual triangle, never the normal map.
     let receiver_plane = cross(dpdx(in.world), dpdy(in.world));
-    let rgba = textureSample(base_map, base_sampler, in.uv_base) * material.base;
     // Main viewport preview tiers. Offscreen capture keeps the defaults (Epic).
     let quality = camera.view_settings.w;
     let mode = viewport_mode();
@@ -2379,6 +2383,53 @@ fn sky_impl(in: SkyVarying) -> vec4<f32> {
     }
     let flash_glow = vec3<f32>(0.33, 0.42, 0.65) * scene.aerial.w * (0.5 + 0.5 * max(ray.y, 0.));
     return exposed(sky_radiance(ray) + flash_glow + scatter);
+}
+
+// Only the depth-writing 4x beauty pipelines use this output. Intersect
+// the material's coverage with raster coverage, without blending depth or
+// running the lighting and shadow loops four times.
+struct MaskedBeauty {
+    @location(0) color: vec4f,
+    @builtin(sample_mask) coverage: u32,
+};
+
+fn msaa_base(uv: vec2f) -> MaskedBeauty {
+    if material.flags.x <= 0. {
+        return MaskedBeauty(textureSample(base_map, base_sampler, uv) * material.base, 15u);
+    }
+    // Conventional 4x rotated grid, in framebuffer pixel units. Use the
+    // original pixel footprint for all four lookups to keep mip selection.
+    let dx = dpdx(uv);
+    let dy = dpdy(uv);
+    let a = (dx + 3. * dy) * 0.125;
+    let b = (3. * dx - dy) * 0.125;
+    let offsets = array<vec2f, 4>(-a, b, -b, a);
+    var bits = 0u;
+    var sum = vec3f(0.);
+    for (var i = 0u; i < 4u; i++) {
+        let texel = textureSampleGrad(base_map, base_sampler, uv + offsets[i], dx, dy) * material.base;
+        if texel.a >= material.flags.x {
+            bits |= 1u << i;
+            sum += texel.rgb;
+        }
+    }
+    if bits == 0u { discard; }
+    // Never mix in the RGB of a rejected sample. Coverage, not alpha
+    // blending, now determines which depth and color samples get written.
+    return MaskedBeauty(vec4f(sum / f32(countOneBits(bits)), 1.), bits);
+}
+
+@fragment
+fn msaa_textured(in: Projected, @builtin(front_facing) facing: bool) -> MaskedBeauty {
+    let base = msaa_base(in.uv_base);
+    return MaskedBeauty(shade_textured(in, facing, base.color), base.coverage);
+}
+
+@fragment
+fn msaa_textured_unlit(in: Projected) -> MaskedBeauty {
+    let base = msaa_base(in.uv_base);
+    let color = material_output(select_color(base.color.rgb * in.color, in.selection), base.color.a);
+    return MaskedBeauty(color, base.coverage);
 }
 
 // Beauty entry points preserve the ordinary single-target render path.

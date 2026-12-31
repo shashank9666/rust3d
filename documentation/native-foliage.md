@@ -96,3 +96,23 @@ with this harness, use its alpha_mips.rs in a separate comparison build
 and collect the printed measurements before applying the coverage bounds.
 The old code fails the sparse coverage assertion. This is not a guarantee
 of exact or monotonic coverage at every cutoff and distance.
+
+### Four-sample mask coverage
+
+When 4x MSAA is active, the depth-writing textured beauty pipelines
+test the authored alpha cutoff at four rotated-grid locations inside
+the pixel. Only passing samples contribute base colour. Raster coverage
+still clips the sample mask. Lighting runs once, not four times. The
+texture gradient stays at the pixel footprint. This is not alpha blending.
+
+This costs three extra base-map lookups on cutouts. The rotated grid
+approximates hardware sample locations, and gradients approximate
+perspective within a pixel. Shadow-map creation, 1x, transparent blending
+and the separate single-sample diagnostic passes are not supersampled.
+The technique does not fix disappearing mip detail or guarantee agreement
+between resolved depth and a single-sample reflection or selection pass.
+
+Run `cargo test --locked msaa_mask_tracks_subpixel_edge -- --ignored --nocapture`.
+A mask edge inside one triangle moves in quarter-pixel steps in lit and
+unlit views. Check for five distinct coverage values and unchanged binary
+coverage after switching back to 1x.

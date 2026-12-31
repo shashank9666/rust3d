@@ -8244,6 +8244,86 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "native GPU: cutout coverage inside an MSAA triangle"]
+    fn msaa_mask_tracks_subpixel_edge() -> anyhow::Result<()> {
+        let state = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        let mut v = Viewport::new_capture(&state);
+        anyhow::ensure!(v.hardware_msaa_supported(), "4x MSAA required");
+        v.show_grid = false;
+        v.screen_ambient_occlusion = false;
+        v.temporal_aa = false;
+        v.fov_deg = 90.;
+        let asset = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/import/material-panels.glb");
+        let mut m = crate::import::load(&asset)?.materials[0].clone();
+        m.unlit = true;
+        m.base_color = [1.; 4];
+        m.alpha_blend = false;
+        m.alpha_cutoff = Some(0.5);
+        m.emissive = [0.; 3];
+        m.emissive_texture = None;
+        m.base_color_texture = Some(TextureMap {
+            image: std::sync::Arc::new(ImportedImage {
+                name: "vertical mask edge".into(), width: 2, height: 1,
+                rgba: vec![255, 255, 255, 0, 255, 255, 255, 255],
+            }),
+            tex_coord: 0, uv_transform: glam::Affine2::IDENTITY,
+            wrap_u: Wrap::Clamp, wrap_v: Wrap::Clamp,
+            min_linear: true, mag_linear: true, mip_linear: Some(true),
+        });
+        // One oversized triangle, so raster edges never cross the probe.
+        // At distance 2 and 90 degrees FOV one pixel is 1/16 world unit.
+        let gpu = v.upload(&Mesh {
+            vertices: [[-3., -3., 0.], [9., -3., 0.], [-3., 9., 0.]]
+                .map(|position| Vertex { position, normal: [0., 0., 1.], color: [1.; 3] }).to_vec(),
+            uvs: [[-1., 0.], [5., 0.], [-1., 1.]]
+                .map(|base| TexCoords { base, ..Default::default() }).to_vec(),
+            primitives: vec![Primitive { first: 0, count: 3, material: 0 }],
+            materials: vec![m],
+            ..Mesh::default()
+        });
+        let mut staging = None;
+        let mut bytes = Vec::new();
+        for unlit in [true, false] {
+            v.unlit = unlit;
+            let mut reference = Vec::new();
+            for msaa in [false, true, false] {
+                v.msaa4 = msaa;
+                let mut samples = Vec::new();
+                for step in 0..=4 {
+                    let camera = OrbitCamera {
+                        target: Vec3::X * (step as f32 * 0.25 - 1.) / 16.,
+                        distance: 2., yaw: 0., pitch: 0., roll: 0.,
+                    };
+                    v.render([64, 64], &camera, &[Instance {
+                        mesh: &gpu, transform: Mat4::IDENTITY, selected: false,
+                    }]);
+                    bytes.clear();
+                    v.read_linear_rgba([64, 64], &mut staging, &mut bytes)?;
+                    let red = |x: usize| {
+                        let i = (32 * 64 + x) * 8;
+                        crate::exr::f16_to_f32(u16::from_le_bytes([bytes[i], bytes[i + 1]]))
+                    };
+                    assert!(red(42) - red(22) > 0.1);
+                    let value = (red(32) - red(22)) / (red(42) - red(22));
+                    samples.push(value);
+                    if msaa {
+                        assert!((value - step as f32 * 0.25).abs() < 0.02, "{samples:?}");
+                    } else {
+                        assert!(value < 0.02 || value > 0.98, "{samples:?}");
+                    }
+                }
+                eprintln!("MSAA={msaa} unlit={unlit} coverage={samples:?}");
+                if !msaa {
+                    if !reference.is_empty() { assert_eq!(samples, reference); }
+                    reference = samples;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "native GPU: dense minified cutouts and directional shadows"]
     fn dense_mask_motion_and_cast_shadow() -> anyhow::Result<()> {
         check_mask_motion(&[(1, 2), (2, 2), (3, 2), (3, 4), (5, 4)], 0.6)

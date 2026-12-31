@@ -56,8 +56,8 @@ impl Scene {
         let pipelines = [
             ("mesh", true, false, false),
             ("mesh_unlit", true, false, false),
-            ("mesh_textured", true, false, true),
-            ("mesh_textured_unlit", true, false, true),
+            ("msaa_textured", true, false, true),
+            ("msaa_textured_unlit", true, false, true),
             ("mesh_textured", false, false, true),
             ("mesh_textured_unlit", false, false, true),
             ("sky_fs", false, true, false),

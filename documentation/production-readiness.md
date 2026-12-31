@@ -1997,3 +1997,26 @@ dense cinematic shadow stability and P1000 testing remain open.
 All six 160x90 linear HDR control frames (Playset and Sponza, two poses
 plus repeat each) matched b9638aa byte for byte. These scenes check for
 unintended changes, not foliage quality.
+
+### RN-05 / RN-06: 4x MSAA inside cutout triangles
+
+[Coverage test and limitations](native-foliage.md#four-sample-mask-coverage).
+Compared e1ada22 with per-sample mask tests on Mesa 25.0.7 llvmpipe
+(Vulkan CPU). Used node 0 of the Poly Haven 1K [Fern 02](https://polyhaven.com/a/fern_02)
+and [Pine Sapling Small](https://polyhaven.com/a/pine_sapling_small)
+(CC0, Rob Tuytel and Rico Cilliers). Packed the supplied diffuse and
+separate alpha into RGBA with the original MASK threshold 0.5. No TAA.
+320x320, 4x MSAA, 17 horizontal positions plus a repeat. Fern camera
+(0,.95,1.35) toward (0,.16,0) at 32 degrees, pine (0,.7,1.92) toward
+(0,.54,0) at 38 degrees. Translate eye and target by -8 through +8
+times .001 or .00144 on X respectively. Spotlight (-1,2,1.6) aimed
+at the midpoint target, 380 W, 42/64 degrees, radius .02, world .48.
+
+Mean absolute temporal second difference of linear Rec.709 luminance
+over all pixels fell from .008245 to .006049 for fern (26.6%) and
+.010982 to .010689 for pine (2.7%). Mean luminance changed less than
+0.01% in both. This measures abrupt changes including real motion, not
+agreement with an offline reference. Pine needles still shimmer.
+All six Playset/Sponza control frames matched byte for byte. The analytic
+edge followed 0/25/50/75/100% within 0.04 percentage points. 453 standard
+tests and five targeted native tests passed. Hardware cost is unmeasured.

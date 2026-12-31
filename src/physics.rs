@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 
 #[path = "physics_rapier.rs"]
 mod rigid;
+#[path = "impact_dents.rs"]
+pub(crate) mod dents;
 pub(crate) use rigid::fixed_play_collider;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +57,9 @@ pub struct PhysicsSettings {
     pub lock_rotation: bool,
     #[serde(skip_serializing_if = "default_friction")]
     pub friction: f32,
+    /// Cosmetic, bounded collision dents for simulated, non-skinned rigid meshes.
+    #[serde(skip_serializing_if = "is_false")]
+    pub impact_dents: bool,
 }
 
 impl Default for PhysicsSettings {
@@ -69,6 +74,7 @@ impl Default for PhysicsSettings {
             collider: ColliderShape::LegacyBox,
             lock_rotation: false,
             friction: DEFAULT_FRICTION,
+            impact_dents: false,
         }
     }
 }
@@ -289,6 +295,7 @@ pub(crate) struct Playback {
     tick: usize,
     order: Vec<usize>,
     rigid: Option<rigid::RigidPlayback>,
+    show_damage: bool,
 }
 
 impl Playback {
@@ -298,6 +305,7 @@ impl Playback {
             .then(|| rigid::RigidPlayback::new(&inputs));
         Self {
             rigid,
+            show_damage: false,
             inputs,
             checkpoints: vec![states.clone()],
             order: (0..states.len()).collect(),
@@ -308,6 +316,13 @@ impl Playback {
 
     pub(crate) fn inputs(&self) -> &[(usize, Body)] {
         &self.inputs
+    }
+
+    /// Only completed solver ticks count. Do not show future damage at frame zero
+    /// or take contacts from an interpolated shutter sample's lookahead world.
+    pub(crate) fn damage(&self) -> Option<&std::collections::BTreeMap<usize, dents::Damage>> {
+        if !self.show_damage { return None; }
+        Some(self.rigid.as_ref()?.damage())
     }
 
     pub(crate) fn transforms(
@@ -323,7 +338,8 @@ impl Playback {
     }
 
     fn sample(&mut self, time: f32, ground: impl Fn(f32, f32) -> Option<f32>) -> Vec<Mat4> {
-        if !time.is_finite() || time <= 0.0 || self.inputs.is_empty() {
+        self.show_damage = time.is_finite() && time > 0.;
+        if !self.show_damage || self.inputs.is_empty() {
             return self.inputs.iter().map(|(_, body)| body.transform).collect();
         }
         // Bound malformed requests by the existing sequence envelope, never
@@ -549,7 +565,7 @@ mod tests {
         assert_eq!(old.collider, ColliderShape::LegacyBox);
         assert!(old.valid());
         let json = serde_json::to_value(old).unwrap();
-        for field in ["collider", "lock_rotation", "friction"] {
+        for field in ["collider", "lock_rotation", "friction", "impact_dents"] {
             assert!(json.get(field).is_none(), "{field}");
         }
         let settings = PhysicsSettings {

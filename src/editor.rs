@@ -2,6 +2,7 @@ mod add_menu;
 mod animation_workspace;
 mod asset_editors;
 mod asset_modes;
+mod impact_meshes;
 mod class_ui;
 mod asset_tools;
 mod autosave;
@@ -178,6 +179,7 @@ fn content_folder_tile(ui: &mut egui::Ui, title: &str) -> egui::Response {
 
 #[derive(Default)]
 struct PhysicsPreview {
+    dents: impact_meshes::Cache,
     time: f32,
     playback: crate::physics::Playback,
     ground_key: Option<(crate::physics::GroundTransform, u64)>,
@@ -199,7 +201,12 @@ fn physics_inputs<'a>(
         .iter()
         .enumerate()
         .filter_map(|(i, a)| {
-            let settings = a.physics.filter(|_| a.visible && a.scene.is_none())?;
+            let mut settings = a.physics.filter(|_| a.visible && a.scene.is_none())?;
+            if settings.impact_dents {
+                settings.impact_dents = project.assets.get(a.asset).is_some_and(|asset| {
+                    asset.builtin != Some(crate::project::Builtin::Landscape) && impact_meshes::eligible(&asset.mesh)
+                });
+            }
             let (bounds_min, bounds_max) = Viewport::local_bounds(mesh_for(i, a)?)?;
             Some((
                 i,
@@ -1988,6 +1995,16 @@ impl Editor {
                     ui.add(egui::Slider::new(&mut body.friction, 0.0..=1.).text("Friction"));
                     if body.enabled {
                         ui.checkbox(&mut body.lock_rotation, "Lock Rotation");
+                        let allowed = self.project.assets.get(actor.asset).is_some_and(|asset| {
+                            asset.builtin != Some(crate::project::Builtin::Landscape) && impact_meshes::eligible(&asset.mesh)
+                        });
+                        ui.add_enabled(allowed, egui::Checkbox::new(&mut body.impact_dents, "Impact dents"))
+                            .on_hover_text("Visual only. Hard hits from other physics colliders deform nearby vertices in Play and movie renders. Does not reshape the collider or affect the fallback floor.");
+                        if !allowed {
+                            ui.weak("Dents need a non-landscape, unskinned mesh up to 240,000 triangle vertices.");
+                        } else if body.impact_dents {
+                            ui.weak("Use a detailed mesh. Dents move existing vertices only; pause restores the authored shape.");
+                        }
                     }
                     ui.weak("A non-legacy collider enables Rapier for scene bodies. Legacy boxes keep their rotation locked.");
                 }
@@ -3360,6 +3377,7 @@ impl Editor {
                 let px = performance.scaled(px);
                 self.refresh_modeling_preview();
                 self.prepare_asset_modes(self.modes.active == modes::EditorMode::Fracture);
+                self.refresh_dents();
                 let context_camera=self.active_camera_index();
                 let context_frame=self.show_sequencer.then_some(self.transport.frame());
                 let context_cut=if self.follow_camera_cuts {
@@ -3474,6 +3492,7 @@ impl Editor {
                 let meshes = &self.meshes;
                 let variants = &self.asset_modes;
                 let posed = &self.posed_meshes;
+                let dents = &self.physics_preview.dents;
                 let mode_tools = &self.modes;
                 let hidden_pilot = (piloting && self.sequencer_camera_index().is_none())
                     .then_some(self.pilot_camera)
@@ -3507,6 +3526,7 @@ impl Editor {
                         Instance {
                             mesh: preview.map(|(mesh, _)| mesh)
                                 .or_else(|| posed.get(&i).map(|posed| &posed.mesh))
+                                .or_else(|| dents.get(i).filter(|_| self.gizmo_pose(i).is_none()))
                                 .or_else(|| {
                                     variants.mesh_for(&self.project, self.selected_actor, i)
                                 })

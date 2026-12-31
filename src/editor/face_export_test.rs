@@ -30,6 +30,7 @@ fn pose_snapshot(app: &Editor) -> MovieScene {
         ambient_occlusion: false,
         baked_shadow: None, room_lighting: None,
         environment: None,
+        dents: Default::default(),
         physics: Default::default(),
         physics_ground: None,
         dialogue: None,

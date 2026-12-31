@@ -19,6 +19,8 @@ struct World {
     impulse_joints: ImpulseJointSet,
     multibody_joints: MultibodyJointSet,
     ccd: CCDSolver,
+    // Lives in each checkpoint, never in the original mesh or project.
+    damage: BTreeMap<usize, super::dents::Damage>,
 }
 
 impl World {
@@ -32,6 +34,7 @@ impl World {
             impulse_joints: ImpulseJointSet::new(),
             multibody_joints: MultibodyJointSet::new(),
             ccd: CCDSolver::new(),
+            damage: BTreeMap::new(),
         }
     }
 }
@@ -103,7 +106,7 @@ impl RigidPlayback {
     pub(super) fn new(inputs: &[(usize, Body)]) -> Self {
         use super::ColliderShape::*;
         let mut world = World::new();
-        let shapes = inputs.iter().map(|(_, body)| {
+        let shapes = inputs.iter().enumerate().map(|(slot, (_, body))| {
             let (pose, shared_shape) = collision_proxy(body)?;
             let settings = body.settings;
             let legacy = settings.collider == LegacyBox;
@@ -126,6 +129,13 @@ impl RigidPlayback {
             .friction(if legacy { 0. } else { settings.friction })
             .restitution(settings.restitution)
             .restitution_combine_rule(CoefficientCombineRule::Min);
+            let collider = if settings.enabled && !legacy && settings.impact_dents {
+                collider.user_data(slot as u128)
+                    .active_events(ActiveEvents::CONTACT_FORCE_EVENTS)
+                    .contact_force_event_threshold(2. * settings.mass / STEP)
+            } else {
+                collider
+            };
             let collider = world.colliders.insert_with_parent(collider, rigid, &mut world.bodies);
             Some(Shape { rigid, collider, local_center, scale, legacy })
         }).collect();
@@ -138,6 +148,10 @@ impl RigidPlayback {
         }
     }
 
+    pub(super) fn damage(&self) -> &BTreeMap<usize, super::dents::Damage> {
+        &self.world.damage
+    }
+
     fn advance(
         pipeline: &mut PhysicsPipeline,
         world: &mut World,
@@ -146,10 +160,11 @@ impl RigidPlayback {
         ground: &impl Fn(f32, f32) -> Option<f32>,
     ) {
         let params = IntegrationParameters { dt: STEP, ..Default::default() };
+        let events = ImpactEvents { shapes, inputs, damage: std::sync::Mutex::new(&mut world.damage) };
         pipeline.step(
             &Vector::new(0., -GRAVITY, 0.), &params, &mut world.islands, &mut world.broad,
             &mut world.narrow, &mut world.bodies, &mut world.colliders, &mut world.impulse_joints,
-            &mut world.multibody_joints, &mut world.ccd, None, &(), &(),
+            &mut world.multibody_joints, &mut world.ccd, None, &(), &events,
         );
 
         // Landscape is still the existing deterministic height sampler. It
@@ -224,5 +239,72 @@ impl RigidPlayback {
             let q = next_rigid.map_or_else(|| rotation(rigid), |next| rotation(rigid).slerp(rotation(next), alpha));
             Mat4::from_scale_rotation_translation(shape.scale, q, p - q * (shape.scale * shape.local_center))
         }).collect()
+    }
+}
+
+// Capture solved impulses here, before Rapier refreshes its narrow phase.
+// A rebounding body can already have lost contact by the end of the tick.
+struct ImpactEvents<'a> {
+    shapes: &'a [Option<Shape>],
+    inputs: &'a [(usize, Body)],
+    damage: std::sync::Mutex<&'a mut BTreeMap<usize, super::dents::Damage>>,
+}
+
+impl EventHandler for ImpactEvents<'_> {
+    fn handle_collision_event(
+        &self,
+        _: &RigidBodySet,
+        _: &ColliderSet,
+        _: CollisionEvent,
+        _: Option<&ContactPair>,
+    ) {
+    }
+
+    fn handle_contact_force_event(
+        &self,
+        _: Real,
+        _: &RigidBodySet,
+        colliders: &ColliderSet,
+        pair: &ContactPair,
+        _: Real,
+    ) {
+        for (first, handle) in [(true, pair.collider1), (false, pair.collider2)] {
+            let collider = &colliders[handle];
+            if !collider.active_events().contains(ActiveEvents::CONTACT_FORCE_EVENTS) {
+                continue;
+            }
+            let slot = collider.user_data as usize;
+            let Some(shape) = self.shapes[slot].as_ref() else { continue };
+            let (id, input) = &self.inputs[slot];
+            let dimensions = (input.bounds_max - input.bounds_min) * shape.scale.abs();
+            // The proxies are single shapes centred on each rigid body. Local
+            // contact coordinates are already in scaled body space. One stamp
+            // at the centre of pressure avoids four dents from a flat box face.
+            for manifold in &pair.manifolds {
+                let mut weighted = Vec3::ZERO;
+                let mut total = 0.;
+                for contact in &manifold.points {
+                    let j = contact.data.impulse;
+                    if !j.is_finite() || j <= 0. {
+                        continue;
+                    }
+                    let p = if first { contact.local_p1 } else { contact.local_p2 };
+                    weighted += j * Vec3::new(p.x, p.y, p.z);
+                    total += j;
+                }
+                let delta_v = total / input.settings.mass;
+                if !delta_v.is_finite() || delta_v <= 2. {
+                    continue;
+                }
+                let n = if first { manifold.local_n1 } else { manifold.local_n2 };
+                let mut damage = self.damage.lock().expect("impact accumulator");
+                let entry = damage.entry(*id).or_insert_with(|| super::dents::Damage {
+                    origin: shape.local_center,
+                    scale: shape.scale,
+                    dents: Vec::new(),
+                });
+                entry.record(weighted / total, -Vec3::new(n.x, n.y, n.z), delta_v, dimensions);
+            }
+        }
     }
 }

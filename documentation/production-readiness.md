@@ -2062,3 +2062,29 @@ and the environment white furnace passed. Tiny light sources remain
 imperfect and temporal stability is a separate check. The Flight Helmet
 fixture also exposes missing KHR_materials_transmission support; sharper
 panoramas do not provide glass refraction.
+
+### Opt-in collision dents | 2027-01-01
+
+Linux, software Vulkan (llvmpipe), 458 standard tests passed, 286 ignored.
+Four additional offscreen runs passed: the existing rigid-body check,
+`impact_dents_match_movie_and_reset_after_reopen` (opposite hits: 3,604
+and 4,601 changed pixels), and two runs of `impact_dents_imported_vehicle_proof`.
+Run the latter with `RUST3D_DENT_MESH=/path/to/model.glb cargo test --locked
+impact_dents_imported_vehicle_proof -- --ignored --nocapture`. Optional
+`RUST3D_DENT_OUTPUT` takes an existing empty directory for 640x360 RGBA8 pairs.
+
+The 1,450 kg box proxy moves at 11 m/s into a fixed sphere, restitution 0.45.
+Only the fixture's mesh is hidden from the camera. At frame 14, holding pose,
+camera and lighting fixed, the results with the vertex warp enabled vs disabled:
+
+| Imported GLB | Expanded vertices moved >0.1 mm | Peak displacement | Changed pixels |
+| --- | ---: | ---: | ---: |
+| [1977 Old Truck](https://sketchfab.com/3d-models/1977-old-truck-3f82b08b0303417f9c6903f4319d8e3a), Raphael Escamilla | 46,312 / 201,540 | 262.28 mm | 16,925 |
+| [SWAT Police Van](https://sketchfab.com/3d-models/swat-police-van-5b9076973cda47e98609640d745bb8ce), Zack_Hawley | 6,185 / 70,347 | 271.96 mm | 11,784 |
+
+Both assets [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), external
+fixtures only. Substituting each preview mesh into the movie render reproduced
+the independently evaluated dented export byte for byte. This checks geometry
+parity, not interactive window capture, real crash accuracy or hardware speed.
+The collider stays rigid. A scripted rollover without simulated contact does
+not trigger the effect. See [setup and limits](rigid-body-physics.md#impact-dents-optional).

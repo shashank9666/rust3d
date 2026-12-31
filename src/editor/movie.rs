@@ -1131,6 +1131,7 @@ struct MovieScene {
     room_lighting: Option<Arc<crate::room_light::ProbeSet>>,
     environment: Option<crate::environment_probe::Resolved>,
     // Each immutable export snapshot has its own single-worker simulation.
+    dents: crate::editor::impact_meshes::MovieDents,
     physics: std::cell::RefCell<crate::physics::Playback>,
     physics_ground: Option<(crate::physics::GroundTransform, crate::landscape::Terrain)>,
     dialogue: Option<Vec<u8>>,
@@ -1373,6 +1374,8 @@ impl MovieScene {
             })?;
             posed.insert(i, viewport.upload_variant(mesh, &data, "movie character pose"));
         }
+        // Capture damage for this shutter time before velocity sampling seeks the solver.
+        self.dents.apply(viewport, &self.physics.borrow(), &self.meshes, &mut posed);
         let instances: Vec<_> = self
             .meshes
             .iter()
@@ -2144,6 +2147,7 @@ impl Editor {
                     "HDRI is not ready. Check Window → Environment Light Mixer → HDRI Lighting."
                 )?)
             } else { None },
+            dents: crate::editor::impact_meshes::MovieDents::new(&self.project, &physics),
             physics: crate::physics::Playback::new(physics).into(),
             physics_ground,
             dialogue,
@@ -3573,6 +3577,214 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "native GPU: compare dented preview and movie on both sides of a barrier"]
+    fn impact_dents_match_movie_and_reset_after_reopen() -> Result<()> {
+        use crate::{
+            editor::add_menu::AddItem,
+            physics::{ColliderShape, PhysicsSettings},
+        };
+        let gpu = super::super::tests::offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;
+        eprintln!("Impact dents: {:?}", gpu.adapter.get_info());
+        let folder = tempfile::tempdir()?;
+        let mut app = Editor::from_project(Viewport::new(&gpu), Project::open(folder.path())?)?;
+        assert!(app.execute_add_item(AddItem::Cube, Some(Vec3::new(0., 4., 0.))));
+        let wall = app.selected_actor.unwrap();
+        app.project.actors[wall].physics =
+            Some(PhysicsSettings { collider: ColliderShape::Box, restitution: 0.5, ..Default::default() });
+        assert!(app.execute_add_item(AddItem::Sphere, Some(Vec3::new(-2., 4., 0.))));
+        let ball = app.selected_actor.unwrap();
+        app.project.actors[ball].physics = Some(PhysicsSettings {
+            enabled: true,
+            gravity_scale: 0.,
+            collider: ColliderShape::Sphere,
+            restitution: 0.5,
+            impact_dents: true,
+            linear_velocity: Vec3::X * 8.,
+            ..Default::default()
+        });
+        assert!(app.save());
+        let mut app = Editor::from_project(Viewport::new(&gpu), Project::open_existing(folder.path())?)?;
+        assert!(app.project.actors[ball].physics.unwrap().impact_dents);
+        let asset = app.project.actors[ball].asset;
+        let before = app.project.assets[asset].mesh.vertices.clone();
+        let size = [384, 216];
+        let frame = 12;
+        let opts = Options::for_format(folder.path(), "dent", size, 0, frame, ExportFormat::PngSequence)?;
+        let mut capture = Viewport::new_capture(&gpu);
+        let render = |scene: &MovieScene, view: &mut Viewport, t: u32| -> Result<Vec<u8>> {
+            scene.render(view, size, t, t as f32, None)?;
+            let mut pixels = vec![];
+            view.read_rgba(size, &mut None, &mut pixels)?;
+            Ok(pixels)
+        };
+        for side in [1., -1.] {
+            let actor = &mut app.project.actors[ball];
+            actor.physics.as_mut().unwrap().linear_velocity.x = 8. * side;
+            actor.position.x = -3. * side;
+            app.transport.seek(frame);
+            app.transport.play();
+            app.refresh_physics();
+            app.prepare_asset_modes(false);
+            app.refresh_dents();
+            let posed = app
+                .physics_preview
+                .dents
+                .get(ball)
+                .with_context(|| {
+                    format!(
+                        "no dent after impact: {:?}, {:?}, time {}",
+                        app.physics_preview.playback.inputs(),
+                        app.physics_preview.playback.damage(),
+                        app.physics_preview.time
+                    )
+                })?
+                .clone();
+            app.refresh_dents();
+            assert_eq!(app.physics_preview.dents.get(ball).unwrap().revision(), posed.revision());
+            let world = app.physics_preview.transforms[&ball];
+            app.camera.target = world.transform_point3(Vec3::Y);
+            app.camera.yaw = 0.;
+            app.camera.pitch = 0.12;
+            app.camera.distance = 2.9;
+            let mut scene = app.movie_snapshot(&opts)?;
+            assert!(scene.transforms_at(frame as f32)[ball].abs_diff_eq(world, 1e-5));
+            let dented = render(&scene, &mut capture, frame)?;
+            let start = render(&scene, &mut capture, 0)?;
+            assert_eq!(render(&scene, &mut capture, frame)?, dented);
+            scene.dents = Default::default();
+            assert_eq!(render(&scene, &mut capture, 0)?, start);
+            let plain = render(&scene, &mut capture, frame)?;
+            let changed = plain.chunks_exact(4).zip(dented.chunks_exact(4)).filter(|(a, b)| a != b).count();
+            eprintln!("impact side {side}: {changed} changed pixels");
+            assert!(changed > 40);
+            scene.meshes[ball] = Some(posed);
+            assert_eq!(
+                render(&scene, &mut capture, frame)?,
+                dented,
+                "preview vertex buffer must match export"
+            );
+            app.transport.pause();
+            app.refresh_dents();
+            assert!(app.physics_preview.dents.get(ball).is_none());
+        }
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&before),
+            bytemuck::cast_slice::<_, u8>(&app.project.assets[asset].mesh.vertices)
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "native GPU: RUST3D_DENT_MESH is an unskinned detailed GLB with its long axis on X or Z"]
+    fn impact_dents_imported_vehicle_proof() -> Result<()> {
+        use crate::{
+            editor::add_menu::AddItem,
+            physics::{ColliderShape, PhysicsSettings},
+        };
+        let path = std::env::var_os("RUST3D_DENT_MESH").context("set RUST3D_DENT_MESH")?;
+        let gpu = super::super::tests::offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;
+        let folder = tempfile::tempdir()?;
+        let mut project = Project::open(folder.path())?;
+        let asset = project.import(Path::new(&path))?;
+        let index = project.place(asset)?;
+        let (lo, hi) = project.assets[asset].mesh.bounds().context("mesh bounds")?;
+        let size = hi - lo;
+        let center = (hi + lo) * 0.5;
+        let axis = if size.x >= size.z { -Vec3::X } else { Vec3::Z };
+        let start = Vec3::Y * 5.;
+        let actor = &mut project.actors[index];
+        actor.scale = 1.;
+        actor.position = start - center;
+        actor.physics = Some(PhysicsSettings {
+            collider: ColliderShape::Box,
+            enabled: true,
+            mass: 1450.,
+            gravity_scale: 0.,
+            restitution: 0.45,
+            lock_rotation: true,
+            linear_velocity: axis * 11.,
+            impact_dents: true,
+            ..Default::default()
+        });
+        let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+        let barrier = start + axis * (0.5 * size.max_element() + 1.6) - Vec3::Y * (size.y * 0.12);
+        assert!(app.execute_add_item(AddItem::Sphere, Some(barrier)));
+        let stop = app.selected_actor.unwrap();
+        app.project.actors[stop].position = barrier - Vec3::Y;
+        app.project.actors[stop].physics = Some(PhysicsSettings {
+            collider: ColliderShape::Sphere,
+            restitution: 0.45,
+            ..Default::default()
+        });
+        let frame = 14;
+        let dims = [640, 360];
+        app.transport.seek(frame);
+        app.transport.play();
+        app.refresh_physics();
+        app.prepare_asset_modes(false);
+        app.refresh_dents();
+        let preview = app
+            .physics_preview
+            .dents
+            .get(index)
+            .with_context(|| {
+                format!(
+                    "expected a visible dent: {:?}, {:?}",
+                    app.physics_preview.playback.inputs(),
+                    app.physics_preview.playback.damage()
+                )
+            })?
+            .clone();
+        let damage = &app.physics_preview.playback.damage().unwrap()[&index];
+        let source = &app.project.assets[asset].mesh.vertices;
+        let deformed = damage.vertices(source).context("deformed geometry")?;
+        let changes: Vec<_> = source
+            .iter()
+            .zip(&deformed)
+            .map(|(a, b)| Vec3::from_array(a.position).distance(Vec3::from_array(b.position)))
+            .filter(|&d| d > 0.0001)
+            .collect();
+        assert!(!changes.is_empty() && changes.len() < source.len());
+        eprintln!(
+            "moved {}/{} triangle vertices by >0.1 mm; peak {:.2} mm",
+            changes.len(),
+            source.len(),
+            1000. * changes.into_iter().fold(0.0_f32, f32::max)
+        );
+        let world = app.physics_preview.transforms[&index];
+        app.camera.target = world.transform_point3(center) + axis * (0.41 * size.max_element());
+        app.camera.distance = size.y * 2.0;
+        app.camera.pitch = 0.11;
+        app.camera.yaw = if axis.z > 0. { -0.85 } else { -0.72 };
+        let opts = Options::for_format(folder.path(), "panel", dims, 0, frame, ExportFormat::PngSequence)?;
+        let mut scene = app.movie_snapshot(&opts)?;
+        // Hide the fixed test fixture from the proof camera without changing simulation.
+        scene.meshes[stop] = None;
+        let mut view = Viewport::new_capture(&gpu);
+        let mut render = |scene: &MovieScene| -> Result<Vec<u8>> {
+            scene.render(&mut view, dims, frame, frame as f32, None)?;
+            let mut pixels = vec![];
+            view.read_rgba(dims, &mut None, &mut pixels)?;
+            Ok(pixels)
+        };
+        let hit = render(&scene)?;
+        scene.dents = Default::default();
+        let off = render(&scene)?;
+        let changed = hit.chunks_exact(4).zip(off.chunks_exact(4)).filter(|(a, b)| a != b).count();
+        eprintln!("{changed} changed pixels");
+        assert!(changed > 20);
+        scene.meshes[index] = Some(preview);
+        assert_eq!(render(&scene)?, hit);
+        if let Some(dir) = std::env::var_os("RUST3D_DENT_OUTPUT") {
+            for (name, bytes) in [("original.rgba", off), ("dented.rgba", hit)] {
+                let mut f = std::fs::File::create_new(Path::new(&dir).join(name))?;
+                f.write_all(&bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires adapter for native physics viewport and movie render"]
     fn rapier_collision_matches_viewport_and_movie_after_reopen() -> Result<()> {
         use crate::{editor::add_menu::AddItem, physics::{ColliderShape, PhysicsSettings}};
@@ -4716,7 +4928,7 @@ mod tests {
             baked_shadow: app.active_baked_shadow(),
             room_lighting: app.active_room_lighting(),
             environment: None,
-            physics: crate::physics::Playback::new(physics).into(), physics_ground: None, dialogue: None, captions: None,
+            dents: Default::default(), physics: crate::physics::Playback::new(physics).into(), physics_ground: None, dialogue: None, captions: None,
         };
         if let Ok(raw) = std::env::var("R3D_CONTACT_FOOT_ACTOR") {
             let index: usize = raw.parse()?;
@@ -4821,7 +5033,7 @@ mod tests {
             sequence: app.project.sequence.clone(), blueprint: Default::default(),
             widget_blueprint: Default::default(), camera: OrbitCamera::default(),
             view: ViewConfig::default(), exposure_ev: 0., display_grade: Default::default(),
-            outdoor: false, unlit: true, cinematic_shadows: false, ambient_occlusion: false, baked_shadow: None, room_lighting: None, environment: None, physics: Default::default(), physics_ground: None, dialogue: None, captions: None,
+            outdoor: false, unlit: true, cinematic_shadows: false, ambient_occlusion: false, baked_shadow: None, room_lighting: None, environment: None, dents: Default::default(), physics: Default::default(), physics_ground: None, dialogue: None, captions: None,
         };
         let camera_at = |time| {
             let matrices: Vec<_> = (0..scene.actors.len()).map(|i| scene.transform(i, time, None)).collect();
@@ -4972,7 +5184,7 @@ mod tests {
             camera: OrbitCamera::default(),
             view: ViewConfig::default(),
             exposure_ev: 0., display_grade: Default::default(), outdoor: false,
-            unlit: false, cinematic_shadows: false, ambient_occlusion: false, baked_shadow: None, room_lighting: None, environment: None, physics: Default::default(), physics_ground: None, dialogue: None, captions: None,
+            unlit: false, cinematic_shadows: false, ambient_occlusion: false, baked_shadow: None, room_lighting: None, environment: None, dents: Default::default(), physics: Default::default(), physics_ground: None, dialogue: None, captions: None,
         };
         let mut viewport = Viewport::new_capture(&gpu);
         scene.render(&mut viewport, [64, 64], 2, 2., None)?;
@@ -5023,7 +5235,7 @@ mod tests {
             cinematic_shadows: false,
             ambient_occlusion: false,
             baked_shadow: None, room_lighting: None, environment: None,
-            physics: Default::default(),
+            dents: Default::default(), physics: Default::default(),
             physics_ground: None,
             dialogue: None, captions: None,
         };
@@ -5717,7 +5929,7 @@ mod tests {
             cinematic_shadows: false,
             ambient_occlusion: false,
             baked_shadow: None, room_lighting: None, environment: None,
-            physics: Default::default(),
+            dents: Default::default(), physics: Default::default(),
             physics_ground: None,
             dialogue: None, captions: None,
         };

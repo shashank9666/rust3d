@@ -278,13 +278,13 @@ impl AssetModes {
     }
 }
 
-fn tint_bytes(color: Option<[f32; 3]>) -> [u8; 3] {
+pub(super) fn tint_bytes(color: Option<[f32; 3]>) -> [u8; 3] {
     color
         .map(|v| v.map(|v| (v.clamp(0., 1.) * 255.).round() as u8))
         .unwrap_or(WHITE)
 }
 
-fn multiply_tint(vertices: &mut [Vertex], color: [u8; 3]) {
+pub(super) fn multiply_tint(vertices: &mut [Vertex], color: [u8; 3]) {
     if color == WHITE {
         return;
     }

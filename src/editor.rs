@@ -3799,7 +3799,10 @@ impl Editor {
     }
 
     pub(crate) fn draw(&mut self, ctx: &egui::Context) {
-        if self.has_unsaved_changes() && ctx.input(|i| i.viewport().close_requested()) {
+        if self.mission_setup.is_some() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.notify_mission_close();
+        } else if self.has_unsaved_changes() && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.exit_prompt = true;
         }

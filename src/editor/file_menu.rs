@@ -200,8 +200,20 @@ impl Editor {
                 }
             }
         }
-        if m("PLAY", "Mission Setup") {
+        if m("PLAY", "Mission Setup") || m("PLAY", "Game Logic") {
             menu_section(ui, "PLAY");
+        }
+        if m("PLAY", "Game Logic") {
+            let button = ui.add_enabled(self.project.level == Level::Main, egui::Button::new("Game Logic..."))
+                .on_disabled_hover_text("Open Main to edit gameplay logic.");
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("file-game-logic"), button.rect));
+            if button.clicked() {
+                ui.close_menu();
+                self.open_game_logic();
+            }
+        }
+        if m("PLAY", "Mission Setup") {
             let button = ui.add_enabled(self.project.level == Level::Main, egui::Button::new("Mission Setup…"))
                 .on_disabled_hover_text("Open Main to set up a mission for this project.");
             #[cfg(test)]

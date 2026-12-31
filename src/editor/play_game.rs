@@ -9,6 +9,9 @@ pub(crate) struct StandaloneGame {
 }
 
 impl StandaloneGame {
+    #[cfg(all(test, windows))]
+    pub(super) fn test_editor(&mut self) -> &mut Editor { &mut self.editor }
+
     pub(crate) fn open(gpu: &egui_wgpu::RenderState, root: &Path) -> Result<Self> {
         ensure!(crate::game_course::Course::load(Project::workspace_path(root))?.is_some(),
             "This project has no play-course.json");

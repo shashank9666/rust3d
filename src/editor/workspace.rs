@@ -735,7 +735,7 @@ impl Editor {
                     if fx.clicked() {
                         self.open_post_effects(ctx);
                     }
-                    if ui.available_width() < 650. {
+                    if ui.available_width() < 775. {
                         ui.menu_button("Character", |ui| self.character_toolbar(ui, true));
                     } else {
                         self.character_toolbar(ui, false);
@@ -766,6 +766,13 @@ impl Editor {
                     if stop.clicked() {
                         self.transport.seek(0);
                         self.pose_draft = None;
+                    }
+                    if ui.available_width() > 212. {
+                        let logic = ui.add_enabled(self.project.level == crate::project::Level::Main, egui::Button::new("Game Logic"))
+                            .on_hover_text("Build events, branches and objectives without scripting")
+                            .on_disabled_hover_text("Open Main to edit gameplay logic.");
+                        record(ui, "toolbar-game-logic", &logic);
+                        if logic.clicked() { self.open_game_logic(); }
                     }
                     let play_test = ui.button("Play Test").on_hover_text("Walk the current level without changing actors or Sequencer keys");
                     record(ui, "test-workspace-play-test", &play_test);

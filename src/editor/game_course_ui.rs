@@ -6,7 +6,12 @@ use crate::{
 };
 use anyhow::{ensure, Result};
 
+#[path = "game_logic_ui.rs"]
+mod game_logic_ui;
+
 pub(super) struct MissionSetup {
+    graph: game_logic_ui::GraphUi,
+    confirm_cancel: bool,
     root: std::path::PathBuf,
     original: Option<Course>,
     draft: Course,
@@ -41,6 +46,7 @@ fn starting_course(view: Option<(Vec3, Vec3)>) -> Course {
     let forward = flat.try_normalize().unwrap_or(Vec3::NEG_Z);
     let goal = (eye - 1.6 * Vec3::Y + forward * 4.).clamp(Vec3::splat(-100_000.), Vec3::splat(100_000.));
     Course {
+        logic: None,
         title: "New Mission".into(),
         objective: "Reach the goal".into(),
         success: "Mission complete".into(),
@@ -88,7 +94,7 @@ impl Editor {
                 saved_selected_actor(&self.project, selection)
             };
             let draft = original.clone().unwrap_or_else(|| starting_course(viewport));
-            Ok(MissionSetup { root, original, draft, inactive_challenge: None,
+            Ok(MissionSetup { root, original, draft, graph: Default::default(), confirm_cancel: false, inactive_challenge: None,
                 viewport, selected, error: None })
         })();
         match result {
@@ -100,28 +106,73 @@ impl Editor {
         }
     }
 
+    pub(super) fn notify_mission_close(&mut self) {
+        if let Some(setup) = &mut self.mission_setup {
+            setup.error = Some("Save or cancel your game draft before exiting.".into());
+        }
+    }
+
+    pub(super) fn open_game_logic(&mut self) {
+        self.open_mission_setup();
+        if let Some(setup) = &mut self.mission_setup {
+            setup.graph.open = true;
+            // A new game starts at walk height, not the elevated orbit camera.
+            if setup.original.is_none() {
+                setup.draft = starting_course(None);
+            }
+        }
+    }
+
     pub(super) fn draw_mission_setup(&mut self, ctx: &egui::Context) {
         let Some(mut setup) = self.mission_setup.take() else { return; };
         if self.project.level != Level::Main || self.project.root != setup.root { return; }
         let mut action = None;
         let allow_play = !self.has_unsaved_changes();
         egui::Modal::new(egui::Id::new("mission-setup-modal")).show(ctx, |ui| {
-            ui.set_width((ctx.screen_rect().width() - 48.).clamp(300., 580.));
-            ui.heading("Mission Setup");
-            ui.label("Create a Play Course for the saved Main level. Saving updates only the mission file.");
+            let max_width = if setup.graph.open { 1240. } else { 580. };
+            ui.set_width((ctx.screen_rect().width() - 52.).clamp(300., max_width));
+            ui.horizontal_wrapped(|ui| {
+                ui.heading("Game");
+                ui.separator();
+                if ui.selectable_label(!setup.graph.open, "Mission").clicked() { setup.graph.open = false; }
+                let tab = ui.selectable_label(setup.graph.open, "Game Logic");
+                note_test_control(ui, "logic-tab", &tab);
+                if tab.clicked() { setup.graph.open = true; }
+                ui.separator();
+                ui.small("Main  /  play-course.json");
+            });
             if let Some(error) = &setup.error {
                 ui.colored_label(ERROR, error);
             }
             ui.separator();
-            egui::ScrollArea::vertical()
-                .id_salt("mission-fields")
-                .max_height((ctx.screen_rect().height() - 196.).clamp(140., 570.))
-                .auto_shrink([false, true])
-                .show(ui, |ui| mission_fields(ui, &mut setup));
+            if setup.graph.open {
+                let height = (ctx.screen_rect().height() - 232.).clamp(135., 680.);
+                let previous = setup.error.as_ref().map(|_| setup.draft.logic.clone());
+                setup.graph.show(ui, &mut setup.draft, setup.selected.as_ref().map(|p|p.1), height);
+                if previous.is_some_and(|old| old != setup.draft.logic) { setup.error = None; }
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("mission-fields")
+                    .max_height((ctx.screen_rect().height() - 196.).clamp(140., 570.))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| mission_fields(ui, &mut setup));
+            }
             ui.separator();
+            if setup.confirm_cancel {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Discard unsaved game logic?");
+                    if ui.button("Discard changes").clicked() { action = Some(FormAction::Cancel); }
+                    if ui.button("Keep editing").clicked() { setup.confirm_cancel = false; }
+                });
+                return;
+            }
             ui.horizontal_wrapped(|ui| {
                 if mission_button(ui, "cancel", "Cancel", true).clicked() {
-                    action = Some(FormAction::Cancel);
+                    if setup.draft.logic.as_ref() != setup.original.as_ref().and_then(|c|c.logic.as_ref()) {
+                        setup.confirm_cancel = true;
+                    } else {
+                        action = Some(FormAction::Cancel);
+                    }
                 }
                 if mission_button(ui, "save", "Save", true).clicked() {
                     action = Some(FormAction::Save);
@@ -237,6 +288,11 @@ fn mission_fields(ui: &mut egui::Ui, setup: &mut MissionSetup) {
     });
 
     ui.separator();
+    if draft.logic.is_some() {
+        ui.colored_label(C::LIGHT_BLUE, "Game Logic controls completion. Goal is a placement reference only.");
+        ui.small("Zone positions are copies. Edit them in Game Logic after moving spawn or goal.");
+        return;
+    }
     let mut timed = draft.challenge.is_some();
     let timed_response = ui.checkbox(&mut timed, "Timed ordered interactions");
     note_test_control(ui, "timed", &timed_response);

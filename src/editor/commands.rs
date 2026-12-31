@@ -762,7 +762,7 @@ impl Editor {
         let ctx = ui.ctx();
         let editing_text = ctx.memory(|m| m.focused())
             .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
-        if self.command_ui.shortcuts_open || self.blueprint_ui.is_open() || self.widget_ui.open
+        if self.mission_setup.is_some() || self.command_ui.shortcuts_open || self.blueprint_ui.is_open() || self.widget_ui.open
             || self.movie.is_open() || self.show_import || self.exit_prompt
             || self.project_prompt.is_some() || self.model_export.is_some() || self.file_ui.modal_open()
             || self.project_settings.open || self.preferences.is_some()

@@ -45,7 +45,7 @@
 - [ ] **GP-06** Gameplay components. Add/duplicate/strip interaction and trigger components without modifying unrelated mesh, material, or cinematic settings.
 - [ ] **GP-07** Runtime messages and events. A trigger notifies two listeners once; save/replay orders events deterministically and removes listeners when an entity dies.
 - [ ] **GP-08** Objective state beyond a fixed list. Verify optional and branching goals, mutually exclusive outcomes, and useful errors for impossible prerequisites.
-- [ ] **GP-09** Gameplay logic editor/runtime. Author conditions, variables and events, then run the same bounded graph in Play Test and a packaged game.
+- [x] **GP-09** Gameplay logic editor/runtime. Author conditions, variables and events, then run the same bounded graph in Play Test and a packaged game.
 - [ ] **GP-10** Runtime spawn/despawn. Spawn from an authored prefab, remove it during play, and verify stable IDs, collisions, cleanup, and non-destructive restart.
 
 ## D · Collision and physics (P0/P1)
@@ -216,3 +216,33 @@ stability or as a new photorealism score.
 ### 03 - Collision-aware ordered interactions (partial GP-02)
 
 Opt-in Mission Setup focus rule: range, a 30-degree aim cone and the static collision ray must all pass for both prompt and E activation. The setting survives save/reopen; older missions remain proximity-only. Windows: 399 ordinary tests, plus native Mission Setup and control-event tests passed (control fixture Intel Vulkan). A wall blocks a test interaction; looking away blocks it; the active ordered step remains authoritative. Arbitrary adjacent unordered targets, dynamic blockers and collision channels are still open, so GP-02 remains unchecked. Reference: [Epic trace overview](https://dev.epicgames.com/documentation/unreal-engine/traces-in-unreal-engine---overview).
+
+
+### GP-09: visual game logic on Main
+
+[Game Logic walkthrough](play-test.md#game-logic-a-playable-first-graph).
+11 event, condition and action types; one optional, validated 64-node
+graph in the existing 32 KiB course. The UI and runtime are separate
+from the animation graph. No new native dependencies.
+
+Windows native verification (Intel UHD Graphics P630, Vulkan): build with
+cargo build --locked and set RUST3D_GAME_TEST_EXE to the absolute path
+of the resulting rust3d.exe. Optionally set RUST3D_GAME_GRAPH_CAPTURE to
+a PNG output path. Run:
+
+    cargo test --locked game_graph_ui_wires_and_runs_key_exit -- --ignored --nocapture --test-threads=1
+
+The test opened the toolbar, created Key & exit, dragged, undid and redid
+a card, disconnected and rewired True, inserted Add Score via the menu,
+undid and redid that insertion, saved, played with E/W/E, verified ten
+points and a win, and reopened the graph. The Windows-only path exported
+the actual 545,718,615-byte launcher to a temporary package, then ran the
+same input through the in-process standalone runtime on that package.
+The old 512 MiB launcher limit excluded this debug binary; the launcher
+limit is now 768 MiB with the same total 2 GiB and individual asset limits.
+This does not verify double-click startup on another PC.
+
+Standard tests cover the locked branch, restart, cycle and invalid-edge
+rejection, zone entry, timer, score, failure and old courses. GP-09 does
+not include actor binding, a physical key/door, saved checkpoints, or
+proof that authored game logic can always be won.

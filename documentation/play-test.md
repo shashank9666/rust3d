@@ -10,6 +10,64 @@
 
 This is the gameplay foundation shared by the editor preview and Windows player. Spawn actors, general game scripting, gamepads, and runtime animation are future work.
 
+## Game Logic: a playable first graph
+
+On a saved **Main** level, choose **Game Logic** next to Play Test or
+**File > Game Logic**. The separate Scene Blueprints graph still authors
+animation. These gameplay events run only in Play Test and the standalone
+game. They never write Sequencer keys or change the scene.
+
+1. For a new, flat project, choose **Key & exit**, then **Save & Play**.
+   The starter places a one-use interaction at spawn, not a physical key
+   mesh. Press **E** to pick it up. Walk forward with **W** about four
+   metres, stop at the exit prompt and press **E**. To test the false
+   branch, visit the exit before picking up the key.
+2. Reopen **Game Logic**, select **Check Flag**, and inspect the green
+   True and orange False links. The first goes to **Win**; the second
+   changes the objective. The flag named **HasKey** starts false.
+3. To add points, click the **Next** pin on **Set Flag**, then choose
+   **+ Add node > Add Score**. The editor inserts it into the wire and
+   keeps the old destination. Save and play again to earn 10 points when
+   you take the key. Change that amount in the inspector.
+4. Use **File > Export Windows Game** to package the saved Main level
+   with its mission. Keep the output folder together. In an existing
+   level, place the trigger zones where the player can actually walk.
+
+**Editing.** Drag a card to move it. Drag a right output to another card
+or click the output and then the target. Right-click an output to unlink.
+The inspector also has target lists and a Delete button. Use the wheel
+to zoom, drag empty space to pan, or select **Fit**. Undo and Redo are
+local to the graph draft. **Remove graph** restores the simple goal rule
+on save. Cancel does not change the saved game. A graph and a timed
+ordered challenge cannot be active at the same time. Switching off a
+timed challenge and saving a graph replaces that challenge.
+
+**Events.** Begin Play runs on the first gameplay tick after any intro.
+After Time fires once after the configured number of active simulation
+seconds. Enter Zone fires on entry, including starting inside it; the
+repeat option requires leaving and re-entering. Interact uses one E
+press in the nearest eligible zone, breaking ties by node number. Zone
+distance is measured from the player's feet, not the camera. Spawn,
+Goal and Selection buttons copy positions, not live entity references.
+There is no wall or aiming check on graph zones yet.
+
+**Actions and conditions.** Set Flag and Check Flag use exact,
+case-sensitive names. Add Score changes the shared integer score;
+Check Score takes True at or above the threshold. Set Objective changes
+the HUD. Win begins the configured outro; Fail shows a reason and allows
+R to retry. Restart clears flags, score, timers, objective overrides and
+one-shot state. Pause suspends logic. Simultaneous events execute in
+node order until a terminal outcome. Each output has one target; several
+links may share a destination. Actions can end a chain without a wire.
+
+**Limits.** Up to 64 nodes within the existing 32 KiB course budget.
+Saving rejects cycles, missing event or branch outputs, unknown flag
+reads, disconnected action nodes, and graphs without a reachable Win.
+Structural validation does not prove physical reachability or that all
+conditions can be satisfied. No custom code, actor spawning, physical
+door movement or cross-session variable persistence. Older Rust3D builds
+that do not know the optional logic field cannot load a graph course.
+
 ## Mission Setup in the editor
 
 Open the saved **Main** level and choose **File → Mission Setup…**. Before

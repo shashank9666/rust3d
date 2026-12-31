@@ -130,6 +130,11 @@ impl PlayTest {
 }
 
 impl Editor {
+    #[cfg(test)]
+    pub(super) fn graph_test_run(&self) -> &Run {
+        self.play_test.as_ref().unwrap().course.as_ref().unwrap()
+    }
+
     pub(super) fn start_play_test(&mut self) {
         if self.play_test.is_some() { return; }
         let (view, config) = self.displayed_view();
@@ -141,6 +146,10 @@ impl Editor {
             }
         };
         let mut success_actor = None;
+        if course.as_ref().is_some_and(|c| c.logic.is_some()) && self.project.level != crate::project::Level::Main {
+            self.status = (false, "Game Logic belongs to the Main level. Open Main to play it.".into());
+            return;
+        }
         if let Some(target) = course.as_ref().and_then(|c| c.challenge.as_ref())
             .and_then(|c| c.success_motion.as_ref()) {
             let mut matches = self.project.actors.iter().enumerate().filter(|(_, a)|
@@ -238,7 +247,12 @@ impl Editor {
                 if let Some(run) = &play.course {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(&run.course.title);
-                        if run.course.challenge.is_some() { ui.label("E: interact"); }
+                        if run.course.challenge.is_some() || run.course.logic.is_some() { ui.label("E: interact"); }
+                        if let Some(graph) = &run.course.logic {
+                            if graph.nodes.iter().any(|n| matches!(n.kind, crate::game_course::logic::Kind::Add { .. })) {
+                                ui.label(format!("Score: {}", run.logic.score));
+                            }
+                        }
                         ui.strong(match run.phase {
                             Phase::Intro => "Intro · Enter to skip",
                             Phase::Playing => run.objective(),
@@ -359,7 +373,7 @@ impl Editor {
             let painter = ui.painter();
             painter.image(image, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)), C::WHITE);
             if let Some(run) = &play.course {
-                if run.course.challenge.is_some() {
+                if run.course.challenge.is_some() || run.course.logic.is_some() {
                     let center = rect.center();
                     if run.phase == Phase::Playing {
                         painter.circle_filled(center, 2., C::WHITE);
@@ -433,6 +447,7 @@ fn play_test_capture_pause_and_focus_restore_authoring_safely() -> anyhow::Resul
         objective: "Test the relay".into(), prompt: "Use relay".into(),
     };
     let course = Course {
+        logic: None,
         title: "Controls test".into(), objective: "Escape".into(), success: "Clear".into(),
         spawn_eye: Vec3::new(0., 1.6, 0.), spawn_look_at: Vec3::new(0., 1.6, -1.),
         goal: Vec3::new(0., 0., -20.), goal_radius: 0.7,
@@ -574,6 +589,7 @@ fn relay_course_plays_intro_jumps_barrier_and_reaches_outro() -> anyhow::Result<
     let project = play_course_fixture::stage_relay_level(&level_root)?;
     let shot = |eye_from, eye_to, look_at, seconds| Shot { eye_from, eye_to, look_at, seconds };
     let course = Course {
+        logic: None,
         title: "RELAY 07".into(),
         objective: "Reach the signal tower".into(),
         success: "Relay online".into(),

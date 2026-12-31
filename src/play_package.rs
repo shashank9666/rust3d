@@ -14,7 +14,9 @@ const LAUNCHER: &str = "Play.exe";
 const SETTINGS: &str = "project-settings.re5.json";
 const BUDGET: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_ASSET: u64 = 256 * 1024 * 1024;
-const MAX_EXE: u64 = 512 * 1024 * 1024;
+// Native debug builds can exceed 512 MiB. The total package budget
+// and the per-asset cap still apply independently of the launcher.
+const MAX_EXE: u64 = 768 * 1024 * 1024;
 
 #[derive(Deserialize)]
 struct Snapshot {

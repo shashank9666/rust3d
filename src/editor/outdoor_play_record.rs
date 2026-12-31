@@ -20,6 +20,7 @@ fn outdoor_course_walk_sprint_brake_and_check_asset_collision() -> anyhow::Resul
     if output.is_some() { std::fs::create_dir_all(&frames)?; }
     let project = outdoor_play_fixture::stage_outdoor(root, &assets)?;
     let course = Course {
+        logic: None,
         title: "SUNRIDGE OUTPOST".into(), objective: "Reach the trail marker".into(), success: "Route complete".into(),
         spawn_eye: Vec3::new(0.,1.6,4.), spawn_look_at: Vec3::new(0.,1.1,-10.),
         goal: Vec3::new(0.,0.,-10.), goal_radius: 1.5, challenge: None, movement: None, footstep_gain: None,

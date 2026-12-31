@@ -27,6 +27,7 @@ fn horror_sprint_is_heard_then_quiet_retry_escapes() -> anyhow::Result<()> {
         objective: objective.into(), prompt: prompt.into(),
     };
     let course = Course {
+        logic: None,
         title: "LAST SHIFT".into(),
         objective: "Reach the exit. Do not let it hear you.".into(),
         success: "Escaped the service tunnel".into(),

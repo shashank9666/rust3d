@@ -6,6 +6,9 @@ use std::{io::{Read, Write}, path::Path};
 
 use crate::viewport::OrbitCamera;
 
+#[path = "game_logic.rs"]
+pub(crate) mod logic;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Shot {
@@ -125,6 +128,8 @@ pub(crate) struct Course {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub challenge: Option<Challenge>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logic: Option<logic::Graph>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub movement: Option<Movement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub footstep_gain: Option<f32>,
@@ -179,6 +184,10 @@ impl Course {
             shots.len() <= 8 && shots.iter().all(Shot::valid)), "Play course has invalid camera shots");
         ensure!(self.challenge.as_ref().is_none_or(|c| c.valid() && self.goal_radius <= 3.),
             "Timed missions need valid text, 2–16 steps, a valid countdown, and an exit radius of at most 3 m");
+        if let Some(graph) = &self.logic {
+            ensure!(self.challenge.is_none(), "Choose either Game Logic or timed ordered interactions");
+            graph.validate()?;
+        }
         ensure!(self.movement.is_none_or(Movement::valid), "Play course has an invalid walk or sprint pace");
         ensure!(self.footstep_gain.is_none_or(|gain| (0. ..=1.).contains(&gain)),
             "Play course footstep gain must be between 0 and 1");
@@ -218,6 +227,7 @@ impl Course {
 pub(crate) struct Run {
     pub course: Course,
     pub phase: Phase,
+    pub logic: logic::State,
     time: f32,
     completed_steps: usize,
     time_left: Option<f32>,
@@ -231,7 +241,7 @@ pub(crate) enum Phase { Intro, Playing, Outro, Complete, Failed }
 impl Run {
     pub(crate) fn new(course: Course) -> Self {
         let phase = if course.intro.is_empty() { Phase::Playing } else { Phase::Intro };
-        Self { course, phase, time: 0., completed_steps: 0, time_left: None, noise_level: 0., heard: false }
+        Self { course, phase, logic: Default::default(), time: 0., completed_steps: 0, time_left: None, noise_level: 0., heard: false }
     }
 
     pub(crate) fn update_shot(&mut self, dt: f32, skip: bool) {
@@ -252,6 +262,7 @@ impl Run {
     }
 
     pub(crate) fn objective(&self) -> &str {
+        if let Some(text) = &self.logic.objective { return text; }
         self.course.challenge.as_ref()
             .and_then(|c| c.steps.get(self.completed_steps)).map_or(&self.course.objective, |s| &s.objective)
     }
@@ -268,8 +279,11 @@ impl Run {
     /// The prompt and activation use the same range and visibility predicate.
     /// Legacy courses do not request a focus ray.
     pub(crate) fn interaction_prompt(&self, feet: Vec3, can_focus: impl FnOnce(Vec3) -> bool) -> Option<&str> {
-        let challenge = self.course.challenge.as_ref()?;
         if self.phase != Phase::Playing { return None; }
+        if let Some(graph) = &self.course.logic {
+            return self.logic.interaction(graph, feet).map(|(_, prompt)| prompt);
+        }
+        let challenge = self.course.challenge.as_ref()?;
         let (center, radius, prompt) = if let Some(step) = challenge.steps.get(self.completed_steps) {
             (step.center, step.radius, step.prompt.as_str())
         } else {
@@ -299,6 +313,7 @@ impl Run {
     }
 
     pub(crate) fn failure_text(&self) -> Option<&str> {
+        if let Some(text) = &self.logic.failure { return Some(text); }
         let challenge = self.course.challenge.as_ref()?;
         if self.heard { challenge.noise.as_ref().map(|n| n.failure.as_str()) }
         else { Some(&challenge.failed) }
@@ -306,6 +321,14 @@ impl Run {
 
     pub(crate) fn update_play(&mut self, feet: Vec3, interact: bool, running: bool, dt: f32, can_focus: impl FnOnce(Vec3) -> bool) {
         if self.phase != Phase::Playing { return; }
+        if let Some(graph) = &self.course.logic {
+            match self.logic.tick(graph, feet, interact, crate::gameplay::simulation_dt(dt)) {
+                logic::Outcome::Playing => (),
+                logic::Outcome::Won => self.finish(),
+                logic::Outcome::Lost => self.phase = Phase::Failed,
+            }
+            return;
+        }
         let Some(challenge) = &self.course.challenge else {
             if feet.distance(self.course.goal) <= self.course.goal_radius { self.finish(); }
             return;
@@ -348,6 +371,7 @@ impl Run {
         self.phase = Phase::Playing;
         self.time = 0.;
         self.completed_steps = 0;
+        self.logic = Default::default();
         self.time_left = None;
         self.noise_level = 0.;
         self.heard = false;
@@ -364,6 +388,7 @@ mod tests {
             objective: format!("Find panel {z}"), prompt: "Use panel".into(),
         };
         Course {
+            logic: None,
             title: "Night Shift".into(), objective: "Open exit".into(), success: "Escaped".into(),
             spawn_eye: Vec3::new(0., 1.6, 3.), spawn_look_at: Vec3::new(0., 1.6, 0.),
             goal: Vec3::new(0., 0., -10.), goal_radius: 0.8, movement: None, footstep_gain: None, intro: vec![], outro: vec![],
@@ -565,6 +590,7 @@ mod tests {
         let mut next = shot.clone();
         next.eye_from += Vec3::Z * 4.;
         let mut run = Run::new(Course {
+            logic: None,
             title: "Relay".into(), objective: "Reach relay".into(), success: "Online".into(),
             spawn_eye: Vec3::Y, spawn_look_at: Vec3::ZERO, goal: Vec3::ZERO, goal_radius: 1., challenge: None, movement: None, footstep_gain: None,
             intro: vec![shot.clone(), next.clone()], outro: vec![shot],

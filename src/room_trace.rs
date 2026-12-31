@@ -1273,6 +1273,8 @@ fn audit_receiver_visibility(
     let mut error = [[0.0f64; 2]; 3];
     let mut mixed = 0usize;
     let mut blocked_share = [0f64; 2];
+    let mut affected = 0usize;
+    let mut worsened = 0usize;
     let smooth = |lo: f32, hi: f32, x: f32| {
         let t = ((x - lo) / (hi - lo)).clamp(0., 1.);
         t * t * (3. - 2. * t)
@@ -1326,6 +1328,7 @@ fn audit_receiver_visibility(
         let mut blocked = [0f32; 4];
         let mut raw = 0.;
         let mut visible_count = 0;
+        let mut front_support = 0f32;
         for (k, o) in origins.iter().enumerate() {
             let q = p + n * (2. * BIAS);
             let to_probe = Vec3::new(o[0], o[1], o[2]) - q;
@@ -1340,6 +1343,7 @@ fn audit_receiver_visibility(
             let (horizon, refined) = if edge == super::LEGACY_EDGE {
                 (original, original)
             } else {
+                front_support = front_support.max(front_evidence(sided, cosine));
                 let rear = original * receiver_horizon(cosine, -delta.dot(n));
                 (rear, rear * front_link_gain(original, cosine, openness))
             };
@@ -1362,23 +1366,49 @@ fn audit_receiver_visibility(
         }
         if (1..8).contains(&visible_count) {
             mixed += 1;
-            let trust = smooth(0.001, 0.03, raw.max(total[1])) * smooth(0., 0.001, total[1]);
-            // Keep the pre-horizon support for fallback, but compare the
-            // two most recent weighting rules on the same surface samples.
-            for j in 2..=3 {
-                let fraction = (1. - trust) * blocked[0] / total[0].max(1e-6)
-                    + trust * blocked[j] / total[j].max(1e-6);
-                blocked_share[j - 2] += f64::from(fraction);
+            let prior = smooth(0.001, 0.03, raw.max(total[1]));
+            let fractions = [prior, prior.max(front_support)].map(|confidence| {
+                let trust = confidence * smooth(0., 0.001, total[1]);
+                (1. - trust) * blocked[0] / total[0].max(1e-6)
+                    + trust * blocked[3] / total[3].max(1e-6)
+            });
+            for (sum, fraction) in blocked_share.iter_mut().zip(fractions) {
+                *sum += f64::from(fraction);
             }
+            affected += usize::from((fractions[1] - fractions[0]).abs() > 1e-6);
+            worsened += usize::from(fractions[1] > fractions[0] + 1e-6);
         }
     }
     if mixed > 0 {
         let mean = blocked_share.map(|v| v / mixed as f64);
-        eprintln!("Mixed receivers {mixed}; mean blocked weight [horizon, front] {mean:?}");
+        eprintln!("Mixed receivers {mixed}; mean blocked weight [front, reserve] {mean:?}; affected {affected}; worsened {worsened}");
     }
     eprintln!(
         "Probe {edge}×{height}×{edge} {offset:?} [blocked, visible] counts {counts:?}; absolute error sums [raw, sided, refined] {error:?}"
     );
+}
+
+// Mirror the extra evidence used only by fine-grid fallback. It
+// changes the normalized mixture, never the binary visibility record.
+#[cfg(test)]
+fn front_evidence(coverage: f32, cosine: f32) -> f32 {
+    let ease = |x: f32| {
+        let t = x.clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    };
+    ease((cosine - 0.05) / 0.4) * ease(2. * coverage - 1.)
+}
+
+#[test]
+fn reserve_requires_a_clear_front_majority() {
+    assert_eq!(front_evidence(1., 0.8), 1.);
+    for i in 0..=100 {
+        let t = i as f32 / 100.;
+        assert_eq!(front_evidence(t, -0.5), 0.);
+        assert_eq!(front_evidence(0.5 * t, 1.), 0.);
+        let v = front_evidence(t, 0.8);
+        assert!(v >= front_evidence(t - 0.01, 0.8) && v <= 1.);
+    }
 }
 
 // CPU mirror of the spatial visibility response in viewport.wgsl. This

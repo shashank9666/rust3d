@@ -97,8 +97,12 @@ On the front side, a continuous confidence curve favours links supported
 by most of the local coverage and reduces weaker contributions. In
 enclosed areas the curve is less strict, so one of the few remaining
 clear paths is less likely to be lost. Fully open and sealed links retain
-their original front weights. No rebake is needed for an existing
-16x8x16 cache.
+their original front weights. When the nearest probes are behind a
+partition, a clear front probe outside the usual interpolation region can
+now prevent a fallback to those hidden probes. This requires more than
+half of the local coverage and fades in gradually. If no probe has usable
+support, the original fallback still applies. No rebake is needed for
+an existing 16x8x16 cache.
 
 Saved scenes and cache keys are unchanged. Existing 8×8×8 caches render
 at their original resolution until you rebake. A cache containing a new

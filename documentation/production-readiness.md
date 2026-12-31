@@ -1812,3 +1812,42 @@ bakes, exact repeat poses and unchanged no-visibility and no-diffuse controls.
 Full-lighting mean absolute linear RGB change: Chess 0.0000061, Playset
 0.0000372, Sponza 0.0000074 and Classroom 0.0001286. These small changes
 are not a path-traced image match or an assessment of motion stability.
+
+### RN-03: trust a clear indirect path beyond the local cell
+
+[Reproduction](../tools/environment-lighting/README.md#single-clear-probe-outside-the-interpolation-region).
+The previous fallback could restore light from blocked probes when the
+only visible one had just the 0.0125 reserve, below the 0.03 threshold.
+On the fine grid only, a clear, front-facing link now raises confidence
+in the visible mix without changing its normalized weights. Zero usable
+support, legacy grids, off modes and baked data retain their old behaviour.
+No new texture reads or bake rays. Frame time not measured.
+
+Native two-sided test (linear red): for the dark receiver the constant
+mask control gave 0.48511, now 0.01833; on reversing sides it gave
+0.26636, now 0.73340. Both match the respective same-side reference at
+readback precision. The closed-room check reported zero lit pixels.
+
+Pooled mean share of indirect interpolation weight assigned to occluded
+probes, over three traced origins. Lower is better. "Worse" counts
+individual mixed-visibility samples where this share rose by more than
+1e-6. These are geometric weights, not image errors or realism scores.
+
+| Scene | Before | After | Samples | Changed | Worse |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Sponza | 39.1249% | 38.4166% | 8,424 | 274 | 2 |
+| Playset | 6.7298% | 6.7298% | 2,420 | 0 | 0 |
+| Classroom | 21.7482% | 21.7315% | 11,993 | 29 | 1 |
+| Chess | 22.0763% | 22.0419% | 2,339 | 12 | 1 |
+
+Windows: 443 standard tests and three native room tests passed. P1000
+Vulkan, 4x MSAA: compared 80 linear captures with the 349a97e baseline
+(four frames per configuration including repeated poses). All four
+cache files, repeat poses and 32 no-visibility/no-baked-diffuse control
+frames matched byte for byte. The change is localized. Across unique
+full-lighting poses the mean absolute linear RGB differences were
+0.00001014, 0.00000752, 0.00000348 and 0.00000085 respectively. The
+Playset ray audit did not sample a change, but 30 of 259,200 rendered
+pixels changed, including a 1.453125 peak channel delta on an HDR edge.
+Neither the mean nor that outlier establishes a visual match to a path
+tracer. Temporal stability during a continuous move was not measured.

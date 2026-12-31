@@ -605,7 +605,7 @@ fn native_probe_visibility_rejects_a_blocked_bright_sample() -> Result<()> {
         // Also sample the centre of fine cell (12,4,8) in this
         // non-cubic room: it lies beyond the old divider checks.
         let aperture = Vec3::new(1.125, 0.1875, 0.125);
-        for target in [-0.1 * Vec3::X, Vec3::ZERO, 0.1 * Vec3::X, aperture] {
+        for target in [-0.1 * Vec3::X, Vec3::ZERO, 0.1 * Vec3::X, aperture, -1.5 * Vec3::X * sign] {
             let x = target.x;
             let camera = OrbitCamera {
                 target,
@@ -633,6 +633,23 @@ fn native_probe_visibility_rejects_a_blocked_bright_sample() -> Result<()> {
                     rgba[at + 1],
                 ])))
             };
+            if x * sign == -1.5 {
+                // All local probes are occluded. Only one *opposite* probe
+                // is open. Compare both orientations, so simply dimming
+                // the result cannot pass. Constant masks isolate fallback.
+                let one = if sign > 0. { 0x02020202 } else { 0x01010101 };
+                let masks = |words, bits| make(Some(vec![[bits; 4]; words].into_boxed_slice()));
+                let size = [97, 65];
+                let clear = sample_at(side.clone(), size)?;
+                let legacy = sample_at(masks(VIS_BYTES / 16, one), size)?;
+                let fine = sample_at(masks(FINE_BYTES / 16, one), size)?;
+                let unknown = sample_at(masks(FINE_BYTES / 16, 0), size)?;
+                let previous = sample_at(masks(VIS_BYTES / 16, 0), size)?;
+                eprintln!("Single clear remote probe {sign}: legacy {legacy}, fine {fine}, reference {clear}, unknown {unknown}");
+                assert!((legacy - clear).abs() > 0.1 && (fine - clear).abs() < 0.001);
+                assert!((unknown - previous).abs() < 0.001);
+                continue;
+            }
             if sign > 0. && x == 0. {
                 // All contributions come from the front. The bright probe
                 // is visible in one or three of the four YZ neighbours.

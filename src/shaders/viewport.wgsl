@@ -967,6 +967,7 @@ fn room_diffuse(world: vec3<f32>, n: vec3<f32>, plane_n: vec3<f32>) -> vec4<f32>
         var legacy_sum = 0.;
         var raw_support = 0.;
         var mask_support = 0.;
+        var front_support = 0.;
         for (var k = 0u; k < 8u; k += 1u) {
             let capture = room_lights.probes[i].sample_origins[k];
             let corner = vec3<bool>((k & 1u) != 0u, (k & 2u) != 0u, (k & 4u) != 0u);
@@ -1010,6 +1011,11 @@ fn room_diffuse(world: vec3<f32>, n: vec3<f32>, plane_n: vec3<f32>) -> vec4<f32>
                     // on the remaining paths. Keep full and zero support exact.
                     let pivot = 0.4 + 0.1 * open_links;
                     let facing = smoothstep(0.05, 0.45, cosine);
+                    // A probe outside the trilinear footprint can be the
+                    // only one with clear line of sight. Its reserve is
+                    // smaller than the ordinary fallback threshold. Track
+                    // geometric evidence independently of distance weight.
+                    front_support = max(front_support, facing * smoothstep(0.5, 1., coverage));
                     let gain = 1. + facing * (1. - confidence) * (confidence - pivot);
                     let response = horizon * gain;
                     w *= response * response;
@@ -1029,7 +1035,10 @@ fn room_diffuse(world: vec3<f32>, n: vec3<f32>, plane_n: vec3<f32>) -> vec4<f32>
         // Still fade to the legacy estimate if no usable weight survives.
         // The horizon changes the relative weights, not mask reliability.
         // Otherwise suppressing a rear link can restore the very leak via fallback.
-        let trust = smoothstep(0.001, 0.03, max(raw_support, mask_support))
+        // Don't blend blocked light back into a clearly supported
+        // receiver. Keep the old fallback for unresolved and legacy masks,
+        // and fade to it continuously when usable energy weights vanish.
+        let trust = max(front_support, smoothstep(0.001, 0.03, max(raw_support, mask_support)))
             * smoothstep(0., 0.001, mask_support);
         for (var j = 0u; j < 9u; j += 1u) {
             sh[j] /= max(weight_sum, 1e-6);

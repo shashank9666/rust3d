@@ -621,8 +621,8 @@ Use 939ca0c as the baseline with both visibility audits enabled. Set
 RUST3D_AUDIT_EXTRA_ORIGIN=1 on the candidate to add a third origin at
 (-0.20, 0.02, -0.23) times the half-extents relative to the room centre.
 Compare the first two origins with the baseline as before. For the third,
-the mixed-receiver line reports the mean fraction of blocked probe weight
-for both algorithms in one pass. Each origin uses 4,096 directions;
+the mixed-receiver line at revision 349a97e reports the mean fraction of
+blocked probe weight for both algorithms in one pass. Each origin uses 4,096 directions;
 exclude misses, pool errors using their class counts and keep the third
 origin separate. These are probe-space rays, not movie camera placements.
 
@@ -631,3 +631,24 @@ of four neighbouring YZ quadrants. The 97x65 frame places its centre
 pixel exactly on the split at either grid resolution. Check that the
 one-quadrant result falls, the three-quadrant result rises, and the
 rear-leak and isolated aperture checks still pass.
+
+### Single clear probe outside the interpolation region
+
+Run the same four-frame receiver audit with all three origins, as in
+[front-facing recovery](#front-facing-path-recovery). The current
+`[front, reserve]` pair compares the previous and new fallback in one pass.
+Both use identical masks and weight curves. Only receivers with a mix of
+traced visible and occluded links enter this metric. Pool per-origin
+means by mixed receiver count. Affected means an absolute change above
+1e-6 in the share given to occluded probes; worsened is the subset where
+that share increased. These samples are not image pixels or independent
+ground-truth lighting measurements.
+
+In `native_probe_visibility_rejects_a_blocked_bright_sample`, put the
+receiver beyond the nearest probes with exactly one clear link to the
+far side of the grid. Constant masks and a fully front-facing visible
+probe make the legacy grid a control for the previous fallback. Check
+both a bright and a dark remote probe against a same-side reference.
+A constant zero mask must retain the old behaviour. Compare raw linear
+captures with identical inputs and camera poses; require byte-identical
+bakes and no changes in either no-probe-visibility or no-baked-diffuse.

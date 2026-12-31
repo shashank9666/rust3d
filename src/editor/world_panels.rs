@@ -62,6 +62,25 @@ fn is_light_actor(actor: &Actor) -> bool {
     )
 }
 
+fn mixer_shadow_control(ui: &mut egui::Ui, kind: SceneActorKind, value: &mut Option<bool>) -> bool {
+    if !matches!(kind, SceneActorKind::DirectionalLight | SceneActorKind::SpotLight) {
+        ui.weak("N/A").on_hover_text("Live shadow maps support directional and spot lights only.");
+        return false;
+    }
+    let before = *value;
+    ui.horizontal(|ui| {
+        for (mode, label) in [(None, "Auto"), (Some(true), "On"), (Some(false), "Off")] {
+            let response = ui.selectable_value(value, mode, label);
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("mixer-shadow", kind.label(), label)), response.rect));
+            response.on_hover_text(
+                "Auto follows the atmosphere sun. On requests a live map; Off opts out. One directional and one spot map are available. The sun has priority, then scene order. Baked shadows are separate.",
+            );
+        }
+    });
+    before != *value
+}
+
 impl Editor {
     pub(super) fn draw_phase2_world_panels(&mut self, ctx: &egui::Context) {
         self.light_mixer_window(ctx);
@@ -81,7 +100,7 @@ impl Editor {
         egui::Window::new("Light Mixer")
             .open(&mut open)
             .resizable(true)
-            .default_size([720., 380.])
+            .default_size([960., 380.])
             .min_width(480.)
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -139,11 +158,11 @@ impl Editor {
                                 "Solo",
                                 "Light",
                                 "Type",
+                                "Live Shadows",
                                 "Intensity",
                                 "Color",
                                 "Temp (K)",
-                                "Range / Cone",
-                                "Shadows",
+                                "Range / Shape",
                             ] {
                                 ui.strong(h);
                             }
@@ -172,6 +191,7 @@ impl Editor {
                                 ui.label(RichText::new(kind.label()).color(DIM));
 
                                 if let Some(l) = light_settings_mut(&mut cand) {
+                                    edited |= mixer_shadow_control(ui, kind, &mut l.live_shadows);
                                     edited |= ui
                                         .add_sized(
                                             [64., 20.],
@@ -182,6 +202,10 @@ impl Editor {
                                         .changed();
                                     edited |= ui.color_edit_button_rgb(&mut l.color).changed();
                                     ui.horizontal(|ui| {
+                                        if kind == SceneActorKind::SkyLight {
+                                            ui.weak("N/A").on_hover_text("Sky lights use the light color directly.");
+                                            return;
+                                        }
                                         let mut has_temp = l.temperature_kelvin.is_some();
                                         if ui.checkbox(&mut has_temp, "").changed() {
                                             l.temperature_kelvin = has_temp.then_some(6500.);
@@ -231,6 +255,16 @@ impl Editor {
                                         SceneActorKind::RectLight => {
                                             edited |= ui
                                                 .add_sized(
+                                                    [56., 20.],
+                                                    egui::DragValue::new(&mut l.range)
+                                                        .prefix("R ")
+                                                        .range(0.05..=10_000.)
+                                                        .speed(0.25),
+                                                )
+                                                .on_hover_text("Attenuation radius (m)")
+                                                .changed();
+                                            edited |= ui
+                                                .add_sized(
                                                     [50., 20.],
                                                     egui::DragValue::new(&mut l.width)
                                                         .prefix("W ")
@@ -257,11 +291,6 @@ impl Editor {
                                             ui.weak("—");
                                         }
                                     });
-                                    let mut live = l.live_shadows.unwrap_or(l.atmosphere_sun);
-                                    if ui.checkbox(&mut live, "Live").changed() {
-                                        l.live_shadows = Some(live);
-                                        edited = true;
-                                    }
                                 }
                                 ui.end_row();
 
@@ -299,7 +328,7 @@ impl Editor {
             }
             None => {
                 for (i, was_visible) in std::mem::take(&mut self.light_mixer.saved_visibility) {
-                    if let Some(actor) = self.project.actors.get_mut(i) {
+                    if let Some(actor) = self.project.actors.get_mut(i).filter(|a| is_light_actor(a)) {
                         actor.visible = was_visible;
                     }
                 }
@@ -778,4 +807,63 @@ mod tests {
         assert!(!app.gpu.device_info().backend.is_empty());
         Ok(())
     }
+}
+
+#[test]
+#[ignore = "requires a native wgpu adapter and clicks Light Mixer controls"]
+fn light_mixer_live_shadows_round_trip() -> anyhow::Result<()> {
+    let gpu = super::tests::offscreen_gpu()?;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let dir = tempfile::tempdir()?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), Project::open(dir.path())?)?;
+    app.light_mixer.open = true;
+    use SceneActorKind::*;
+    let spot = app.project.place_scene_actor(SpotLight, Vec3::ZERO)?;
+    for kind in [PointLight, RectLight, SkyLight, DirectionalLight] {
+        app.project.place_scene_actor(kind, Vec3::ZERO)?;
+    }
+    let draw = |app: &mut Editor, events| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400., 720.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.light_mixer_window(ctx),
+        );
+    };
+    for _ in 0..4 {
+        draw(&mut app, vec![]);
+    }
+    let button = |kind: SceneActorKind, label: &str| {
+        ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(("mixer-shadow", kind.label(), label))))
+    };
+    for kind in [PointLight, RectLight, SkyLight] {
+        assert!(button(kind, "On").is_none());
+    }
+    assert!(button(DirectionalLight, "Auto").is_some());
+    let mode = |p: &Project| match p.actors[spot].scene {
+        Some(SceneActor::SpotLight(l)) => l.live_shadows,
+        _ => panic!("expected spotlight"),
+    };
+    for (label, expected) in [("On", Some(true)), ("Off", Some(false)), ("Auto", None)] {
+        let pos = button(SpotLight, label).unwrap().center();
+        for pressed in [true, false] {
+            draw(&mut app, vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos, pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        assert_eq!(mode(&app.project), expected);
+    }
+    app.run_command(&ctx, commands::Action::Undo);
+    assert_eq!(mode(&app.project), Some(false));
+    assert!(app.save());
+    assert_eq!(mode(&Project::open_existing(&app.project.root)?), Some(false));
+    Ok(())
 }

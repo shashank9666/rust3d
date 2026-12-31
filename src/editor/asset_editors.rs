@@ -33,6 +33,7 @@ pub(super) struct AssetEditors {
     generated: Option<GpuMesh>,
     invalidate_generated: bool,
     draft: Option<Draft>,
+    confirm_close: bool,
     grid: bool,
     unlit: bool,
 }
@@ -43,6 +44,7 @@ impl AssetEditors {
             return;
         }
         self.target = Some(target);
+        self.confirm_close = false;
         self.camera = OrbitCamera::default();
         self.mode = PreviewMode::Mesh;
         self.isolate = None;
@@ -73,6 +75,19 @@ impl AssetEditors {
                 }
                 self.camera.frame(Vec3::ZERO, 1.25);
             }
+        }
+    }
+
+    fn dirty_draft(&self) -> bool {
+        self.draft.as_ref().is_some_and(|d| d.value != d.applied)
+    }
+
+    fn request_close(&mut self, discard: bool) {
+        self.confirm_close = self.dirty_draft() && !discard;
+        if !self.confirm_close {
+            self.target = None;
+            self.generated = None;
+            self.draft = None;
         }
     }
 
@@ -231,7 +246,9 @@ impl Editor {
         let mut place = false;
         let mut browse = false;
         let mut next = None;
-        let material_dirty = state.draft.as_ref().is_some_and(|d| d.value != d.applied);
+        let mut discard = false;
+        let mut apply_and_close = false;
+        let material_dirty = state.dirty_draft();
         let screen = ctx.screen_rect().size();
         let preferred = egui::vec2(
             (screen.x - 68.).clamp(520., 1060.),
@@ -250,7 +267,23 @@ impl Editor {
             .collapsible(false)
             .resizable(true)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if state.confirm_close {
+                        ui.strong("Unapplied material changes");
+                        let r = ui.button("Apply and Close")
+                            .on_hover_text("Update scene instances. Save the project separately.");
+                        test_rect(ui, "test-material-apply-close", &r);
+                        apply_and_close = r.clicked();
+                        let r = ui.button("Discard Draft");
+                        test_rect(ui, "test-material-discard", &r);
+                        discard = r.clicked();
+                        let r = ui.button("Keep Editing");
+                        test_rect(ui, "test-material-keep", &r);
+                        if r.clicked() {
+                            state.confirm_close = false;
+                        }
+                        return;
+                    }
                     let r = tool(ui, Icon::Save, "Save", true);
                     test_rect(ui, "test-asset-editor-save", &r);
                     save = r.clicked();
@@ -355,7 +388,7 @@ impl Editor {
                 });
             });
         if let Some(d) = state.draft.as_ref() {
-            if apply || (save && d.value != d.applied) {
+            if apply || apply_and_close || (save && d.value != d.applied) {
                 if let Some(slot) = slot {
                     if !self.apply_material_draft(&mut state, index, slot) {
                         save = false;
@@ -390,16 +423,9 @@ impl Editor {
                 state.new_target(target, &self.project);
             }
         }
-        if !open {
-            if state.draft.as_ref().is_some_and(|d| d.value != d.applied) {
-                self.status = (
-                    true,
-                    "Closed Material Editor; unapplied preview changes discarded.".to_owned(),
-                );
-            }
-            state.target = None;
-            state.generated = None;
-            state.draft = None;
+        if !open || discard || apply_and_close {
+            // Failed Apply leaves the draft dirty: never dismiss it on error.
+            state.request_close(discard);
         }
         self.asset_editors = state;
     }
@@ -470,6 +496,20 @@ pub(super) fn draw_isolated_preview(
     r
 }
 
+const UV_ROLES: [&str; 5] = [
+    "Base Color", "Metallic / Roughness", "Normal", "Emissive", "Ambient Occlusion",
+];
+
+fn preview_uv(u: TexCoords, channel: usize) -> [f32; 2] {
+    match channel {
+        1 => u.metal_rough,
+        2 => u.normal,
+        3 => u.emissive,
+        4 => u.occlusion,
+        _ => u.base,
+    }
+}
+
 fn mesh_inspector(
     ui: &mut egui::Ui,
     index: usize,
@@ -514,9 +554,9 @@ fn mesh_inspector(
     });
     if state.mode == PreviewMode::Uv {
         egui::ComboBox::from_id_salt("uv-preview-channel")
-            .selected_text(["Base Color", "Metallic / Roughness", "Normal"][state.uv_channel])
+            .selected_text(UV_ROLES[state.uv_channel])
             .show_ui(ui, |ui| {
-                for (i, label) in ["Base Color", "Metallic / Roughness", "Normal"]
+                for (i, label) in UV_ROLES
                     .into_iter()
                     .enumerate()
                 {
@@ -757,11 +797,7 @@ fn uv_preview(ui: &mut egui::Ui, mesh: &Mesh, channel: usize, size: Vec2) {
     let step = count.div_ceil(4000).max(1);
     for uv in mesh.uvs.chunks_exact(3).step_by(step) {
         let positions = [uv[0], uv[1], uv[2]].map(|u| {
-            let [x, y] = match channel {
-                1 => u.metal_rough,
-                2 => u.normal,
-                _ => u.base,
-            };
+            let [x, y] = preview_uv(u, channel);
             point(x, y)
         });
         p.add(egui::Shape::closed_line(
@@ -792,6 +828,20 @@ fn test_rect(_ui: &egui::Ui, _id: impl std::hash::Hash, _r: &egui::Response) {
 mod tests {
     use super::*;
     use crate::editor::tests::{offscreen_gpu, snapshot};
+
+    #[test]
+    fn preview_uses_each_imported_material_uv_role() {
+        let coordinates = TexCoords {
+            base: [0., 0.],
+            metal_rough: [1., 0.],
+            normal: [2., 0.],
+            emissive: [3., 0.],
+            occlusion: [4., 0.],
+        };
+        for (i, role) in UV_ROLES.iter().enumerate() {
+            assert_eq!(preview_uv(coordinates, i), [i as f32, 0.], "{role}");
+        }
+    }
 
     #[test]
     fn advanced_material_edits_preserve_source_and_older_overrides() -> anyhow::Result<()> {
@@ -968,6 +1018,27 @@ mod tests {
         assert_ne!(app.asset_editors.generated.as_ref().unwrap().revision(), sphere);
         assert_eq!(app.project.assets[0].mesh.materials[0].unlit, original.unlit);
         click(&mut app, egui::Id::new("test-material-unlit"));
+        ready(&mut app);
+        let close_window = |app: &mut Editor| {
+            let window = ctx.memory(|m| m.area_rect(egui::Id::new("dedicated_asset_editor"))).unwrap();
+            let close = window.right_top() + egui::vec2(-17., 17.);
+            pointer(app, close, true);
+            pointer(app, close, false);
+            ready(app);
+            assert!(app.asset_editors.confirm_close);
+        };
+        close_window(&mut app);
+        click(&mut app, egui::Id::new("test-material-keep"));
+        ready(&mut app);
+        assert!(app.asset_editors.dirty_draft());
+        assert!(!app.asset_editors.confirm_close);
+        close_window(&mut app);
+        click(&mut app, egui::Id::new("test-material-discard"));
+        assert!(app.asset_editors.target.is_none());
+        assert_eq!(app.project.assets[0].mesh.materials[0].unlit, original.unlit);
+        app.open_material_editor(0, 0);
+        ready(&mut app);
+        click(&mut app, egui::Id::new("test-material-unlit"));
         let draft = &mut app.asset_editors.draft.as_mut().unwrap().value;
         draft.uv_tiling = [3., 2.];
         draft.alpha = Some(MaterialAlpha::Masked(0.31));
@@ -997,6 +1068,13 @@ mod tests {
         assert_eq!(edited.clearcoat, [0.7, 0.3]);
         assert_eq!(std::fs::read(&source)?, source_bytes);
         assert_eq!(reopen.actors.len(), 1);
+        click(&mut app, egui::Id::new("test-material-unlit"));
+        ready(&mut app);
+        close_window(&mut app);
+        click(&mut app, egui::Id::new("test-material-apply-close"));
+        assert!(app.asset_editors.target.is_none());
+        assert!(app.dirty);
+        assert_eq!(app.project.assets[0].mesh.materials[0].unlit, original.unlit);
         Ok(())
     }
 }

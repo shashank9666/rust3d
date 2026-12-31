@@ -400,7 +400,7 @@ impl Editor {
                         }
                     });
                 let Some(i) = index else {
-                    ui.weak("Click \"+ Add Post Process Volume\" above or place a Cine Camera to edit all UE5-style post-processing controls.");
+                    ui.weak("Add a Post Process Volume or place a camera to edit overrides.");
                     return;
                 };
                 match self.project.actors[i].scene {
@@ -1193,29 +1193,23 @@ impl Editor {
                     changed |= live_shadow_control(ui, &mut light.live_shadows);
                     changed |= shadow_optics_control(ui, light, kind == SceneActorKind::DirectionalLight);
                 }
-                changed |= number(ui, "Intensity", &mut light.intensity, 0. ..=64., 0.05, defaults.intensity);
+                changed |= number(ui, "Intensity", &mut light.intensity, 0. ..=1000., 0.05, defaults.intensity);
                 changed |= color(ui, "Light Color", &mut light.color, defaults.color);
                 if kind == SceneActorKind::DirectionalLight {
-                    let mut enabled = light.temperature_kelvin.is_some();
-                    if checkbox(ui, "Use Temperature", &mut enabled, defaults.temperature_kelvin.is_some()) {
-                        light.temperature_kelvin = enabled.then_some(6500.);
-                        changed = true;
-                    }
-                    if let Some(k) = &mut light.temperature_kelvin {
-                        changed |= number(ui, "Temperature (K)", k, 1500. ..=20_000., 25., 6500.);
-                    }
+                    changed |= light_temperature_control(ui, light);
                 }
             }
             (SceneActor::PointLight(light), SceneActor::PointLight(defaults))
             | (SceneActor::SpotLight(light), SceneActor::SpotLight(defaults))
             | (SceneActor::RectLight(light), SceneActor::RectLight(defaults)) => {
-                changed |= number(ui, "Intensity", &mut light.intensity, 0. ..=64., 0.05, defaults.intensity);
+                changed |= number(ui, "Intensity", &mut light.intensity, 0. ..=1000., 0.05, defaults.intensity);
                 changed |= color(ui, "Light Color", &mut light.color, defaults.color);
+                changed |= light_temperature_control(ui, light);
                 changed |= number(
                     ui,
                     "Attenuation Radius",
                     &mut light.range,
-                    0.1..=1000.,
+                    0.05..=10_000.,
                     0.25, defaults.range,
                 );
                 if matches!(kind, SceneActorKind::PointLight | SceneActorKind::SpotLight) {
@@ -1252,8 +1246,8 @@ impl Editor {
                     changed |= shadow_optics_control(ui, light, kind == SceneActorKind::DirectionalLight);
                 }
                 if kind == SceneActorKind::RectLight {
-                    changed |= number(ui, "Source Width", &mut light.width, 0.05..=100., 0.1, defaults.width);
-                    changed |= number(ui, "Source Height", &mut light.height, 0.05..=100., 0.1, defaults.height);
+                    changed |= number(ui, "Source Width", &mut light.width, 0.01..=10_000., 0.1, defaults.width);
+                    changed |= number(ui, "Source Height", &mut light.height, 0.01..=10_000., 0.1, defaults.height);
                 }
             }
             (SceneActor::HeightFog(fog), SceneActor::HeightFog(defaults)) => {
@@ -1639,7 +1633,7 @@ fn optional_number(
         }
         if let Some(v) = value.as_mut() {
             changed |= ui
-                .add(egui::DragValue::new(v).range(range.clone()).speed(speed))
+                .add(egui::DragValue::new(v).range(range.clone()).clamp_existing_to_range(false).speed(speed))
                 .changed()
                 | reset_value(ui, label, v, default);
         }
@@ -1647,25 +1641,24 @@ fn optional_number(
     changed
 }
 
-fn optional_bool(
-    ui: &mut egui::Ui,
-    label: &str,
-    value: &mut Option<bool>,
-    default: bool,
-) -> bool {
-    let mut changed = false;
-    let mut enabled = value.is_some();
-    ui.horizontal_wrapped(|ui| {
-        if ui.checkbox(&mut enabled, label).changed() {
-            *value = enabled.then_some(default);
-            changed = true;
-        }
-        if let Some(flag) = value.as_mut() {
-            changed |= ui.checkbox(flag, if *flag { "On" } else { "Off" }).changed()
-                | reset_value(ui, label, flag, default);
-        }
+fn optional_bool(ui: &mut egui::Ui, label: &str, value: &mut Option<bool>) -> bool {
+    let previous = *value;
+    ui.push_id(label, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(label);
+            for (state, text) in [(None, "Inherit"), (Some(true), "On"), (Some(false), "Off")] {
+                let response = ui.selectable_value(value, state, text);
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("post-choice", label, text)), response.rect));
+                response.on_hover_text(match state {
+                    None => "Use the underlying grade without an override.",
+                    Some(true) => "Force this setting on.",
+                    Some(false) => "Force this setting off.",
+                });
+            }
+        });
     });
-    changed
+    previous != *value
 }
 
 fn optional_color(
@@ -1707,25 +1700,29 @@ fn post_process_editor(
     post: &mut Option<crate::project::PostProcessSettings>,
 ) -> bool {
     let mut changed = false;
-    let mut enabled = post.is_some();
-    if ui
-        .checkbox(&mut enabled, "Override Post Processing")
-        .on_hover_text("Layer these overrides over the project display settings.")
-        .changed()
-    {
-        *post = enabled.then(Default::default);
+    let mut enabled = post.is_some_and(|p| !p.bypass);
+    let master = ui.checkbox(&mut enabled, "Override Post Processing")
+        .on_hover_text("Uncheck to bypass this layer without losing the settings. Clear deletes them.");
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("post-master-test"), master.rect));
+    if master.changed() {
+        post.get_or_insert_with(Default::default).bypass = !enabled;
         changed = true;
     }
     if let Some(settings) = post.as_mut() {
-        changed |= post_process_fields(ui, settings);
+        if settings.bypass {
+            ui.weak("Overrides bypassed. Re-enable to restore your settings.");
+        } else {
+            changed |= post_process_fields(ui, settings);
+            ui.small("Unchecked values inherit the underlying grade. Raw scene-linear output skips display effects.");
+        }
         ui.add_space(4.);
         if ui.button("Clear Post Overrides").clicked() {
             *post = None;
             changed = true;
         }
-        ui.small("Checked values override the project grade. Preview and movie export share the same evaluation.");
     } else {
-        ui.weak("Uses the project tone curve, exposure, bloom, vignette and grain.");
+        ui.weak("No overrides on this layer.");
     }
     changed
 }
@@ -1748,12 +1745,20 @@ fn post_process_fields(
         }
     });
     ui.ctx().data_mut(|d| d.insert_temp(search_id, query.clone()));
-    let q = query.trim().to_ascii_lowercase();
-    let matches = |labels: &[&str]| -> bool {
-        q.is_empty() || labels.iter().any(|l| l.to_ascii_lowercase().contains(&q))
+    let query = query.trim().to_ascii_lowercase();
+    let q = match query.as_str() {
+        "ssao" | "ambient occlusion" => "ao",
+        "ssgi" | "screen space gi" => "gi",
+        "screen space reflections" | "screen-space reflections" => "ssr",
+        "aces" | "filmic" | "tonemapping" => "tone mapper",
+        "white balance" => "temperature",
+        "wide bloom" => "convolution bloom",
+        other => other,
     };
-    let show = |label: &str| q.is_empty() || label.to_ascii_lowercase().contains(&q);
     let searching = !q.is_empty();
+    let has = |label: &str| label.to_ascii_lowercase().contains(q);
+    let matches = |labels: &[&str]| labels.iter().any(|l| has(l));
+    let mut found = false;
 
     let lens_labels = [
         "Lens", "Bloom Intensity", "Bloom Threshold", "Convolution Bloom",
@@ -1763,6 +1768,9 @@ fn post_process_fields(
         "Vignette", "Lens Distortion", "Sharpen",
     ];
     if matches(&lens_labels) {
+        found = true;
+        let show = |label: &str| has("Lens") || has(label);
+        let matches = |labels: &[&str]| labels.iter().any(|l| show(l));
         let mut header = egui::CollapsingHeader::new("Lens").default_open(true);
         if searching { header = header.open(Some(true)); }
         header.show(ui, |ui| {
@@ -1770,13 +1778,18 @@ fn post_process_fields(
                 ui.weak("Bloom");
                 if show("Bloom Intensity") { changed |= optional_number(ui, "Bloom Intensity", &mut post.bloom, 1., 0. ..=8., 0.01); }
                 if show("Bloom Threshold") { changed |= optional_number(ui, "Bloom Threshold", &mut post.bloom_threshold, 1., 0.01..=64., 0.05); }
-                if show("Convolution Bloom") { changed |= optional_bool(ui, "Convolution Bloom", &mut post.convolution_bloom, true); }
+                if show("Convolution Bloom") {
+                    changed |= optional_bool(ui, "Convolution Bloom", &mut post.convolution_bloom);
+                    ui.small("On adds a wider glow band. Set Bloom Intensity above zero to see it.");
+                }
             }
             if matches(&["Exposure", "Auto Exposure", "Auto Exposure Min EV", "Auto Exposure Max EV"]) {
                 ui.weak("Exposure");
                 if show("Auto Exposure") { changed |= optional_number(ui, "Auto Exposure", &mut post.auto_exposure, 0.5, 0. ..=1., 0.01); }
-                if show("Auto Exposure Min EV") { changed |= optional_number(ui, "Auto Exposure Min EV", &mut post.exposure_min_ev, -2., -8. ..=8., 0.1); }
-                if show("Auto Exposure Max EV") { changed |= optional_number(ui, "Auto Exposure Max EV", &mut post.exposure_max_ev, 2., -8. ..=8., 0.1); }
+                let max_ev = post.exposure_max_ev.unwrap_or(8.);
+                if show("Auto Exposure Min EV") { changed |= optional_number(ui, "Auto Exposure Min EV", &mut post.exposure_min_ev, (-2.0_f32).min(max_ev), -8. ..=max_ev, 0.1); }
+                let min_ev = post.exposure_min_ev.unwrap_or(-8.);
+                if show("Auto Exposure Max EV") { changed |= optional_number(ui, "Auto Exposure Max EV", &mut post.exposure_max_ev, 2.0_f32.max(min_ev), min_ev..=8., 0.1); }
             }
             if matches(&["Chromatic Aberration", "Chromatic Aberration Start"]) {
                 ui.weak("Chromatic Aberration");
@@ -1804,6 +1817,9 @@ fn post_process_fields(
         "Shadows Gain", "Midtones Gain", "Highlights Gain", "Tone Mapper", "Neutral LUT",
     ];
     if matches(&grading_labels) {
+        found = true;
+        let show = |label: &str| has("Color Grading") || has(label);
+        let matches = |labels: &[&str]| labels.iter().any(|l| show(l));
         let mut header = egui::CollapsingHeader::new("Color Grading").default_open(true);
         if searching { header = header.open(Some(true)); }
         header.show(ui, |ui| {
@@ -1855,20 +1871,27 @@ fn post_process_fields(
                             });
                     });
                 }
-                if show("Neutral LUT") { changed |= optional_bool(ui, "Neutral LUT", &mut post.neutral_lut, false); }
+                if show("Neutral LUT") {
+                    changed |= optional_bool(ui, "Neutral LUT", &mut post.neutral_lut);
+                    ui.small("On bypasses the project LUT and ACES transform. Choose Off to use ACES.");
+                }
             }
         });
     }
 
     let film_labels = ["Film", "Film Toe", "Film Shoulder", "Black Clip", "White Clip"];
     if matches(&film_labels) {
+        found = true;
+        let show = |label: &str| has("Film") || has(label);
         let mut header = egui::CollapsingHeader::new("Film").default_open(false);
         if searching { header = header.open(Some(true)); }
         header.show(ui, |ui| {
             if show("Film Toe") { changed |= optional_number(ui, "Film Toe", &mut post.film_toe, 0., -1. ..=4., 0.01); }
             if show("Film Shoulder") { changed |= optional_number(ui, "Film Shoulder", &mut post.film_shoulder, 0., -1. ..=4., 0.01); }
-            if show("Black Clip") { changed |= optional_number(ui, "Black Clip", &mut post.film_black_clip, 0., 0. ..=1., 0.005); }
-            if show("White Clip") { changed |= optional_number(ui, "White Clip", &mut post.film_white_clip, 1., 0. ..=4., 0.01); }
+            let black_limit = (post.film_white_clip.unwrap_or(4.) - 0.001).clamp(0., 1.);
+            if show("Black Clip") { changed |= optional_number(ui, "Black Clip", &mut post.film_black_clip, 0., 0. ..=black_limit, 0.005); }
+            let white_min = post.film_black_clip.unwrap_or(0.) + 0.001;
+            if show("White Clip") { changed |= optional_number(ui, "White Clip", &mut post.film_white_clip, 1.0_f32.max(white_min), white_min..=4., 0.01); }
         });
     }
 
@@ -1877,6 +1900,8 @@ fn post_process_fields(
         "Spotlight Bounce Reach (m)", "Spotlight Bounce Dense Sources", "Second Spotlight Bounce", "SSR", "SSR Max Roughness",
     ];
     if matches(&gi_ssr_labels) {
+        found = true;
+        let show = |label: &str| has("Global Illumination & Reflections") || has(label);
         let mut header = egui::CollapsingHeader::new("Global Illumination & Reflections").default_open(false);
         if searching { header = header.open(Some(true)); }
         header.show(ui, |ui| {
@@ -1889,9 +1914,13 @@ fn post_process_fields(
             if show("Spotlight Bounce Reach (m)") {
                 changed |= optional_number(ui, "Spotlight Bounce Reach (m)", &mut post.spot_bounce_reach, 8., 1. ..=32., 0.1);
             }
-            if show("Spotlight Bounce Full Resolution") { changed |= optional_bool(ui, "Spotlight Bounce Full Resolution", &mut post.spot_bounce_full_res, false); }
-            if show("Spotlight Bounce Dense Sources") { changed |= optional_bool(ui, "Spotlight Bounce Dense Sources", &mut post.spot_bounce_dense_sources, false); }
-            if show("Second Spotlight Bounce") { changed |= optional_bool(ui, "Second Spotlight Bounce", &mut post.spot_bounce_second, false); }
+            if show("Spotlight Bounce Full Resolution") { changed |= optional_bool(ui, "Spotlight Bounce Full Resolution", &mut post.spot_bounce_full_res); }
+            if show("Spotlight Bounce Dense Sources") { changed |= optional_bool(ui, "Spotlight Bounce Dense Sources", &mut post.spot_bounce_dense_sources); }
+            if show("Second Spotlight Bounce") { changed |= optional_bool(ui, "Second Spotlight Bounce", &mut post.spot_bounce_second); }
+            if show("Second Spotlight Bounce") || show("Spotlight Bounce Dense Sources")
+                || show("Spotlight Bounce Reach (m)") || show("Spotlight Bounce Full Resolution") {
+                ui.small("Bounce options require nonzero Spotlight Bounce, a shadow-casting spotlight and no room bake.");
+            }
             if show("SSR") { changed |= optional_number(ui, "SSR", &mut post.ssr, 0.5, 0. ..=1., 0.01); }
             if show("SSR Max Roughness") { changed |= optional_number(ui, "SSR Max Roughness", &mut post.ssr_max_roughness, 0.6, 0. ..=1., 0.01); }
         });
@@ -1899,6 +1928,8 @@ fn post_process_fields(
 
     let ao_labels = ["Ambient Occlusion", "AO Intensity", "AO Radius"];
     if matches(&ao_labels) {
+        found = true;
+        let show = |label: &str| has("Ambient Occlusion") || has(label);
         let mut header = egui::CollapsingHeader::new("Ambient Occlusion").default_open(false);
         if searching { header = header.open(Some(true)); }
         header.show(ui, |ui| {
@@ -1908,8 +1939,10 @@ fn post_process_fields(
         });
     }
 
-    let fx_labels = ["Rendering Features", "Film Grain", "Outline Intensity", "Pixelation (px at 1080p)"];
+    let fx_labels = ["Rendering Features & Stylization", "Film Grain", "Outline Intensity", "Pixelation (px at 1080p)"];
     if matches(&fx_labels) {
+        found = true;
+        let show = |label: &str| has("Rendering Features & Stylization") || has(label);
         let mut header = egui::CollapsingHeader::new("Rendering Features & Stylization").default_open(false);
         if searching { header = header.open(Some(true)); }
         header.show(ui, |ui| {
@@ -1919,6 +1952,9 @@ fn post_process_fields(
         });
     }
 
+    if !found {
+        ui.weak("No matching post settings. Clear the search or try another name.");
+    }
     changed
 }
 
@@ -1990,11 +2026,23 @@ fn live_shadow_control(ui: &mut egui::Ui, value: &mut Option<bool>) -> bool {
     previous != *value
 }
 
+fn light_temperature_control(ui: &mut egui::Ui, light: &mut crate::project::LightSettings) -> bool {
+    let before = light.temperature_kelvin;
+    let mut enabled = before.is_some();
+    if checkbox(ui, "Use Temperature", &mut enabled, false) {
+        light.temperature_kelvin = enabled.then_some(6500.);
+    }
+    if let Some(k) = &mut light.temperature_kelvin {
+        number(ui, "Temperature (K)", k, 1500. ..=20_000., 25., 6500.);
+    }
+    before != light.temperature_kelvin
+}
+
 fn shadow_optics_control(ui: &mut egui::Ui, light: &mut crate::project::LightSettings, directional: bool) -> bool {
     let mut source = light.shadow_source_size.unwrap_or(0.);
     let mut length = light.contact_shadow_length.unwrap_or(0.);
     let (label, max, speed) = if directional {
-        ("Shadow Source Angle (Â°)", 12., 0.1)
+        ("Shadow Source Angle (deg)", 12., 0.1)
     } else {
         ("Shadow Source Radius (m)", 1., 0.01)
     };
@@ -2003,4 +2051,46 @@ fn shadow_optics_control(ui: &mut egui::Ui, light: &mut crate::project::LightSet
     if source_changed { light.shadow_source_size = (source > 0.).then_some(source); }
     if length_changed { light.contact_shadow_length = (length > 0.).then_some(length); }
     source_changed || length_changed
+}
+
+#[test]
+fn post_panel_bypass_and_search_preserve_the_authored_layer() {
+    use crate::project::PostProcessSettings;
+    let ctx = egui::Context::default();
+    let master = egui::Id::new("post-master-test");
+    let mut post = Some(PostProcessSettings { bloom: Some(1.5), ..Default::default() });
+    let frame = |post: &mut Option<PostProcessSettings>, events, query: &str| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420., 780.))),
+            events, ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let search = ui.id().with("post-process-search");
+                ui.ctx().data_mut(|d| d.insert_temp(search, query.to_owned()));
+                post_process_editor(ui, post);
+            });
+        });
+    };
+    let click = |post: &mut Option<PostProcessSettings>, id, query: &str| {
+        for _ in 0..4 { frame(post, vec![], query); }
+        let rect = ctx.data(|d| d.get_temp::<egui::Rect>(id)).expect("control missing");
+        let pos = rect.center();
+        assert!(pos.x < 420. && pos.y < 780., "inaccessible control: {pos:?}");
+        for pressed in [true, false] {
+            frame(post, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button:egui::PointerButton::Primary, modifiers:egui::Modifiers::NONE,
+            }], query);
+        }
+    };
+    for (text, want) in [("On",Some(true)), ("Off",Some(false)), ("Inherit",None)] {
+        click(&mut post, egui::Id::new(("post-choice", "Convolution Bloom", text)), "wide bloom");
+        assert_eq!(post.unwrap().convolution_bloom, want);
+    }
+    click(&mut post, master, "lens");
+    assert!(post.unwrap().bypass);
+    click(&mut post, master, "lens");
+    assert!(!post.unwrap().bypass);
+    assert_eq!(post.unwrap().bloom, Some(1.5));
+    click(&mut post, egui::Id::new(("post-choice", "Spotlight Bounce Dense Sources", "On")), "reflections");
+    assert_eq!(post.unwrap().spot_bounce_dense_sources, Some(true));
 }

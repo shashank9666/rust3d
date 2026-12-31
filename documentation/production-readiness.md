@@ -1697,3 +1697,23 @@ absolute linear RGB change, mean / peak: Sponza 0.000321 / 0.00758,
 Playset 0.001437 / 2.01563. These are differences, not reference errors.
 Check the largest HDR changes in motion. The standard Linux suite passed
 428 tests, plus native divider, spatial gradient and editor reopen checks.
+
+### UI-03 / UI-04: control stability and verification
+
+- The Material Editor asks before discarding a changed draft. **Apply and
+  Close** updates the project in memory; save the project separately.
+  Mesh UV preview now includes emissive and ambient occlusion coordinates.
+- **Sequencer > Time View > Follow Playhead** recentres on jumps outside
+  the visible span. Paused manual pans remain in place. Changing the
+  display frame rate is undoable and keeps authored frame indices fixed.
+- [Post Effects and Light Mixer](rendering-and-export.md#comparing-effects-without-losing-settings):
+  the 45-field test isolates each override and checks camera and volume
+  routing plus bypass serialization. This is not a rendered-pixel test
+  of every setting or combination. Exposure, bloom, grading and selected
+  lighting paths have separate native checks.
+- Play Test and the standalone player use the same capped simulation
+  time for character movement and mission timers. The 10 fps test compares
+  walking and jumping against 120 Hz steps, including a long stall.
+
+Keep the wider accessibility, DPI, controller, backend and full option
+matrix checks open. These fixes do not certify every menu or input device.

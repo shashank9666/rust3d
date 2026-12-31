@@ -2325,7 +2325,9 @@ fn post_volume_tracks_camera_eye_visibility_and_timeline_in_preview_and_export()
     let SceneActor::Volume(mut settings) = app.project.actors[volume].scene.unwrap() else { unreachable!() };
     settings.size = Vec3::ONE;
     settings.unbound = false;
-    settings.post = Some(PostProcessSettings { saturation: Some(0.35), ..Default::default() });
+    settings.post = Some(PostProcessSettings {
+        saturation: Some(0.35), bloom: Some(1.5), convolution_bloom: Some(true), ..Default::default()
+    });
     app.project.actors[volume].scene = Some(SceneActor::Volume(settings));
     let mut moved = app.project.actors[volume].clone();
     app.project.sequence.key(volume, 0, Pose::capture(&moved))?;
@@ -2364,6 +2366,12 @@ fn post_volume_tracks_camera_eye_visibility_and_timeline_in_preview_and_export()
             .display_grade.saturation, expected, "animation preview", frame);
         let exported = super::sequencer::test_capture_post_grade(&mut app, &mut export, camera, frame)?;
         close(exported.saturation, expected, "movie capture", frame);
+        if frame == 0 && visible {
+            for grade in [app.gpu.display_grade, app.camera_inset.as_ref().unwrap().display_grade,
+                          app.animation_workspace.preview.as_ref().unwrap().display_grade, exported] {
+                assert_eq!((grade.bloom, grade.bloom_taps), (1.5, 24));
+            }
+        }
     }
     Ok(())
 }

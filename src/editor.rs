@@ -3418,12 +3418,12 @@ impl Editor {
                 let preview_dof = post_show.depth_of_field;
                 self.gpu.display_grade = if bloom_taps > 0 {
                     let grade = crate::project::resolve_post_grade(
-                        self.display_grade(),
+                        crate::viewport::DisplayGrade { bloom_taps, ..self.display_grade() },
                         camera_settings,
                         view_camera.ray_for(1., glam::Vec2::ZERO, config).0,
                         effects.iter().map(|&(_, actor, world)| (actor, world)),
                     );
-                    crate::viewport::DisplayGrade { bloom_taps, ..post_show.apply(grade) }
+                    post_show.apply(grade)
                 } else {
                     Default::default()
                 };
@@ -3616,13 +3616,12 @@ impl Editor {
                     let inset_view = lens_settings.view_config(config);
                     let mut inset_grade = if bloom_taps > 0 {
                         let grade = crate::project::resolve_post_grade(
-                            self.display_grade(),
+                            crate::viewport::DisplayGrade { bloom_taps, ..self.display_grade() },
                             Some(lens_settings),
                             camera.ray_for(1., glam::Vec2::ZERO, inset_view).0,
                             effects.iter().map(|&(_, actor, world)| (actor, world)),
                         );
-                        let grade = post_show.apply(grade);
-                        crate::viewport::DisplayGrade { bloom_taps, ..grade }
+                        post_show.apply(grade)
                     } else {
                         Default::default()
                     };

@@ -7,6 +7,13 @@ use rapier3d::parry::shape::{HeightFieldCellStatus, HeightFieldFlags};
 use rapier3d::prelude::*;
 
 const STEP: f32 = 1. / 120.;
+
+/// Movement, mission timers and noise must consume the same frame budget.
+/// At 10 FPS this permits twelve physics steps; longer stalls stay bounded.
+pub(crate) fn simulation_dt(dt: f32) -> f32 {
+    if dt.is_finite() { dt.clamp(0., 0.1) } else { 0. }
+}
+
 const WALK_SPEED: f32 = 4.5;
 const SPRINT_SPEED: f32 = 7.5;
 const GROUND_ACCELERATION: f32 = 28.;
@@ -271,7 +278,7 @@ impl PlaySession {
         }
         if !dt.is_finite() { return; }
         if jump { self.jump_buffer = JUMP_BUFFER_SECONDS; }
-        self.accumulator += dt.clamp(0., STEP * 8.);
+        self.accumulator += simulation_dt(dt);
         let (sin, cos) = self.yaw.sin_cos();
         let direction = (Vec3::new(cos, 0., -sin) * right - Vec3::new(sin, 0., cos) * forward)
             .clamp_length_max(1.);
@@ -458,6 +465,23 @@ mod tests {
         assert!((-WALK_SPEED..-4.0).contains(&a.position.z), "{:?}", a.position);
         a.reset();
         assert!(a.camera().eye().distance(Vec3::Y * EYE_HEIGHT) < 0.0001);
+    }
+
+    #[test]
+    fn slow_frames_preserve_walk_and_jump_distance_without_unbounded_catchup() {
+        let mut reference = session(vec![]);
+        let mut slow = session(vec![]);
+        let mut stalled = session(vec![]);
+        for frame in 0..10 {
+            let jump = frame == 3;
+            for step in 0..12 {
+                reference.tick(STEP, 0., 1., glam::Vec2::ZERO, jump && step == 0, false);
+            }
+            slow.tick(0.1, 0., 1., glam::Vec2::ZERO, jump, false);
+            stalled.tick(2., 0., 1., glam::Vec2::ZERO, jump, false);
+            assert!(reference.feet().distance(slow.feet()) < 0.0001);
+            assert_eq!(slow.feet(), stalled.feet());
+        }
     }
 
     #[test]

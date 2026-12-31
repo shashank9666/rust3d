@@ -290,10 +290,10 @@ impl Editor {
         let bloom_taps = performance.bloom_taps();
         let mut grade = if bloom_taps > 0 {
             let grade = crate::project::resolve_post_grade(
-                self.display_grade(), camera_settings, eye,
+                crate::viewport::DisplayGrade { bloom_taps, ..self.display_grade() }, camera_settings, eye,
                 self.project.actors.iter().zip(transforms.iter().copied()).filter(|(actor, _)| actor.visible),
             );
-            crate::viewport::DisplayGrade { bloom_taps, ..post_show.apply(grade) }
+            post_show.apply(grade)
         } else {
             crate::viewport::DisplayGrade::default()
         };

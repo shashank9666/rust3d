@@ -7,6 +7,18 @@ pub(super) use movie::MovieUi;
 pub(in crate::editor) use movie::test_capture_post_grade;
 pub(crate) use movie::run_headless_mrq;
 
+// Keep manual pans intact while paused. A jump or playback crossing an
+// edge recentres the playhead without changing the zoom or authored frames.
+fn timeline_window(saved: Option<(u32, u32)>, last: u32, follow: Option<u32>) -> (u32, u32) {
+    let Some((start, span)) = saved else { return (0, last) };
+    let span = span.clamp(1, last);
+    let start = start.min(last - span);
+    if let Some(frame) = follow.filter(|f| !(start..=start + span).contains(f)) {
+        return (frame.saturating_sub(span / 2).min(last - span), span);
+    }
+    (start, span)
+}
+
 fn compact_track_label(actor: &str, lane: &str) -> String {
     format!("{} / {lane}", truncate(actor, 10))
 }
@@ -1866,7 +1878,7 @@ impl Editor {
         menu.on_hover_text("Set the total number of frames in this sequence");
     }
 
-    fn timeline_view_menu(&self, ui: &mut egui::Ui, range: &mut (u32, u32)) {
+    fn timeline_view_menu(&self, ui: &mut egui::Ui, range: &mut (u32, u32), follow: &mut bool) {
         let last = self.project.sequence.last_frame();
         let playhead = self.transport.frame();
         let fps = self.project.sequence.fps;
@@ -1887,6 +1899,8 @@ impl Editor {
                     ui.close_menu();
                 }
             }
+            ui.checkbox(follow, "Follow Playhead")
+                .on_hover_text("Pan a zoomed timeline when playback or a jump moves outside the visible range.");
             ui.add_enabled(range.1 < last, egui::DragValue::new(&mut range.0)
                 .range(0..=last - range.1).prefix("First visible frame "));
         }).response;
@@ -1910,10 +1924,11 @@ impl Editor {
         let selected = self.selected_actor;
         let timeline_id = ui.id().with("timeline-visible-range");
         let last_frame = self.project.sequence.last_frame();
-        let mut range = ui.ctx().data(|d| d.get_temp::<Option<(u32, u32)>>(timeline_id))
-            .flatten().unwrap_or((0, last_frame));
-        range.1 = range.1.clamp(1, last_frame);
-        range.0 = range.0.min(last_frame - range.1);
+        let (saved, previous_frame, mut follow) = ui.ctx().data(|d| {
+            d.get_temp::<(Option<(u32, u32)>, u32, bool)>(timeline_id)
+        }).unwrap_or((None, frame, true));
+        let mut range = timeline_window(saved, last_frame,
+            (follow && frame != previous_frame).then_some(frame));
         let bound = selected.is_some_and(|i| self.project.sequence.tracks.contains_key(&i));
         ui.horizontal(|ui| {
             glyph(ui, Icon::Scene, 14., DIM);
@@ -1942,24 +1957,31 @@ impl Editor {
                 {
                     self.toggle_sequencer();
                 }
-                ui.menu_button(format!("{fps} fps"), |ui| {
+                let fps_menu = ui.menu_button(format!("{fps} fps"), |ui| {
                     for rate in RATES {
-                        if ui
-                            .selectable_label(fps == rate, format!("{rate} fps"))
-                            .clicked()
-                        {
-                            self.project.sequence.fps = rate;
-                            self.dirty |= rate != fps;
+                        let option = ui.selectable_label(fps == rate, format!("{rate} fps"));
+                        #[cfg(test)]
+                        if rate == 60 {
+                            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-seq-rate-60"), option.rect));
+                        }
+                        if option.clicked() {
+                            if rate != fps {
+                                let before = self.history_snapshot();
+                                self.project.sequence.fps = rate;
+                                self.dirty = true;
+                                self.record_edit("Sequence Frame Rate", before);
+                            }
                             ui.close_menu();
                         }
                     }
-                })
-                .response
-                .on_hover_text("Display rate");
+                }).response;
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-seq-rate-menu"), fps_menu.rect));
+                fps_menu.on_hover_text("Change playback rate while keeping key and cut frame numbers fixed.");
                 self.movie_button(ui);
                 self.shot_edit_button(ui);
                 self.sequence_duration_menu(ui);
-                self.timeline_view_menu(ui, &mut range);
+                self.timeline_view_menu(ui, &mut range, &mut follow);
                 if !self.animation_workspace.detached {
                     let undock = ui
                         .small_button("Undock")
@@ -2195,11 +2217,13 @@ impl Editor {
             });
         });
 
+        // Duration can change in the toolbar above. A fitted timeline should
+        // stay fitted when it grows, not become an accidental partial zoom.
+        let zoomed = (range != (0, last_frame)).then_some(range);
         let last_frame = self.project.sequence.last_frame();
-        range.1 = range.1.min(last_frame);
-        range.0 = range.0.min(last_frame - range.1);
-        let zoomed = range != (0, last_frame);
-        ui.ctx().data_mut(|d| d.insert_temp(timeline_id, zoomed.then_some(range)));
+        range = timeline_window(zoomed, last_frame, None);
+        let saved = (range != (0, last_frame)).then_some(range);
+        ui.ctx().data_mut(|d| d.insert_temp(timeline_id, (saved, frame, follow)));
         let track_width = (ui.available_width() * 0.26).clamp(130., 218.);
         let (ruler, _) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.), Sense::hover());
@@ -3568,6 +3592,18 @@ mod edit_navigation_tests {
     use super::*;
 
     #[test]
+    fn timeline_window_respects_manual_pans_and_reveals_jumps() {
+        let zoom = Some((100, 24));
+        assert_eq!(timeline_window(None, 1439, Some(700)), (0, 1439));
+        assert_eq!(timeline_window(zoom, 239, None), (100, 24));
+        assert_eq!(timeline_window(zoom, 239, Some(124)), (100, 24));
+        assert_eq!(timeline_window(zoom, 239, Some(125)), (113, 24));
+        assert_eq!(timeline_window(zoom, 239, Some(239)), (215, 24));
+        assert_eq!(timeline_window(zoom, 239, Some(0)), (0, 24));
+        assert_eq!(timeline_window(zoom, 1, None), (0, 1));
+    }
+
+    #[test]
     fn edit_neighbors_include_face_right_hand_and_rail_without_transform_tracks() -> anyhow::Result<()> {
         use crate::project::SceneActorKind;
         let dir = tempfile::tempdir()?;
@@ -3654,6 +3690,23 @@ mod edit_navigation_tests {
         assert_eq!(editor.transport.frame(), 12);
         assert!(editor.project.sequence.tracks.is_empty());
         assert!(editor.selected_actor.is_none());
+
+        click(&mut editor, "test-time-view-menu");
+        click(&mut editor, "test-time-view-1s");
+        click(&mut editor, "test-seq-next-edit");
+        assert_eq!(editor.transport.frame(), 28);
+        let range = ctx.data(|d| d.get_temp::<(u32, u32)>(egui::Id::new("test-time-view-range")));
+        assert_eq!(range, Some((16, 24)));
+        click(&mut editor, "test-seq-rate-menu");
+        click(&mut editor, "test-seq-rate-60");
+        assert_eq!(editor.project.sequence.fps, 60);
+        assert_eq!(editor.project.sequence.cut_at(28), Some(camera));
+        editor.run_command(&ctx, crate::editor::commands::Action::Undo);
+        assert_eq!(editor.project.sequence.fps, 24);
+        editor.run_command(&ctx, crate::editor::commands::Action::Redo);
+        assert_eq!(editor.project.sequence.fps, 60);
+        assert!(editor.save());
+        assert_eq!(Project::open_existing(dir.path())?.sequence.fps, 60);
         Ok(())
     }
 }

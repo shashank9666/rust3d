@@ -240,7 +240,7 @@ impl Run {
             Phase::Outro => (&self.course.outro, Phase::Complete),
             _ => return,
         };
-        self.time += if dt.is_finite() { dt.clamp(0., 0.1) } else { 0. };
+        self.time += crate::gameplay::simulation_dt(dt);
         if skip || self.time >= shots.iter().map(|shot| shot.seconds).sum::<f32>() {
             self.phase = next;
         }
@@ -310,7 +310,7 @@ impl Run {
             if feet.distance(self.course.goal) <= self.course.goal_radius { self.finish(); }
             return;
         };
-        let dt = if dt.is_finite() { dt.clamp(0., 0.1) } else { 0. };
+        let dt = crate::gameplay::simulation_dt(dt);
         if let Some(left) = &mut self.time_left {
             // Count focused simulation time, not wall-clock time across a
             // suspended window or renderer stall.

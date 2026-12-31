@@ -297,6 +297,31 @@ and their evaluated transforms. A hidden volume does not apply; an unbound
 volume does not require the camera to enter its box. The Post Effects panel
 calls out when the selected volume has no influence in the viewport.
 
+### Comparing effects without losing settings
+
+- In **Post Effects**, select the camera or volume first. Uncheck
+  **Override Post Processing** to bypass that layer. Its values survive
+  save/reopen and return when re-enabled. This also mutes keyed effects
+  on that camera while bypassed. **Clear Post Overrides** removes the
+  static settings, not the animation tracks. An older editor may not
+  read a saved bypass flag; re-enable the layer before saving for it.
+- For switches, **Inherit** uses the underlying grade. **Off** explicitly
+  overrides it. A volume changes switches above 50% influence. Numeric
+  fields still blend continuously. The order is project, camera, then
+  volumes in ascending priority.
+- **Convolution Bloom** controls Rust3D's wide third glow band, not a
+  custom convolution kernel. Set Bloom Intensity above zero. **On** opts
+  into the 24-tap tier, **Off** caps it at 16. Low viewport quality still
+  disables the grade, and Show flags only affect preview.
+- Search for **AO**, **SSGI**, **SSR**, **ACES**, **Color Grading** or
+  **Reflections** to reach the corresponding controls. Auto Exposure
+  bounds are in EV; a single override that crosses the inherited endpoint
+  pins the range to your chosen value.
+- **Light Mixer** offers **Auto / On / Off** for the directional and
+  spot shadow maps. Auto follows the atmosphere sun. Point, sky and
+  rectangle lights have no live shadow map here. A request for **On**
+  does not add a second map of the same type.
+
 ### Shadowed spotlight fog
 
 In a perspective shot, select an **Exponential Height Fog** actor and open

@@ -372,6 +372,9 @@ pub enum ToneMapper {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PostProcessSettings {
+    /// Temporarily bypass the layer without deleting its authored overrides.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bypass: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contrast: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -563,6 +566,7 @@ impl PostProcessSettings {
     /// Turning bloom on from a camera enables the default filter band budget;
     /// the project taps are kept when bloom is already active.
     pub(crate) fn apply(self, mut grade: crate::viewport::DisplayGrade) -> crate::viewport::DisplayGrade {
+        if self.bypass { return grade; }
         if let Some(v) = self.contrast { grade.contrast = v; }
         if let Some(v) = self.saturation { grade.saturation = v; }
         if let Some(v) = self.vignette { grade.vignette = v; }
@@ -587,8 +591,10 @@ impl PostProcessSettings {
         if let Some(v) = self.color_wheel_gamma { grade.wheel_gamma = v; }
         if let Some(v) = self.neutral_lut { grade.neutral_lut = v; }
         if let Some(v) = self.auto_exposure { grade.auto_exposure = v; }
-        if let Some(true) = self.convolution_bloom {
-            if grade.bloom > 0.0 { grade.bloom_taps = grade.bloom_taps.max(24); }
+        // The existing convolution option selects the widest bloom band.
+        // Respect explicit Off as well as On, including on Cinematic previews.
+        if let Some(wide) = self.convolution_bloom {
+            grade.bloom_taps = if wide { 24 } else { grade.bloom_taps.min(16) };
         }
         if let Some(v) = self.ssr { grade.ssr = v; }
         if let Some(v) = self.ssr_max_roughness { grade.ssr_max_roughness = v; }
@@ -603,6 +609,15 @@ impl PostProcessSettings {
         if let Some(v) = self.spot_bounce_second {grade.spot_bounce_second=v;}
         if let Some(v) = self.exposure_min_ev { grade.exposure_min_ev = v; }
         if let Some(v) = self.exposure_max_ev { grade.exposure_max_ev = v; }
+        // A single overridden endpoint may cross the inherited one. Keep
+        // the authored endpoint, and never send reversed clamp bounds to WGSL.
+        if grade.exposure_min_ev > grade.exposure_max_ev {
+            match (self.exposure_min_ev, self.exposure_max_ev) {
+                (Some(_), None) => grade.exposure_max_ev = grade.exposure_min_ev,
+                (None, Some(_)) => grade.exposure_min_ev = grade.exposure_max_ev,
+                _ => std::mem::swap(&mut grade.exposure_min_ev, &mut grade.exposure_max_ev),
+            }
+        }
         if let Some(v) = self.chromatic_aberration_start { grade.chromatic_aberration_start = v; }
         if let Some(v) = self.lens_dirt { grade.lens_dirt = v; }
         if let Some(v) = self.pixelation { grade.pixelation = v; }
@@ -627,6 +642,7 @@ impl PostProcessSettings {
     /// Apply these overrides to `grade` and keep `weight` of the difference.
     /// Shared by post-process volumes in preview and movie export.
     pub(crate) fn blend_into(self, grade: &mut crate::viewport::DisplayGrade, weight: f32) {
+        if self.bypass { return; }
         let target = self.apply(*grade);
         let t = weight.clamp(0.0, 1.0);
         grade.contrast += (target.contrast - grade.contrast) * t;
@@ -634,6 +650,11 @@ impl PostProcessSettings {
         grade.vignette += (target.vignette - grade.vignette) * t;
         grade.film_grain += (target.film_grain - grade.film_grain) * t;
         grade.bloom += (target.bloom - grade.bloom) * t;
+        if t > 0.5 {
+            grade.bloom_taps = target.bloom_taps;
+        } else if grade.bloom > 0. && grade.bloom_taps == 0 && t > 0. {
+            grade.bloom_taps = 16;
+        }
         grade.bloom_threshold += (target.bloom_threshold - grade.bloom_threshold) * t;
         grade.lens_flare += (target.lens_flare - grade.lens_flare) * t;
         grade.lens_flare_threshold +=
@@ -4425,4 +4446,70 @@ fn orbit_view_from_transform_pilots_any_actor_pose() {
     let expected_forward = tf.transform_vector3(-Vec3::Z).normalize();
     assert!(eye.abs_diff_eq(Vec3::new(4.0, 2.5, -3.0), 1e-4));
     assert!(forward.abs_diff_eq(expected_forward, 1e-4));
+}
+
+// Each listed field must survive the project format, change the camera
+// grade and produce the same result through a fully weighted volume.
+// This tests control routing, not pixel parity between render backends.
+#[test]
+fn all_post_controls_route_through_cameras_and_volumes() {
+    use crate::viewport::DisplayGrade;
+    let authored = PostProcessSettings {
+        bypass: false,
+        contrast: Some(2.), saturation: Some(2.), vignette: Some(0.5), film_grain: Some(0.5),
+        bloom: Some(0.75), bloom_threshold: Some(2.), lens_flare: Some(0.5), lens_flare_threshold: Some(3.),
+        chromatic_aberration: Some(0.5), temperature: Some(0.5), tint: Some(0.5), gamma: Some(2.),
+        sharpen: Some(0.5), lens_distortion: Some(0.5), color_lift: Some([0.5,0.,0.]),
+        color_gain: Some([1.,1.5,1.]), color_wheel_gamma: Some(2.), neutral_lut: Some(true),
+        auto_exposure: Some(0.5), convolution_bloom: Some(true), ssr: Some(0.5), ssr_max_roughness: Some(0.75),
+        ao_radius: Some(1.), ao_intensity: Some(1.), film_toe: Some(0.5), film_shoulder: Some(0.5),
+        film_black_clip: Some(0.25), film_white_clip: Some(2.), shadows_gain: Some([1.,2.,1.]),
+        midtones_gain: Some([2.,1.,1.]), highlights_gain: Some([1.,1.,2.]), tone_mapper: Some(ToneMapper::Aces),
+        gi: Some(0.5), gi_radius: Some(16.), spot_bounce: Some(0.5), spot_bounce_reach: Some(16.),
+        spot_bounce_full_res: Some(true), spot_bounce_dense_sources: Some(true),
+        spot_bounce_second: Some(true), exposure_min_ev: Some(-3.), exposure_max_ev: Some(3.),
+        chromatic_aberration_start: Some(0.5), lens_dirt: Some(1.), pixelation: Some(4.), outline: Some(0.5)
+    };
+    let values = serde_json::to_value(authored).unwrap();
+    let fields = values.as_object().unwrap();
+    assert_eq!(fields.len(), 45);
+    for (key, value) in fields {
+        let post: PostProcessSettings = serde_json::from_value(serde_json::json!({(key):value})).unwrap();
+        assert!(post.valid() && !post.is_empty(), "{key}");
+        let base = DisplayGrade::default();
+        let camera = post.apply(base);
+        assert_ne!(base, camera, "{key} did not reach the camera");
+        let mut volume = base;
+        post.blend_into(&mut volume, 1.);
+        assert_eq!(camera, volume, "volume mismatch: {key}");
+        let muted = PostProcessSettings { bypass: true, ..post };
+        let mut restored: PostProcessSettings = serde_json::from_slice(&serde_json::to_vec(&muted).unwrap()).unwrap();
+        assert_eq!(restored.apply(base), base);
+        restored.blend_into(&mut volume, 0.75);
+        assert_eq!(volume, camera);
+        restored.bypass = false;
+        assert_eq!(restored, post);
+        assert!(serde_json::to_value(restored).unwrap().get("bypass").is_none());
+    }
+}
+
+#[test]
+fn post_override_limits_and_explicit_bloom_off() {
+    use crate::viewport::DisplayGrade;
+    let base = DisplayGrade { bloom: 1., bloom_taps: 24, ..Default::default() };
+    let mut layer = PostProcessSettings {
+        convolution_bloom: Some(false), exposure_min_ev: Some(4.), ..Default::default()
+    };
+    let g = layer.apply(base);
+    assert_eq!((g.exposure_min_ev, g.exposure_max_ev, g.bloom_taps), (4., 4., 16));
+    layer.exposure_min_ev = None;
+    layer.exposure_max_ev = Some(-5.);
+    let g = layer.apply(base);
+    assert_eq!((g.exposure_min_ev, g.exposure_max_ev), (-5., -5.));
+    let mut partial = base;
+    layer.blend_into(&mut partial, 0.25);
+    assert_eq!(partial.bloom_taps, 24);
+    assert!(partial.exposure_min_ev <= partial.exposure_max_ev);
+    layer.blend_into(&mut partial, 0.75);
+    assert_eq!(partial.bloom_taps, 16);
 }

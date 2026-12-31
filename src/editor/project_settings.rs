@@ -945,6 +945,9 @@ fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
                     "GI Radius (px)",
                     "Spotlight Bounce (Experimental)",
                     "Spotlight Bounce Full Resolution",
+                    "Spotlight Bounce Reach (m)",
+                    "Second Spotlight Bounce",
+                    "Spotlight Bounce Dense Sources",
                     "Lens Dirt (uses bloom)",
                     "Outline Intensity",
                     "Color LUT (.cube)"
@@ -994,13 +997,13 @@ fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
                     field!(
                         ui, "Default Postprocessing", "Auto Exposure Min EV", "exposure_min_ev",
                         |ui: &mut egui::Ui| {
-                            ui.add(egui::DragValue::new(&mut v.exposure_min_ev).range(-8. ..=8.).speed(0.01));
+                            ui.add(egui::DragValue::new(&mut v.exposure_min_ev).range(-8. ..=v.exposure_max_ev).speed(0.01));
                         }
                     );
                     field!(
                         ui, "Default Postprocessing", "Auto Exposure Max EV", "exposure_max_ev",
                         |ui: &mut egui::Ui| {
-                            ui.add(egui::DragValue::new(&mut v.exposure_max_ev).range(-8. ..=8.).speed(0.01));
+                            ui.add(egui::DragValue::new(&mut v.exposure_max_ev).range(v.exposure_min_ev..=8.).speed(0.01));
                         }
                     );
                     field!(

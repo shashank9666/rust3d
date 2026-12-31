@@ -1,7 +1,7 @@
 use super::{cube::Cube, validate_bounds, Bounds, Probe, ProbeSet, EDGE, HIGH_EDGE};
 use crate::{
     light_bake::Fingerprint,
-    mesh::{Material, Mesh, TexCoords, TextureMap, Wrap},
+    mesh::{Material, Mesh, TexCoords},
     project::SceneActor,
 };
 use anyhow::{ensure, Result};
@@ -164,7 +164,7 @@ impl Face<'_> {
         let [r, g, b, a] = m
             .base_color_texture
             .as_ref()
-            .map_or([1.; 4], |map| texture(map, uv(|v| v.base)));
+            .map_or([1.; 4], |map| room_texture::color(map, uv(|v| v.base)));
         if m.alpha_cutoff.is_some_and(|cut| tint[3] * a < cut) {
             return None;
         }
@@ -173,7 +173,7 @@ impl Face<'_> {
         let [r, g, b, _] = m
             .emissive_texture
             .as_ref()
-            .map_or([1.; 4], |map| texture(map, uv(|v| v.emissive)));
+            .map_or([1.; 4], |map| room_texture::color(map, uv(|v| v.emissive)));
         let glow = Vec3::new(r, g, b) * Vec3::from_array(m.emissive);
         if m.unlit {
             Some((Vec3::ZERO, glow + base))
@@ -183,7 +183,7 @@ impl Face<'_> {
             let mut metal = m.metallic;
             if metal != 0. {
                 if let Some(map) = &m.metal_rough_texture {
-                    metal *= f32::from(texel(map, uv(|v| v.metal_rough))[2]) / 255.;
+                    metal *= room_texture::metalness(map, uv(|v| v.metal_rough));
                 }
             }
             Some((base * (1. - metal.clamp(0., 1.)), glow))
@@ -191,42 +191,8 @@ impl Face<'_> {
     }
 }
 
-fn texel(map: &TextureMap, uv: Vec2) -> [u8; 4] {
-    let img = &map.image;
-    if img.width == 0 || img.height == 0 || !uv.is_finite() {
-        return [255; 4];
-    }
-    let index = |f: f32, n: u32, mode: Wrap| {
-        let p = (f * n as f32).floor() as i64;
-        let n = i64::from(n);
-        (match mode {
-            Wrap::Clamp => p.clamp(0, n - 1),
-            Wrap::Repeat => p.rem_euclid(n),
-            Wrap::Mirror => {
-                let i = p.rem_euclid(2 * n);
-                i.min(2 * n - 1 - i)
-            }
-        }) as usize
-    };
-    let x = index(uv.x, img.width, map.wrap_u);
-    let y = index(uv.y, img.height, map.wrap_v);
-    let at = 4 * (y * img.width as usize + x);
-    img.rgba.get(at..at + 4).and_then(|v| v.try_into().ok()).unwrap_or([255; 4])
-}
-
-fn texture(map: &TextureMap, uv: Vec2) -> [f32; 4] {
-    let rgba = texel(map, uv);
-    std::array::from_fn(|i| {
-        let x = f32::from(rgba[i]) / 255.;
-        if i == 3 {
-            x
-        } else if x <= 0.04045 {
-            x / 12.92
-        } else {
-            ((x + 0.055) / 1.055).powf(2.4)
-        }
-    })
-}
+#[path = "room_texture.rs"]
+mod room_texture;
 
 struct Node {
     min: Vec3,
@@ -1207,7 +1173,7 @@ fn spatial_visibility_masks_do_not_pass_through_an_opaque_divider() {
 
 #[test]
 fn diffuse_transport_uses_linear_metallic_blue_and_its_own_coordinates() -> Result<()> {
-    use crate::mesh::ImportedImage;
+    use crate::mesh::{ImportedImage, TextureMap, Wrap};
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("fixtures/import/material-panels.glb");
     let mut m = crate::import::load(&path)?.materials.remove(0);

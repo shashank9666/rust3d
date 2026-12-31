@@ -177,8 +177,9 @@ fn native_classroom_motion_capture() -> Result<()> {
         spot_inner_cone_deg: None,
         ..light_settings
     });
+    let filter_audit = std::env::var_os("RUST3D_ROOM_FILTER_AUDIT").is_some();
     let local_audit = std::env::var_os("RUST3D_LOCAL_BOUNCE_AUDIT").is_some();
-    if local_audit || std::env::var_os("RUST3D_SKY_VISIBILITY").is_some() {
+    if filter_audit || local_audit || std::env::var_os("RUST3D_SKY_VISIBILITY").is_some() {
         use crate::room_light::{bake_spatial, local_comparison, sky_comparison, Bounds, Light, MeshInput};
         let room = setup.room_bake.as_ref().context("supply room bounds")?;
         ensure!(!room.spatial_diffuse, "use a single probe");
@@ -190,11 +191,11 @@ fn native_classroom_motion_capture() -> Result<()> {
         let size = [setup.width,setup.height];
         let mut staging = None;
         let mut lights = Vec::new();
-        let variants: &[&str] = if local_audit {
+        let variants: &[&str] = if local_audit || filter_audit {
             ensure!(room.sky_strength == 0., "isolate local transport with baked sky off");
             lights.push(Light::from_actor(spot, pose).context("need a bakeable spotlight")?);
             viewport.set_scene_effects([(&spot, pose), (&sky, Mat4::IDENTITY)]);
-            &["fixed", "tiled", "guided", "reference"]
+            if filter_audit { &["nearest", "guided"] } else { &["fixed", "tiled", "guided", "reference"] }
         } else {
             ensure!(room.sky_strength > 0., "use a lit sky");
             viewport.set_scene_effects([(&sky,Mat4::IDENTITY)]);
@@ -202,7 +203,19 @@ fn native_classroom_motion_capture() -> Result<()> {
         };
         for &name in variants {
             let now = Instant::now();
-            let probes = if !local_audit {
+            let probes = if name == "nearest" {
+                // Only the CPU bake sees the old filtering behaviour. The
+                // visible mesh and all its GPU samplers remain unchanged.
+                let mut prior = model.clone();
+                for m in &mut prior.materials {
+                    for map in [&mut m.base_color_texture, &mut m.emissive_texture,
+                                &mut m.metal_rough_texture].into_iter().flatten() {
+                        map.mag_linear = false;
+                    }
+                }
+                let old = [MeshInput { mesh:&prior, world:Mat4::IDENTITY, tint:Vec3::ONE }];
+                bake_spatial(&[bounds],&old,&lights,&[],&[],&[],&[],&[])?
+            } else if !local_audit && !filter_audit {
                 // Keep local/emissive transport fixed in the historical sky audit.
                 sky_comparison(bounds,&inputs,color,name)?
             } else if name == "guided" {

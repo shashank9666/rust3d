@@ -231,6 +231,20 @@ impl Editor {
                 if !m.alpha_blend && Vec3::from_array(m.emissive).max_element() > 1. {
                     hash.integer(0x454d_4954_4d49_5331);
                 }
+                // Level-zero filtering changes the derived cache only for
+                // relevant linear samplers. Retain all-nearest cache keys.
+                if !m.alpha_blend {
+                    let filters = [
+                        m.base_color_texture.as_ref(),
+                        m.emissive_texture.as_ref(),
+                        m.metal_rough_texture.as_ref().filter(|_| !m.unlit && m.metallic != 0.),
+                    ];
+                    for (slot, map) in filters.into_iter().enumerate() {
+                        if map.is_some_and(|map| map.mag_linear && map.image.width.max(map.image.height) > 1) {
+                            hash.integer(0x4649_4c54_4552_3100 + slot as u64);
+                        }
+                    }
+                }
                 // Only invalidate older scalar-only bakes that can use the map.
                 if !m.alpha_blend && !m.unlit && m.metallic != 0. && m.metal_rough_texture.is_some() {
                     hash.integer(0x4d52_5f42_4c55_4531);

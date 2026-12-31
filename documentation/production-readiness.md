@@ -1557,3 +1557,27 @@ on large dark triangles and deeper paths can still be undersampled.
 
 References: [Epic's emissive lighting discussion](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-global-illumination-and-reflections-in-unreal-engine)
 and [PBRT's multiple importance sampling discussion](https://pbr-book.org/4ed/Monte_Carlo_Integration/Improving_Efficiency).
+
+### RN-03: filter material textures at baked room hits
+
+Room lighting used one nearest texel even when the visible material
+requested smooth magnification. The CPU baker now follows the point
+sample's level-zero magnification mode: interpolate four neighbouring
+texels for linear filtering, address each tap with the correct axis
+wrap and retain the nearest path for nearest samplers. Base and emission
+RGB decode through the engine's sRGB conversion before interpolation;
+alpha coverage and metallic blue stay linear. Cutout visibility uses
+that same filtered alpha. Only affected materials mark old room caches
+for rebuilding. The viewport shader, emission strength and exposure are
+unchanged. No mip-level estimation, anisotropy or screen derivatives
+are implied for these CPU rays.
+
+[Native verification](../tools/environment-lighting/README.md#room-texture-filtering)
+on Mesa llvmpipe Vulkan: in 15 controlled mip-zero UV cases across clamp,
+repeat and mirror, the largest absolute linear RGB mismatch to an unlit
+GPU material fell from 0.5 to 0.0006923 or less. The two-pose Playset
+A/B changed 13,264 of 115,200 pixels at 320×180, with mean absolute
+linear RGB change 0.00001614. Sponza has no maps and all three images
+were byte-identical. Both scenes reproduced the opening pose exactly.
+These are checks of sampling consistency, not scene-wide accuracy
+or a visual score. No Windows hardware or performance claim.

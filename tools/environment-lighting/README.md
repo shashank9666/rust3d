@@ -497,7 +497,7 @@ for folder in ("local-playset", "mapped-playset"):
 
 The historical `local-bounce-results.json` used scalar-only metalness.
 See [the material-aware results](metallic-bounce-results.json) for the
-new baseline. Both tests use nearest texels in the CPU baker, not the
+new baseline. Those historical tests used nearest texels in the CPU baker, not the
 viewport's derivative-based filtering. The controlled material test
 `diffuse_transport_uses_linear_metallic_blue_and_its_own_coordinates`
 also checks partial metals and untextured fallback without relying on
@@ -522,3 +522,25 @@ counts. The independent analytic tests use an unobstructed square of
 half-width h one unit above a parallel receiver, with exact normalized
 irradiance 4t atan(t)/π where t = h / sqrt(1 + h²). They also test a
 solid blocker, alpha rejection, the wrong hemisphere and the room limit.
+
+## Room texture filtering
+
+Use the inputs and settings in [Local diffuse bounce sampling](#local-diffuse-bounce-sampling),
+but unset the other RUST3D audit flags and enable `RUST3D_ROOM_FILTER_AUDIT=1`
+instead. The CPU-only comparison copy disables magnification filtering on
+base colour, metallic-roughness and emission textures. Both captures use
+the same unmodified GPU mesh, current guided emitter sampling, room
+bounds, spotlight, camera and exposure. Use a fresh output directory.
+
+    RUST3D_ROOM_FILTER_AUDIT=1 cargo test --locked native_classroom_motion_capture -- --ignored --nocapture --test-threads=1
+    cargo test --locked native_baker_matches_unlit_viewport_samples -- --ignored --nocapture --test-threads=1
+
+Compare `0000-nearest.rgba16f` with `0000-guided.rgba16f` and repeat
+for frame 1. Frame 2 must match the opening pose for each method. Sponza
+(no textures) should be byte-identical across methods. Playset should
+change because the authored textures use linear magnification. Frame
+differences alone do not establish improved accuracy: the second test
+uses the native unlit GPU material as an independent check on 15 UV and
+address-mode cases at mip zero. Compare the centre pixel before display
+grading. Tests for packed blue, cutout alpha and emissive RGB run in
+the ordinary Rust suite.

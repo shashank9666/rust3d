@@ -354,6 +354,39 @@ fn two_room_native_bounce_and_rough_reflection() -> Result<()> {
         exterior > 10 && margin <= 1 && interior <= 1,
         "probe tolerance did not retain the local/exterior split"
     );
+    if view.hardware_msaa_supported() {
+        // The card ends exactly at the room boundary. Centre the camera
+        // just outside it, so the middle pixel covers the card but its
+        // centre would see the exterior. A black backing isolates the edge.
+        let size = [97, 65];
+        let mut eye = OrbitCamera { target: plane, distance: 1.8, ..cam };
+        let clip = eye.matrix_for(size[0] as f32 / size[1] as f32, view.view_config());
+        let pitch = 2. / (size[0] as f32 *
+            (clip.project_point3(plane + Vec3::X).x - clip.project_point3(plane).x).abs());
+        eye.target.x -= pitch * 0.2;
+        assert!(plane.x - eye.target.x > 0.0005);
+        let panels = view.upload(&Mesh {
+            vertices: quad(plane - Vec3::Z * 0.1, Vec3::X, Vec3::Y, Vec3::ZERO)
+                .chain(quad(plane + Vec3::X * 0.5, Vec3::X * 0.5, Vec3::Y, Vec3::splat(0.5)))
+                .collect(),
+            ..Default::default()
+        });
+        let mut read = |msaa, lighting| -> Result<f32> {
+            view.msaa4 = msaa;
+            view.set_room_lighting(lighting);
+            view.render(size, &eye, &[instance(&panels)]);
+            let mut bytes = Vec::new();
+            view.read_linear_rgba(size, &mut None, &mut bytes)?;
+            let at = (size[0] * size[1] / 2) as usize * 8;
+            Ok(crate::exr::f16_to_f32(u16::from_le_bytes([bytes[at], bytes[at + 1]])))
+        };
+        let outside = read(false, None)?;
+        let partial = read(true, None)?;
+        let inside = read(true, Some(set.clone()))?;
+        eprintln!("Room boundary 1x backing / 4x open / 4x sealed: {outside}/{partial}/{inside}");
+        assert!(outside < 0.001 && partial > 0.002, "missing partial-coverage witness");
+        assert!(inside < 0.001, "MSAA read exterior lighting outside the card");
+    }
     eprintln!("Room-only cube payload {} bytes; two resident probes, one filtered cube lookup per surface lobe.",
         set.probes.len()*BYTES_PER_CUBE);
     Ok(())

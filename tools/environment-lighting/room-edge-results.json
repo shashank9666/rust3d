@@ -1,0 +1,375 @@
+{
+  "protocol": "Linear interpolation of eye, target and up at i/12 for i=0..12, then repeat pose 0. Keep all other settings fixed. RGBA16F P1000 Vulkan, 4x MSAA.",
+  "scenes": {
+    "playset": {
+      "triangles": 129388,
+      "match_endpoints": {
+        "width": 480,
+        "height": 270,
+        "fps": 16,
+        "near_clip": 0.005,
+        "far_clip": 10,
+        "frames": [
+          {
+            "eye": [
+              -0.006,
+              1.12,
+              2.2
+            ],
+            "target": [
+              0.0,
+              0.032,
+              0.0
+            ],
+            "up": [
+              0.0,
+              1.0,
+              0.0
+            ],
+            "fov_y_deg": 31
+          },
+          {
+            "eye": [
+              0.124,
+              1.12,
+              2.2
+            ],
+            "target": [
+              0.0,
+              0.032,
+              0.0
+            ],
+            "up": [
+              0.0,
+              1.0,
+              0.0
+            ],
+            "fov_y_deg": 31
+          }
+        ],
+        "world_strength": 0.5,
+        "light": {
+          "position": [
+            -0.22,
+            0.78,
+            0.1
+          ],
+          "target": [
+            0,
+            0.01,
+            0
+          ],
+          "color": [
+            1,
+            0.95,
+            0.88
+          ],
+          "cone_deg": 46,
+          "radius_m": 0.02,
+          "watts": 50,
+          "spot_inner_cone_deg": 18
+        },
+        "compare_screen_space": false,
+        "expect_ssr": false,
+        "compare_spot_bounce": false,
+        "room_bake": {
+          "centre": [
+            0,
+            0.45,
+            0
+          ],
+          "half": [
+            1,
+            0.5,
+            1
+          ],
+          "sky_strength": 0.5,
+          "spatial_diffuse": true
+        },
+        "isolate_lighting": true,
+        "compare_visibility": false
+      },
+      "report": {
+        "adapter": "Quadro P1000",
+        "moving_frames": 13,
+        "changed_pixels": 34724,
+        "control_pixels": 4,
+        "control_vs_sample_peak": 0.0,
+        "improved_diffuse_steps": 12,
+        "errors": {
+          "full_center": {
+            "mae": 7.352949820881065e-05,
+            "temporal_mae": 0.00012856199254060807,
+            "peak": 3.609375,
+            "temporal_rmse": 0.006312666378479545
+          },
+          "diffuse_center": {
+            "mae": 7.359915054761447e-05,
+            "temporal_mae": 0.00012871290594134967,
+            "peak": 3.65625,
+            "temporal_rmse": 0.006353303567109708
+          },
+          "full_centroid": {
+            "mae": 1.8197663715648744e-05,
+            "temporal_mae": 2.940427782767758e-05,
+            "peak": 0.125,
+            "temporal_rmse": 0.0006563599053164912
+          },
+          "diffuse_centroid": {
+            "mae": 1.8197663715648744e-05,
+            "temporal_mae": 2.940427782767758e-05,
+            "peak": 0.125,
+            "temporal_rmse": 0.0006563599053164912
+          }
+        }
+      }
+    },
+    "classroom": {
+      "triangles": 606026,
+      "match_endpoints": {
+        "width": 480,
+        "height": 270,
+        "fps": 16,
+        "near_clip": 0.05,
+        "far_clip": 55.0,
+        "frames": [
+          {
+            "eye": [
+              2.2473738193511963,
+              1.094476580619812,
+              4.551453113555908
+            ],
+            "target": [
+              0.7350724935531616,
+              1.1616690158843994,
+              -1.2544431686401367
+            ],
+            "up": [
+              0.0028259679675102234,
+              0.9999373555183411,
+              0.010836321860551834
+            ],
+            "fov_y_deg": 39.597752709049864
+          },
+          {
+            "eye": [
+              2.5833957195281982,
+              1.094475507736206,
+              4.463927268981934
+            ],
+            "target": [
+              1.0710943937301636,
+              1.161667823791504,
+              -1.3419690132141113
+            ],
+            "up": [
+              0.0028259679675102234,
+              0.9999373555183411,
+              0.010836321860551834
+            ],
+            "fov_y_deg": 39.597752709049864
+          }
+        ],
+        "light": {
+          "position": [
+            2.35,
+            2.85,
+            1.15
+          ],
+          "target": [
+            -0.5,
+            0.55,
+            -1.55
+          ],
+          "color": [
+            1,
+            0.91,
+            0.8
+          ],
+          "cone_deg": 56.0,
+          "radius_m": 0.2,
+          "watts": 850.0
+        },
+        "world_strength": 0.16,
+        "compare_screen_space": false,
+        "room_bake": {
+          "centre": [
+            -0.5797444,
+            1.548743,
+            0.67583214
+          ],
+          "half": [
+            5.105375,
+            1.57316,
+            4.269442
+          ],
+          "sky_strength": 0.16,
+          "spatial_diffuse": true,
+          "disable_probe_visibility": false,
+          "extended_bounces": false,
+          "reflection_depth": true
+        },
+        "compare_spot_bounce": false,
+        "isolate_lighting": true,
+        "compare_visibility": false
+      },
+      "report": {
+        "adapter": "Quadro P1000",
+        "moving_frames": 13,
+        "changed_pixels": 540179,
+        "control_pixels": 379,
+        "control_vs_sample_peak": 0.0,
+        "improved_diffuse_steps": 12,
+        "errors": {
+          "full_center": {
+            "mae": 6.288265839487964e-05,
+            "temporal_mae": 9.47538550191946e-05,
+            "peak": 0.0625,
+            "temporal_rmse": 0.0005334011430548227
+          },
+          "diffuse_center": {
+            "mae": 6.22473475996472e-05,
+            "temporal_mae": 9.462139044156291e-05,
+            "peak": 0.0625,
+            "temporal_rmse": 0.0005310473567060424
+          },
+          "full_centroid": {
+            "mae": 4.730684017033169e-05,
+            "temporal_mae": 6.501487079389464e-05,
+            "peak": 0.033203125,
+            "temporal_rmse": 0.0002464332081167521
+          },
+          "diffuse_centroid": {
+            "mae": 4.730684017033169e-05,
+            "temporal_mae": 6.501487079389464e-05,
+            "peak": 0.033203125,
+            "temporal_rmse": 0.0002464332081167521
+          }
+        }
+      }
+    },
+    "sponza": {
+      "triangles": 227326,
+      "match_endpoints": {
+        "width": 480,
+        "height": 270,
+        "fps": 16,
+        "near_clip": 0.05,
+        "far_clip": 75,
+        "frames": [
+          {
+            "eye": [
+              -6.8,
+              5.8,
+              0.4
+            ],
+            "target": [
+              2.0,
+              4.2,
+              0.0
+            ],
+            "up": [
+              0.0,
+              1.0,
+              0.0
+            ],
+            "fov_y_deg": 58
+          },
+          {
+            "eye": [
+              -6.8,
+              5.8,
+              0.68
+            ],
+            "target": [
+              2.0,
+              4.2,
+              0.28
+            ],
+            "up": [
+              0.0,
+              1.0,
+              0.0
+            ],
+            "fov_y_deg": 58
+          }
+        ],
+        "world_strength": 0.5,
+        "light": {
+          "position": [
+            -2,
+            12.25,
+            0.1
+          ],
+          "target": [
+            0,
+            1,
+            0
+          ],
+          "color": [
+            1,
+            0.95,
+            0.88
+          ],
+          "cone_deg": 38,
+          "radius_m": 0.2,
+          "watts": 5500,
+          "spot_inner_cone_deg": 15
+        },
+        "compare_screen_space": false,
+        "expect_ssr": false,
+        "compare_spot_bounce": false,
+        "room_bake": {
+          "centre": [
+            0,
+            6.2,
+            0
+          ],
+          "half": [
+            14.93,
+            6.24,
+            9.18
+          ],
+          "sky_strength": 0.5,
+          "spatial_diffuse": true
+        },
+        "isolate_lighting": true,
+        "compare_visibility": false
+      },
+      "report": {
+        "adapter": "Quadro P1000",
+        "moving_frames": 13,
+        "changed_pixels": 146827,
+        "control_pixels": 5,
+        "control_vs_sample_peak": 0.0,
+        "improved_diffuse_steps": 12,
+        "errors": {
+          "full_center": {
+            "mae": 1.593216116875929e-06,
+            "temporal_mae": 2.6374466625260723e-06,
+            "peak": 0.02220916748046875,
+            "temporal_rmse": 3.689614375318036e-05
+          },
+          "diffuse_center": {
+            "mae": 1.5627277467250068e-06,
+            "temporal_mae": 2.575253426456321e-06,
+            "peak": 0.001953125,
+            "temporal_rmse": 1.8879070568195733e-05
+          },
+          "full_centroid": {
+            "mae": 1.4309258202881557e-06,
+            "temporal_mae": 2.218480381618966e-06,
+            "peak": 0.001953125,
+            "temporal_rmse": 1.6828726217539526e-05
+          },
+          "diffuse_centroid": {
+            "mae": 1.4309258202881557e-06,
+            "temporal_mae": 2.218480381618966e-06,
+            "peak": 0.001953125,
+            "temporal_rmse": 1.6828726217539526e-05
+          }
+        }
+      }
+    }
+  }
+}

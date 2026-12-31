@@ -1851,3 +1851,34 @@ Playset ray audit did not sample a change, but 30 of 259,200 rendered
 pixels changed, including a 1.453125 peak channel delta on an HDR edge.
 Neither the mean nor that outlier establishes a visual match to a path
 tracer. Temporal stability during a continuous move was not measured.
+
+### RN-03: moving room edges under 4x MSAA
+
+[Motion audit](../tools/environment-lighting/README.md#moving-msaa-room-edges)
+and [inputs/results](../tools/environment-lighting/room-edge-results.json).
+For a partially covered triangle, the pixel centre may extrapolate a
+room position across a wall. Only the room diffuse coordinate now uses
+centroid interpolation. The centre position still drives direct lighting,
+derivatives, normal maps and reflection rays. One additional float3
+varying; no new textures, bake format or history. Runtime cost not profiled.
+
+P1000 Vulkan, 480x270, 4x MSAA, TAA and motion blur off. Each scene used
+13 moving poses plus an exact return, three sampling methods, and both
+full and zeroed diffuse plates (252 captures in total). Mean absolute
+frame-to-frame change in the linear RGB diffuse residual against
+sample-frequency room interpolation:
+
+| Scene | Pixel centre | Centroid | Reduction | Steps with lower error |
+| --- | ---: | ---: | ---: | ---: |
+| Playset | 0.000128713 | 0.000029404 | 77.2% | 12/12 |
+| Classroom | 0.000094621 | 0.000065015 | 31.3% | 12/12 |
+| Sponza | 0.000002575 | 0.000002218 | 13.9% | 12/12 |
+
+Return poses matched byte for byte, as did the three bakes and the centre
+variant's endpoints against 061e275. Zeroed controls differed at 4, 379
+and 5 pixels respectively between centre and centroid, but centroid and
+sample controls matched exactly. The partially covered sealed card read
+zero instead of the open ambient contribution of 0.00437. This tests a
+specific source of edge shimmer, not path-traced lighting, every pixel,
+other MSAA adapters, or a long cinematic sequence. Sponza's worst diffuse
+temporal error did not change.

@@ -71,6 +71,15 @@ a partition still needs separate room volumes. Runtime uses the same textures
 and adds 512 bytes to the four-room uniform. Bake again to update spatial
 caches; single-sample projects do not need to rebuild.
 
+## Moving edges with 4x MSAA
+
+When only part of a pixel covers a surface, the renderer uses a covered
+position for baked diffuse lighting. This avoids sampling a neighbouring
+room or exterior just because the pixel centre lies off the surface.
+Direct shadows and normal-map derivatives keep their original sampling.
+No new setting or rebake is needed. This does not filter texture shimmer
+or replace temporal AA.
+
 ## Experimental static probe visibility
 
 With Spatial Diffuse Bounce enabled, turn on **Probe Visibility

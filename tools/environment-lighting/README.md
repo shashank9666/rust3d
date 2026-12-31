@@ -652,3 +652,35 @@ both a bright and a dark remote probe against a same-side reference.
 A constant zero mask must retain the old behaviour. Compare raw linear
 captures with identical inputs and camera poses; require byte-identical
 bakes and no changes in either no-probe-visibility or no-baked-diffuse.
+
+### Moving MSAA room edges
+
+Use the receiver-side visibility scenes at 480x270. Keep the baked room
+and light setup identical. Linearly interpolate eye, target and up from
+the first to the second pose with t = i/12 for i=0..12, then append the
+original first pose as a return check. Enable `isolate_lighting`, disable
+other comparison switches, and use a separate output folder per scene.
+With RUST3D_CLASSROOM_GLB, RUST3D_CLASSROOM_MATCH and RUST3D_CLASSROOM_OUT
+set as for the other matched shots, run:
+
+    RUST3D_ROOM_EDGE_AUDIT=1 RUST3D_AUDIT_ROOM_CACHE=1 cargo test --locked native_classroom_motion_capture -- --ignored --nocapture --test-threads=1
+    python tools/environment-lighting/compare_room_edges.py "$RUST3D_CLASSROOM_OUT"
+    python tools/environment-lighting/test_room_edges.py
+
+The native run uses the same mesh, probes, lights, projection, 4x coverage
+and linear HDR output in all three variants. The root is the shipping
+centroid shader; center/ changes the room coordinate back to pixel centre.
+The sample/ diagnostic asks for [per-sample interpolation](https://www.w3.org/TR/WGSL/#interpolation)
+of that coordinate only. It may cost more and is not enabled in the editor.
+Each variant also renders with room diffuse coefficients zeroed. The
+volume is still present: crossing its edge can change whether a pixel
+receives global ambient even in the zero-coefficient control.
+
+The script subtracts each variant's control from its full frame, then
+compares those contributions to the sample variant. Temporal MAE is
+mean absolute change in that signed residual over consecutive frames.
+This discounts real camera motion; it does not measure absolute accuracy
+against a path tracer. Inspect peak errors and improved steps as well as
+the mean. The byte-exact return is checked but not scored. For a separate
+partial-coverage check run the native two_room_native_bounce test on a
+4x-capable adapter.

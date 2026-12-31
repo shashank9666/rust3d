@@ -438,6 +438,13 @@ fn native_classroom_motion_capture() -> Result<()> {
             ("no-room-reflections", spot, Some(without(false))),
         ]);
     }
+    let room_edges = std::env::var_os("RUST3D_ROOM_EDGE_AUDIT").is_some();
+    if room_edges {
+        ensure!(setup.isolate_lighting && probes.is_some() && viewport.hardware_msaa_supported(),
+            "Room edge audit needs isolated room lighting and 4x MSAA");
+        variants.retain(|(name, _, _)| matches!(*name, "" | "no-baked-diffuse"));
+    }
+    let edge_controls = room_edges.then(|| variants.clone());
     for (name, live_spot, bake) in variants {
         let folder = output.join(name);
         fs::create_dir_all(&folder)?;
@@ -791,7 +798,45 @@ fn native_classroom_motion_capture() -> Result<()> {
         ensure!(changed>100 && errors[0]>0 && errors[1]<errors[0],"Shadow history must improve unchanged receiver pixels");
         viewport.temporal_aa=false;viewport.reprojected_taa=false;viewport.taa_shadow_rejection=true;
     }
-    if setup.compare_spot_filter || setup.compare_soft_blockers {
+    if let Some(controls) = edge_controls {
+        // Use the same baked data, light, camera, 4x coverage and texture
+        // evaluation. Only vary interpolation of the room lookup position.
+        // Sample frequency is a diagnostic reference, not a shipping mode.
+        drop(mesh);
+        drop(viewport);
+        let shader = include_str!("shaders/viewport.wgsl");
+        let field = "@interpolate(perspective, centroid) room_world:";
+        ensure!(shader.matches(field).count() == 1, "Missing room coordinate");
+        for mode in ["center", "sample"] {
+            let source = shader.replace(field, &format!("@interpolate(perspective, {mode}) room_world:"));
+            let mut view = Viewport::capture_with_shader(&state, &source);
+            view.show_grid = false;
+            view.outdoor = false;
+            view.screen_ambient_occlusion = false;
+            view.msaa4 = true;
+            view.temporal_aa = false;
+            view.display_grade = DisplayGrade::default();
+            view.near_clip = Some(setup.near_clip);
+            view.far_clip = Some(setup.far_clip);
+            let gpu_mesh = view.upload(&model);
+            let draws = [Instance { mesh: &gpu_mesh, transform: Mat4::IDENTITY, selected: false }];
+            for (name, light, bake) in &controls {
+                let folder = output.join(mode).join(name);
+                fs::create_dir_all(&folder)?;
+                view.set_scene_effects([(light, pose), (&sky, Mat4::IDENTITY)]);
+                view.apply_editor_show_flags(false, false, false, 0, 5);
+                view.set_room_lighting(bake.clone());
+                for (index, (frame, camera)) in setup.frames.iter().zip(&frames).enumerate() {
+                    view.fov_deg = frame.fov_y_deg;
+                    view.render(size, camera, &draws);
+                    ensure!(view.multisampled_target.is_some(), "MSAA disabled");
+                    view.read_linear_rgba(size, &mut staging,
+                        fs::File::create(folder.join(format!("{index:04}.rgba16f")))?)?;
+                }
+                eprintln!("Room edge audit: {mode} {name}");
+            }
+        }
+    } else if setup.compare_spot_filter || setup.compare_soft_blockers {
         ensure!(!(setup.compare_spot_filter && setup.compare_soft_blockers), "Choose one shadow A/B");
         ensure!(if setup.compare_soft_blockers { setup.light.radius_m > 0. } else { setup.light.radius_m == 0. },
             "Soft blocker A/B requires positive source radius; hard filter A/B requires zero");

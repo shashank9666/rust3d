@@ -90,6 +90,10 @@ struct Projected {
     @location(12) bary: vec3<f32>,
     @location(13) @interpolate(flat) actor_id: u32,
     @location(14) @interpolate(flat) terrain_half_extent: vec2<f32>,
+    // At a silhouette the pixel centre can be outside the triangle. Use
+    // a covered location for room lookup, but keep centre derivatives
+    // for the receiver plane, normal maps, direct shadows and motion.
+    @location(15) @interpolate(perspective, centroid) room_world: vec3<f32>,
 };
 
 fn project(in: Inputs, vertex: u32, actor_id: u32) -> Projected {
@@ -98,6 +102,7 @@ fn project(in: Inputs, vertex: u32, actor_id: u32) -> Projected {
         mat4x4<f32>(in.model_x, in.model_y, in.model_z, in.model_w) *
         vec4<f32>(in.position, 1.0);
     out.position = camera.view_projection * world;
+    out.room_world = world.xyz;
     out.world = world.xyz; out.local = in.position; out.surface = in.selection.y;
     // Cofactors transform normals correctly under rotation and non-uniform scale.
     let x = in.model_x.xyz;
@@ -793,10 +798,6 @@ fn direct_lighting(normal: vec3<f32>, world: vec3<f32>, receiver_plane: vec3<f32
 }
 
 
-fn authored_light(normal: vec3<f32>, world: vec3<f32>, occlusion: f32) -> vec3<f32> {
-    return authored_light_on_plane(normal, world, occlusion, vec3<f32>(0.0));
-}
-
 fn contact_plane_normal(normal: vec3<f32>, plane: vec3<f32>) -> vec3<f32> {
     let l2 = dot(plane, plane);
     let n = plane * inverseSqrt(max(l2, 1e-20));
@@ -1272,9 +1273,9 @@ fn authored_ambient(normal: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(0.035) + sky * ambient * (0.55 + 0.45 * max(normal.y, 0.0)) + storm_fill(normal);
 }
 
-fn authored_light_on_plane(normal: vec3<f32>, world: vec3<f32>, occlusion: f32, receiver_plane: vec3<f32>) -> vec3<f32> {
+fn authored_light_on_plane(normal: vec3<f32>, world: vec3<f32>, room_world: vec3<f32>, occlusion: f32, receiver_plane: vec3<f32>) -> vec3<f32> {
     let plane_n = contact_plane_normal(normal, receiver_plane);
-    let base = ambient_at(normal,world,plane_n) * occlusion * screen_ambient_visibility(world, plane_n);
+    let base = ambient_at(normal,room_world,plane_n) * occlusion * screen_ambient_visibility(world, plane_n);
     let sun = normalize(vec3<f32>(0.90,0.305,-0.435));
     let fallback = select(vec3<f32>(0.), vec3<f32>(1.18,1.10,0.99)*max(dot(normal,sun),0.), legacy_sun());
     return base + fallback + direct_lighting(normal, world, receiver_plane);
@@ -1601,7 +1602,7 @@ fn environment_reflection(in: Projected, n: vec3<f32>) -> vec4<f32> {
 
 fn neutral_lighting(in: Projected, n: vec3<f32>) -> vec4<f32> {
     let key = max(dot(n,normalize(vec3<f32>(0.50,0.90,0.65))),0.);
-    let value = select(vec3<f32>(0.22+0.9*key),authored_light(n,in.world,1.),
+    let value = select(vec3<f32>(0.22+0.9*key),authored_light_on_plane(n, in.world, in.room_world, 1., vec3<f32>(0.)),
         has_authored_lighting(in.world));
     return exposed(select_color(vec3<f32>(0.46)*value,in.selection));
 }
@@ -1696,7 +1697,7 @@ fn mesh_textured_impl(in: Projected, facing: bool) -> vec4<f32> {
     let base = seasonal_leaf_albedo(authored_base, material.flags.x >= 0.0, geometry_normal.y) * mix(1.0, 0.72, wet);
     if quality > 2.5 {
         var light = vec3<f32>(0.34 + 0.82 * max(dot(n, normalize(vec3<f32>(0.5, 0.9, 0.65))), 0.0));
-        if has_authored_lighting(in.world) { light = authored_light_on_plane(n, in.world, ao, receiver_plane); }
+        if has_authored_lighting(in.world) { light = authored_light_on_plane(n, in.world, in.room_world, ao, receiver_plane); }
         return material_output(authored_fog(select_color(base * light + glow, in.selection), in.world), rgba.a);
     }
     let metal = clamp(material.params.x * mr.b, 0.0, 1.0);
@@ -1718,7 +1719,7 @@ fn mesh_textured_impl(in: Projected, facing: bool) -> vec4<f32> {
         let plane_n = contact_plane_normal(geometry_normal, receiver_plane);
         if material.flags.z <= 0.5 { ambient_visibility = screen_ambient_visibility(in.world, plane_n); }
         let nv = clamp(dot(n,view_dir),0.,1.);
-        let irradiance = ambient_at(n,in.world,plane_n) * ambient_visibility;
+        let irradiance = ambient_at(n,in.room_world,plane_n) * ambient_visibility;
         let ibl = probe_specular(in.world,reflection,nv,rough,f0,analytic_sky,irradiance,false);
         let diffuse = reflectance_color * ((1.0 - metal) * ibl.diffuse_weight);
         let emissive_diffuse = (diffuse * irradiance + ibl.radiance) * ao + glow;
@@ -1890,7 +1891,7 @@ fn mesh_impl(in: Projected, facing: bool) -> vec4<f32> {
             let direct = authored_direct_pbr(wet_base, vec3<f32>(0.04), 0., rough, n, n, view, in.world, receiver, vec2<f32>(0.0));
             let reflection = reflect(-view,n);
             let nv = clamp(dot(n,view),0.,1.);
-            let irradiance = ambient_at(n,in.world,contact_plane_normal(n,receiver)) * screen_ambient_visibility(in.world, n);
+            let irradiance = ambient_at(n,in.room_world,contact_plane_normal(n,receiver)) * screen_ambient_visibility(in.world, n);
             let ibl = probe_specular(in.world,reflection,nv,rough,vec3<f32>(0.04),vec3<f32>(0.),irradiance,false);
             let shaded = direct + ibl.radiance + wet_base * ibl.diffuse_weight * irradiance;
             return exposed(terrain_border(in, authored_fog(select_color(shaded, in.selection), in.world)));
@@ -1901,7 +1902,7 @@ fn mesh_impl(in: Projected, facing: bool) -> vec4<f32> {
         let snow = seasonal_snow(in, n);
         let albedo = seasonal_land_albedo(in, select(in.color, land_base(in), in.surface > 0.5), snow);
         let base = select_color(albedo, in.selection);
-        let shaded = base * mix(1.0, 0.72, ground_wetness(in.world, n) * (1.0 - snow)) * authored_light_on_plane(n, in.world, 1.0, receiver);
+        let shaded = base * mix(1.0, 0.72, ground_wetness(in.world, n) * (1.0 - snow)) * authored_light_on_plane(n, in.world, in.room_world, 1.0, receiver);
         return exposed(terrain_border(in, authored_fog(shaded, in.world)));
     }
     if in.surface > 0.5 {
@@ -2002,7 +2003,7 @@ fn ssr_surface_impl(in: Projected, facing: bool) -> SsrSurface {
             let reflection=reflect(-view,n);
             let plane_n=contact_plane_normal(gn,receiver_plane);
             let ambient_visibility=screen_ambient_visibility(in.world,plane_n);
-            let irradiance=ambient_at(n,in.world,plane_n)*ambient_visibility;
+            let irradiance=ambient_at(n,in.room_world,plane_n)*ambient_visibility;
             let ibl=probe_specular(in.world,reflection,nv,rough,f0,
                 analytic_base_specular(reflection,rough,f0,nv),irradiance,false);
             fallback=ibl.single_radiance;

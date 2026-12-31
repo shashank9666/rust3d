@@ -71,12 +71,22 @@ fn remap_ties(rgba: &mut [u8], width: usize, cutoff: u8, alpha: u8, gain: f32, k
     let independent = std::env::var_os("RUST3D_INDEPENDENT_MASK_TIES").is_some();
     #[cfg(not(test))]
     let independent = false;
-    let high = cutoff.saturating_add(16);
+    // In sparse mixed tiles the adjacent texels can be fully clear.
+    // A small margin over the cutoff disappears during interpolation.
+    // Let the selected minority reach full opacity in this case only.
+    let sparse = u16::from(alpha) * 4 < u16::from(cutoff);
+    let high = if sparse {
+        255
+    } else {
+        cutoff.saturating_add(16)
+    };
     let low = cutoff.saturating_sub(16);
     // Bilinear filtering erodes the minority side of a binary split.
     // Shift the two levels together without changing which centres pass.
     let fraction = keep as f32 / 4294967296.;
-    let bias = ((0.5 - fraction) * 8.).round() as i16;
+    // Sparse 1-2 texel islands also lose area between mip levels.
+    let bias = ((0.5 - fraction) * 8.).round() as i16
+        + i16::from(sparse && fraction <= 0.125);
     let above = (i16::from(cutoff) + 16 + bias).min(255) as u8;
     let below = (i16::from(cutoff) - 16 + bias).max(0) as u8;
     for y in (0..height).step_by(4) {
@@ -141,6 +151,23 @@ fn remap_coverage(rgba: &mut [u8], width: u32, cutoff: u8, fraction: f32) {
         .filter(|(a, _)| scaled(*a as u8, gain) >= cutoff)
         .map(|(_, n)| *n)
         .sum::<usize>();
+    // Thin, repeating details can reduce to one nonzero alpha value
+    // below the 4x gain limit. Split just this tie; the other texels
+    // are all clear. Never amplify an unrelated gradient or faint edge.
+    let nonzero = rgba.len() / 4 - histogram[0];
+    if covered == 0
+        && desired > 0
+        && desired < nonzero
+        && width >= 4
+        && rgba.len() / 4 / width as usize >= 4
+    {
+        let unreachable = cutoff.saturating_sub(1) / 4;
+        if let Some(alpha) = (1..=unreachable).find(|&a| histogram[a as usize] == nonzero) {
+            let keep = ((desired as u64) << 32) / nonzero as u64;
+            remap_ties(rgba, width as usize, cutoff, alpha, 1., keep);
+            return;
+        }
+    }
     // Box filtering can make many texels identical. A single gain cannot split
     // that tie, so use a deterministic texture-space threshold only on the tied bin.
     // Keep genuinely transparent texels clear and leave tiny mips unperturbed.
@@ -290,6 +317,54 @@ mod tests {
             assert_eq!(levels, n);
             assert_eq!(masked.len(), reference.len());
             assert!(masked.iter().zip(reference).all(|(&a, b)| a.abs_diff(b) <= 1));
+        }
+    }
+
+    #[test]
+    fn sparse_masks_keep_area_after_the_gain_limit() {
+        for period in [4, 8] {
+            let mut pixels = vec![];
+            for y in 0..128 {
+                for x in 0..128 {
+                    pixels.extend(if x % period == 0 && y % 2 == 0 {
+                        [19, 73, 23, 255]
+                    } else {
+                        [255, 0, 255, 0]
+                    });
+                }
+            }
+            let (_, pyramid) = chain(128, 128, &pixels, 153);
+            assert_eq!(&pyramid[..pixels.len()], pixels);
+            let mut start = pixels.len();
+            for edge in [64, 32, 16, 8, 4] {
+                let end = start + edge * edge * 4;
+                if edge <= 128 / period {
+                    let mip = &pyramid[start..end];
+                    assert!(mip.chunks_exact(4).all(|p| p[..3] == [19, 73, 23]));
+                    let passed = mip.chunks_exact(4).filter(|p| p[3] >= 153).count();
+                    assert_eq!(passed, edge * edge / (2 * period), "edge {edge}");
+                }
+                start = end;
+            }
+            // Tiny levels still use the unmodified averages.
+            assert!(pyramid[start..].chunks_exact(4).all(|p| p[3] < 153));
+        }
+    }
+
+    #[test]
+    fn sparse_rescue_respects_clear_texels_and_skips_mixed_alpha() {
+        let mut pixels = [[20, 33, 44, 32]; 32].concat();
+        pixels[64..].fill(0);
+        remap_coverage(&mut pixels, 4, 153, 0.125);
+        assert!(pixels[64..].iter().all(|&c| c == 0));
+        assert_eq!(pixels.chunks_exact(4).filter(|p| p[3] >= 153).count(), 4);
+
+        for (alpha, fraction) in [(31, 0.125), (32, 0.)] {
+            let mut mixed = [[20, 33, 44, 32]; 32].concat();
+            mixed[3] = alpha;
+            let original = mixed.clone();
+            remap_coverage(&mut mixed, 8, 153, fraction);
+            assert_eq!(mixed, original);
         }
     }
 

@@ -8246,9 +8246,19 @@ mod tests {
     #[test]
     #[ignore = "native GPU: dense minified cutouts and directional shadows"]
     fn dense_mask_motion_and_cast_shadow() -> anyhow::Result<()> {
+        check_mask_motion(&[(1, 2), (2, 2), (3, 2), (3, 4), (5, 4)])
+    }
+
+    #[test]
+    #[ignore = "native GPU: sparse minified cutouts and directional shadows"]
+    fn sparse_mask_motion_and_cast_shadow() -> anyhow::Result<()> {
+        check_mask_motion(&[(1, 4), (1, 8)])
+    }
+
+    fn check_mask_motion(patterns: &[(usize, usize)]) -> anyhow::Result<()> {
         use crate::project::{LightSettings, SceneActor};
         let state = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
-        eprintln!("Dense mask adapter {:?}", state.adapter.get_info());
+        eprintln!("Cutout mask adapter {:?}", state.adapter.get_info());
         let mut v = Viewport::new_capture(&state);
         v.show_grid = false;
         v.screen_ambient_occlusion = false;
@@ -8353,7 +8363,7 @@ mod tests {
                 .collect())
         };
         let legacy = std::env::var_os("RUST3D_INDEPENDENT_MASK_TIES").is_some();
-        for (population, period) in [(1, 2), (2, 2), (3, 2), (3, 4), (5, 4)] {
+        for &(population, period) in patterns {
             let mut bytes = Vec::with_capacity(512 * 512 * 4);
             for y in 0..512 {
                 for x in 0..512 {
@@ -8420,10 +8430,13 @@ mod tests {
                     let spread = (means.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / 16.).sqrt();
                     let total = 2 * period;
                     let expected = population as f32 / total as f32;
-                    eprintln!("Dense {population}/{total} tier={tier} cast={cast} mean={mean:.5} stdev={spread:.5} motion={:.5}",motion/15.);
+                    eprintln!("Cutout {population}/{total} tier={tier} cast={cast} mean={mean:.5} stdev={spread:.5} motion={:.5}",motion/15.);
                     if !legacy {
+                        // An 8 percentage point tolerance alone would allow
+                        // a 1/16 mask to disappear entirely.
+                        let tolerance = (0.6 * expected).min(0.08);
                         assert!(
-                            (mean - expected).abs() < 0.08,
+                            (mean - expected).abs() < tolerance,
                             "cutout or shadow lost its authored density"
                         );
                         assert!(spread < 0.04, "coverage changed abruptly");

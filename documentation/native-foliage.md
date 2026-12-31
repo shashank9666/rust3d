@@ -51,3 +51,27 @@ the absolute difference between each run's mean and its authored density,
 averaged equally over cases. Motion is the mean absolute per-pixel change
 between consecutive frames; it includes true movement, not just aliasing.
 Do not treat it as a perceptual score.
+
+### Sparse masks below the gain limit
+
+A regular lattice of fine needles or mesh can average down to one small
+nonzero alpha value, optionally surrounded by clear texels. If even four
+times that value falls below the cutoff, gain alone cannot keep a single
+sample. For mips at least 4x4 with a nonzero target smaller than the
+nonzero population, Rust3D now shares the existing tie splitter instead
+of dropping the whole layer. No change to the global gain bound.
+
+Full flat tiles receive the usual local quota. An extra one-byte bias on
+one- and two-texel islands helps them survive blending between mips.
+In mixed or partial tiles of such a layer, selected samples can reach
+full opacity to survive interpolation against clear neighbours. Fully
+clear texels remain clear. The same fix does not apply to a gradient of
+different nonzero alpha values, a zero coverage target or the tiny tail
+of a pyramid. The correction is on upload, not a new lighting pass.
+
+Run `cargo test --locked sparse_mask_motion_and_cast_shadow -- --ignored --nocapture`
+with the independent-tie switch unset. This uses the moving card check
+above with one opaque texel in each 4x2 or 8x2 cell. To reproduce the
+previous behaviour, run the same harness with only `src/alpha_mips.rs`
+from 87c07da in a clean comparison build. The independent-tie switch
+is for the earlier dense comparison, not this baseline.

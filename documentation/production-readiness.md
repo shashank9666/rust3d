@@ -1938,3 +1938,33 @@ other viewing angles, indirect bakes, or spotlight cutouts.
 All 448 standard Windows tests and eight native checks passed. On the
 separate 512x512 mixed cutout fixture, interior flips went from 185 at
 42e70a5 to 133 here. The odd cutout's mirrored UV delta remained zero.
+
+### RN-05 / RN-06: sparse masks below the gain limit
+
+[Method and scope](native-foliage.md#sparse-masks-below-the-gain-limit).
+Compared 87c07da to the sparse tie correction on Linux software Vulkan
+(llvmpipe, Mesa 25.0.7). The 512x512 masks use a 0.6 cutoff, linear
+minification and linear mip blending. Two setups, 16 positions, surface
+and sun-shadow passes: 128 measured frames per version plus controls.
+Before the fix, all eight means were zero.
+
+| Target | Distance / tier | Visible | Shadow |
+| --- | --- | ---: | ---: |
+| 12.5% | 4.0 / 4 | 11.19% | 10.86% |
+| 12.5% | 5.4 / 5 | 14.02% | 10.65% |
+| 6.25% | 4.0 / 4 | 3.90% | 4.19% |
+| 6.25% | 5.4 / 5 | 6.78% | 3.83% |
+
+Mean absolute error across the four settings fell from 9.375 percentage
+points to 1.430 visible and 1.994 shadow. The worst residual was 2.42
+points. The empty baseline cannot be a motion reference. Peak within-run
+coverage standard deviation was 0.642 percentage points; this does not
+establish flicker-free motion. The previous dense cinematic shadow
+variation and real canopy performance on the P1000 remain open.
+
+452 standard Linux tests and six targeted Vulkan checks passed (sparse and
+dense shadows, cutout jitter, opaque motion, import, seasonal foliage).
+Playset and Sponza were negative controls: two camera poses plus a repeat
+in each, 160x90, 4x MSAA, linear RGBA16F, byte-identical before and after.
+Use the first/last/first frames of the spot-bounce presets with comparison
+disabled. Neither environment validates real sparse foliage.

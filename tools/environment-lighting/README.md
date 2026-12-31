@@ -595,3 +595,21 @@ traces through a 25 mm slot at a known alignment and repeats with the
 opening sealed. This tests an example missed by the old spacing, not a
 minimum feature size. The native divider check also switches between the
 two GPU layouts, with a single bright cell in a non-cubic room.
+
+### Sub-cell receiver horizon
+
+Compare the same fine grid against e6ef1f2 with the audit variables above.
+The refined column now includes the fine-grid horizon. The mixed-receiver
+line also compares the mean share of normalized interpolation weight
+assigned to blocked probes, before and after the horizon. It uses geometric
+normals for both facing and visibility, including the shader's reserve and
+fallback, with no normal maps or SH evaluation. It excludes receivers with
+all eight probes visible or all eight blocked, because redistribution cannot
+change their blocked share. This is not a brightness or image error metric.
+
+In the native divider test, the unresolved case gives both layouts fully
+open masks on purpose. The divider is still opaque: this isolates the
+shader response when the grid misses the occluder. Subtract the same-side
+reference from the red channel in linear space. Also check the isolated
+aperture, mixed visibility and sealed divider; a global reduction in
+illumination is not a fix.

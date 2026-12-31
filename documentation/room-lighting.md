@@ -87,6 +87,14 @@ to normal-aware blending when too little evidence remains. No extra
 reflection textures or passes are required. The four-room uniform uses
 14,032 bytes, below the 16 KiB limit.
 
+Fine grids also use the receiving surface's geometric plane to reduce
+light from probes behind small opaque details, even when all nearby cells
+miss that detail. The fade leaves front-facing and grazing paths alone,
+has a 4 mm near-plane allowance, and retains a minimum weight to avoid a
+hard cutoff. It changes the relative contribution of probes; it cannot
+make a correct sample appear when none of the probes can see the surface.
+No rebake is needed for an existing 16x8x16 cache.
+
 Saved scenes and cache keys are unchanged. Existing 8×8×8 caches render
 at their original resolution until you rebake. A cache containing a new
 grid uses format 7, with a 2,048-byte visibility slot per room instead of

@@ -963,6 +963,7 @@ fn room_diffuse(world: vec3<f32>, n: vec3<f32>, plane_n: vec3<f32>) -> vec4<f32>
         var legacy_sh: array<vec4<f32>, 9>;
         var legacy_sum = 0.;
         var raw_support = 0.;
+        var mask_support = 0.;
         for (var k = 0u; k < 8u; k += 1u) {
             let capture = room_lights.probes[i].sample_origins[k];
             let corner = vec3<bool>((k & 1u) != 0u, (k & 2u) != 0u, (k & 4u) != 0u);
@@ -985,13 +986,23 @@ fn room_diffuse(world: vec3<f32>, n: vec3<f32>, plane_n: vec3<f32>) -> vec4<f32>
                 let available = base_weight + blocked_fraction * 0.0125 * face;
                 let coverage = clamp(visible, 0., 1.);
                 raw_support += available * coverage * coverage;
-                // Mixed masks can still admit a bright probe from behind the
-                // wall. Suppress uncertain rear paths, not unanimous samples.
-                // Use a soft horizon and leave the last 5% as full support.
-                let front = smoothstep(-0.125, 0., dot(plane_n, toward));
+                // Mixed masks are less reliable behind the receiver.
+                let cosine = dot(plane_n, toward);
+                let front = smoothstep(-0.125, 0., cosine);
                 let confidence = smoothstep(0., 0.95, coverage)
                     * mix(coverage * coverage, 1., front);
                 w = available * confidence * confidence;
+                mask_support += w;
+                if room_lights.probes[i].low.w > 3.5 {
+                    // Small opaque features can fit between cells. Even unanimous
+                    // masks can see past them. Fade strongly rearward paths on
+                    // the geometric plane, keeping grazing and near-plane links.
+                    // A floor preserves normalization if all probes are behind.
+                    let rear = smoothstep(0.4, 0.65, -cosine)
+                        * smoothstep(0.004, 0.008, -dot(plane_n, offset));
+                    let horizon = 1. - 0.75 * rear;
+                    w *= horizon * horizon;
+                }
                 legacy_sum += base_weight;
                 for (var j = 0u; j < 9u; j += 1u) {
                     legacy_sh[j] += room_lights.probes[i].spatial_sh[k][j] * base_weight;
@@ -1005,8 +1016,10 @@ fn room_diffuse(world: vec3<f32>, n: vec3<f32>, plane_n: vec3<f32>) -> vec4<f32>
         // Sharpening redistributes existing support. Do not switch back to
         // unoccluded interpolation just because weak paths were downweighted.
         // Still fade to the legacy estimate if no usable weight survives.
-        let trust = smoothstep(0.001, 0.03, max(raw_support, weight_sum))
-            * smoothstep(0., 0.001, weight_sum);
+        // The horizon changes the relative weights, not mask reliability.
+        // Otherwise suppressing a rear link can restore the very leak via fallback.
+        let trust = smoothstep(0.001, 0.03, max(raw_support, mask_support))
+            * smoothstep(0., 0.001, mask_support);
         for (var j = 0u; j < 9u; j += 1u) {
             sh[j] /= max(weight_sum, 1e-6);
             if use_visibility {

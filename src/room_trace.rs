@@ -1268,6 +1268,12 @@ fn audit_receiver_visibility(
     let height = super::VIS_HEIGHT;
     let dims = Vec3::new(edge as f32, height as f32, edge as f32);
     let mut error = [[0.0f64; 2]; 3];
+    let mut mixed = 0usize;
+    let mut blocked_share = [0f64; 2];
+    let smooth = |lo: f32, hi: f32, x: f32| {
+        let t = ((x - lo) / (hi - lo)).clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    };
     let origin = bounds.centre + offset * bounds.half;
     let mut counts = [0usize; 2];
     const RAYS: usize = 4096;
@@ -1285,6 +1291,7 @@ fn audit_receiver_visibility(
         let fade = if edge == super::LEGACY_EDGE { 0.25 } else { 0.1 + 0.15 * grid_n.y.abs() };
         let mut estimate = [[0.0f32; 8]; 2];
         let mut sum = [0.0f32; 2];
+        let mut obstructed = 0.;
         for corner in 0usize..8 {
             let ix = |bit: usize| ((corner >> bit) & 1usize) as f32;
             let cell = pos.floor() + Vec3::new(ix(0), ix(1), ix(2));
@@ -1298,11 +1305,21 @@ fn audit_receiver_visibility(
             let mask = grid[k / 16][k / 4 % 4] >> (8 * (k % 4));
             for (j, weight) in [w, w * a * a * (3. - 2. * a)].into_iter().enumerate() {
                 sum[j] += weight;
+                if j == 1 && mask & 255 != 255 {
+                    obstructed += weight;
+                }
                 for (slot, v) in estimate[j].iter_mut().enumerate() {
                     *v += weight * ((mask >> slot) & 1) as f32;
                 }
             }
         }
+        // Estimate normalized probe contribution (flat geometric normal,
+        // no normal map), not just unweighted visibility classification.
+        let t = ((p - bounds.centre) / bounds.half + 0.5).clamp(Vec3::ZERO, Vec3::ONE);
+        let mut total = [0f32; 3];
+        let mut blocked = [0f32; 3];
+        let mut raw = 0.;
+        let mut visible_count = 0;
         for (k, o) in origins.iter().enumerate() {
             let q = p + n * (2. * BIAS);
             let to_probe = Vec3::new(o[0], o[1], o[2]) - q;
@@ -1311,12 +1328,43 @@ fn audit_receiver_visibility(
                 usize::from(d <= 2. * BIAS || bvh.trace(q, to_probe / d, d - BIAS, true).is_none());
             counts[visible] += 1;
             let sided = (estimate[1][k] / sum[1]).clamp(0., 1.);
-            let toward = (Vec3::new(o[0], o[1], o[2]) - p).normalize_or_zero();
-            let refined = receiver_confidence(sided, toward.dot(n));
+            let delta = Vec3::new(o[0], o[1], o[2]) - p;
+            let cosine = delta.dot(n) / delta.length().max(1e-4);
+            let original = receiver_confidence(sided, cosine);
+            let refined = if edge == super::LEGACY_EDGE {
+                original
+            } else {
+                original * receiver_horizon(cosine, -delta.dot(n))
+            };
+            let blend = |bit: usize| if k & (1 << bit) != 0 { t[bit] } else { 1. - t[bit] };
+            let face = 0.08 + 0.92 * smooth(-0.12, 0.45, cosine);
+            let base = blend(0) * blend(1) * blend(2) * face;
+            let available = base + obstructed / sum[1] * 0.0125 * face;
+            raw += available * sided * sided;
+            visible_count += visible;
+            for (j, w) in [base, available * original * original, available * refined * refined]
+                .into_iter().enumerate()
+            {
+                total[j] += w;
+                if visible == 0 { blocked[j] += w; }
+            }
             for (j, value) in [estimate[0][k] / sum[0], sided, refined].into_iter().enumerate() {
                 error[j][visible] += f64::from((value - visible as f32).abs());
             }
         }
+        if (1..8).contains(&visible_count) {
+            mixed += 1;
+            let trust = smooth(0.001, 0.03, raw.max(total[1])) * smooth(0., 0.001, total[1]);
+            for j in 1..=2 {
+                let fraction = (1. - trust) * blocked[0] / total[0].max(1e-6)
+                    + trust * blocked[j] / total[j].max(1e-6);
+                blocked_share[j - 1] += f64::from(fraction);
+            }
+        }
+    }
+    if mixed > 0 {
+        let mean = blocked_share.map(|v| v / mixed as f64);
+        eprintln!("Mixed receivers {mixed}; mean blocked weight [prior, horizon] {mean:?}");
     }
     eprintln!(
         "Probe {edge}×{height}×{edge} {offset:?} [blocked, visible] counts {counts:?}; absolute error sums [raw, sided, refined] {error:?}"
@@ -1333,6 +1381,33 @@ fn receiver_confidence(coverage: f32, cosine: f32) -> f32 {
     };
     let front = smooth(1. + 8. * cosine);
     smooth(coverage / 0.95) * (front + (1. - front) * coverage * coverage)
+}
+
+// Fine-grid geometric horizon, before the shader's confidence squaring.
+#[cfg(test)]
+fn receiver_horizon(cosine: f32, rear_distance: f32) -> f32 {
+    let smooth = |x: f32| {
+        let t = x.clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    };
+    let rear = smooth((-cosine - 0.4) / 0.25)
+        * smooth((rear_distance - 2. * BIAS) / (2. * BIAS));
+    1. - 0.75 * rear
+}
+
+#[test]
+fn fine_horizon_preserves_front_grazing_and_near_plane_links() {
+    for cosine in [-0.4, -0.15, 0., 0.5, 1.] {
+        assert_eq!(receiver_horizon(cosine, 1.), 1.);
+    }
+    assert_eq!(receiver_horizon(-1., 2. * BIAS), 1.);
+    assert_eq!(receiver_horizon(-1., 4. * BIAS), 0.25);
+    let mut previous = 1.;
+    for step in 0..=100 {
+        let current = receiver_horizon(-(step as f32) / 100., 0.5);
+        assert!((0.25..=previous).contains(&current));
+        previous = current;
+    }
 }
 
 #[test]

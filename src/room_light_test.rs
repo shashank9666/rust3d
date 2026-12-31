@@ -661,6 +661,13 @@ fn native_probe_visibility_rejects_a_blocked_bright_sample() -> Result<()> {
             assert!(actual.is_finite());
             worst = worst.max((actual - reference).abs());
             if sign > 0. && x == 0. {
+                // A small opaque receiver between captures may not cover
+                // any grid sample. Compare the exact same all-open masks.
+                let unanimous = |words| make(Some(vec![[u32::MAX; 4]; words].into_boxed_slice()));
+                let prior = sample(unanimous(VIS_BYTES / 16))? - reference;
+                let fine = sample(unanimous(FINE_BYTES / 16))? - reference;
+                eprintln!("Unresolved divider excess red, legacy / fine: {prior} / {fine}");
+                assert!(prior > 0.01 && fine >= 0. && fine < prior * 0.15);
                 // A coarse cell above the dark side can see the bright
                 // probes over the wall. The receiver itself cannot.
                 let mut partial = grid.clone();

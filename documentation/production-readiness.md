@@ -1734,3 +1734,47 @@ after removal. See [manual save vs autosave](projects-and-files.md#keep-material
 
 This does not add crash recovery for a preview that was never applied,
 a disk purge, or matching of reordered material slots on reimport.
+
+### RN-03: rear light on receivers smaller than a visibility cell
+
+This pass changes the shared fine-grid room diffuse shader, not the demo,
+direct lights, exposure, material, bake or file format. A geometric fade
+limits a rear probe's relative influence even when the eight neighbouring
+masks all miss an opaque receiver. Fallback still uses the original mask
+support, not the reduced weights. Existing coarse caches use the old rule.
+
+In the synthetic divider test with uniformly open masks, excess linear red
+above the same-side reference fell from 0.052963 to 0.004211. This 92%
+reduction is specific to that fixture. The isolated aperture still reads
+0.73047 open and 0.01833 closed. The separate sealed room had zero
+unexpected lit pixels.
+
+[Protocol](../tools/environment-lighting/README.md#sub-cell-receiver-horizon)
+vs e6ef1f2. Two origins pooled by sample count. The first three error
+columns are CPU estimates against visibility rays, not rendered RGB.
+The last column estimates the normalized share of weight on blocked
+probes for receivers with both open and blocked paths. Lower is better.
+
+| Scene | Links | Blocked MAE | Visible MAE | Overall MAE | Blocked share |
+| --- | ---: | --- | --- | --- | --- |
+| Chess | 20072 | 0.43711 -> 0.42351 | 0.09776 -> 0.09974 | 0.15617 -> 0.15547 | 0.21805 -> 0.21396 |
+| Playset | 16808 | 0.21138 -> 0.20697 | 0.02854 -> 0.02861 | 0.05051 -> 0.05005 | 0.06838 -> 0.06748 |
+| Sponza | 61008 | 0.06435 -> 0.05847 | 0.38897 -> 0.38917 | 0.11777 -> 0.11289 | 0.39872 -> 0.39238 |
+| Classroom | 65536 | 0.20980 -> 0.20290 | 0.39452 -> 0.39486 | 0.31872 -> 0.31609 | 0.21965 -> 0.21776 |
+
+The wider fade starting at rear cosine 0.15 cut divider leakage by
+93% but increased overall chess error by 0.35%. Starting at 0.40 instead
+lowered overall MAE at both origins for each scene. Visible-only error
+still increased slightly, especially on thin chess pieces. These fixtures
+informed the change; they are not an independent photorealism benchmark.
+
+Windows, Vulkan, Quadro P1000, 4x MSAA. Captures used the same three
+views plus a repeat per scene, five lighting variants, 480x270 (Chess
+480x300). Geometry: Khronos A Beautiful Game reduced to 593,534 rendered
+triangles, PlaysetLightTest 129,388, Sponza 227,326 and Classroom 606,026.
+All 160 baseline/final linear RGB captures were finite, repeat frames
+matched, and all four bake payloads and both negative controls (no
+visibility or no baked diffuse) stayed byte-identical. Peak linear RGB
+change by scene in the full view: 0.04773, 0.34814, 0.00513, 0.09277.
+435 standard tests and three native room checks passed. Frame time,
+moving occluders and agreement with path-traced footage remain open.

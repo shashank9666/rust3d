@@ -1,0 +1,45 @@
+{
+  "method": "Linear RGB error in native 320x180 RGBA16F captures vs 128-ray local cosine check. Two unique camera poses and one exact return on llvmpipe Vulkan. Static spotlight, no baked sky. Not an independent path tracer.",
+  "scenes": {
+    "sponza": {
+      "fixed": {
+        "mean_absolute": 0.00025661451397118745,
+        "rmse": 0.0004360141376902545,
+        "peak_absolute": 0.001953125,
+        "pose_mae": [
+          0.0002546089666861075,
+          0.0002586200612562674
+        ]
+      },
+      "tiled": {
+        "mean_absolute": 0.00011533655502178051,
+        "rmse": 0.00016823700302632098,
+        "peak_absolute": 0.001953125,
+        "pose_mae": [
+          0.00011558212615825511,
+          0.0001150909838853059
+        ]
+      }
+    },
+    "playset": {
+      "fixed": {
+        "mean_absolute": 8.369094036795475e-07,
+        "rmse": 0.00015963901130724398,
+        "peak_absolute": 0.0625,
+        "pose_mae": [
+          1.1235185795360142e-06,
+          5.503002278230808e-07
+        ]
+      },
+      "tiled": {
+        "mean_absolute": 4.73774003761786e-06,
+        "rmse": 0.000421914707734077,
+        "peak_absolute": 0.0625,
+        "pose_mae": [
+          5.761266306594566e-06,
+          3.714213768641154e-06
+        ]
+      }
+    }
+  }
+}

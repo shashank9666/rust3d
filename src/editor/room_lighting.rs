@@ -145,6 +145,8 @@ impl Editor {
         }
         room_light::validate_bounds(bounds.iter())?;
         let mut hash = Fingerprint::new();
+        // Refresh derived caches made with the fixed local-bounce disk.
+        hash.integer(0x4c4f_4341_4c42_3032);
         hash.integer(bounds.len() as u64);
         for b in &bounds {
             for x in b.centre.to_array().into_iter().chain(b.half.to_array()) {

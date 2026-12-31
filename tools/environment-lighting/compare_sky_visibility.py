@@ -1,4 +1,4 @@
-"""Compare linear baked skylight to a same-renderer high-ray reference."""
+"""Compare linear baked lighting to a same-renderer high-ray reference."""
 from pathlib import Path
 import argparse
 import json
@@ -6,7 +6,7 @@ import json
 import numpy as np
 
 
-def measure(folder, setup):
+def measure(folder, setup, *, local=False):
     shape = (setup["height"], setup["width"], 4)
     frames = setup["frames"]
     if len(frames) < 3 or frames[0] == frames[1] or frames[-1] != frames[0]:
@@ -28,9 +28,9 @@ def measure(folder, setup):
 
     reference = read("reference")
     report = {}
-    variants = ["legacy", "projected"]
+    variants = ["fixed", "tiled"] if local else ["legacy", "projected"]
     # Old captures lack the interleaved path; partial new ones must fail.
-    if any(folder.glob("*-interleaved.rgba16f")):
+    if not local and any(folder.glob("*-interleaved.rgba16f")):
         variants.append("interleaved")
     for name in variants:
         error = read(name) - reference
@@ -47,5 +47,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("capture", type=Path)
     parser.add_argument("settings", type=Path)
+    parser.add_argument("--local", action="store_true", help="compare local bounce instead of sky")
     args = parser.parse_args()
-    print(json.dumps(measure(args.capture, json.loads(args.settings.read_text())), indent=2))
+    print(json.dumps(measure(args.capture, json.loads(args.settings.read_text()), local=args.local), indent=2))

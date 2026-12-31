@@ -8,6 +8,17 @@ from compare_sky_visibility import measure
 
 
 class SkyVisibilityReport(unittest.TestCase):
+    def test_local_bounce_uses_its_own_pair(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            args = {"height": 1, "width": 1, "frames": [0, 1, 0]}
+            for mode, gain in [("fixed", 0.25), ("tiled", 0.0625), ("reference", 0.)]:
+                for i, x in enumerate(args["frames"]):
+                    np.array([gain, x, 0, 1], "<f2").tofile(root / f"{i:04}-{mode}.rgba16f")
+            report = measure(root, args, local=True)
+            self.assertEqual(report["fixed"]["peak_absolute"], 0.25)
+            self.assertEqual(report["tiled"]["peak_absolute"], 0.0625)
+
     def test_scores_and_bad_captures(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

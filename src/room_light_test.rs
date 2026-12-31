@@ -114,7 +114,7 @@ fn static_aabb_bake_occludes_an_in_range_light_across_the_partition() -> Result<
 fn one_bounce(shell: &Mesh, bounds: &[Bounds; 2]) -> Result<ProbeSet> {
     let (l, m) = key();
     let light = Light::from_actor(SceneActor::PointLight(l), m).unwrap();
-    trace::bake_with_secondary_rays(
+    trace::bake_without_secondary_rays(
         bounds,
         &[MeshInput {
             mesh: shell,
@@ -122,7 +122,6 @@ fn one_bounce(shell: &Mesh, bounds: &[Bounds; 2]) -> Result<ProbeSet> {
             tint: Vec3::ONE,
         }],
         &[light],
-        0,
     )
 }
 

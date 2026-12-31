@@ -1458,3 +1458,32 @@ scenes, so the comparisons exercised the affected paths. The opening
 pose also reproduced exactly after the second pose. These timings
 describe CPU baking, not realtime rendering speed, release performance
 or results on Windows/P1000. This is not a change in lighting quality.
+
+### RN-03: decorrelate local indirect lighting between probe texels
+
+The 16 local rays at coplanar hits used to point in identical directions.
+A narrow lit surface could fall between those directions everywhere.
+Room lighting now permutes radial and angular sub-bins in each 4×4 tile
+and gives the optional longer paths distinct continuation seeds. Each
+point still traces 16 local samples, not 256. A tile spans 256 bins in
+each dimension. Direct lighting, projected sky, exposure, GPU passes and
+cache layout are unchanged. Rebuild Room Lighting: old derived caches
+are invalidated because the local estimator changed. Scene data is not
+rewritten.
+
+An analytic test places a red reflector spanning 0.20 radians between
+fixed directions. The fixed gather returned zero. The new tile average
+is within one sample (1/256) of the expected 0.20/(2π) incident red
+and adds no green or blue. Existing sealed-partition, emissive cavity
+and open/blocked sky checks still pass.
+
+[Native A/B method](../tools/environment-lighting/README.md#local-diffuse-bounce-sampling)
+and [measurements](../tools/environment-lighting/local-bounce-results.json):
+on cloud software Vulkan, Sponza mean absolute linear RGB error against
+a separate 128-ray disk fell 0.00025661 → 0.00011534 (55%); RMSE fell
+61%. Playset **regressed** on both poses: mean error rose 0.000000837 →
+0.000004738. Peak error was unchanged on each scene. Both opening poses
+repeated exactly. These are small absolute differences, not a visible
+realism score. The reference still uses the same probe and materials;
+sparse bright emitters and glossy reflections need further validation.
+The two-pose comparison does not validate extended paths in real scenes.

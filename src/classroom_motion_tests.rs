@@ -177,10 +177,11 @@ fn native_classroom_motion_capture() -> Result<()> {
         spot_inner_cone_deg: None,
         ..light_settings
     });
-    if std::env::var_os("RUST3D_SKY_VISIBILITY").is_some() {
-        use crate::room_light::{bake_spatial, sky_comparison, Bounds, MeshInput};
+    let local_audit = std::env::var_os("RUST3D_LOCAL_BOUNCE_AUDIT").is_some();
+    if local_audit || std::env::var_os("RUST3D_SKY_VISIBILITY").is_some() {
+        use crate::room_light::{bake_spatial, local_comparison, sky_comparison, Bounds, Light, MeshInput};
         let room = setup.room_bake.as_ref().context("supply room bounds")?;
-        ensure!(room.sky_strength > 0. && !room.spatial_diffuse, "use a lit single probe");
+        ensure!(!room.spatial_diffuse, "use a single probe");
         let bounds = Bounds { centre: room.centre, half: room.half };
         let inputs = [MeshInput { mesh:&model, world:Mat4::IDENTITY, tint:Vec3::ONE }];
         let color = Vec3::splat(room.sky_strength);
@@ -188,13 +189,26 @@ fn native_classroom_motion_capture() -> Result<()> {
         let instances = [Instance {mesh:&mesh,transform:Mat4::IDENTITY,selected:false}];
         let size = [setup.width,setup.height];
         let mut staging = None;
-        viewport.set_scene_effects([(&sky,Mat4::IDENTITY)]);
-        for name in ["interleaved", "projected", "reference", "legacy"] {
+        let mut lights = Vec::new();
+        let variants: &[&str] = if local_audit {
+            ensure!(room.sky_strength == 0., "isolate local transport with baked sky off");
+            lights.push(Light::from_actor(spot, pose).context("need a bakeable spotlight")?);
+            viewport.set_scene_effects([(&spot, pose), (&sky, Mat4::IDENTITY)]);
+            &["fixed", "tiled", "reference"]
+        } else {
+            ensure!(room.sky_strength > 0., "use a lit sky");
+            viewport.set_scene_effects([(&sky,Mat4::IDENTITY)]);
+            &["interleaved", "projected", "reference", "legacy"]
+        };
+        for &name in variants {
             let now = Instant::now();
-            let probes = if name == "interleaved" {
-                bake_spatial(&[bounds],&inputs,&[],&[color],&[],&[],&[],&[])?
-            } else {
+            let probes = if !local_audit {
+                // Keep local/emissive transport fixed in the historical sky audit.
                 sky_comparison(bounds,&inputs,color,name)?
+            } else if name == "tiled" {
+                bake_spatial(&[bounds],&inputs,&lights,&[],&[],&[],&[],&[])?
+            } else {
+                local_comparison(bounds,&inputs,&lights,name == "reference")?
             };
             eprintln!("{name} bake {:?}, DC {:?}", now.elapsed(), probes.probes[0].sh[0]);
             viewport.set_room_lighting(Some(std::sync::Arc::new(probes)));

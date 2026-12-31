@@ -440,3 +440,24 @@ for variant in ("", "no-spotlight", "no-baked-diffuse", "no-room-reflections"):
 Use the logged CPU bake interval, not the test duration (which includes
 viewport startup, shader compilation, rendering and readback). Keep
 other build and benchmark jobs idle during timed runs.
+
+## Local diffuse bounce sampling
+
+Starting from each spot-bounce preset, keep the original spot, materials
+and world strength. Set 320×180, `compare_spot_bounce: false`, append a
+copy of the opening pose after the second and use the room dimensions
+in [Baked sky visibility](#baked-sky-visibility). Set `sky_strength: 0`
+and `spatial_diffuse: false` inside `room_bake`. Leave extra bounces and
+depth correction off. Set the same three RUST3D_CLASSROOM paths with a
+fresh output folder for each asset, without RUST3D_SKY_VISIBILITY.
+
+    RUST3D_LOCAL_BOUNCE_AUDIT=1 cargo test --locked native_classroom_motion_capture -- --ignored --nocapture --test-threads=1
+    python tools/environment-lighting/compare_sky_visibility.py --local <capture> <match.json>
+
+Compare the old fixed 16-ray disk, current 16-ray tiled pattern and
+a 128-ray golden-angle disk. The full linear render includes diffuse
+and glossy probe response. The comparison varies only the local gather;
+the separate sky audit holds local/emissive sampling at its original
+fixed pattern for all paths. Both checks share Rust3D geometry, light
+transport, probe placement and material approximations with their own
+references. Neither measures perceptual realism or a match to Cycles.

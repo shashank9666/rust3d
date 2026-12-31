@@ -1,0 +1,83 @@
+{
+  "method": "Mean absolute, peak and RMS linear RGB errors; 320x180, two distinct poses and repeat, Linux llvmpipe Vulkan. No change to camera, light, geometry or exposure. References share the same engine and use the corrected metalness maps.",
+  "playset_same_target_1024": {
+    "local-playset": {
+      "mean_absolute": 0.005066281276479088,
+      "peak_absolute": 0.9375,
+      "rmse": 0.029406790926428044,
+      "pose_mae": [
+        0.005115050487220287,
+        0.005017512065737887
+      ]
+    },
+    "mapped-playset": {
+      "mean_absolute": 0.00011342586069885227,
+      "peak_absolute": 0.0625,
+      "rmse": 0.001034033559433814,
+      "pose_mae": [
+        0.00011646711164050632,
+        0.00011038460975719823
+      ]
+    }
+  },
+  "playset_mapped_1024": {
+    "fixed": {
+      "mean_absolute": 0.00047377636466451264,
+      "rmse": 0.003929198282752711,
+      "peak_absolute": 0.463623046875,
+      "pose_mae": [
+        0.0004840996475131423,
+        0.00046345308181588296
+      ]
+    },
+    "tiled": {
+      "mean_absolute": 0.00011342586069885227,
+      "rmse": 0.001034033559433814,
+      "peak_absolute": 0.0625,
+      "pose_mae": [
+        0.00011646711164050632,
+        0.00011038460975719823
+      ]
+    }
+  },
+  "playset_mapped_128": {
+    "fixed": {
+      "mean_absolute": 0.000562324314378202,
+      "rmse": 0.004192765875318081,
+      "peak_absolute": 0.486083984375,
+      "pose_mae": [
+        0.0005728480495788432,
+        0.0005518005791775606
+      ]
+    },
+    "tiled": {
+      "mean_absolute": 0.00011142373654163546,
+      "rmse": 0.0012911017923812626,
+      "peak_absolute": 0.082275390625,
+      "pose_mae": [
+        0.00011348564315725256,
+        0.00010936182992601836
+      ]
+    }
+  },
+  "sponza_no_map_128": {
+    "fixed": {
+      "mean_absolute": 0.00025661451397118745,
+      "rmse": 0.0004360141376902545,
+      "peak_absolute": 0.001953125,
+      "pose_mae": [
+        0.0002546089666861075,
+        0.0002586200612562674
+      ]
+    },
+    "tiled": {
+      "mean_absolute": 0.00011533655502178051,
+      "rmse": 0.00016823700302632098,
+      "peak_absolute": 0.001953125,
+      "pose_mae": [
+        0.00011558212615825511,
+        0.0001150909838853059
+      ]
+    }
+  }
+}

@@ -1,7 +1,7 @@
 use super::{cube::Cube, validate_bounds, Bounds, Probe, ProbeSet, EDGE, HIGH_EDGE};
 use crate::{
     light_bake::Fingerprint,
-    mesh::{Material, Mesh, TextureMap, Wrap},
+    mesh::{Material, Mesh, TexCoords, TextureMap, Wrap},
     project::SceneActor,
 };
 use anyhow::{ensure, Result};
@@ -110,8 +110,8 @@ impl Light {
 struct Face<'a> {
     p: [Vec3; 3],
     color: [Vec3; 3],
-    uv: [Vec2; 3],
-    emit_uv: [Vec2; 3],
+    // Borrow all per-slot UVs rather than copying more data into each BVH face.
+    uvs: &'a [TexCoords],
     material: Option<&'a Material>,
 }
 
@@ -153,12 +153,14 @@ impl Face<'_> {
             return Some((color.clamp(Vec3::ZERO, Vec3::ONE), Vec3::ZERO));
         };
         let tint = m.base_color;
-        let uv =
-            |v: [Vec2; 3]| (v[0] * w.x + v[1] * w.y + v[2] * w.z) * Vec2::from_array(m.uv_tiling);
+        let uv = |slot: fn(&TexCoords) -> [f32; 2]| {
+            let at = |i: usize| self.uvs.get(i).map_or(Vec2::ZERO, |v| Vec2::from_array(slot(v)));
+            (at(0) * w.x + at(1) * w.y + at(2) * w.z) * Vec2::from_array(m.uv_tiling)
+        };
         let [r, g, b, a] = m
             .base_color_texture
             .as_ref()
-            .map_or([1.; 4], |map| texture(map, uv(self.uv)));
+            .map_or([1.; 4], |map| texture(map, uv(|v| v.base)));
         if m.alpha_cutoff.is_some_and(|cut| tint[3] * a < cut) {
             return None;
         }
@@ -167,20 +169,28 @@ impl Face<'_> {
         let [r, g, b, _] = m
             .emissive_texture
             .as_ref()
-            .map_or([1.; 4], |map| texture(map, uv(self.emit_uv)));
+            .map_or([1.; 4], |map| texture(map, uv(|v| v.emissive)));
         let glow = Vec3::new(r, g, b) * Vec3::from_array(m.emissive);
         if m.unlit {
             Some((Vec3::ZERO, glow + base))
         } else {
-            Some((base * (1. - m.metallic.clamp(0., 1.)), glow))
+            // Match the viewport: glTF stores metalness as linear data in B.
+            // Neither roughness (G) nor sRGB decoding belongs in diffuse energy.
+            let mut metal = m.metallic;
+            if metal != 0. {
+                if let Some(map) = &m.metal_rough_texture {
+                    metal *= f32::from(texel(map, uv(|v| v.metal_rough))[2]) / 255.;
+                }
+            }
+            Some((base * (1. - metal.clamp(0., 1.)), glow))
         }
     }
 }
 
-fn texture(map: &TextureMap, uv: Vec2) -> [f32; 4] {
+fn texel(map: &TextureMap, uv: Vec2) -> [u8; 4] {
     let img = &map.image;
     if img.width == 0 || img.height == 0 || !uv.is_finite() {
-        return [1.; 4];
+        return [255; 4];
     }
     let index = |f: f32, n: u32, mode: Wrap| {
         let p = (f * n as f32).floor() as i64;
@@ -197,9 +207,11 @@ fn texture(map: &TextureMap, uv: Vec2) -> [f32; 4] {
     let x = index(uv.x, img.width, map.wrap_u);
     let y = index(uv.y, img.height, map.wrap_v);
     let at = 4 * (y * img.width as usize + x);
-    let Some(rgba) = img.rgba.get(at..at + 4) else {
-        return [1.; 4];
-    };
+    img.rgba.get(at..at + 4).and_then(|v| v.try_into().ok()).unwrap_or([255; 4])
+}
+
+fn texture(map: &TextureMap, uv: Vec2) -> [f32; 4] {
+    let rgba = texel(map, uv);
     std::array::from_fn(|i| {
         let x = f32::from(rgba[i]) / 255.;
         if i == 3 {
@@ -324,7 +336,7 @@ enum LocalRule {
     #[cfg(test)]
     Fixed,
     #[cfg(test)]
-    Reference,
+    Reference(u32),
     #[cfg(test)]
     Disabled,
 }
@@ -333,7 +345,7 @@ impl LocalRule {
     fn count(self) -> u32 {
         match self {
             #[cfg(test)]
-            Self::Reference => 128,
+            Self::Reference(count) => count,
             #[cfg(test)]
             Self::Disabled => 0,
             _ => SECONDARY_RAYS,
@@ -355,7 +367,7 @@ impl LocalRule {
             #[cfg(test)]
             Self::Fixed => ((i as f32 + 0.5) / SECONDARY_RAYS as f32, std::f32::consts::TAU * radical, i),
             #[cfg(test)]
-            Self::Reference => ((i as f32 + 0.5) / self.count() as f32, 2.3999631 * i as f32 + 0.321, i),
+            Self::Reference(count) => ((i as f32 + 0.5) / count as f32, 2.3999631 * i as f32 + 0.321, i),
             #[cfg(test)]
             Self::Disabled => unreachable!("disabled gather has no samples"),
         }
@@ -387,8 +399,7 @@ fn local_gather_recovers_light_between_fixed_directions() {
     // Height 64 covers every sampled elevation; the finite-height error
     // is smaller than 0.00001 for this narrow interval.
     let panel = |p| Face {
-        p, color: [Vec3::X; 3], uv: [Vec2::ZERO; 3],
-        emit_uv: [Vec2::ZERO; 3], material: None,
+        p, color: [Vec3::X; 3], uvs: &[], material: None,
     };
     let a = Vec3::new(-1., 0., 0.06_f32.tan());
     let b = Vec3::new(-1., 0., 0.26_f32.tan());
@@ -874,8 +885,7 @@ fn sky_tile_resolves_narrow_occluders_between_fixed_rays() {
     // With an upward normal azimuth is uniform, so blocked energy is
     // half_width / pi. A height of 1000 exceeds every sample's crossing.
     let screen = |p| Face {
-        p, color: [Vec3::ONE; 3], uv: [Vec2::ZERO; 3],
-        emit_uv: [Vec2::ZERO; 3], material: None,
+        p, color: [Vec3::ONE; 3], uvs: &[], material: None,
     };
     for half_width in [0.04_f32, 0.15, 0.32, 0.93] {
         let d = half_width.tan();
@@ -905,7 +915,10 @@ pub(super) fn bake_without_secondary_rays(
 pub(crate) fn local_comparison(
     bounds: Bounds, inputs: &[MeshInput<'_>], lights: &[Light], reference: bool,
 ) -> Result<ProbeSet> {
-    let local = if reference { LocalRule::Reference } else { LocalRule::Fixed };
+    let local = if reference {
+        let dense = std::env::var_os("RUST3D_LOCAL_DENSE_CHECK").is_some();
+        LocalRule::Reference(if dense { 1024 } else { 128 })
+    } else { LocalRule::Fixed };
     bake_impl(SkyRule::Interleaved, &[bounds], inputs, lights, local, &[], &[], &[], &[], &[],
         Placement::GeometryAware, &mut PlacementAudit::default())
 }
@@ -978,16 +991,7 @@ fn bake_impl(
                         .transform_point3(Vec3::from_array(v[k].position))
                 }),
                 color: std::array::from_fn(|k| Vec3::from_array(v[k].color) * input.tint),
-                uv: std::array::from_fn(|k| {
-                    mesh.uvs
-                        .get(first + k)
-                        .map_or(Vec2::ZERO, |uv| Vec2::from_array(uv.base))
-                }),
-                emit_uv: std::array::from_fn(|k| {
-                    mesh.uvs
-                        .get(first + k)
-                        .map_or(Vec2::ZERO, |uv| Vec2::from_array(uv.emissive))
-                }),
+                uvs: mesh.uvs.get(first..).map_or(&[], |uvs| &uvs[..uvs.len().min(3)]),
                 material,
             };
             ensure!(
@@ -1134,8 +1138,7 @@ fn geometry_aware_probe_stays_on_the_visible_side_of_a_partition() {
             Vec3::new(x, 2., 2.), Vec3::new(x, -2., 2.),
         ];
         Bvh::new(vec![[a, b, c], [a, c, d]].into_iter().map(|p| Face {
-            p, color: [Vec3::ONE; 3], uv: [Vec2::ZERO; 3],
-            emit_uv: [Vec2::ZERO; 3], material: None,
+            p, color: [Vec3::ONE; 3], uvs: &[], material: None,
         }).collect())
     };
     let geometry = wall(0.88);
@@ -1160,8 +1163,7 @@ fn spatial_visibility_masks_do_not_pass_through_an_opaque_divider() {
         Vec3::new(0., 2., 2.), Vec3::new(0., -2., 2.),
     ];
     let bvh = Bvh::new(vec![[a, b, c], [a, c, d]].into_iter().map(|p| Face {
-        p, color: [Vec3::ONE; 3], uv: [Vec2::ZERO; 3],
-        emit_uv: [Vec2::ZERO; 3], material: None,
+        p, color: [Vec3::ONE; 3], uvs: &[], material: None,
     }).collect());
     let origins = std::array::from_fn(|i| [
         if i & 1 == 0 { -1. } else { 1. },
@@ -1178,4 +1180,49 @@ fn spatial_visibility_masks_do_not_pass_through_an_opaque_divider() {
             }
         }
     }
+}
+
+#[test]
+fn diffuse_transport_uses_linear_metallic_blue_and_its_own_coordinates() -> Result<()> {
+    use crate::mesh::ImportedImage;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures/import/material-panels.glb");
+    let mut m = crate::import::load(&path)?.materials.remove(0);
+    m.base_color = [1.; 4];
+    m.base_color_texture = None;
+    m.alpha_cutoff = None;
+    m.emissive_texture = None;
+    m.emissive = [0.25, 0., 0.];
+    m.unlit = false;
+    m.metallic = 0.75;
+    m.uv_tiling = [2., 1.];
+    m.metal_rough_texture = Some(TextureMap {
+        image: std::sync::Arc::new(ImportedImage {
+            name: "packed".into(), width: 3, height: 1,
+            rgba: vec![255, 255, 0, 255, 0, 0, 128, 255, 0, 0, 255, 255],
+        }),
+        tex_coord: 1, uv_transform: glam::Affine2::IDENTITY,
+        wrap_u: Wrap::Repeat, wrap_v: Wrap::Clamp,
+        min_linear: false, mag_linear: false, mip_linear: None,
+    });
+    let uvs = [0., 0.25, 0.40].map(|x| TexCoords {
+        metal_rough: [x, 0.], ..Default::default()
+    });
+    let sample = |mat: &Material, w| {
+        Face {
+            p: [Vec3::ZERO, Vec3::X, Vec3::Y],
+            color: [Vec3::ONE; 3], uvs: &uvs, material: Some(mat),
+        }.optics(w).unwrap()
+    };
+    let glow = Vec3::X * 0.25;
+    assert_eq!(sample(&m, Vec3::X), (Vec3::ONE, glow));
+    let mid = Vec3::splat(1. - 0.75 * (128. / 255.));
+    assert_eq!(sample(&m, Vec3::Y), (mid, glow));
+    assert_eq!(sample(&m, Vec3::new(0.5, 0., 0.5)), (mid, glow));
+    assert_eq!(sample(&m, Vec3::Z), (Vec3::splat(0.25), glow));
+    m.metallic = 1.;
+    assert_eq!(sample(&m, Vec3::Z), (Vec3::ZERO, glow));
+    m.metal_rough_texture = None;
+    assert_eq!(sample(&m, Vec3::X), (Vec3::ZERO, glow));
+    Ok(())
 }

@@ -1487,3 +1487,35 @@ repeated exactly. These are small absolute differences, not a visible
 realism score. The reference still uses the same probe and materials;
 sparse bright emitters and glossy reflections need further validation.
 The two-pose comparison does not validate extended paths in real scenes.
+
+### RN-03: respect metalness textures in baked indirect light
+
+The Playset investigation found two distinct problems. In a temporary
+diagnostic on 698862e, disabling only the secondary hit's emitted
+radiance made fixed and tiled agree exactly with the 1,024-ray check.
+With it enabled their mean absolute errors were 9.01e-7 and 5.09e-6.
+This traced the original discrepancy to sampling emissive geometry.
+It did **not** prove the rest of the room received correct bounce:
+both the baker and reference ignored packed metalness maps. Four
+Playset materials used scalar 1 with a map. Two of those maps were
+entirely nonmetallic in blue, yet neither material returned any diffuse
+light from the baker.
+
+The CPU baker now multiplies the scalar by linear blue at the metalness
+slot's interpolated UV, with authored tiling and wrap. It borrows the
+mesh UVs instead of copying arrays into every triangle. Only affected
+materials add a cache signature marker. Rebuild Room Lighting for
+affected scenes. Direct lights, exposure, mesh files, emission and the
+runtime shader were not edited. This is diffuse transport, not a new
+rough specular integrator.
+
+[Method](../tools/environment-lighting/README.md#material-aware-bounce-check)
+and [measurements](../tools/environment-lighting/metallic-bounce-results.json):
+in two cloud Vulkan Playset poses, against one corrected 1,024-ray
+reference, mean absolute linear RGB error went from 0.005066 to
+0.0001134 for the same 16-ray tiled pattern. With maps active, the
+fixed 16-ray comparison scored 0.000474. The nine Sponza captures
+(two poses plus opening repeat, three variants) matched 698862e
+byte-for-byte. This comparison uses the same engine, not a path tracer.
+It does not resolve all variance from small bright emitters, and is
+not a visual-quality percentage or a Windows GPU benchmark.

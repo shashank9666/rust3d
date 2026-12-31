@@ -461,3 +461,44 @@ the separate sky audit holds local/emissive sampling at its original
 fixed pattern for all paths. Both checks share Rust3D geometry, light
 transport, probe placement and material approximations with their own
 references. Neither measures perceptual realism or a match to Cycles.
+
+### Material-aware bounce check
+
+Run the local diffuse test above. For Playset, repeat in a fresh
+directory with **both** `RUST3D_LOCAL_BOUNCE_AUDIT=1` and
+`RUST3D_LOCAL_DENSE_CHECK=1`. The latter changes only the test reference
+to 1,024 golden-angle rays per hit; the fixed and tiled captures should
+still be byte-identical to their respective 128-reference-run counterparts.
+The test may take longer. Leave the dense switch unset for the Sponza
+negative control, which has no packed metallic-roughness maps.
+
+To measure the material correction itself, save the two tiled captures
+from 698862e before changing builds, then compare both builds' tiled
+captures to **the same corrected** Playset 1,024-ray reference.
+Do not compare error values that use different material models as
+their respective targets. For example, using NumPy and fresh directories:
+
+```python
+from pathlib import Path
+import numpy as np
+
+def rgb(folder, variant):
+    return np.stack([
+        np.fromfile(Path(folder) / f"{i:04}-{variant}.rgba16f", "<f2")
+          .reshape(180, 320, 4)[..., :3].astype(np.float64)
+        for i in range(2)
+    ])
+
+target = rgb("mapped-playset", "reference")
+for folder in ("local-playset", "mapped-playset"):
+    error = rgb(folder, "tiled") - target
+    print(folder, np.abs(error).mean(), np.abs(error).max())
+```
+
+The historical `local-bounce-results.json` used scalar-only metalness.
+See [the material-aware results](metallic-bounce-results.json) for the
+new baseline. Both tests use nearest texels in the CPU baker, not the
+viewport's derivative-based filtering. The controlled material test
+`diffuse_transport_uses_linear_metallic_blue_and_its_own_coordinates`
+also checks partial metals and untextured fallback without relying on
+a reference rendered by the same code.

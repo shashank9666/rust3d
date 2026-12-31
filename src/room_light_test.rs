@@ -614,7 +614,7 @@ fn native_probe_visibility_rejects_a_blocked_bright_sample() -> Result<()> {
                 pitch: 0.,
                 roll: 0.,
             };
-            let mut sample = |lighting| -> Result<f32> {
+            let mut sample_at = |lighting, size: [u32; 2]| -> Result<f32> {
                 view.set_room_lighting(Some(lighting));
                 view.render(
                     size,
@@ -633,6 +633,30 @@ fn native_probe_visibility_rejects_a_blocked_bright_sample() -> Result<()> {
                     rgba[at + 1],
                 ])))
             };
+            if sign > 0. && x == 0. {
+                // All contributions come from the front. The bright probe
+                // is visible in one or three of the four YZ neighbours.
+                // Odd dimensions put the centre pixel exactly on the split.
+                let front = |edge: usize, majority: bool| {
+                    let mut masks = vec![[0u32; 4]; edge * edge * VIS_HEIGHT / 16].into_boxed_slice();
+                    for cell in 0..edge * edge * VIS_HEIGHT {
+                        let quadrant = (cell / edge) % VIS_HEIGHT >= VIS_HEIGHT / 2
+                            && cell / (edge * VIS_HEIGHT) >= edge / 2;
+                        let bits = if quadrant != majority { 0xaa } else { 0xa8 };
+                        masks[cell / 16][cell / 4 % 4] |= bits << (8 * (cell % 4));
+                    }
+                    let mut set = make(Some(masks));
+                    Arc::get_mut(&mut set).unwrap().probes[0].spatial.as_mut().unwrap()[1][0] = [4.; 4];
+                    set
+                };
+                for majority in [false, true] {
+                    let old = sample_at(front(LEGACY_EDGE, majority), [97, 65])?;
+                    let new = sample_at(front(VIS_EDGE, majority), [97, 65])?;
+                    eprintln!("Front majority {majority}, linear red {old} -> {new}");
+                    assert!(if majority { new > old + 0.001 } else { new + 0.001 < old });
+                }
+            }
+            let mut sample = |lighting| sample_at(lighting, size);
             let reference = sample(side.clone())?;
             if target == aperture {
                 if sign < 0. {

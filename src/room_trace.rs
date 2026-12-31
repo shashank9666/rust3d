@@ -1106,6 +1106,9 @@ fn bake_impl(
                     for offset in [Vec3::ZERO, Vec3::new(0.07, -0.05, 0.11)] {
                         audit_receiver_visibility(&bvh, bounds, o, grid, offset);
                     }
+                    if std::env::var_os("RUST3D_AUDIT_EXTRA_ORIGIN").is_some() {
+                        audit_receiver_visibility(&bvh, bounds, o, grid, Vec3::new(-0.2, 0.02, -0.23));
+                    }
                 }
             }
             let mut mips = cap.mips();
@@ -1292,6 +1295,7 @@ fn audit_receiver_visibility(
         let mut estimate = [[0.0f32; 8]; 2];
         let mut sum = [0.0f32; 2];
         let mut obstructed = 0.;
+        let mut open_links = 0.;
         for corner in 0usize..8 {
             let ix = |bit: usize| ((corner >> bit) & 1usize) as f32;
             let cell = pos.floor() + Vec3::new(ix(0), ix(1), ix(2));
@@ -1305,8 +1309,9 @@ fn audit_receiver_visibility(
             let mask = grid[k / 16][k / 4 % 4] >> (8 * (k % 4));
             for (j, weight) in [w, w * a * a * (3. - 2. * a)].into_iter().enumerate() {
                 sum[j] += weight;
-                if j == 1 && mask & 255 != 255 {
-                    obstructed += weight;
+                if j == 1 {
+                    if mask & 255 != 255 { obstructed += weight; }
+                    open_links += weight * (mask & 255).count_ones() as f32;
                 }
                 for (slot, v) in estimate[j].iter_mut().enumerate() {
                     *v += weight * ((mask >> slot) & 1) as f32;
@@ -1316,8 +1321,9 @@ fn audit_receiver_visibility(
         // Estimate normalized probe contribution (flat geometric normal,
         // no normal map), not just unweighted visibility classification.
         let t = ((p - bounds.centre) / bounds.half + 0.5).clamp(Vec3::ZERO, Vec3::ONE);
-        let mut total = [0f32; 3];
-        let mut blocked = [0f32; 3];
+        let openness = (open_links / (8. * sum[1])).clamp(0., 1.);
+        let mut total = [0f32; 4];
+        let mut blocked = [0f32; 4];
         let mut raw = 0.;
         let mut visible_count = 0;
         for (k, o) in origins.iter().enumerate() {
@@ -1331,10 +1337,11 @@ fn audit_receiver_visibility(
             let delta = Vec3::new(o[0], o[1], o[2]) - p;
             let cosine = delta.dot(n) / delta.length().max(1e-4);
             let original = receiver_confidence(sided, cosine);
-            let refined = if edge == super::LEGACY_EDGE {
-                original
+            let (horizon, refined) = if edge == super::LEGACY_EDGE {
+                (original, original)
             } else {
-                original * receiver_horizon(cosine, -delta.dot(n))
+                let rear = original * receiver_horizon(cosine, -delta.dot(n));
+                (rear, rear * front_link_gain(original, cosine, openness))
             };
             let blend = |bit: usize| if k & (1 << bit) != 0 { t[bit] } else { 1. - t[bit] };
             let face = 0.08 + 0.92 * smooth(-0.12, 0.45, cosine);
@@ -1342,7 +1349,8 @@ fn audit_receiver_visibility(
             let available = base + obstructed / sum[1] * 0.0125 * face;
             raw += available * sided * sided;
             visible_count += visible;
-            for (j, w) in [base, available * original * original, available * refined * refined]
+            for (j, w) in [base, available * original * original,
+                           available * horizon * horizon, available * refined * refined]
                 .into_iter().enumerate()
             {
                 total[j] += w;
@@ -1355,16 +1363,18 @@ fn audit_receiver_visibility(
         if (1..8).contains(&visible_count) {
             mixed += 1;
             let trust = smooth(0.001, 0.03, raw.max(total[1])) * smooth(0., 0.001, total[1]);
-            for j in 1..=2 {
+            // Keep the pre-horizon support for fallback, but compare the
+            // two most recent weighting rules on the same surface samples.
+            for j in 2..=3 {
                 let fraction = (1. - trust) * blocked[0] / total[0].max(1e-6)
                     + trust * blocked[j] / total[j].max(1e-6);
-                blocked_share[j - 1] += f64::from(fraction);
+                blocked_share[j - 2] += f64::from(fraction);
             }
         }
     }
     if mixed > 0 {
         let mean = blocked_share.map(|v| v / mixed as f64);
-        eprintln!("Mixed receivers {mixed}; mean blocked weight [prior, horizon] {mean:?}");
+        eprintln!("Mixed receivers {mixed}; mean blocked weight [horizon, front] {mean:?}");
     }
     eprintln!(
         "Probe {edge}×{height}×{edge} {offset:?} [blocked, visible] counts {counts:?}; absolute error sums [raw, sided, refined] {error:?}"
@@ -1381,6 +1391,36 @@ fn receiver_confidence(coverage: f32, cosine: f32) -> f32 {
     };
     let front = smooth(1. + 8. * cosine);
     smooth(coverage / 0.95) * (front + (1. - front) * coverage * coverage)
+}
+
+// Test mirror of the fine-grid front-facing confidence adjustment.
+#[cfg(test)]
+fn front_link_gain(confidence: f32, cosine: f32, openness: f32) -> f32 {
+    let t = ((cosine - 0.05) / 0.4).clamp(0., 1.);
+    let facing = t * t * (3. - 2. * t);
+    1. + facing * (1. - confidence) * (confidence - (0.4 + 0.1 * openness))
+}
+
+#[test]
+fn front_links_recover_majorities_without_opening_sealed_paths() {
+    for openness in [0., 0.25, 0.5, 1.] {
+        for cosine in [-1., 0., 0.05, 0.25, 0.45, 1.] {
+            let curve = |v| v * front_link_gain(v, cosine, openness);
+            assert_eq!(curve(0.), 0.);
+            assert_eq!(curve(1.), 1.);
+            let mut last = 0.;
+            for i in 0..=100 {
+                let v = i as f32 / 100.;
+                let adjusted = curve(v);
+                assert!((last..=1.).contains(&adjusted));
+                if cosine <= 0.05 { assert_eq!(adjusted, v); }
+                last = adjusted;
+            }
+            if cosine >= 0.45 {
+                assert!(curve(0.75) > 0.75 && curve(0.25) < 0.25);
+            }
+        }
+    }
 }
 
 // Fine-grid geometric horizon, before the shader's confidence squaring.

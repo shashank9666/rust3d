@@ -93,7 +93,12 @@ miss that detail. The fade leaves front-facing and grazing paths alone,
 has a 4 mm near-plane allowance, and retains a minimum weight to avoid a
 hard cutoff. It changes the relative contribution of probes; it cannot
 make a correct sample appear when none of the probes can see the surface.
-No rebake is needed for an existing 16x8x16 cache.
+On the front side, a continuous confidence curve favours links supported
+by most of the local coverage and reduces weaker contributions. In
+enclosed areas the curve is less strict, so one of the few remaining
+clear paths is less likely to be lost. Fully open and sealed links retain
+their original front weights. No rebake is needed for an existing
+16x8x16 cache.
 
 Saved scenes and cache keys are unchanged. Existing 8×8×8 caches render
 at their original resolution until you rebake. A cache containing a new

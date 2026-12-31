@@ -1778,3 +1778,37 @@ visibility or no baked diffuse) stayed byte-identical. Peak linear RGB
 change by scene in the full view: 0.04773, 0.34814, 0.00513, 0.09277.
 435 standard tests and three native room checks passed. Frame time,
 moving occluders and agreement with path-traced footage remain open.
+
+### RN-03: recover clear front paths without a global lift
+
+[Protocol](../tools/environment-lighting/README.md#front-facing-path-recovery).
+The fine-grid shader reuses eight masks and counts open bits to move
+the pivot of a continuous front-facing contrast curve between 0.40
+and 0.50. It leaves the existing rear fade, fallback threshold, direct
+light, exposure, SH coefficients, cache format and legacy grids alone.
+No extra textures, passes or bake rays. Runtime cost was not profiled.
+
+CPU visibility error against traced segments, relative to 939ca0c.
+The first two origins informed the curve; the third was held out from
+tuning, in the same geometry. Baseline third-origin rays were evaluated
+with the original cache and scene BVH. Positive numbers mean lower MAE.
+
+| Scene | Open paths, first two | Blocked paths, first two | Overall, first two | Overall, third |
+| --- | ---: | ---: | ---: | ---: |
+| Chess | 4.063% | -0.138% | 2.093% | 2.023% |
+| Playset | 6.340% | 0.656% | 3.515% | 3.589% |
+| Sponza | 0.828% | 0.364% | 0.627% | 0.831% |
+| Classroom | 0.230% | 0.206% | 0.224% | 0.513% |
+
+Blocked error still rose slightly on Chess and at the third Sponza
+origin. Normalized blocked weight on mixed receivers was flat or lower.
+The native front test changed linear red from 0.02525 to 0.02252 at
+one-quarter support and 0.16650 to 0.17834 at three-quarters. Unresolved
+divider excess stayed 0.004211; the sealed room had no unexpected lit pixels.
+
+Windows: 436 standard and three native room checks passed. Same P1000
+Vulkan captures and dimensions as above: 80 fresh frames, four byte-identical
+bakes, exact repeat poses and unchanged no-visibility and no-diffuse controls.
+Full-lighting mean absolute linear RGB change: Chess 0.0000061, Playset
+0.0000372, Sponza 0.0000074 and Classroom 0.0001286. These small changes
+are not a path-traced image match or an assessment of motion stability.

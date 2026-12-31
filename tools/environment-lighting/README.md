@@ -601,7 +601,8 @@ two GPU layouts, with a single bright cell in a non-cubic room.
 Compare the same fine grid against e6ef1f2 with the audit variables above.
 The refined column now includes the fine-grid horizon. The mixed-receiver
 line also compares the mean share of normalized interpolation weight
-assigned to blocked probes, before and after the horizon. It uses geometric
+assigned to blocked probes. Revision 939ca0c reports before and after the horizon; newer
+runs compare the horizon alone to the horizon with front recovery. It uses geometric
 normals for both facing and visibility, including the shader's reserve and
 fallback, with no normal maps or SH evaluation. It excludes receivers with
 all eight probes visible or all eight blocked, because redistribution cannot
@@ -613,3 +614,20 @@ shader response when the grid misses the occluder. Subtract the same-side
 reference from the red channel in linear space. Also check the isolated
 aperture, mixed visibility and sealed divider; a global reduction in
 illumination is not a fix.
+
+### Front-facing path recovery
+
+Use 939ca0c as the baseline with both visibility audits enabled. Set
+RUST3D_AUDIT_EXTRA_ORIGIN=1 on the candidate to add a third origin at
+(-0.20, 0.02, -0.23) times the half-extents relative to the room centre.
+Compare the first two origins with the baseline as before. For the third,
+the mixed-receiver line reports the mean fraction of blocked probe weight
+for both algorithms in one pass. Each origin uses 4,096 directions;
+exclude misses, pool errors using their class counts and keep the third
+origin separate. These are probe-space rays, not movie camera placements.
+
+The divider fixture also gives one bright front probe either one or three
+of four neighbouring YZ quadrants. The 97x65 frame places its centre
+pixel exactly on the split at either grid resolution. Check that the
+one-quadrant result falls, the three-quadrant result rises, and the
+rear-leak and isolated aperture checks still pass.

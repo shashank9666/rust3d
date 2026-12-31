@@ -921,6 +921,7 @@ fn room_diffuse(world: vec3<f32>, n: vec3<f32>, plane_n: vec3<f32>) -> vec4<f32>
         var masks: array<u32, 8>;
         var cell_weights: array<f32, 8>;
         var blocked_fraction = 0.;
+        var open_links = 0.;
         let use_visibility = room_lights.probes[i].low.w > 2.5;
         if use_visibility {
             // Mode 3: original 8³ cache. Mode 4: 16×8×16 bake, same eight taps.
@@ -952,10 +953,12 @@ fn room_diffuse(world: vec3<f32>, n: vec3<f32>, plane_n: vec3<f32>) -> vec4<f32>
                 cell_weights[c] = blend.x * blend.y * blend.z * side;
                 support += cell_weights[c];
                 blocked_fraction += select(cell_weights[c], 0., masks[c] == 255u);
+                open_links += cell_weights[c] * f32(countOneBits(masks[c]));
             }
             // Keep probe confidence independent of the discarded footprint.
             let norm = 1. / max(support, 1e-6);
             blocked_fraction *= norm;
+            open_links = clamp(open_links * norm * 0.125, 0., 1.);
             for (var c = 0u; c < 8u; c += 1u) {
                 cell_weights[c] *= norm;
             }
@@ -1001,7 +1004,15 @@ fn room_diffuse(world: vec3<f32>, n: vec3<f32>, plane_n: vec3<f32>) -> vec4<f32>
                     let rear = smoothstep(0.4, 0.65, -cosine)
                         * smoothstep(0.004, 0.008, -dot(plane_n, offset));
                     let horizon = 1. - 0.75 * rear;
-                    w *= horizon * horizon;
+                    // Recover a well-supported front path without boosting
+                    // weak links at the other side of a thin obstruction.
+                    // Where few probes can see this area, rely a little more
+                    // on the remaining paths. Keep full and zero support exact.
+                    let pivot = 0.4 + 0.1 * open_links;
+                    let facing = smoothstep(0.05, 0.45, cosine);
+                    let gain = 1. + facing * (1. - confidence) * (confidence - pivot);
+                    let response = horizon * gain;
+                    w *= response * response;
                 }
                 legacy_sum += base_weight;
                 for (var j = 0u; j < 9u; j += 1u) {

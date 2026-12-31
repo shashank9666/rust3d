@@ -2020,3 +2020,45 @@ agreement with an offline reference. Pine needles still shimmer.
 All six Playset/Sponza control frames matched byte for byte. The analytic
 edge followed 0/25/50/75/100% within 0.04 percentage points. 453 standard
 tests and five targeted native tests passed. Hardware cost is unmeasured.
+
+### RN-09 / RN-11: HDRI backdrop detail versus material lighting
+
+For 2:1 Radiance sources at least 1024 pixels wide, prepare a 256x256
+face level for the visible background. Sample four subdirections per
+texel. Do not use this extra level to generate diffuse SH or to change
+the roughness distribution: mirror through rough material reflections
+continue to address the same 128x128 through 1x1 GGX levels. Smaller
+sources keep the existing layout. No new bindings or project fields.
+The extra six RGBA16F faces take 3 MiB in the prepared CPU data and
+3 MiB of GPU texture payload per uploaded cube, even when hidden.
+This also costs additional import time; neither timing nor Windows
+performance was measured. There is no panorama parallax.
+
+Set `RUST3D_BACKDROP_HDR` to a detailed .hdr and optionally set
+`RUST3D_BACKDROP_OUT` to an existing output directory. Run
+`cargo test --locked hdri_background_detail_and_lighting_parity -- --ignored --nocapture`.
+Each yaw renders both chains. Check that material-panels.glb with the
+background hidden produces identical linear HDR pixels. Sky files
+`sky-{0,1}-{yaw}.rgba16f` are respectively the old and detailed levels.
+
+Cloud Vulkan, llvmpipe Mesa 25.0.7, 320x180, 60 degree vertical FOV,
+unit strength and yaw 0/90/180/270. Compared against bilinear samples of
+the original 2048x1024 RGBE panorama, wrapping longitude. For pixel-centre
+coordinates x,y use u=(x-160)*tan(30 degrees)/90 and
+v=(90-y)*tan(30 degrees)/90. Reference UV is
+(0.5+atan(u)/(2*pi)+yaw/360, acos(v/sqrt(1+u*u+v*v))/pi).
+Average absolute differences of log(1+linear RGB) across all channels,
+pixels and yaws. This is a backdrop reconstruction test, not a score
+for lighting or overall scene realism.
+
+| Poly Haven source (CC0) | 128 | 256 | Worst channel error, 128 to 256 |
+| --- | ---: | ---: | ---: |
+| [Aircraft Workshop 01](https://polyhaven.com/a/aircraft_workshop_01), Oliksiy Yakovlyev | .06228 | .03084 | 3.081 to 2.478 |
+| [Hangar Interior](https://polyhaven.com/a/hangar_interior), Dimitrios Savva and Jarod Guest | .04677 | .02551 | 4.161 to 3.710 |
+
+All eight 128x96 lighting controls matched byte for byte. 454 standard
+Linux tests, both panorama checks, the HDRI orientation/strength check
+and the environment white furnace passed. Tiny light sources remain
+imperfect and temporal stability is a separate check. The Flight Helmet
+fixture also exposes missing KHR_materials_transmission support; sharper
+panoramas do not provide glass refraction.

@@ -126,6 +126,11 @@ impl Cube {
         }
     }
 
+    /// Pack the visible backdrop without prefiltering a second GGX chain.
+    pub(crate) fn into_radiance(self) -> Vec<u16> {
+        pack_radiance(self.values.into_iter())
+    }
+
     /// Only for the expensive ray-traced room bake. HDR image lookups
     /// and stateful callbacks continue to use the serial capture above.
     pub(super) fn capture_room(edge: u32, lookup: impl Fn(Vec3) -> Vec3 + Sync) -> Self {

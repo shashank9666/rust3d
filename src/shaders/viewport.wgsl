@@ -1182,7 +1182,10 @@ fn hdri_direction(n: vec3<f32>) -> vec3<f32> {
 
 fn hdri_radiance(ray: vec3<f32>, roughness: f32) -> vec3<f32> {
     let levels = f32(textureNumLevels(hdri_cube) - 1u);
-    return hdri.controls.z * textureSampleLevel(hdri_cube, hdri_sampler, hdri_direction(ray), clamp(roughness,0.,1.) * levels).rgb;
+    // An optional 256px backdrop precedes the original 128..1 GGX chain.
+    let start = max(levels - 7., 0.);
+    let lod = start + clamp(roughness, 0., 1.) * (levels - start);
+    return hdri.controls.z * textureSampleLevel(hdri_cube, hdri_sampler, hdri_direction(ray), lod).rgb;
 }
 
 fn has_authored_lighting(world: vec3<f32>) -> bool {
@@ -2267,7 +2270,9 @@ fn cloud_density(world: vec3<f32>, h: f32, wind: vec2<f32>, threshold: f32,
 }
 
 fn sky_radiance(d: vec3<f32>) -> vec3<f32> {
-    if hdri.controls.w > 1.5 { return hdri_radiance(d,0.); }
+    if hdri.controls.w > 1.5 {
+        return hdri.controls.z * textureSampleLevel(hdri_cube, hdri_sampler, hdri_direction(d), 0.).rgb;
+    }
     let air = sky_air(d);
     let authored = scene.cloud_motion.w > 0.5;
     if !authored && scene.atmosphere.w > 0. { return air; }

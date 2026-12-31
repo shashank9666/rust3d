@@ -151,10 +151,29 @@ pub(crate) struct Data {
 impl Data {
     pub(crate) fn load(path: &Path) -> Result<Arc<Self>> {
         let pano = Panorama::read(path)?;
-        let result = Self::capture(CUBE_EDGE, |direction| pano.sample_footprint(direction));
+        let mut result = Self::capture(CUBE_EDGE, |direction| pano.sample_footprint(direction));
+        result.add_backdrop(&pano);
         // Warm the immutable Fresnel fit once on this same CPU worker.
         dfg_table();
         Ok(Arc::new(result))
+    }
+
+    // Keep material reflections on their original 128-face prefilter.
+    // The sky gets one finer level only for sufficiently detailed sources.
+    // Four stratified samples integrate the smaller angular footprint.
+    fn add_backdrop(&mut self, pano: &Panorama) {
+        let edge = 2 * CUBE_EDGE;
+        if pano.size[0] < 4 * edge { return; }
+        let sky = Cube::capture(edge, |d| {
+            let axis = if d.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+            let right = axis.cross(d).normalize() * (0.5 / edge as f32);
+            let up = d.cross(right);
+            (pano.sample((d - right - up).normalize())
+                + pano.sample((d + right - up).normalize())
+                + pano.sample((d - right + up).normalize())
+                + pano.sample((d + right + up).normalize())) * 0.25
+        });
+        self.levels.insert(0, (edge, sky.into_radiance()));
     }
 
     fn capture(edge: u32, lookup: impl FnMut(Vec3) -> Vec3) -> Self {
@@ -356,6 +375,23 @@ mod tests {
     }
 
     #[test]
+    fn backdrop_retains_lighting_and_skips_small_sources() {
+        let mut data = Data { diffuse: [[0.25; 4]; 9], levels: vec![(CUBE_EDGE, vec![7; 4])] };
+        let old = data.levels.clone();
+        let small = Panorama { size: [512, 256], pixels: vec![[0.; 3]; 512 * 256] };
+        data.add_backdrop(&small);
+        assert_eq!(data.levels, old);
+        let full = Panorama { size: [1024, 512], pixels: vec![[2., 1., 0.]; 1024 * 512] };
+        data.add_backdrop(&full);
+        assert_eq!(data.diffuse, [[0.25; 4]; 9]);
+        assert_eq!(data.levels[1..], old);
+        let (size, sky) = &data.levels[0];
+        assert_eq!(*size, 256);
+        assert_eq!(sky.len(), 6 * 256 * 256 * 4);
+        assert!(sky.chunks_exact(4).all(|p| p == [0x4000, 0x3c00, 0, 0x3c00]));
+    }
+
+    #[test]
     fn hdr_inverse_yaw_validity_and_dfg_anchor() {
         let w = dfg_weights(1.,0.01);
         assert!(w.abs_diff_eq(Vec2::X,0.002));
@@ -367,5 +403,13 @@ mod tests {
         s.asset = "file.hdr".into();
         s.strength = f32::NAN;
         assert!(s.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+impl Data {
+    pub(crate) fn without_backdrop(&self) -> Arc<Self> {
+        assert_eq!(self.levels[0].0, CUBE_EDGE * 2);
+        Arc::new(Self { diffuse: self.diffuse, levels: self.levels[1..].to_vec() })
     }
 }

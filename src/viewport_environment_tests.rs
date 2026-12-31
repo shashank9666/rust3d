@@ -277,3 +277,49 @@ fn environment_multiscatter_white_furnace_and_tinted_energy() -> Result<()> {
     assert!(max_tint<1.0,"tinted metal must still absorb energy");
     Ok(())
 }
+
+#[test]
+#[ignore = "native GPU: set RUST3D_BACKDROP_HDR to a 1K or larger Radiance panorama"]
+fn hdri_background_detail_and_lighting_parity() -> Result<()> {
+    let file = std::env::var_os("RUST3D_BACKDROP_HDR").context("set RUST3D_BACKDROP_HDR")?;
+    let data = Data::load(Path::new(&file))?;
+    let old = data.without_backdrop();
+    let mut view = Viewport::new_capture(&state()?);
+    view.show_grid = false;
+    view.screen_ambient_occlusion = false;
+    view.fov_deg = 60.;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/material-panels.glb");
+    let mesh = view.upload(&crate::import::load(&path)?);
+    let actors = [Instance { mesh: &mesh, transform: Mat4::IDENTITY, selected: false }];
+    let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0., roll: 0. };
+    let mut input = Resolved {
+        data: old.clone(),
+        settings: Settings {
+            asset: "probe.hdr".into(), label: "Test".into(), background: false,
+            yaw_degrees: 0., strength: 1.,
+        },
+    };
+    for yaw in [0., 90., 180., 270.] {
+        input.settings.yaw_degrees = yaw;
+        let mut images = Vec::new();
+        for source in [&old, &data] {
+            input.data = source.clone();
+            input.settings.background = false;
+            view.set_environment(Some(&input));
+            let lit = render_linear(&mut view, &camera, [128, 96], &actors)?;
+            input.settings.background = true;
+            view.set_environment(Some(&input));
+            let sky = render_linear(&mut view, &camera, [320, 180], &[])?;
+            if let Some(dir) = std::env::var_os("RUST3D_BACKDROP_OUT") {
+                let name = format!("sky-{}-{yaw}.rgba16f", images.len());
+                fs::write(Path::new(&dir).join(name), &sky)?;
+            }
+            images.push((lit, sky));
+        }
+        let changed = images[0].0.iter().zip(&images[1].0).filter(|(a,b)| a != b).count();
+        eprintln!("yaw={yaw}: {changed} changed lighting bytes");
+        assert_eq!(changed, 0);
+        assert_ne!(images[0].1, images[1].1, "expected detail in input panorama");
+    }
+    Ok(())
+}

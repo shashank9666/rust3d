@@ -21,6 +21,7 @@ References for workflow decisions: [Epic Sequencer workflow](https://dev.epicgam
 - [x] TL-10 Relink moved asset roots and restore undoable references without renaming original assets.
 - [x] TL-11 Exercise autosave retention, restore to copy, and read-only or full-disk failures.
 - [x] TL-12 Compare content hashes after save, close, reopen, and redo of representative sequences.
+- [x] TL-13 Protect unapplied material drafts during level switches and exit; retain shared Content during level cleanup.
 
 ### Movie export and render queue
 - [x] EX-01 Add explicit Movie Export hardware AA selector and report the effective sample count or fallback.
@@ -1717,3 +1718,19 @@ Check the largest HDR changes in motion. The standard Linux suite passed
 
 Keep the wider accessibility, DPI, controller, backend and full option
 matrix checks open. These fixes do not certify every menu or input device.
+
+### TL-13: material drafts and level integrity
+
+On Windows the native editor test
+    `draft_only_save_switch_and_exit_keep_the_correct_material` exercises a
+draft-only close request, project and file prompts, failed Save As,
+a failed switch without saving, Save and Continue, removing an earlier
+asset, Save As to a new level and Save All. It reopens the saved levels
+and compares the intended material slot, not just the status bar.
+The test uses the repository triangle and material panel GLBs, not a
+private project. Additional tests inject a failed write with and without
+a prior override and reopen an alternate level and recovery snapshot
+after removal. See [manual save vs autosave](projects-and-files.md#keep-material-edits-when-switching-levels).
+
+This does not add crash recovery for a preview that was never applied,
+a disk purge, or matching of reordered material slots on reimport.

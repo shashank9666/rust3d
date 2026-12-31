@@ -1186,7 +1186,7 @@ impl Editor {
     }
 
     fn save(&mut self) -> bool {
-        match self.project.save() {
+        match self.save_with_draft(Project::save) {
             Ok(()) => {
                 self.dirty = false;
                 self.status = (true, if self.project.level == crate::project::Level::Main {
@@ -3799,7 +3799,7 @@ impl Editor {
     }
 
     pub(crate) fn draw(&mut self, ctx: &egui::Context) {
-        if self.dirty && ctx.input(|i| i.viewport().close_requested()) {
+        if self.has_unsaved_changes() && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.exit_prompt = true;
         }
@@ -4018,7 +4018,7 @@ impl Editor {
     }
 
     fn leave_for(&mut self, page: Page) {
-        if self.dirty {
+        if self.has_unsaved_changes() {
             self.project_prompt = Some(page);
             self.transport.playing = false;
         } else {
@@ -4036,9 +4036,16 @@ impl Editor {
         self.project_request.take()
     }
 
+    fn material_save_notice(&self, ui: &mut egui::Ui) {
+        if self.asset_editors.dirty_draft() {
+            ui.label("Saving includes the unapplied material draft.");
+        }
+    }
+
     fn project_dialog(&mut self, ctx: &egui::Context, page: Page) {
         let res = egui::Modal::new(egui::Id::new("switch_project")).show(ctx, |ui| {
             ui.heading("Save changes before leaving this project?");
+            self.material_save_notice(ui);
             if !self.status.0 {
                 ui.colored_label(ERROR, &self.status.1);
             }
@@ -4107,6 +4114,7 @@ impl Editor {
         let mut close = false;
         let res = egui::Modal::new(egui::Id::new("confirm_close")).show(ctx, |ui| {
             ui.heading("Save changes to the scene?");
+            self.material_save_notice(ui);
             if !self.status.0 {
                 ui.colored_label(ERROR, &self.status.1);
             }
@@ -4116,6 +4124,7 @@ impl Editor {
                 }
                 if ui.button("Discard").clicked() {
                     self.finish_autosave(false);
+                    self.asset_editors.request_close(true);
                     self.dirty = false;
                     close = true;
                 }

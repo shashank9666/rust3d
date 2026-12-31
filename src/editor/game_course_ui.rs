@@ -83,7 +83,7 @@ impl Editor {
             let original = Course::load(&root)?;
             let (camera, config) = self.displayed_view();
             let viewport = viewport_spawn(camera, config);
-            let selected = if self.dirty { None } else {
+            let selected = if self.has_unsaved_changes() { None } else {
                 let selection = self.selected_actor.and_then(|index| self.project.actors.get(index));
                 saved_selected_actor(&self.project, selection)
             };
@@ -104,7 +104,7 @@ impl Editor {
         let Some(mut setup) = self.mission_setup.take() else { return; };
         if self.project.level != Level::Main || self.project.root != setup.root { return; }
         let mut action = None;
-        let allow_play = !self.dirty;
+        let allow_play = !self.has_unsaved_changes();
         egui::Modal::new(egui::Id::new("mission-setup-modal")).show(ctx, |ui| {
             ui.set_width((ctx.screen_rect().width() - 48.).clamp(300., 580.));
             ui.heading("Mission Setup");
@@ -139,7 +139,7 @@ impl Editor {
                 let play = action == Some(FormAction::SaveAndPlay);
                 let result = (|| -> Result<()> {
                     if let Some(motion) = setup.draft.challenge.as_ref().and_then(|c| c.success_motion.as_ref()) {
-                        ensure!(!self.dirty, "Save Main before editing a mission with success motion");
+                        ensure!(!self.has_unsaved_changes(), "Save Main before editing a mission with success motion");
                         ensure!(self.project.actors.iter().filter(|actor|
                             actor.visible && actor.scene.is_none() && actor.name == motion.actor
                         ).count() == 1, "Success motion needs one visible mesh named {}", motion.actor);

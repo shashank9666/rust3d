@@ -14,6 +14,21 @@ Rust3D starts with a compact splash. The moving progress bar is an estimate; a p
 
 Use **File → New/Open Project** to switch projects, or **New/Open Level** to work within the current project. **Save Current Level As** creates a separate named level without copying the shared Content directory. **Save All** and **Choose Files to Save** handle pending edits. Use Recent Levels, Assets, and Projects to return to recent work. Recovery is separate from a manual save; keep the whole folder together when moving a project.
 
+### Keep material edits when switching levels
+
+A changed Material Editor preview counts as **Unsaved**, even if nothing
+else changed. **Apply** updates the live scene without saving it. An explicit
+level save (including **Save All** and **Save Current Level As**) includes
+the draft. **Reset Draft** before saving to leave it out. The autosave
+captures applied scene edits, not unapplied previews. Close, switch and
+exit prompts let you keep editing. A failed save leaves the preview intact.
+
+Reimport and removal of that asset wait for you to resolve the draft.
+**Asset Audit > Remove from Level** removes an unused entry only from the
+current level. It never deletes the managed Content file: other levels, the
+previous manual save and recovery copies may still need it. This command
+does not reclaim disk space.
+
 ### Restore a moved Content folder
 
 If a project or level cannot open because a managed mesh, avatar, or motion file is missing, use **Restore missing project assets → Restore and Open**. Choose **that project's original Content folder**, not an unrelated folder with similarly named files. The repair checks the entire opened level against temporary copies first, then copies back only the missing managed files, under their original names. Existing project assets, sources, actor references, and scene JSON are not replaced. A later disk error may leave the files already restored in place so retry can finish. A failed compatibility check copies nothing into Content.

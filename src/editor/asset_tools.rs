@@ -461,7 +461,16 @@ impl Editor {
         index: usize,
         source_override: Option<&Path>,
     ) -> Result<()> {
+        let editing = self.asset_editors.editing_asset(index);
+        anyhow::ensure!(!editing || !self.asset_editors.dirty_draft(),
+            "Save or reset the material draft before reimporting this asset.");
         self.project.reimport_asset(index, source_override)?;
+        // Even a clean preview may now refer to a different slot.
+        if editing {
+            self.asset_editors = Default::default();
+        }
+        self.asset_modes.invalidate_asset(index);
+        self.texture_thumbnails.clear();
         let gpu = self.gpu.upload(&self.project.assets[index].mesh);
         if index < self.meshes.len() {
             self.meshes[index] = gpu;
@@ -488,7 +497,19 @@ impl Editor {
             .get(index)
             .map(|a| a.name.clone())
             .unwrap_or_default();
+        anyhow::ensure!(!self.asset_editors.editing_asset(index) || !self.asset_editors.dirty_draft(),
+            "Save or reset the material draft before removing this asset.");
         self.project.remove_unused_asset(index)?;
+        self.asset_editors.removed_asset(index);
+        self.asset_modes = Default::default();
+        self.texture_thumbnails.clear();
+        if let Some(focus) = self.asset_tools.focus_asset {
+            self.asset_tools.focus_asset = match focus.cmp(&index) {
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some(focus - 1),
+                std::cmp::Ordering::Less => Some(focus),
+            };
+        }
         if index < self.meshes.len() {
             self.meshes.remove(index);
         }
@@ -551,6 +572,10 @@ impl Editor {
                     self.asset_tools.watch_mtimes.insert(key, mtime);
                 }
                 Some(prev) if mtime > prev => {
+                    // Leave the old timestamp pending until editing is resolved.
+                    if self.asset_editors.editing_asset(index) && self.asset_editors.dirty_draft() {
+                        continue;
+                    }
                     let src_override = external.then_some(path.as_path());
                     match self.reimport_asset_and_refresh_gpu(index, src_override) {
                         Ok(()) => {
@@ -1136,8 +1161,9 @@ impl Editor {
             });
         }
         ui.separator();
+        let mut remove = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.strong("Unused Assets");
+            ui.strong("Unused in this level");
             if report.unused_assets.is_empty() {
                 ui.weak("No unused imported assets found.");
             } else {
@@ -1147,11 +1173,11 @@ impl Editor {
                     }
                     ui.horizontal(|ui| {
                         ui.label(format!("• {} ({})", self.project.assets[idx].name, self.project.assets[idx].file));
-                        if ui.small_button("Remove Unused").clicked() {
-                            if let Err(e) = self.remove_unused_asset_from_editor(idx) {
-                                self.status = (false, format!("{e:#}"));
-                            }
-                            return;
+                        if ui.small_button("Remove from Level")
+                            .on_hover_text("Keep the Content file for other levels and recovery.")
+                            .clicked()
+                        {
+                            remove = Some(idx);
                         }
                     });
                 }
@@ -1178,6 +1204,12 @@ impl Editor {
                 }
             }
         });
+        // Finish drawing all rows before invalidating the report's indices.
+        if let Some(index) = remove {
+            if let Err(e) = self.remove_unused_asset_from_editor(index) {
+                self.status = (false, format!("{e:#}"));
+            }
+        }
     }
 
     fn draw_collections_panel(&mut self, ui: &mut egui::Ui) {
@@ -1347,6 +1379,30 @@ impl Editor {
 mod tests {
     use super::*;
     use crate::project::SceneActorKind;
+
+    #[test]
+    fn removing_a_level_asset_keeps_shared_content_and_recovery() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::create(dir.path(), "Shared Content")?;
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/material-panels.glb");
+        let i = project.import(&source)?;
+        let level = crate::project::Level::named("Second")?;
+        project.write_new_level(&level, false)?;
+        project.save()?;
+        let file = project.root.join("Content").join(&project.assets[i].file);
+        let bytes = fs::read(&file)?;
+        project.place(i)?;
+        project.save_recovery()?;
+        let mut main = Project::open_existing(&project.root)?;
+        main.remove_unused_asset(i)?;
+        assert_eq!(fs::read(file)?, bytes);
+        assert_eq!(Project::open_existing(&project.root)?.assets.len(), 1);
+        main.save()?;
+        assert!(Project::open_existing(&project.root)?.assets.is_empty());
+        assert_eq!(main.open_level(&level, false)?.assets.len(), 1);
+        assert_eq!(main.open_level(&crate::project::Level::Main, true)?.actors.len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn reference_viewer_size_map_audit_and_smart_filters_work() -> Result<()> {

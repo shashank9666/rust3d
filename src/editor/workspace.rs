@@ -1913,7 +1913,7 @@ impl Editor {
                     ui.separator();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         glyph(ui, Icon::Save, 14., DIM);
-                        ui.label(if self.dirty { "Unsaved" } else { "All Saved" });
+                        ui.label(if self.has_unsaved_changes() { "Unsaved" } else { "All Saved" });
                         ui.separator();
                         ui.add(
                             egui::Label::new(

@@ -30,7 +30,7 @@ impl Editor {
     pub(super) fn choose_windows_game_export(&mut self) {
         let verify = || -> Result<()> {
             ensure!(cfg!(windows), "Export Windows Game requires a Windows Rust3D build");
-            ensure!(!self.dirty, "Save the project before exporting a game");
+            ensure!(!self.has_unsaved_changes(), "Save the project before exporting a game");
             ensure!(matches!(self.project.level, Level::Main),
                 "Switch to the saved Main level before exporting a game");
             ensure!(crate::game_course::Course::load(&self.project.root)?.is_some(),

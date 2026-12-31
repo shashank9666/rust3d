@@ -78,11 +78,25 @@ impl AssetEditors {
         }
     }
 
-    fn dirty_draft(&self) -> bool {
+    pub(super) fn editing_asset(&self, index: usize) -> bool {
+        matches!(self.target, Some(Target::Mesh(i) | Target::Material(i, _)) if index == i)
+    }
+
+    pub(super) fn removed_asset(&mut self, index: usize) {
+        if self.editing_asset(index) {
+            *self = Self::default();
+        } else if let Some(Target::Mesh(i) | Target::Material(i, _)) = &mut self.target {
+            if *i > index {
+                *i -= 1;
+            }
+        }
+    }
+
+    pub(super) fn dirty_draft(&self) -> bool {
         self.draft.as_ref().is_some_and(|d| d.value != d.applied)
     }
 
-    fn request_close(&mut self, discard: bool) {
+    pub(super) fn request_close(&mut self, discard: bool) {
         self.confirm_close = self.dirty_draft() && !discard;
         if !self.confirm_close {
             self.target = None;
@@ -128,11 +142,7 @@ impl Editor {
 
     fn open_asset_target(&mut self, target: Target) {
         if self.asset_editors.target != Some(target)
-            && self
-                .asset_editors
-                .draft
-                .as_ref()
-                .is_some_and(|d| d.value != d.applied)
+            && self.asset_editors.dirty_draft()
         {
             self.status = (
                 false,
@@ -178,6 +188,35 @@ impl Editor {
         });
     }
 
+    pub(super) fn has_unsaved_changes(&self) -> bool {
+        self.dirty || self.asset_editors.dirty_draft()
+    }
+
+    fn refresh_material_mesh(&mut self, index: usize) {
+        self.meshes[index] = self.gpu.upload(&self.project.assets[index].mesh);
+        self.asset_modes.invalidate_asset(index);
+        self.posed_meshes.clear();
+    }
+
+    // Called only for explicit saves. Recovery snapshots stay preview-free.
+    pub(super) fn save_with_draft(
+        &mut self,
+        persist: impl FnOnce(&Project) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        if !self.asset_editors.dirty_draft() {
+            return persist(&self.project);
+        }
+        let Some(Target::Material(index, slot)) = self.asset_editors.target else {
+            anyhow::bail!("Cannot save a material draft without its asset");
+        };
+        let draft = self.asset_editors.draft.as_mut().unwrap();
+        self.project.edit_material_then(index, slot, draft.value, persist)?;
+        draft.applied = draft.value;
+        self.asset_editors.confirm_close = false;
+        self.refresh_material_mesh(index);
+        Ok(())
+    }
+
     fn apply_material_draft(
         &mut self,
         state: &mut AssetEditors,
@@ -189,8 +228,7 @@ impl Editor {
         };
         match self.project.edit_material(index, slot, draft.value) {
             Ok(()) => {
-                self.meshes[index] = self.gpu.upload(&self.project.assets[index].mesh);
-                self.asset_modes.invalidate_asset(index);
+                self.refresh_material_mesh(index);
                 draft.applied = draft.value;
                 self.dirty = true;
                 self.status = (
@@ -287,6 +325,11 @@ impl Editor {
                     let r = tool(ui, Icon::Save, "Save", true);
                     test_rect(ui, "test-asset-editor-save", &r);
                     save = r.clicked();
+                    if material_dirty {
+                        ui.strong("Unsaved draft").on_hover_text(
+                            "Saving the level includes this draft. Reset Draft to leave it out.",
+                        );
+                    }
                     browse = tool(ui, Icon::Folder, "Browse", true)
                         .on_hover_text("Show this asset in Content Browser")
                         .clicked();
@@ -387,17 +430,10 @@ impl Editor {
                     });
                 });
             });
-        if let Some(d) = state.draft.as_ref() {
-            if apply || apply_and_close || (save && d.value != d.applied) {
-                if let Some(slot) = slot {
-                    if !self.apply_material_draft(&mut state, index, slot) {
-                        save = false;
-                    }
-                }
+        if apply || apply_and_close {
+            if let Some(slot) = slot {
+                self.apply_material_draft(&mut state, index, slot);
             }
-        }
-        if save {
-            self.save();
         }
         if place {
             self.place_asset(index, None);
@@ -428,6 +464,9 @@ impl Editor {
             state.request_close(discard);
         }
         self.asset_editors = state;
+        if save {
+            self.save();
+        }
     }
 }
 
@@ -841,6 +880,32 @@ mod tests {
         for (i, role) in UV_ROLES.iter().enumerate() {
             assert_eq!(preview_uv(coordinates, i), [i as f32, 0.], "{role}");
         }
+    }
+
+    #[test]
+    fn failed_material_save_restores_factors_and_prior_override() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::create(dir.path(), "Rollback")?;
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/material-panels.glb");
+        let i = project.import(&source)?;
+        for roughness in [0.15, 0.87] {
+            let original = MaterialParams::from_material(&project.assets[i].mesh.materials[0]);
+            let mut next = original;
+            next.roughness = roughness;
+            next.unlit = !original.unlit;
+            next.alpha = Some(MaterialAlpha::Masked(roughness));
+            let result = project.edit_material_then(i, 0, next, |staged| {
+                assert_eq!(MaterialParams::from_material(&staged.assets[i].mesh.materials[0]), next);
+                anyhow::bail!("simulated save failure")
+            });
+            assert!(result.is_err());
+            assert_eq!(MaterialParams::from_material(&project.assets[i].mesh.materials[0]), original);
+            project.save()?;
+            let reopened = Project::open_existing(&project.root)?;
+            assert_eq!(MaterialParams::from_material(&reopened.assets[i].mesh.materials[0]), original);
+            project.edit_material(i, 0, next)?;
+        }
+        Ok(())
     }
 
     #[test]

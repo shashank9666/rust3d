@@ -84,7 +84,7 @@ impl Editor {
             Prompt::ExportUsd => "Scene.usda".into(),
             _ => String::new(),
         };
-        self.file_ui.save_checked = self.dirty;
+        self.file_ui.save_checked = self.has_unsaved_changes();
         self.file_ui.prompt = Some(prompt);
     }
 
@@ -215,7 +215,7 @@ impl Editor {
             menu_section(ui, "EXIT");
             if ui.button("Exit").clicked() {
                 ui.close_menu();
-                if self.dirty { self.exit_prompt = true; self.transport.playing = false; }
+                if self.has_unsaved_changes() { self.exit_prompt = true; self.transport.playing = false; }
                 else { ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close); }
             }
         }
@@ -309,7 +309,7 @@ impl Editor {
             other => other,
         };
         if let Prompt::Switch(target) = &prompt {
-            if !self.dirty {
+            if !self.has_unsaved_changes() {
                 if let Err(e) = self.after_save_prompt(target.clone()) {
                     self.status = (false, format!("Open failed: {e:#}"));
                 }
@@ -331,6 +331,9 @@ impl Editor {
                 Prompt::Recover(_) => "Recover the destination's autosave?",
                 Prompt::Relink(_, _) => unreachable!("handled before the File dialog"),
             });
+            if matches!(prompt, Prompt::Switch(_) | Prompt::Copy | Prompt::SelectSave) {
+                self.material_save_notice(ui);
+            }
             if let Some(error) = &self.file_ui.error { ui.colored_label(ERROR, error); }
             match &prompt {
                 Prompt::New | Prompt::Copy | Prompt::Export | Prompt::ExportUsd | Prompt::Zip => {
@@ -371,17 +374,24 @@ impl Editor {
                     });
                 }
                 Prompt::SelectSave => {
-                    if self.dirty {
+                    if self.has_unsaved_changes() {
                         ui.checkbox(&mut self.file_ui.save_checked, self.project.level_name());
                     } else { ui.weak("No unsaved level files."); }
                     ui.small("Only the active level can have unsaved changes. Imported asset files are written on import.");
-                    go = ui.add_enabled(self.dirty && self.file_ui.save_checked, egui::Button::new("Save Selected")).clicked();
+                    go = ui.add_enabled(self.has_unsaved_changes() && self.file_ui.save_checked, egui::Button::new("Save Selected")).clicked();
                 }
                 Prompt::Switch(_) => {
                     ui.label("If opening fails, your current level stays open.");
                     ui.horizontal(|ui| {
-                        go = ui.button("Save and Continue").clicked();
-                        alternate = ui.button("Continue Without Saving").clicked();
+                        let save = ui.button("Save and Continue");
+                        let skip = ui.button("Continue Without Saving");
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(egui::Id::new("file-switch-save"), save.rect);
+                            d.insert_temp(egui::Id::new("file-switch-skip"), skip.rect);
+                        });
+                        go = save.clicked();
+                        alternate = skip.clicked();
                     });
                 }
                 Prompt::Relink(_, _) => unreachable!("handled before the File dialog"),
@@ -428,7 +438,7 @@ impl Editor {
 
     fn file_save_as(&mut self) -> Result<()> {
         let next = Level::named(&self.file_ui.value)?;
-        self.project.write_new_level(&next, false)?;
+        self.save_with_draft(|project| project.write_new_level(&next, false))?;
         self.finish_autosave(false);
         self.project.level = next;
         self.dirty = false;
@@ -595,5 +605,106 @@ fn file_menu_saves_a_copy_and_failed_switch_keeps_edits() -> Result<()> {
     assert!(matches!(app.file_ui.prompt, Some(Prompt::Switch(_))));
     assert_eq!(app.project.level_name(), "Take 2");
     assert_eq!(app.project.actors.len(), 2);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "native GPU; exercise material draft through editor and File controls"]
+fn draft_only_save_switch_and_exit_keep_the_correct_material() -> Result<()> {
+    let gpu = super::tests::offscreen_gpu()?;
+    let tmp = tempfile::tempdir()?;
+    let mut project = Project::create(tmp.path(), "Draft Tests")?;
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/import");
+    project.import(&fixtures.join("triangle.glb"))?;
+    let i = project.import(&fixtures.join("material-panels.glb"))?;
+    let original = project.assets[i].mesh.materials[0].unlit;
+    let file = project.assets[i].file.clone();
+    let root = project.root.clone();
+    let other = Level::named("Other")?;
+    project.write_new_level(&other, false)?;
+    project.save()?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let frame = |app: &mut Editor, events, close| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 820.))),
+            events, ..Default::default()
+        };
+        if close {
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap()
+                .events.push(egui::ViewportEvent::Close);
+        }
+        ctx.run(input, |ctx| app.draw(ctx))
+    };
+    let ready = |app: &mut Editor| {
+        for _ in 0..3 { let _ = frame(app, vec![], false); }
+    };
+    let click = |app: &mut Editor, id: &'static str| {
+        ready(app);
+        let pos = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(id))).expect(id).center();
+        for pressed in [true, false] {
+            let _ = frame(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }], false);
+        }
+        ready(app);
+    };
+    app.open_material_editor(i, 0);
+    click(&mut app, "test-material-unlit");
+    assert!(app.has_unsaved_changes() && !app.dirty);
+    assert_eq!(app.project.assets[i].mesh.materials[0].unlit, original);
+    let out = frame(&mut app, vec![], true);
+    assert!(app.exit_prompt);
+    assert!(out.viewport_output[&egui::ViewportId::ROOT].commands.iter()
+        .any(|cmd| matches!(cmd, egui::ViewportCommand::CancelClose)));
+    app.exit_prompt = false;
+    app.leave_for(Page::Recent);
+    assert!(app.project_prompt.is_some() && app.project_request().is_none());
+    app.project_prompt = None;
+    app.file_command(Action::ChooseSave);
+    assert!(app.file_ui.save_checked);
+    app.file_ui.prompt = None;
+    app.file_ui.value = "Other".into();
+    assert!(app.file_save_as().is_err(), "must not overwrite Other");
+    assert!(app.asset_editors.dirty_draft());
+    assert_eq!(app.project.assets[i].mesh.materials[0].unlit, original);
+    assert!(app.reimport_asset_and_refresh_gpu(i, None).is_err());
+    assert!(app.remove_unused_asset_from_editor(i).is_err());
+
+    // A failed discard-and-open must leave the preview available for retry.
+    app.ask_switch(Destination::Level(Level::named("Missing")?, false));
+    click(&mut app, "file-switch-skip");
+    assert!(app.file_ui.error.is_some() && app.asset_editors.dirty_draft());
+    assert_eq!(app.project.level, Level::Main);
+    app.ask_switch(Destination::Level(other.clone(), false));
+    click(&mut app, "file-switch-save");
+    assert_eq!(app.project.level, other);
+    assert!(!app.has_unsaved_changes());
+    assert_eq!(app.project.assets[i].mesh.materials[0].unlit, original);
+    assert_ne!(Project::open_existing(&root)?.assets[i].mesh.materials[0].unlit, original);
+
+    // Source indices move when an unrelated, earlier asset is removed.
+    app.open_material_editor(i, 0);
+    click(&mut app, "test-material-unlit");
+    assert!(app.asset_editors.dirty_draft());
+    app.remove_unused_asset_from_editor(0)?;
+    assert!(app.asset_editors.editing_asset(0));
+    app.file_command(Action::SaveAs);
+    app.file_ui.value = "Copy".into();
+    click(&mut app, "file-confirm");
+    assert_eq!(app.project.level_name(), "Copy");
+    assert!(!app.has_unsaved_changes());
+    let copy = app.project.open_level(&Level::named("Copy")?, false)?;
+    assert_eq!(copy.assets[0].file, file);
+    assert_ne!(copy.assets[0].mesh.materials[0].unlit, original);
+    assert_eq!(copy.open_level(&other, false)?.assets[i].mesh.materials[0].unlit, original);
+    click(&mut app, "test-material-unlit");
+    assert!(app.asset_editors.dirty_draft());
+    app.run_command(&ctx, Action::SaveAll);
+    assert!(!app.has_unsaved_changes());
+    assert_eq!(copy.open_level(&copy.level, false)?.assets[0].mesh.materials[0].unlit, original);
     Ok(())
 }

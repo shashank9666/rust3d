@@ -2538,7 +2538,19 @@ impl Project {
         &mut self,
         asset: usize,
         slot: usize,
+        edits: crate::mesh::MaterialParams,
+    ) -> Result<()> {
+        self.edit_material_then(asset, slot, edits, |_| Ok(()))
+    }
+
+    // A failed Save (including Save As) must leave both the live material
+    // and its sparse override exactly as they were before the preview.
+    pub(crate) fn edit_material_then(
+        &mut self,
+        asset: usize,
+        slot: usize,
         mut edits: crate::mesh::MaterialParams,
+        persist: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<()> {
         let previous = self.material_overrides.get(&asset).and_then(|slots| slots.get(&slot)).copied();
         let asset_ref = self
@@ -2574,6 +2586,19 @@ impl Project {
             .entry(asset)
             .or_default()
             .insert(slot, edits);
+        if let Err(error) = persist(self) {
+            current.apply(&mut self.assets[asset].mesh.materials[slot]);
+            let slots = self.material_overrides.get_mut(&asset).unwrap();
+            if let Some(old) = previous {
+                slots.insert(slot, old);
+            } else {
+                slots.remove(&slot);
+                if slots.is_empty() {
+                    self.material_overrides.remove(&asset);
+                }
+            }
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -2711,13 +2736,8 @@ impl Project {
                 recipe.target -= 1;
             }
         }
-        let still_referenced = self.assets.iter().any(|a| a.file == removed.file);
-        if !still_referenced && !removed.file.is_empty() {
-            let file_path = self.root.join("Content").join(&removed.file);
-            if file_path.is_file() {
-                let _ = fs::remove_file(file_path);
-            }
-        }
+        // This is a level edit, not a disk purge. The last manual save,
+        // another level or its recovery copy may still need the same file.
         Ok(removed.file)
     }
 

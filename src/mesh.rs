@@ -27,6 +27,7 @@ pub struct TexCoords {
     pub normal: [f32; 2],
     pub emissive: [f32; 2],
     pub occlusion: [f32; 2],
+    pub transmission: [f32; 2],
 }
 
 #[derive(Clone, Debug)]
@@ -83,6 +84,7 @@ pub struct Material {
     pub emissive_texture: Option<TextureMap>,
     pub occlusion_strength: f32,
     pub occlusion_texture: Option<TextureMap>,
+    pub transmission_texture: Option<TextureMap>,
     pub unlit: bool,
 }
 
@@ -215,6 +217,7 @@ impl Material {
             self.normal_texture.as_ref(),
             self.emissive_texture.as_ref(),
             self.occlusion_texture.as_ref(),
+            self.transmission_texture.as_ref(),
         ]
         .into_iter()
         .flatten()

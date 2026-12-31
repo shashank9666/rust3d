@@ -2094,7 +2094,8 @@ not trigger the effect. See [setup and limits](rigid-body-physics.md#impact-dent
 - [x] Import scalar KHR_materials_transmission, edit **Thin Transmission**
   without replacing coverage, preserve overrides on reopen, export the
   scalar to GLB, and check lit viewport/movie parity.
-- [ ] Transmission maps, rough transmitted light, refraction, thickness,
+- [x] Transmission maps (see the textured pass below).
+- [ ] Rough transmitted light, refraction, thickness,
   colored shadows and reliable ordering of overlapping surfaces.
   See [thin glass limits](material-texture-filtering.md#thin-glass-in-the-material-editor).
 
@@ -2128,3 +2129,35 @@ To reproduce, point RUST3D_GLASS_FIXTURES at a directory with FlightHelmet.gltf
 and TransmissionTest.gltf plus their original relative resources. Optionally
 set RUST3D_GLASS_OUT to an empty directory for the four close-up PNGs.
 Run `cargo test --locked transmission_ -- --include-ignored --nocapture --test-threads=1`.
+
+### Textured thin transmission | 2027-01-01
+
+- [x] Support KHR_materials_transmission.transmissionTexture, independent UV
+  transforms, linear red times scalar, separate alpha coverage, UV inspection,
+  saved projects and static GLB round trips with mip sampler settings.
+- [ ] Check grazing-angle streaks and overlapping back/front faces in motion.
+  The outdoor red sphere shows short lines near its left silhouette. This
+  pass keeps primitive sorting and straight-through rays; it does not prove
+  per-triangle ordering, refraction or rough glass.
+
+Linux software Vulkan (llvmpipe Mesa 25.0.7, LLVM 19), 460 standard tests
+passed, 288 ignored. Seven explicit native tests passed: the two glass
+checks above plus the asset editor, deformed TAA, sorted transparency,
+texture telemetry and static instancing controls. No Windows/P1000 timing.
+
+On a white-lit card, two background readings isolate how much light passes
+through. At scalar 0.625 with tint (1, 0.5, 0.25), linear red bytes 0, 128
+and 255 passed 0, 0.30078 and 0.59961 in the first output channel. All 12
+cases (three levels, two coverage modes, 1x and 4x) matched their analytic
+and scalar controls within 0.003 per channel. The other channels of the
+mask intentionally disagree with red. An independent UV set and 2x tiling
+choose the correct texel.
+
+Repeat the previous fixture command in a fresh output directory. The 16
+FlightHelmet and Adobe TransmissionTest pairs plus four new chart close-ups
+matched preview vs single-sample movie output byte-for-byte. Control frames
+also repeated exactly. On the six previously unsupported mapped slots only,
+simulate the former fallback by removing the map and setting the factor to
+zero. At 480x320, the 4x close-up changed 36,189 pixels in studio light and
+34,939 outdoors (at least three levels in one SDR channel). This measures
+visibility, not reference accuracy. See [costs and limits](material-texture-filtering.md#thin-glass-in-the-material-editor).

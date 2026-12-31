@@ -187,7 +187,7 @@ fn emit(mesh: &mut Mesh, mut triangle: [Corner; 3], reverse: bool, has_uv: bool)
 
 fn side_uv(u: f64, height: f32) -> TexCoords {
     let uv = [u as f32, height];
-    TexCoords { base: uv, metal_rough: uv, normal: uv, emissive: uv, occlusion: uv }
+    TexCoords { base: uv, metal_rough: uv, normal: uv, emissive: uv, occlusion: uv, transmission: uv }
 }
 
 pub(crate) fn extrude_face_region(source: &Mesh, seed: usize, distance: f32) -> Result<(Mesh, FaceRegionStats)> {

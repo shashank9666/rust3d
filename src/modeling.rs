@@ -169,6 +169,7 @@ fn mid_uv(a: TexCoords, b: TexCoords) -> TexCoords {
         normal: avg(a.normal, b.normal),
         emissive: avg(a.emissive, b.emissive),
         occlusion: avg(a.occlusion, b.occlusion),
+        transmission: avg(a.transmission, b.transmission),
     }
 }
 
@@ -250,6 +251,7 @@ fn clip_uv(a: TexCoords, b: TexCoords, t: f32) -> TexCoords {
         normal: lerp(a.normal, b.normal, t),
         emissive: lerp(a.emissive, b.emissive, t),
         occlusion: lerp(a.occlusion, b.occlusion, t),
+        transmission: lerp(a.transmission, b.transmission, t),
     }
 }
 
@@ -496,7 +498,7 @@ mod tests {
             base_color: [1.; 4],
             metallic: 0.,
             roughness: 0.6,
-            clearcoat: [0.; 2], transmission: 0.,
+            clearcoat: [0.; 2], transmission: 0., transmission_texture: None,
             base_color_texture: None,
             metal_rough_texture: None,
             normal_texture: None,
@@ -526,6 +528,7 @@ mod tests {
                     base: [i as f32 * 0.1, i as f32 * 0.12],
                     normal: [i as f32 * 0.03, 0.8],
                     emissive: [0.1, i as f32 * 0.14],
+                    transmission: [i as f32 * 0.5, 0.9],
                     ..TexCoords::default()
                 })
                 .collect(),
@@ -575,6 +578,7 @@ mod tests {
             metal_rough: [i as f32 / 64., 0.47],
             emissive: [i as f32 / 71., 0.73],
             occlusion: [i as f32 / 79., 0.11],
+            transmission: [i as f32 * 0.5, 0.9],
         }).collect();
         let count = mesh.vertices.len() as u32;
         mesh.primitives = vec![
@@ -704,6 +708,7 @@ mod tests {
         assert_eq!(result.vertices[1].position, [1., 0., 0.]);
         assert_eq!(result.uvs[1].emissive, [0.1, 0.07]);
         assert_eq!(result.uvs[1].normal, [0.015, 0.8]);
+        assert_eq!(result.uvs[1].transmission, [0.25, 0.9]);
         Ok(())
     }
 

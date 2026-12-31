@@ -539,8 +539,8 @@ pub(super) fn draw_isolated_preview(
     r
 }
 
-const UV_ROLES: [&str; 5] = [
-    "Base Color", "Metallic / Roughness", "Normal", "Emissive", "Ambient Occlusion",
+const UV_ROLES: [&str; 6] = [
+    "Base Color", "Metallic / Roughness", "Normal", "Emissive", "Ambient Occlusion", "Transmission",
 ];
 
 fn preview_uv(u: TexCoords, channel: usize) -> [f32; 2] {
@@ -549,6 +549,7 @@ fn preview_uv(u: TexCoords, channel: usize) -> [f32; 2] {
         2 => u.normal,
         3 => u.emissive,
         4 => u.occlusion,
+        5 => u.transmission,
         _ => u.base,
     }
 }
@@ -708,7 +709,7 @@ fn material_inspector(ui: &mut egui::Ui, material: &Material, state: &mut AssetE
             }
             if let Some(t) = &mut draft.value.transmission {
                 ui.add(egui::Slider::new(t, 0. ..=1.).text("Thin Transmission"))
-                    .on_hover_text("Pass background light through a thin surface. Base color filters the light. No refraction or rough blur. Independent of alpha coverage.");
+                    .on_hover_text("Pass background light through a thin surface. Multiplies the transmission map’s red channel. Base color filters the light. No refraction or rough blur. Independent of alpha coverage.");
             }
             if let Some([factor, roughness]) = &mut draft.value.clearcoat {
                 ui.add(egui::Slider::new(factor, 0. ..=1.).text("Clearcoat"));
@@ -729,6 +730,7 @@ fn material_inspector(ui: &mut egui::Ui, material: &Material, state: &mut AssetE
         ("Normal", &material.normal_texture),
         ("Emissive", &material.emissive_texture),
         ("Ambient Occlusion", &material.occlusion_texture),
+        ("Transmission (red)", &material.transmission_texture),
     ] {
         if let Some(map) = map {
             ui.small(format!(
@@ -765,6 +767,7 @@ fn material_sphere(material: Material) -> Mesh {
                 normal: uv,
                 emissive: uv,
                 occlusion: uv,
+                transmission: uv,
             },
         )
     };
@@ -884,6 +887,7 @@ mod tests {
             normal: [2., 0.],
             emissive: [3., 0.],
             occlusion: [4., 0.],
+            transmission: [5., 0.],
         };
         for (i, role) in UV_ROLES.iter().enumerate() {
             assert_eq!(preview_uv(coordinates, i), [i as f32, 0.], "{role}");

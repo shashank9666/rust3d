@@ -20,7 +20,7 @@ const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array!
     3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4
 ];
 
-const UV_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![8 => Float32x2, 9 => Float32x2, 10 => Float32x2, 11 => Float32x2, 12 => Float32x2];
+const UV_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![8 => Float32x2, 9 => Float32x2, 10 => Float32x2, 11 => Float32x2, 12 => Float32x4];
 const ACES_LUT_SIZE: u32 = 49;
 const ACES_LUT: &[u8; (ACES_LUT_SIZE as usize).pow(3) * 8] =
     include_bytes!("shaders/luts/aces13_srgb_49_rgba16f.bin");
@@ -550,12 +550,12 @@ struct MaterialData {
 // scalar factors by replacing only the affected uniform/bind group.
 struct MaterialBinding {
     params: MaterialData,
-    maps: [(wgpu::TextureView, wgpu::Sampler); 5],
+    maps: [(wgpu::TextureView, wgpu::Sampler); 6],
 }
 
 impl MaterialResources {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue, anisotropy: u8) -> Self {
-        let pairs = (0..5).flat_map(|i| {
+        let pairs = (0..6).flat_map(|i| {
             [
                 wgpu::BindGroupLayoutEntry {
                     binding: i * 2 + 1,
@@ -644,6 +644,7 @@ impl MaterialResources {
                 uv.normal = material.tile_uv(uv.normal);
                 uv.emissive = material.tile_uv(uv.emissive);
                 uv.occlusion = material.tile_uv(uv.occlusion);
+                uv.transmission = material.tile_uv(uv.transmission);
             }
         }
         let uv = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -777,6 +778,16 @@ impl MaterialResources {
             upload_map(mat.emissive_texture.as_ref(), true, MipKind::Srgb, &self.white, textures);
         let (occlusion, occlusion_sampler, has_occlusion) =
             upload_map(mat.occlusion_texture.as_ref(), false, MipKind::Linear, &self.white, textures);
+        let (transmission, transmission_sampler, has_mask) = upload_map(
+            mat.transmission_texture.as_ref(), false, MipKind::Linear, &self.white, textures,
+        );
+        // If a map exceeds the adapter limit, fail closed instead of making
+        // solid parts transparent by treating a missing mask as white.
+        let factor = if mat.transmission_texture.is_some() && !has_mask {
+            0.
+        } else {
+            mat.thin_transmission()
+        };
         let params = MaterialData {
             base: mat.base_color,
             params: [
@@ -795,13 +806,14 @@ impl MaterialResources {
                     0.
                 },
             ],
-            emissive: Vec3::from_array(mat.emissive).extend(0.).to_array(),
-            clearcoat: [mat.clearcoat[0], mat.clearcoat[1], mat.thin_transmission(), f32::from(u8::from(mat.alpha_blend))],
+            emissive: Vec3::from_array(mat.emissive).extend(f32::from(u8::from(has_mask))).to_array(),
+            clearcoat: [mat.clearcoat[0], mat.clearcoat[1], factor, f32::from(u8::from(mat.alpha_blend))],
         };
         MaterialBinding {
             params,
             maps: [(base,base_sampler), (mr,mr_sampler), (normal,normal_sampler),
-                   (emissive,emissive_sampler), (occlusion,occlusion_sampler)],
+                   (emissive,emissive_sampler), (occlusion,occlusion_sampler),
+                   (transmission,transmission_sampler)],
         }
     }
 
@@ -811,7 +823,7 @@ impl MaterialResources {
             contents: bytemuck::bytes_of(&params),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let entries: [_;11] = std::array::from_fn(|i| {
+        let entries: [_;13] = std::array::from_fn(|i| {
             let resource = if i == 0 {
                 buffer.as_entire_binding()
             } else if i % 2 == 1 {
@@ -9068,7 +9080,7 @@ mod tests {
         view.temporal_aa = false;
         let opaque = Material {
             name: "opaque".into(), base_color: [0.85, 0.2, 0.1, 1.], metallic: 0.,
-            roughness: 1., clearcoat: [0.; 2], transmission: 0., base_color_texture: None,
+            roughness: 1., clearcoat: [0.; 2], transmission: 0., transmission_texture: None, base_color_texture: None,
             metal_rough_texture: None, normal_texture: None, normal_scale: 1., uv_tiling: [1.; 2],
             alpha_cutoff: None, alpha_blend: false, emissive: [0.; 3], emissive_texture: None,
             occlusion_strength: 0., occlusion_texture: None, unlit: true,
@@ -9306,7 +9318,7 @@ mod tests {
         glass_data.uvs=vec![TexCoords::default();6];
         glass_data.primitives=vec![crate::mesh::Primitive{first:0,count:6,material:0}];
         glass_data.materials=vec![crate::mesh::Material{name:"translucent test".into(),base_color:[0.9,0.,0.,0.9],
-            metallic:0.,roughness:0.5,clearcoat:[0.;2], transmission: 0.,base_color_texture:None,metal_rough_texture:None,
+            metallic:0.,roughness:0.5,clearcoat:[0.;2], transmission: 0., transmission_texture: None,base_color_texture:None,metal_rough_texture:None,
             normal_texture:None,normal_scale:1.,uv_tiling:[1.;2],alpha_cutoff:None,alpha_blend:true,
             emissive:[0.;3],emissive_texture:None,occlusion_strength:0.,occlusion_texture:None,unlit:true}];
         let glass=view.upload(&glass_data);
@@ -9581,7 +9593,7 @@ mod tests {
         receiver.uvs=vec![TexCoords::default();6];
         receiver.primitives=vec![Primitive{first:0,count:6,material:0}];
         let mat=Material{name:"SSGI response".into(),base_color:[0.35,0.35,0.35,1.],metallic:0.,roughness:1.,
-            clearcoat:[0.;2], transmission: 0.,base_color_texture:None,metal_rough_texture:None,normal_texture:None,normal_scale:1.,
+            clearcoat:[0.;2], transmission: 0., transmission_texture: None,base_color_texture:None,metal_rough_texture:None,normal_texture:None,normal_scale:1.,
             uv_tiling:[1.;2],alpha_cutoff:None,alpha_blend:false,emissive:[0.;3],emissive_texture:None,
             occlusion_strength:0.,occlusion_texture:None,unlit:false};
         let map=|rgba:[u8;4]|TextureMap{image:std::sync::Arc::new(ImportedImage{name:"SSGI texel".into(),width:1,height:1,rgba:rgba.to_vec()}),
@@ -9951,7 +9963,7 @@ mod tests {
         floor.uvs=vec![TexCoords::default();6];
         floor.primitives=vec![crate::mesh::Primitive{first:0,count:6,material:0}];
         floor.materials=vec![crate::mesh::Material{name:"rough SSR fixture".into(),base_color:[1.;4],metallic:0.,roughness:0.07,
-            clearcoat:[0.;2], transmission: 0.,base_color_texture:None,metal_rough_texture:None,normal_texture:None,normal_scale:1.,
+            clearcoat:[0.;2], transmission: 0., transmission_texture: None,base_color_texture:None,metal_rough_texture:None,normal_texture:None,normal_scale:1.,
             uv_tiling:[1.;2],alpha_cutoff:None,alpha_blend:false,emissive:[0.;3],emissive_texture:None,
             occlusion_strength:0.,occlusion_texture:None,unlit:false}];
         let mirror=view.upload(&floor);
@@ -10162,7 +10174,7 @@ mod tests {
         let mut floor_data=quad([[-5.,0.,-5.],[-5.,0.,5.],[5.,0.,5.],[5.,0.,-5.]], [0.,1.,0.], [0.;3]);
         floor_data.uvs=vec![TexCoords::default();6];
         floor_data.materials=vec![crate::mesh::Material {name:"glossy dielectric".into(),base_color:[1.;4],metallic:0.,roughness:0.07,
-            clearcoat:[0.;2], transmission: 0.,base_color_texture:None,metal_rough_texture:None,normal_texture:None,normal_scale:1.,
+            clearcoat:[0.;2], transmission: 0., transmission_texture: None,base_color_texture:None,metal_rough_texture:None,normal_texture:None,normal_scale:1.,
             uv_tiling:[1.;2],alpha_cutoff:None,alpha_blend:false,emissive:[0.;3],emissive_texture:None,
             occlusion_strength:0.,occlusion_texture:None,unlit:false}];
         floor_data.primitives=vec![crate::mesh::Primitive{first:0,count:6,material:0}];

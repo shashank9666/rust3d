@@ -224,8 +224,14 @@ impl Glb {
             Wrap::Mirror => 33648,
         };
         let filter = |linear| if linear { 9729 } else { 9728 };
+        // Keep both in-level and between-level filtering on reimport.
+        let min_filter = match map.mip_linear {
+            None => filter(map.min_linear),
+            Some(false) => if map.min_linear { 9985 } else { 9984 },
+            Some(true) => if map.min_linear { 9987 } else { 9986 },
+        };
         let sampler = self.samplers.len();
-        self.samplers.push(json!({"wrapS": wrap(map.wrap_u), "wrapT": wrap(map.wrap_v), "minFilter": filter(map.min_linear), "magFilter": filter(map.mag_linear)}));
+        self.samplers.push(json!({"wrapS": wrap(map.wrap_u), "wrapT": wrap(map.wrap_v), "minFilter": min_filter, "magFilter": filter(map.mag_linear)}));
         let index = self.textures.len();
         self.textures
             .push(json!({"source": source, "sampler": sampler}));
@@ -256,10 +262,14 @@ impl Glb {
             }});
         }
         let peak = mat.emissive.into_iter().fold(1_f32, f32::max);
-        if mat.thin_transmission() > 0. {
+        if !mat.unlit && (mat.thin_transmission() > 0. || mat.transmission_texture.is_some()) {
             self.any_transmission = true;
             material["extensions"]["KHR_materials_transmission"] =
                 json!({"transmissionFactor": mat.transmission});
+            if let Some(map) = &mat.transmission_texture {
+                material["extensions"]["KHR_materials_transmission"]["transmissionTexture"] =
+                    self.texture(map, 5)?;
+            }
         }
         if peak > 1. {
             self.any_emissive_strength = true;
@@ -323,7 +333,7 @@ impl Glb {
                 );
                 if has_uvs {
                     let uvs = &mesh.uvs[first..end];
-                    let maps: [(&str, bool, fn(&TexCoords) -> [f32; 2]); 5] = [
+                    let maps: [(&str, bool, fn(&TexCoords) -> [f32; 2]); 6] = [
                         ("TEXCOORD_0", mat.base_color_texture.is_some(), |v| v.base),
                         ("TEXCOORD_1", mat.metal_rough_texture.is_some(), |v| {
                             v.metal_rough
@@ -332,6 +342,9 @@ impl Glb {
                         ("TEXCOORD_3", mat.emissive_texture.is_some(), |v| v.emissive),
                         ("TEXCOORD_4", mat.occlusion_texture.is_some(), |v| {
                             v.occlusion
+                        }),
+                        ("TEXCOORD_5", !mat.unlit && mat.transmission_texture.is_some(), |v| {
+                            v.transmission
                         }),
                     ];
                     // glTF requires consecutive semantic indices, including unused intervening sets.

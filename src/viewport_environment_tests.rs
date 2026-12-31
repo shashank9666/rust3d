@@ -366,7 +366,13 @@ fn transmission_thin_pane_linear_energy() -> Result<()> {
     let cam = OrbitCamera { target:Vec3::ZERO,distance:4.,yaw:0.,pitch:0.,roll:0. };
     let size = [64,64];
     let draw = |v: &mut Viewport, mat| -> Result<(Vec3, Vec3)> {
-        let glass = v.upload(&card(mat));
+        let mut mesh = card(mat);
+        for uv in &mut mesh.uvs {
+            // Other roles sample texel zero. Tiling x2 selects the middle
+            // texel for transmission only.
+            uv.transmission = [0.25, 0.5];
+        }
+        let glass = v.upload(&mesh);
         let mut result = [Vec3::ZERO; 2];
         for (mesh, pixel) in back.iter().zip(&mut result) {
             let actors = [
@@ -400,6 +406,35 @@ fn transmission_thin_pane_linear_energy() -> Result<()> {
         let (highlight, tint) = draw(&mut view,pane.clone())?;
         assert!(highlight.abs_diff_eq(reflection,0.001));
         assert!(tint.abs_diff_eq(Vec3::new(0.96,0.48,0.24),0.003),"{tint:?}");
+        let mut mapped = pane.clone();
+        mapped.transmission = 0.625;
+        mapped.uv_tiling = [2., 1.];
+        for red in [0, 128, 255] {
+            use crate::mesh::{ImportedImage, TextureMap, Wrap};
+            mapped.transmission_texture = Some(TextureMap {
+                image: std::sync::Arc::new(ImportedImage {
+                    name: "linear transmission".into(), width: 3, height: 1,
+                    rgba: vec![255,0,0,255, red,255,0,0, 0,0,255,255],
+                }),
+                tex_coord: 0, uv_transform: glam::Affine2::IDENTITY,
+                wrap_u: Wrap::Clamp, wrap_v: Wrap::Clamp, min_linear: false,
+                mag_linear: false, mip_linear: None,
+            });
+            let factor = 0.625 * f32::from(red) / 255.;
+            let mut scalar = pane.clone();
+            scalar.transmission = factor;
+            for blend in [false,true] {
+                mapped.alpha_blend = blend;
+                scalar.alpha_blend = blend;
+                let (surface, transmitted) = draw(&mut view, mapped.clone())?;
+                let reference = draw(&mut view, scalar.clone())?;
+                let expected = if blend { (Vec3::ONE + tint*factor)*0.5 } else { tint*factor };
+                eprintln!("4x={msaa}, alpha={blend}, R={red}: {transmitted:?}");
+                assert!(surface.abs_diff_eq(reference.0,0.003), "diffuse mismatch {surface:?} {reference:?}");
+                assert!(transmitted.abs_diff_eq(expected,0.003));
+                assert!(transmitted.abs_diff_eq(reference.1,0.003));
+            }
+        }
         pane.alpha_blend = true;
         let (half, blend) = draw(&mut view,pane.clone())?;
         assert!(half.abs_diff_eq(reflection*0.5,0.001));
@@ -444,6 +479,55 @@ fn transmission_imported_scene_check() -> Result<()> {
         let cam = OrbitCamera { target:(lo+hi)*0.5, distance:span.y.max(span.x/1.5)*1.55 + span.z*0.42,
             yaw:0.,pitch:0.,roll:0. };
         let glass = view.upload(&source);
+        if name == "TransmissionTest" {
+            // Previous fallback dropped transmission on texture-driven slots only.
+            let mut old = source.clone();
+            let mut mapped = 0;
+            for m in &mut old.materials {
+                if m.transmission_texture.take().is_some() {
+                    m.transmission = 0.;
+                    mapped += 1;
+                }
+            }
+            assert_eq!(mapped, 6);
+            let legacy = view.upload(&old);
+            let close = OrbitCamera { target:Vec3::new(0.219, 0.235, 0.02), distance:0.50, ..cam };
+            for outdoor in [false, true] {
+                view.outdoor = outdoor;
+                for msaa in [false,true] {
+                    view.msaa4 = msaa;
+                    let mut frame = |mesh: &GpuMesh, movie: bool| -> Result<Vec<u8>> {
+                        let actors = [Instance { mesh, transform:Mat4::IDENTITY, selected:false }];
+                        if movie { view.render_movie_sample(size,&close,&actors,None); }
+                        else { view.render(size,&close,&actors); }
+                        let mut pixels = vec![];
+                        view.read_rgba(size,&mut None,&mut pixels)?;
+                        Ok(pixels)
+                    };
+                    let a = frame(&legacy,false)?;
+                    let b = frame(&glass,false)?;
+                    assert!(frame(&glass,true)? == b);
+                    assert!(frame(&legacy,false)? == a);
+                    let mut changed = [0usize;2];
+                    for (i,(x,y)) in a.chunks_exact(4).zip(b.chunks_exact(4)).enumerate() {
+                        if (0..3).any(|c| x[c].abs_diff(y[c])>=3) {
+                            changed[usize::from(i % 480 >= 240)] += 1;
+                        }
+                    }
+                    eprintln!("Map close-up outdoor={outdoor} 4x={msaa}: {changed:?}");
+                    assert!(changed.iter().all(|&n| n>100));
+                    if msaa {
+                        if let Some(out) = std::env::var_os("RUST3D_GLASS_OUT") {
+                            for (suffix,bytes) in [("off",a),("on",b)] {
+                                let path = Path::new(&out).join(format!("mapped-{outdoor}-{suffix}.png"));
+                                image::codecs::png::PngEncoder::new(fs::File::create_new(path)?)
+                                    .write_image(&bytes,size[0],size[1],image::ExtendedColorType::Rgba8)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for m in &mut source.materials { m.transmission = 0.; }
         let before = view.upload(&source);
         view.outdoor = name == "FlightHelmet";

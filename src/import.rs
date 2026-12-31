@@ -341,6 +341,7 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
                 .or_insert_with(|| {
                     let index = out.materials.len();
                     out.materials.push(read_material(
+                        &asset,
                         source_material,
                         binary,
                         &mut images,
@@ -398,6 +399,7 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
             let normal_uv = selected_uv(descriptor.normal_texture.as_ref());
             let emissive_uv = selected_uv(descriptor.emissive_texture.as_ref());
             let occlusion_uv = selected_uv(descriptor.occlusion_texture.as_ref());
+            let transmission_uv = selected_uv(descriptor.transmission_texture.as_ref());
             let skin_index = node.skin().map(|skin| skin.index());
             let skin_attrs = if let (Some(binding), Some(skin)) = (&rig, skin_index) {
                 let palette = binding.palette_size(skin);
@@ -504,6 +506,7 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
                         normal: normal_uv.get(i).copied().unwrap_or_default(),
                         emissive: emissive_uv.get(i).copied().unwrap_or_default(),
                         occlusion: occlusion_uv.get(i).copied().unwrap_or_default(),
+                        transmission: transmission_uv.get(i).copied().unwrap_or_default(),
                     }));
                 }
                 Ok(())
@@ -739,11 +742,6 @@ fn scalar_transmission(value: Option<&serde_json::Value>, name: &str, warnings: 
         warnings.push(format!("Material {name}: malformed {TRANSMISSION}; using 0."));
         return 0.;
     };
-    // A missing map must not turn an opaque frame around glass into glass too.
-    if extension.contains_key("transmissionTexture") {
-        warnings.push(format!("Material {name}: {TRANSMISSION}.transmissionTexture is unsupported; transmission disabled."));
-        return 0.;
-    }
     match extension.get("transmissionFactor") {
         None => 0.,
         Some(v) => match v.as_f64() {
@@ -795,6 +793,7 @@ fn scalar_clearcoat(
 }
 
 fn read_material(
+    document: &gltf::Document,
     material: gltf::Material<'_>,
     bin: &[u8],
     cache: &mut ImageCache,
@@ -842,7 +841,30 @@ fn read_material(
             warnings.push(format!("Material {name}: invalid emissiveStrength; using 1."));
         }
     }
-    let transmission = scalar_transmission(material.extension_value(TRANSMISSION), &name, warnings);
+    let extension = material.extension_value(TRANSMISSION);
+    let mut transmission = scalar_transmission(extension, &name, warnings);
+    // gltf::Document does not validate references inside custom extensions.
+    // Resolve the index without indexing into the image array directly.
+    let transmission_texture = extension.and_then(|ext| ext.get("transmissionTexture")).and_then(|info| {
+        let resolve = || {
+            let index = usize::try_from(info.get("index")?.as_u64()?).ok()?;
+            let coord = match info.get("texCoord") {
+                Some(value) => u32::try_from(value.as_u64()?).ok()?,
+                None => 0,
+            };
+            Some((document.textures().nth(index)?, coord))
+        };
+        let map = resolve().and_then(|(texture, coord)| {
+            let transform = info.get("extensions").and_then(|ext| ext.get(UV_TRANSFORM));
+            cache.map(texture, coord, transform, bin, warnings)
+        });
+        if map.is_none() {
+            // Never turn a masked frame into a clear pane on a broken reference.
+            transmission = 0.;
+            warnings.push(format!("Material {name}: invalid {TRANSMISSION}.transmissionTexture; transmission disabled."));
+        }
+        map
+    });
     let clearcoat = scalar_clearcoat(material.extension_value(CLEARCOAT), &name, material.unlit(), warnings);
     Material {
         name,
@@ -851,6 +873,7 @@ fn read_material(
         roughness: pbr.roughness_factor(),
         clearcoat,
         transmission,
+        transmission_texture,
         base_color_texture,
         metal_rough_texture,
         normal_texture,
@@ -1218,7 +1241,9 @@ mod tests {
             (json!({"transmissionFactor": 0.8}), 0.8, false),
             (json!({"transmissionFactor": -0.1}), 0., true),
             (json!({"transmissionFactor": 1.2}), 0., true),
-            (json!({"transmissionFactor": 1,"transmissionTexture":{"index":0}}), 0., true),
+            (json!({"transmissionFactor": 1,"transmissionTexture":{"index":0}}), 1., false),
+            (json!({"transmissionFactor": 1,"transmissionTexture":{"index":9999}}), 0., true),
+            (json!({"transmissionFactor": 1,"transmissionTexture":{"index":0,"texCoord":-1}}), 0., true),
         ] {
             doc["materials"][0]["extensions"][super::TRANSMISSION] = ext;
             container.json = std::borrow::Cow::Owned(serde_json::to_vec(&doc)?);
@@ -1229,6 +1254,55 @@ mod tests {
             assert_eq!(m.uses_blending(), expected > 0.);
             assert!(m.alpha_cutoff.is_some() && !m.alpha_blend);
             assert_eq!(mesh.warnings.iter().any(|s| s.contains(super::TRANSMISSION)), warn);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn transmission_map_keeps_own_transform_on_reopen_and_glb_export() -> Result<()> {
+        use serde_json::json;
+        let fixture = transformed_material_fixture();
+        let mut container = gltf::binary::Glb::from_slice(&fixture)?;
+        let mut doc: serde_json::Value = serde_json::from_slice(&container.json)?;
+        doc["extensionsUsed"] = json!([TRANSMISSION, UV_TRANSFORM]);
+        doc["materials"][0]["extensions"][TRANSMISSION] = json!({
+            "transmissionFactor": 0.625,
+            "transmissionTexture": {"index":0, "texCoord":0, "extensions":{
+                (UV_TRANSFORM):{"texCoord":1, "offset":[0.1,0.2], "scale":[0.3,0.4]}
+            }}
+        });
+        container.json = std::borrow::Cow::Owned(serde_json::to_vec(&doc)?);
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("glass.glb");
+        std::fs::write(&path, container.to_vec()?)?;
+        let mut project = crate::project::Project::create(dir.path(), "Patterned glass")?;
+        let index = project.import(&path)?;
+        project.place(index)?;
+        project.save()?;
+        let reopened = crate::project::Project::open_existing(&project.root)?;
+        let mut mesh = reopened.assets[index].mesh.clone();
+        let baseline = load(&self::fixture("material-panels.glb"))?;
+        let mat = &mut mesh.materials[0];
+        let map = mat.transmission_texture.as_ref().unwrap();
+        assert_eq!(map.tex_coord, 1);
+        assert!(Arc::ptr_eq(&map.image, &mat.occlusion_texture.as_ref().unwrap().image));
+        mat.uv_tiling = [2., 3.];
+        mat.transmission_texture.as_mut().unwrap().mip_linear = Some(false);
+        let out = dir.path().join("out.glb");
+        crate::model_export::write(&out, &mesh)?;
+        let exported = load(&out)?;
+        let again = &exported.materials[0];
+        assert_eq!(again.transmission, 0.625);
+        let map = again.transmission_texture.as_ref().unwrap();
+        assert_eq!(map.tex_coord, 5);
+        assert_eq!(map.mip_linear, Some(false));
+        assert_eq!(map.image.rgba, mesh.materials[0].transmission_texture.as_ref().unwrap().image.rgba);
+        let p = &mesh.primitives[0];
+        for i in p.first as usize..(p.first+p.count) as usize {
+            let [u,v] = baseline.uvs[i].metal_rough;
+            let expected = Vec2::new(0.1+0.3*u,0.2+0.4*v);
+            assert!(Vec2::from_array(mesh.uvs[i].transmission).abs_diff_eq(expected,1e-6));
+            assert!(Vec2::from_array(exported.uvs[i].transmission).abs_diff_eq(expected*Vec2::new(2.,3.),1e-6));
         }
         Ok(())
     }
@@ -1344,7 +1418,7 @@ mod tests {
         let material: Vec<_> = file
             .document
             .materials()
-            .map(|m| read_material(m, &[], &mut cache, &mut warnings))
+            .map(|m| read_material(&file.document, m, &[], &mut cache, &mut warnings))
             .collect();
         assert!(material[0].alpha_blend);
         assert_eq!(material[0].alpha_cutoff, None);

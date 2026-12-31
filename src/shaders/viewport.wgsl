@@ -62,6 +62,8 @@ struct Material {
 @group(1) @binding(8) var emissive_sampler: sampler;
 @group(1) @binding(9) var occlusion_map: texture_2d<f32>;
 @group(1) @binding(10) var occlusion_sampler: sampler;
+@group(1) @binding(11) var transmission_map: texture_2d<f32>;
+@group(1) @binding(12) var transmission_sampler: sampler;
 
 struct Inputs {
     @location(0) position: vec3<f32>,
@@ -86,7 +88,7 @@ struct Projected {
     @location(8) uv_normal: vec2<f32>,
     @location(9) sun_visibility: f32,
     @location(10) uv_emissive: vec2<f32>,
-    @location(11) uv_occlusion: vec2<f32>,
+    @location(11) uv_ao_transmission: vec4<f32>,
     @location(12) bary: vec3<f32>,
     @location(13) @interpolate(flat) actor_id: u32,
     @location(14) @interpolate(flat) terrain_half_extent: vec2<f32>,
@@ -128,14 +130,14 @@ fn vs(in: Inputs, @builtin(vertex_index) vertex: u32, @builtin(instance_index) a
 @vertex
 fn vs_textured(in: Inputs, @location(8) base: vec2<f32>, @location(9) mr: vec2<f32>,
     @location(10) normal_uv: vec2<f32>, @location(11) emissive_uv: vec2<f32>,
-    @location(12) occlusion_uv: vec2<f32>,
+    @location(12) ao_transmission: vec4<f32>,
     @builtin(vertex_index) vertex: u32, @builtin(instance_index) actor_index: u32) -> Projected {
     var out = project(in, vertex, actor_index);
     out.uv_base = base;
     out.uv_mr = mr;
     out.uv_normal = normal_uv;
     out.uv_emissive = emissive_uv;
-    out.uv_occlusion = occlusion_uv;
+    out.uv_ao_transmission = ao_transmission;
     return out;
 }
 
@@ -1616,13 +1618,21 @@ fn coverage(alpha: f32) -> f32 {
     return select(1., clamp(alpha, 0., 1.), material.clearcoat.w > 0.5);
 }
 
-fn glass_through(in: Projected, metal: f32) -> f32 {
-    if material.clearcoat.z <= 0. { return 0.; }
+// Independent UV pairs share one interpolator to stay within 16 locations.
+// Both draws use exactly the same scalar times linear-red mask.
+fn transmission_at(in: Projected) -> f32 {
+    let factor = material.clearcoat.z;
+    if factor <= 0. || material.emissive.w < 0.5 { return factor; }
+    return factor * textureSample(transmission_map, transmission_sampler, in.uv_ao_transmission.zw).r;
+}
+
+fn glass_through(in: Projected, metal: f32, transmission: f32) -> f32 {
+    if transmission <= 0. { return 0.; }
     let n = in.normal / max(length(in.normal), 1e-6);
     let delta = camera.eye.xyz - in.world;
     let view = delta * inverseSqrt(max(dot(delta, delta), 1e-8));
     let f = coat_weight(n, view, 1.);
-    return material.clearcoat.z * (1. - metal) * (1. - f) * (1. - f * material.clearcoat.x);
+    return transmission * (1. - metal) * (1. - f) * (1. - f * material.clearcoat.x);
 }
 
 // Factor per-channel transmittance into a destination tint and scalar
@@ -1635,7 +1645,7 @@ fn glass_tint(in: Projected) -> vec4f {
     }
     if material.flags.x >= 0. && rgba.a < material.flags.x { discard; }
     let c = coverage(rgba.a);
-    let transmitted = c * glass_through(in, clamp(metal, 0., 1.));
+    let transmitted = c * glass_through(in, clamp(metal, 0., 1.), transmission_at(in));
     let tint = clamp(rgba.rgb * in.color, vec3f(0.), vec3f(1.));
     return vec4f(mix(vec3f(1.), tint, transmitted / max(1. - c + transmitted, 1e-7)), 1.);
 }
@@ -1730,7 +1740,7 @@ fn shade_textured(in: Projected, facing: bool, rgba: vec4f) -> vec4<f32> {
     let authored_base = rgba.rgb * in.color;
     var ao = 1.0;
     if material.flags.w > 0.0 && (quality < 2.5 || mode == 12u) {
-        ao = mix(1.0, textureSample(occlusion_map, occlusion_sampler, in.uv_occlusion).r, material.flags.w);
+        ao = mix(1.0, textureSample(occlusion_map, occlusion_sampler, in.uv_ao_transmission.xy).r, material.flags.w);
     }
     if mode == 3u || mode == 4u { return neutral_lighting(in,select(n,geometry_normal,mode==4u)); }
     if mode == 5u { return environment_reflection(in,n); }
@@ -1744,12 +1754,13 @@ fn shade_textured(in: Projected, facing: bool, rgba: vec4f) -> vec4<f32> {
     let wet = select(0.0, ground_wetness(in.world, geometry_normal), opaque_ground);
     let base = seasonal_leaf_albedo(authored_base, material.flags.x >= 0.0, geometry_normal.y) * mix(1.0, 0.72, wet);
     let metal = clamp(material.params.x * mr.b, 0.0, 1.0);
-    let through = glass_through(in, metal);
-    let diffuse_base = base * (1. - material.clearcoat.z);
+    let transmission = transmission_at(in);
+    let through = glass_through(in, metal, transmission);
+    let diffuse_base = base * (1. - transmission);
     if quality > 2.5 {
         var light = vec3<f32>(0.34 + 0.82 * max(dot(n, normalize(vec3<f32>(0.5, 0.9, 0.65))), 0.0));
         if has_authored_lighting(in.world) { light = authored_light_on_plane(n, in.world, in.room_world, ao, receiver_plane); }
-        return surface_output(in, base * (1. - material.clearcoat.z * (1. - metal)) * light + glow, rgba.a, through);
+        return surface_output(in, base * (1. - transmission * (1. - metal)) * light + glow, rgba.a, through);
     }
     let rough_dry = clamp(material.params.y * mr.g, 0.07, 1.0);
     let rough = mix(rough_dry, min(rough_dry, 0.18), wet * 0.72);
@@ -1763,7 +1774,7 @@ fn shade_textured(in: Projected, facing: bool, rgba: vec4f) -> vec4<f32> {
         let f0 = mix(vec3<f32>(0.04), reflectance_color, metal);
         let analytic_sky=analytic_base_specular(reflection,rough,f0,dot(n,view_dir));
         let weight = coat_weight(geometry_normal, view_dir, material.clearcoat.x);
-        let direct = authored_direct_pbr(reflectance_color * (1. - material.clearcoat.z), f0, metal, rough, n, geometry_normal, view_dir, in.world, receiver_plane,
+        let direct = authored_direct_pbr(reflectance_color * (1. - transmission), f0, metal, rough, n, geometry_normal, view_dir, in.world, receiver_plane,
             vec2<f32>(weight, material.clearcoat.y));
         var ambient_visibility = 1.0;
         let plane_n = contact_plane_normal(geometry_normal, receiver_plane);
@@ -1771,7 +1782,7 @@ fn shade_textured(in: Projected, facing: bool, rgba: vec4f) -> vec4<f32> {
         let nv = clamp(dot(n,view_dir),0.,1.);
         let irradiance = ambient_at(n,in.room_world,plane_n) * ambient_visibility;
         let ibl = probe_specular(in.world,reflection,nv,rough,f0,analytic_sky,irradiance,false);
-        let diffuse = reflectance_color * ((1.0 - metal) * ibl.diffuse_weight) * (1. - material.clearcoat.z);
+        let diffuse = reflectance_color * ((1.0 - metal) * ibl.diffuse_weight) * (1. - transmission);
         let emissive_diffuse = (diffuse * irradiance + ibl.radiance) * ao + glow;
         var shaded = direct + emissive_diffuse;
         if weight > 0.0 {
@@ -1805,10 +1816,10 @@ fn shade_textured(in: Projected, facing: bool, rgba: vec4f) -> vec4<f32> {
     let fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - vh, 5.0);
     let diffuse = (vec3<f32>(1.0) - fresnel) * (1.0 - metal) * diffuse_base / 3.14159;
     let specular = fresnel * distribution * vis / max(4.0 * nl * nv, 1e-4);
-    let ambient = base * mix(0.36, 0.20, metal) * (1. - material.clearcoat.z * (1. - metal));
+    let ambient = base * mix(0.36, 0.20, metal) * (1. - transmission * (1. - metal));
     var ambient_visibility = 1.0;
     if material.flags.z <= 0.5 { ambient_visibility = screen_ambient_visibility(in.world, contact_plane_normal(geometry_normal, receiver_plane)); }
-    var shaded = (ambient + base * (1. - material.clearcoat.z * (1. - metal)) * storm_fill(n)) * ao * ambient_visibility + (diffuse + specular) * nl * 1.55 + glow;
+    var shaded = (ambient + base * (1. - transmission * (1. - metal)) * storm_fill(n)) * ao * ambient_visibility + (diffuse + specular) * nl * 1.55 + glow;
     if material.clearcoat.x > 0.0 {
         let weight = coat_weight(geometry_normal, v, material.clearcoat.x);
         let highlight = coat_brdf_pi(geometry_normal, v, l, material.clearcoat.y) *
@@ -2029,7 +2040,7 @@ fn ssr_surface_impl(in: Projected, facing: bool) -> SsrSurface {
     // by the authored threshold. ray_y.w was previously unused.
     var ao=1.;
     if material.flags.w>0. && quality<2.5 {
-        ao=mix(1.,textureSample(occlusion_map,occlusion_sampler,in.uv_occlusion).r,material.flags.w);
+        ao=mix(1.,textureSample(occlusion_map,occlusion_sampler,in.uv_ao_transmission.xy).r,material.flags.w);
     }
     if rough>=camera.ray_y.w {return no_ssr_surface();}
     let n = surface.xyz;
@@ -2099,7 +2110,7 @@ fn gi_diffuse_textured(in:Projected,facing:bool) -> vec4<f32> {
     if quality<1.5 {mr=textureSample(mr_map,mr_sampler,in.uv_mr);}
     var ao=1.;
     if material.flags.w>0. && quality<2.5 {
-        ao=mix(1.,textureSample(occlusion_map,occlusion_sampler,in.uv_occlusion).r,material.flags.w);
+        ao=mix(1.,textureSample(occlusion_map,occlusion_sampler,in.uv_ao_transmission.xy).r,material.flags.w);
     }
     if material.flags.x>=0. && rgba.a<material.flags.x {discard;}
     if material.flags.z>0.5 {

@@ -544,3 +544,31 @@ uses the native unlit GPU material as an independent check on 15 UV and
 address-mode cases at mip zero. Compare the centre pixel before display
 grading. Tests for packed blue, cutout alpha and emissive RGB run in
 the ordinary Rust suite.
+
+### Receiver-side visibility
+
+Use the [baked sky visibility](#baked-sky-visibility) 320×180 Sponza and
+Playset setups with two poses plus the first repeated. Set both sky
+strengths to 0.5, `room_bake.spatial_diffuse`, `compare_visibility` and
+`isolate_lighting` to true; do not enable reflection depth, secondary
+spotlight controls, or the sky-only audit. Run each scene in separate
+output directories with the same settings before and after the change.
+
+    cargo test --locked native_probe_visibility_rejects_a_blocked_bright_sample -- --ignored --nocapture
+    RUST3D_AUDIT_RECEIVER_VISIBILITY=1 RUST3D_AUDIT_ROOM_CACHE=1 cargo test --locked native_classroom_motion_capture -- --ignored --nocapture --test-threads=1
+
+The first check compares both sides of an opaque wall to same-side-only
+lighting at three positions. To reproduce the original leakage run the
+new witness with the previous viewport shader. For the second check,
+set the GLB, match and output variables as for the other captures. The
+optional CPU diagnostic samples 4,096 directions from the volume centre,
+skips misses, then traces from each hit offset 4 mm along the facing
+normal to each of the eight probe positions. It compares the two
+interpolated visibility estimates against these binary rays, before
+normal weighting, confidence fallback, SH evaluation or tone mapping.
+Divide each printed error sum by its corresponding class count; for
+overall MAE divide the sum of both errors by the total link count.
+This is not a path-traced reference or an image-quality score.
+
+Check for finite linear frames, exact repeat poses, identical cache bytes
+and unchanged `no-probe-visibility` and `no-baked-diffuse` controls.

@@ -901,7 +901,7 @@ fn environment_sh(n: vec3<f32>, coeff: array<vec4<f32>, 9>) -> vec3<f32> {
     return max(vec3<f32>(0.), result);
 }
 
-fn room_diffuse(world: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
+fn room_diffuse(world: vec3<f32>, n: vec3<f32>, plane_n: vec3<f32>) -> vec4<f32> {
     let i = room_index(world);
     if i < 0 { return vec4<f32>(0.); }
     if room_lights.probes[i].low.w < 0.5 {
@@ -926,6 +926,13 @@ fn room_diffuse(world: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
             let pos = clamp(8. * (world - low) / width - 0.5, vec3<f32>(0.), vec3<f32>(7.));
             let base = vec3<u32>(floor(pos));
             let f = fract(pos);
+            // Opposite faces of a thin wall share almost the same grid
+            // position. Fade taps behind the receiving triangle over a
+            // quarter cell. Transform its normal into grid coordinates
+            // (cells need not be cubic); normal maps still steer SH only.
+            let scaled = plane_n * width;
+            let grid_n = scaled * inverseSqrt(max(dot(scaled, scaled), 1e-12));
+            var support = 0.;
             for (var c = 0u; c < 8u; c += 1u) {
                 let corner = vec3<bool>((c & 1u) != 0u, (c & 2u) != 0u, (c & 4u) != 0u);
                 let xyz = min(base + select(vec3<u32>(0), vec3<u32>(1), corner), vec3<u32>(7));
@@ -933,8 +940,16 @@ fn room_diffuse(world: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
                 let word = room_lights.probes[i].visibility[linear / 16u][linear / 4u % 4u];
                 masks[c] = (word >> (8u * (linear % 4u))) & 255u;
                 let blend = select(1. - f, f, corner);
-                cell_weights[c] = blend.x * blend.y * blend.z;
+                let side = smoothstep(-0.25, 0., dot(grid_n, vec3<f32>(xyz) - pos));
+                cell_weights[c] = blend.x * blend.y * blend.z * side;
+                support += cell_weights[c];
                 blocked_fraction += select(cell_weights[c], 0., masks[c] == 255u);
+            }
+            // Keep probe confidence independent of the discarded footprint.
+            let norm = 1. / max(support, 1e-6);
+            blocked_fraction *= norm;
+            for (var c = 0u; c < 8u; c += 1u) {
+                cell_weights[c] *= norm;
             }
         }
         var legacy_sh: array<vec4<f32>, 9>;
@@ -1186,8 +1201,8 @@ fn analytic_base_specular(reflection: vec3<f32>, rough: f32, f0: vec3<f32>, nv: 
         mix(0.82,0.24,rough)*(0.28+0.72*smoothstep(-0.20,0.25,reflection.y));
 }
 
-fn ambient_at(normal: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
-    let room = room_diffuse(world,normal);
+fn ambient_at(normal: vec3<f32>, world: vec3<f32>, plane_n: vec3<f32>) -> vec3<f32> {
+    let room = room_diffuse(world,normal,plane_n);
     if room.a >= 1.0 { return room.rgb + storm_fill(normal); }
     if hdri_active() {
         // Replacing (not stacking) implicit analytic fill is required for a
@@ -1205,7 +1220,8 @@ fn authored_ambient(normal: vec3<f32>) -> vec3<f32> {
 }
 
 fn authored_light_on_plane(normal: vec3<f32>, world: vec3<f32>, occlusion: f32, receiver_plane: vec3<f32>) -> vec3<f32> {
-    let base = ambient_at(normal,world) * occlusion * screen_ambient_visibility(world, contact_plane_normal(normal, receiver_plane));
+    let plane_n = contact_plane_normal(normal, receiver_plane);
+    let base = ambient_at(normal,world,plane_n) * occlusion * screen_ambient_visibility(world, plane_n);
     let sun = normalize(vec3<f32>(0.90,0.305,-0.435));
     let fallback = select(vec3<f32>(0.), vec3<f32>(1.18,1.10,0.99)*max(dot(normal,sun),0.), legacy_sun());
     return base + fallback + direct_lighting(normal, world, receiver_plane);
@@ -1646,9 +1662,10 @@ fn mesh_textured_impl(in: Projected, facing: bool) -> vec4<f32> {
         let direct = authored_direct_pbr(reflectance_color, f0, metal, rough, n, geometry_normal, view_dir, in.world, receiver_plane,
             vec2<f32>(weight, material.clearcoat.y));
         var ambient_visibility = 1.0;
-        if material.flags.z <= 0.5 { ambient_visibility = screen_ambient_visibility(in.world, contact_plane_normal(geometry_normal, receiver_plane)); }
+        let plane_n = contact_plane_normal(geometry_normal, receiver_plane);
+        if material.flags.z <= 0.5 { ambient_visibility = screen_ambient_visibility(in.world, plane_n); }
         let nv = clamp(dot(n,view_dir),0.,1.);
-        let irradiance = ambient_at(n,in.world) * ambient_visibility;
+        let irradiance = ambient_at(n,in.world,plane_n) * ambient_visibility;
         let ibl = probe_specular(in.world,reflection,nv,rough,f0,analytic_sky,irradiance,false);
         let diffuse = reflectance_color * ((1.0 - metal) * ibl.diffuse_weight);
         let emissive_diffuse = (diffuse * irradiance + ibl.radiance) * ao + glow;
@@ -1820,7 +1837,7 @@ fn mesh_impl(in: Projected, facing: bool) -> vec4<f32> {
             let direct = authored_direct_pbr(wet_base, vec3<f32>(0.04), 0., rough, n, n, view, in.world, receiver, vec2<f32>(0.0));
             let reflection = reflect(-view,n);
             let nv = clamp(dot(n,view),0.,1.);
-            let irradiance = ambient_at(n,in.world) * screen_ambient_visibility(in.world, n);
+            let irradiance = ambient_at(n,in.world,contact_plane_normal(n,receiver)) * screen_ambient_visibility(in.world, n);
             let ibl = probe_specular(in.world,reflection,nv,rough,vec3<f32>(0.04),vec3<f32>(0.),irradiance,false);
             let shaded = direct + ibl.radiance + wet_base * ibl.diffuse_weight * irradiance;
             return exposed(terrain_border(in, authored_fog(select_color(shaded, in.selection), in.world)));
@@ -1930,8 +1947,9 @@ fn ssr_surface_impl(in: Projected, facing: bool) -> SsrSurface {
         attenuation*=exp(-depths.x-depths.y);
         if has_authored_lighting(in.world) {
             let reflection=reflect(-view,n);
-            let ambient_visibility=screen_ambient_visibility(in.world,contact_plane_normal(gn,receiver_plane));
-            let irradiance=ambient_at(n,in.world)*ambient_visibility;
+            let plane_n=contact_plane_normal(gn,receiver_plane);
+            let ambient_visibility=screen_ambient_visibility(in.world,plane_n);
+            let irradiance=ambient_at(n,in.world,plane_n)*ambient_visibility;
             let ibl=probe_specular(in.world,reflection,nv,rough,f0,
                 analytic_base_specular(reflection,rough,f0,nv),irradiance,false);
             fallback=ibl.single_radiance;

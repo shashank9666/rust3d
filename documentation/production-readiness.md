@@ -1581,3 +1581,35 @@ linear RGB change 0.00001614. Sponza has no maps and all three images
 were byte-identical. Both scenes reproduced the opening pose exactly.
 These are checks of sampling consistency, not scene-wide accuracy
 or a visual score. No Windows hardware or performance claim.
+
+### RN-03: keep the two faces of a divider distinct
+
+Spatial room lighting interpolated visibility across both sides of a
+thin wall. The shader now smoothly rejects cell centres behind the
+receiving triangle over a quarter cell and renormalizes the remaining
+weights. The plane is transformed into the non-cubic grid's coordinate
+system. Material normal maps still steer the lighting lobe, not which
+side of the wall to sample. No new texture, rays, cache version or
+rebake is required. Legacy probes without visibility are unchanged.
+
+[Receiver-side checks](../tools/environment-lighting/README.md#receiver-side-visibility)
+on software Vulkan (Mesa 25.0.7 llvmpipe, LLVM 19.1.7):
+
+- Both faces of the wall at x = −0.1, 0, +0.1 m matched their one-sided
+  controls at half precision. Worst linear red error was 0.24561 before
+  and zero after. On the dark face at −0.1 m, 0.26367 became 0.01833.
+- Sponza: visibility MAE across 30,376 links fell 0.16787 → 0.15144.
+  Visible-link error fell 0.60024 → 0.44884; **blocked-link error rose**
+  0.08357 → 0.09346. The coarse grid can still admit light around
+  complex occluders. Playset: 8,288 links, overall 0.06975 → 0.06608,
+  blocked 0.25089 → 0.24456, visible 0.04436 → 0.04106.
+- Native 320×180, 4× MSAA, two views plus a repeat, same sky and direct
+  lights. Removing either baked diffuse or visibility gave byte-identical
+  controls, as did the room caches and repeated views. Full-frame mean
+  absolute linear RGB **change**, not reference error: 0.000120 Sponza
+  (peak 0.00465), 0.000380 Playset (peak 0.44263).
+
+This checks opaque partitions, not every wall angle, empty-cell fallback
+or moving occluder. Track the Sponza blocked-link regression separately;
+a lower average does not establish leak-free GI. Windows GPU cost and
+moving-camera visual acceptance remain open.

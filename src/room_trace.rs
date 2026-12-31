@@ -1070,6 +1070,12 @@ fn bake_impl(
             let sample_origins = (spatial.is_some() && matches!(placement, Placement::GeometryAware))
                 .then_some(origins);
             let visibility = sample_origins.as_ref().map(|o| visibility_grid(&bvh, bounds, o));
+            #[cfg(test)]
+            if std::env::var_os("RUST3D_AUDIT_RECEIVER_VISIBILITY").is_some() {
+                if let (Some(o), Some(grid)) = (&sample_origins, &visibility) {
+                    audit_receiver_visibility(&bvh, bounds, o, grid);
+                }
+            }
             let mut mips = cap.mips();
             if reflection_depth {
                 debug_assert_eq!(mips[0].1.len() / 4, distances.len());
@@ -1214,4 +1220,65 @@ fn diffuse_transport_uses_linear_metallic_blue_and_its_own_coordinates() -> Resu
     m.metal_rough_texture = None;
     assert_eq!(sample(&m, Vec3::X), (Vec3::ZERO, glow));
     Ok(())
+}
+
+// Compare grid interpolation to fresh line-of-sight rays, before SH
+// weighting. This measures mask accuracy, not final rendered brightness.
+#[cfg(test)]
+fn audit_receiver_visibility(
+    bvh: &Bvh<'_>,
+    bounds: Bounds,
+    origins: &super::SampleOrigins,
+    grid: &super::VisibilityGrid,
+) {
+    use super::VIS_EDGE;
+    let mut error = [[0.0f64; 2]; 2];
+    let mut counts = [0usize; 2];
+    const RAYS: usize = 4096;
+    for i in 0..RAYS {
+        let y = 1. - (i as f32 + 0.5) * 2. / RAYS as f32;
+        let r = (1. - y * y).sqrt();
+        let (s, c) = (i as f32 * 2.3999631).sin_cos();
+        let ray = Vec3::new(c * r, y, s * r);
+        let Some((p, n, _, _, _)) = surface_hit(bvh, bounds, bounds.centre, ray) else {
+            continue;
+        };
+        let pos = ((p - bounds.min()) / (2. * bounds.half) * VIS_EDGE as f32 - 0.5)
+            .clamp(Vec3::ZERO, Vec3::splat((VIS_EDGE - 1) as f32));
+        let grid_n = (n * bounds.half).normalize();
+        let mut estimate = [[0.0f32; 8]; 2];
+        let mut sum = [0.0f32; 2];
+        for corner in 0usize..8 {
+            let ix = |bit: usize| ((corner >> bit) & 1usize) as f32;
+            let cell = pos.floor() + Vec3::new(ix(0), ix(1), ix(2));
+            let d = cell - pos;
+            let w = (1. - d.x.abs()) * (1. - d.y.abs()) * (1. - d.z.abs());
+            if w == 0. {
+                continue;
+            }
+            let a = (1. + 4. * grid_n.dot(d)).clamp(0., 1.);
+            let k = cell.x as usize + VIS_EDGE * (cell.y as usize + VIS_EDGE * cell.z as usize);
+            let mask = grid[k / 16][k / 4 % 4] >> (8 * (k % 4));
+            for (j, weight) in [w, w * a * a * (3. - 2. * a)].into_iter().enumerate() {
+                sum[j] += weight;
+                for (slot, v) in estimate[j].iter_mut().enumerate() {
+                    *v += weight * ((mask >> slot) & 1) as f32;
+                }
+            }
+        }
+        for (k, o) in origins.iter().enumerate() {
+            let q = p + n * (2. * BIAS);
+            let to_probe = Vec3::new(o[0], o[1], o[2]) - q;
+            let d = to_probe.length();
+            let visible =
+                usize::from(d <= 2. * BIAS || bvh.trace(q, to_probe / d, d - BIAS, true).is_none());
+            counts[visible] += 1;
+            for j in 0..2 {
+                error[j][visible] += f64::from((estimate[j][k] / sum[j] - visible as f32).abs());
+            }
+        }
+    }
+    eprintln!(
+        "Probe [blocked, visible] counts {counts:?}; absolute error sums [raw, sided] {error:?}"
+    );
 }

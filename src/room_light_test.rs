@@ -562,9 +562,65 @@ fn native_probe_visibility_rejects_a_blocked_bright_sample() -> Result<()> {
         }))
     };
     let before = capture(make(None))?;
-    let after = capture(make(Some(grid)))?;
+    let after = capture(make(Some(grid.clone())))?;
     eprintln!("Blocked sample proof, lit/dark red code: {before:?} -> {after:?}");
     assert!(after[0] >= before[0] && after[1] + 10. < before[1]);
+
+    // On the divider itself trilinear interpolation straddles the wall.
+    // Check both faces and boundaries slightly off the grid midpoint
+    // against a mask with line of sight only on the camera-facing side.
+    let size = [96, 64];
+    let mut linear = None;
+    let mut worst = 0.0f32;
+    for sign in [-1.0f32, 1.] {
+        let expected = if sign < 0. { 0x55555555 } else { 0xaaaaaaaa };
+        let side = make(Some(Box::new([[expected; 4]; VIS_EDGE.pow(3) / 16])));
+        let split = make(Some(grid.clone()));
+        let wall = view.upload(&Mesh {
+            vertices: quad(Vec3::ZERO, Vec3::Y, Vec3::Z * sign, Vec3::splat(0.65)).collect(),
+            ..Default::default()
+        });
+        for x in [-0.1, 0., 0.1] {
+            let target = Vec3::X * x;
+            let camera = OrbitCamera {
+                target,
+                distance: 2.,
+                yaw: sign * std::f32::consts::FRAC_PI_2,
+                pitch: 0.,
+                roll: 0.,
+            };
+            let mut sample = |lighting| -> Result<f32> {
+                view.set_room_lighting(Some(lighting));
+                view.render(
+                    size,
+                    &camera,
+                    &[Instance {
+                        mesh: &wall,
+                        transform: Mat4::from_translation(target),
+                        selected: false,
+                    }],
+                );
+                let mut rgba = Vec::new();
+                view.read_linear_rgba(size, &mut linear, &mut rgba)?;
+                let at = (size[1] / 2 * size[0] + size[0] / 2) as usize * 8;
+                Ok(crate::exr::f16_to_f32(u16::from_le_bytes([
+                    rgba[at],
+                    rgba[at + 1],
+                ])))
+            };
+            let reference = sample(side.clone())?;
+            let actual = sample(split.clone())?;
+            eprintln!("Divider normal {sign}, x={x}: linear red {actual} vs {reference}");
+            assert!(if sign < 0. {
+                reference > 0.5
+            } else {
+                reference < 0.05
+            });
+            assert!(actual.is_finite());
+            worst = worst.max((actual - reference).abs());
+        }
+    }
+    assert!(worst < 0.001, "opposite-side light leaked by {worst}");
     Ok(())
 }
 

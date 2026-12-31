@@ -954,6 +954,7 @@ fn room_diffuse(world: vec3<f32>, n: vec3<f32>, plane_n: vec3<f32>) -> vec4<f32>
         }
         var legacy_sh: array<vec4<f32>, 9>;
         var legacy_sum = 0.;
+        var raw_support = 0.;
         for (var k = 0u; k < 8u; k += 1u) {
             let capture = room_lights.probes[i].sample_origins[k];
             let corner = vec3<bool>((k & 1u) != 0u, (k & 2u) != 0u, (k & 4u) != 0u);
@@ -973,7 +974,16 @@ fn room_diffuse(world: vec3<f32>, n: vec3<f32>, plane_n: vec3<f32>) -> vec4<f32>
                 // Preserve the original interpolation when all cells see this
                 // probe. A small reserve allows an adjacent visible probe to
                 // replace an occluded one, even beyond the nominal grid edge.
-                w = (base_weight + blocked_fraction * 0.0125 * face) * visible * visible;
+                let available = base_weight + blocked_fraction * 0.0125 * face;
+                let coverage = clamp(visible, 0., 1.);
+                raw_support += available * coverage * coverage;
+                // Mixed masks can still admit a bright probe from behind the
+                // wall. Suppress uncertain rear paths, not unanimous samples.
+                // Use a soft horizon and leave the last 5% as full support.
+                let front = smoothstep(-0.125, 0., dot(plane_n, toward));
+                let confidence = smoothstep(0., 0.95, coverage)
+                    * mix(coverage * coverage, 1., front);
+                w = available * confidence * confidence;
                 legacy_sum += base_weight;
                 for (var j = 0u; j < 9u; j += 1u) {
                     legacy_sh[j] += room_lights.probes[i].spatial_sh[k][j] * base_weight;
@@ -984,13 +994,15 @@ fn room_diffuse(world: vec3<f32>, n: vec3<f32>, plane_n: vec3<f32>) -> vec4<f32>
                 sh[j] += room_lights.probes[i].spatial_sh[k][j] * w;
             }
         }
+        // Sharpening redistributes existing support. Do not switch back to
+        // unoccluded interpolation just because weak paths were downweighted.
+        // Still fade to the legacy estimate if no usable weight survives.
+        let trust = smoothstep(0.001, 0.03, max(raw_support, weight_sum))
+            * smoothstep(0., 0.001, weight_sum);
         for (var j = 0u; j < 9u; j += 1u) {
             sh[j] /= max(weight_sum, 1e-6);
             if use_visibility {
-                // Empty/inside-solid cells have no trustworthy estimate.
-                // Smoothly fall back, rather than making black voxel seams.
-                sh[j] = mix(legacy_sh[j] / max(legacy_sum, 1e-6), sh[j],
-                    smoothstep(0.001, 0.03, weight_sum));
+                sh[j] = mix(legacy_sh[j] / max(legacy_sum, 1e-6), sh[j], trust);
             }
         }
         return vec4<f32>(environment_sh(n, sh), 1.);

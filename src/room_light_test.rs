@@ -618,6 +618,19 @@ fn native_probe_visibility_rejects_a_blocked_bright_sample() -> Result<()> {
             });
             assert!(actual.is_finite());
             worst = worst.max((actual - reference).abs());
+            if sign > 0. && x == 0. {
+                // A coarse cell above the dark side can see the bright
+                // probes over the wall. The receiver itself cannot.
+                let mut partial = grid.clone();
+                for (i, words) in partial.iter_mut().enumerate() {
+                    if (i * 16 / VIS_EDGE) % VIS_EDGE >= VIS_EDGE / 2 {
+                        words.fill(u32::MAX);
+                    }
+                }
+                let leaked = sample(make(Some(partial)))? - reference;
+                eprintln!("Mixed visibility, excess linear red: {leaked}");
+                assert!(leaked.abs() < 0.002);
+            }
         }
     }
     assert!(worst < 0.001, "opposite-side light leaked by {worst}");

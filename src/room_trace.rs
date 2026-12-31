@@ -1073,7 +1073,9 @@ fn bake_impl(
             #[cfg(test)]
             if std::env::var_os("RUST3D_AUDIT_RECEIVER_VISIBILITY").is_some() {
                 if let (Some(o), Some(grid)) = (&sample_origins, &visibility) {
-                    audit_receiver_visibility(&bvh, bounds, o, grid);
+                    for offset in [Vec3::ZERO, Vec3::new(0.07, -0.05, 0.11)] {
+                        audit_receiver_visibility(&bvh, bounds, o, grid, offset);
+                    }
                 }
             }
             let mut mips = cap.mips();
@@ -1230,9 +1232,11 @@ fn audit_receiver_visibility(
     bounds: Bounds,
     origins: &super::SampleOrigins,
     grid: &super::VisibilityGrid,
+    offset: Vec3,
 ) {
     use super::VIS_EDGE;
-    let mut error = [[0.0f64; 2]; 2];
+    let mut error = [[0.0f64; 2]; 3];
+    let origin = bounds.centre + offset * bounds.half;
     let mut counts = [0usize; 2];
     const RAYS: usize = 4096;
     for i in 0..RAYS {
@@ -1240,7 +1244,7 @@ fn audit_receiver_visibility(
         let r = (1. - y * y).sqrt();
         let (s, c) = (i as f32 * 2.3999631).sin_cos();
         let ray = Vec3::new(c * r, y, s * r);
-        let Some((p, n, _, _, _)) = surface_hit(bvh, bounds, bounds.centre, ray) else {
+        let Some((p, n, _, _, _)) = surface_hit(bvh, bounds, origin, ray) else {
             continue;
         };
         let pos = ((p - bounds.min()) / (2. * bounds.half) * VIS_EDGE as f32 - 0.5)
@@ -1273,12 +1277,44 @@ fn audit_receiver_visibility(
             let visible =
                 usize::from(d <= 2. * BIAS || bvh.trace(q, to_probe / d, d - BIAS, true).is_none());
             counts[visible] += 1;
-            for j in 0..2 {
-                error[j][visible] += f64::from((estimate[j][k] / sum[j] - visible as f32).abs());
+            let sided = (estimate[1][k] / sum[1]).clamp(0., 1.);
+            let toward = (Vec3::new(o[0], o[1], o[2]) - p).normalize_or_zero();
+            let refined = receiver_confidence(sided, toward.dot(n));
+            for (j, value) in [estimate[0][k] / sum[0], sided, refined].into_iter().enumerate() {
+                error[j][visible] += f64::from((value - visible as f32).abs());
             }
         }
     }
     eprintln!(
-        "Probe [blocked, visible] counts {counts:?}; absolute error sums [raw, sided] {error:?}"
+        "Probe {offset:?} [blocked, visible] counts {counts:?}; absolute error sums [raw, sided, refined] {error:?}"
     );
+}
+
+// CPU mirror of the spatial visibility response in viewport.wgsl. This
+// only runs in tests: the bake still writes the original binary masks.
+#[cfg(test)]
+fn receiver_confidence(coverage: f32, cosine: f32) -> f32 {
+    let smooth = |x: f32| {
+        let t = x.clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    };
+    let front = smooth(1. + 8. * cosine);
+    smooth(coverage / 0.95) * (front + (1. - front) * coverage * coverage)
+}
+
+#[test]
+fn mixed_visibility_fades_behind_the_wall_without_clipping_open_probes() {
+    for i in -16..=16 {
+        let cosine = i as f32 / 16.;
+        assert_eq!(receiver_confidence(0., cosine), 0.);
+        assert_eq!(receiver_confidence(1., cosine), 1.);
+        let mut previous = 0.;
+        for j in 1..=100 {
+            let v = receiver_confidence(j as f32 / 100., cosine);
+            assert!((previous..=1.).contains(&v));
+            previous = v;
+        }
+    }
+    assert!(receiver_confidence(0.5, -1.) < 0.15);
+    assert!(receiver_confidence(0.5, 0.) > 0.5);
 }

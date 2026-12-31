@@ -558,14 +558,18 @@ output directories with the same settings before and after the change.
     RUST3D_AUDIT_RECEIVER_VISIBILITY=1 RUST3D_AUDIT_ROOM_CACHE=1 cargo test --locked native_classroom_motion_capture -- --ignored --nocapture --test-threads=1
 
 The first check compares both sides of an opaque wall to same-side-only
-lighting at three positions. To reproduce the original leakage run the
-new witness with the previous viewport shader. For the second check,
-set the GLB, match and output variables as for the other captures. The
-optional CPU diagnostic samples 4,096 directions from the volume centre,
-skips misses, then traces from each hit offset 4 mm along the facing
-normal to each of the eight probe positions. It compares the two
-interpolated visibility estimates against these binary rays, before
-normal weighting, confidence fallback, SH evaluation or tone mapping.
+lighting at three positions. It also checks a partially obstructed case
+where a cell above the wall can see the bright side. Reproduce the first
+leak with the 3e376c2 viewport shader and the mixed-cell leak with the
+b3569c6 shader. For the second check, set the GLB, match and output
+variables as for the other captures. The optional CPU diagnostic samples
+4,096 directions each from the volume centre and a second origin offset
+by (0.07, −0.05, 0.11) times the half-extents. It skips misses, then
+traces from each hit offset 4 mm along the facing normal to each probe.
+Compare the raw trilinear, receiver-sided and refined estimates against
+these binary rays before final probe weighting, fallback, SH evaluation
+or tone mapping. Keep the two origins and the blocked/visible classes
+separate: a lower average can hide worse leakage.
 Divide each printed error sum by its corresponding class count; for
 overall MAE divide the sum of both errors by the total link count.
 This is not a path-traced reference or an image-quality score.

@@ -1613,3 +1613,43 @@ This checks opaque partitions, not every wall angle, empty-cell fallback
 or moving occluder. Track the Sponza blocked-link regression separately;
 a lower average does not establish leak-free GI. Windows GPU cost and
 moving-camera visual acceptance remain open.
+
+### RN-03: suppress mixed-cell leaks without discarding open paths
+
+An upper cell can see over a divider even when the receiver below it
+cannot. After receiver-side interpolation, spatial room lighting now
+smooths fractional visibility and reduces uncertain contributions from
+behind the geometric plane. A fully visible probe keeps its original
+support. The fallback uses the unfiltered support too, so suppressing
+weak paths does not by itself switch the shader back to unoccluded light.
+The change uses the same grid, cache, eight probes and pass count.
+No extra runtime rays, rebake, direct-light or exposure change.
+
+[Checks against b3569c6](../tools/environment-lighting/README.md#receiver-side-visibility)
+on software Vulkan (Mesa 25.0.7 llvmpipe, LLVM 19.1.7). Native mixed-wall
+excess linear red fell from 0.012192 to 0.000641 (94.7% less leakage in
+this controlled case). The original six full-divider samples still matched
+their same-side controls. The near/mid/far spatial gradient test passed.
+
+Mean absolute error of the CPU visibility estimate against geometry rays,
+before final lighting weights (lower is better):
+
+| Scene / ray origin | Links | Blocked | Visible | All |
+| --- | ---: | --- | --- | --- |
+| Sponza centre | 30,376 | 0.09346 → 0.07782 | 0.44884 → 0.43504 | 0.15144 → 0.13610 |
+| Sponza offset | 30,632 | 0.09648 → 0.07985 | 0.42129 → 0.40773 | 0.15038 → 0.13425 |
+| Playset centre | 8,288 | 0.24456 → 0.23420 | 0.04106 → 0.03428 | 0.06608 → 0.05886 |
+| Playset offset | 8,520 | 0.28154 → 0.27347 | 0.03697 → 0.03028 | 0.06571 → 0.05885 |
+
+The centre Sponza blocked result also beats the pre-divider 0.08357.
+The 8³ grid still misses narrow openings, particularly visible paths
+in Sponza. This is not a complete fix for leaks or a photorealism score.
+
+The two-view, 320×180, 4× MSAA captures produced identical repeat frames
+and cache bytes. All twelve controls with visibility or baked diffuse
+disabled remained byte-identical. Mean absolute full-frame linear RGB
+change (not reference error) was 0.000068 on Sponza and 0.000406 on
+Playset. The peak Playset change was 1.390625 in a bright HDR pixel
+(blue 18.96875 → 17.578125); only one of 115,200 pixels changed by more
+than 1.0. Check bright details in longer moving shots before judging
+temporal stability. Windows/P1000 verification remains outstanding.

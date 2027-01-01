@@ -2376,3 +2376,39 @@ than 1×. For reproduction, use fresh optional output directories:
 Final check: 463 standard and eight targeted native tests passed.
 The 18 multisample candidate frames matched the movie path in SDR,
 and the 28 reversed-order glass checks retained zero changed pixels.
+
+### RN-11: projected reflection stride | 2027-01-01
+
+- [x] Test for skipped screen-space depth crossings along moving views.
+  Keep the original ray extent and refine projected gaps, not every step.
+- [ ] Check cost on the P1000. Thin reflected objects can still break
+  into specks; this does not reconstruct objects outside the image.
+
+In the shared display shader, spans above four screen pixels on either
+axis now receive one or two extra depth checks. This preserves the 48
+geometric endpoints. Worst-case march probes rise from 48 to 142 per
+eligible ray, before any crossing refinements; most rays exit sooner.
+No new render targets. Enable Screen Space Reflections to use the
+change. Raw linear export does not include the display pass.
+See [Epic's screen-space reflection overview](https://dev.epicgames.com/documentation/en-us/unreal-engine/screen-space-reflections-in-unreal-engine).
+
+[Reproduction and asset attribution](../tools/environment-lighting/README.md#projected-reflection-stride-audit).
+480×270, 4× MSAA, six camera poses, Linux llvmpipe software Vulkan.
+Use temporary polished materials in both scenes. Against a denser march
+in the same engine, lower SDR RGB RMS is better. Motion error measures
+consecutive differences relative to that reference, not raw variation.
+
+| Scene / spotlight | Frame RMS old → new | Motion RMS old → new | Pixel-frames changed ≥3 levels |
+| --- | --- | --- | ---: |
+| Sponza 5500 W | 2.644 → 2.365 | 3.379 → 3.046 | 4299 |
+| Sponza 550 W | 0.823 → 0.740 | 1.053 → 0.962 | 4200 |
+| Playset 50 W | 1.283 → 1.022 | 1.717 → 1.394 | 331 |
+| Playset 5 W | 2.473 → 1.715 | 3.238 → 2.372 | 320 |
+
+Fewer than 0.6% of pixel-frames changed by at least three levels in
+any channel per run. Absolute second differences rose slightly in all
+four runs, as did those of the dense control vs the old march. Do not
+interpret the error reduction as a flicker or photorealism percentage.
+All 24 preview frames matched the corresponding SDR movie output.
+The production display shader validated, cargo check and 463 standard
+tests passed, plus projection, rough reflection and GI material checks.

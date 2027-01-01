@@ -1609,7 +1609,15 @@ fn ssr(pixel: vec2<i32>, color: vec3<f32>) -> vec3<f32> {
     var distance = stride;
     var previous = 0.;
     var previous_gap = -1.;
-    for (var i = 0; i < 48; i += 1) {
+    // Preserve all 48 geometric endpoints and the original maximum reach.
+    // A long step can skip over an entire post or window frame before the
+    // crossing test runs. Subdivide only spans wide in projected pixels.
+    let ssr_budget = 3u;
+    var endpoint = distance;
+    var step_size = stride;
+    var remaining = 1u;
+    var intervals = 1u;
+    for (var i = 0u; i < 48u * ssr_budget; i += 1u) {
         let ray = origin + r * distance;
         if -ray.z < display.lens.x || -ray.z >= display.lens.y { break; }
         let uv = project_uv(ray);
@@ -1684,8 +1692,21 @@ fn ssr(pixel: vec2<i32>, color: vec3<f32>) -> vec3<f32> {
         }
         previous = distance;
         previous_gap = gap;
-        stride *= 1.13;
-        distance += stride;
+        remaining -= 1u;
+        if remaining == 0u {
+            if intervals == 48u { break; }
+            intervals += 1u;
+            stride *= 1.13;
+            endpoint += stride;
+            let ahead = origin + r * endpoint;
+            let span = abs(project_uv(ahead) - uv) * display.gate.zw;
+            // Clamp in float before conversion for rays approaching the eye.
+            let pixels = max(span.x, span.y);
+            let spacing = select(4., 0.5, ssr_budget > 3u);
+            remaining = u32(clamp(ceil(pixels / spacing), 1., f32(ssr_budget)));
+            step_size = stride / f32(remaining);
+        }
+        distance = select(distance + step_size, endpoint, remaining == 1u);
     }
     // Misses retain the forward-shaded environment/probe reflection.
     return color;
@@ -3522,6 +3543,7 @@ pub struct Viewport {
     #[cfg(test)] taa_shadow_rejection:bool,
     #[cfg(test)] taa_reflection_rejection:bool,
     #[cfg(test)] legacy_ssgi:bool,
+    #[cfg(test)] ssr_audit: u8,
     #[cfg(test)] legacy_spot_reconstruction:bool,
     camera_history: Option<viewport_camera_taa::History>,
     previous_reprojected_taa: bool,
@@ -4098,9 +4120,19 @@ impl Viewport {
                     },
                 ],
             });
+            let grade_source = DISPLAY_SHADER;
+            // Use the spare negative range of the reactive flag only in
+            // native tests. Production shaders have a constant tap budget.
+            #[cfg(test)]
+            let grade_source = if std::env::var_os("RUST3D_SSR_AUDIT").is_some() {
+                std::borrow::Cow::Owned(grade_source.replace("let ssr_budget = 3u;",
+                    "let ssr_budget = select(3u, u32(max(0., -display.extra.w)), display.extra.w < 0.);"))
+            } else {
+                std::borrow::Cow::Borrowed(grade_source)
+            };
             let grade_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("display grade"),
-                source: wgpu::ShaderSource::Wgsl(DISPLAY_SHADER.into()),
+                source: wgpu::ShaderSource::Wgsl(grade_source.into()),
             });
             let bloom_filter = viewport_bloom::Bloom::new(device);
             let grade_pipeline_layout =
@@ -4257,6 +4289,7 @@ impl Viewport {
             #[cfg(test)] taa_shadow_rejection:true,
             #[cfg(test)] taa_reflection_rejection:true,
             #[cfg(test)] legacy_ssgi:false,
+            #[cfg(test)] ssr_audit:0,
             #[cfg(test)] legacy_spot_reconstruction:false,
             camera_history: None,
             previous_reprojected_taa: false,
@@ -4966,6 +4999,12 @@ impl Viewport {
         self.occlusion
             .as_ref()
             .is_some_and(|o| !o.failed && o.grid.is_none())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ssr_audit(&mut self, budget: u8) {
+        self.ssr_audit = budget;
+        self.last_grade = None;
     }
 
     pub(crate) fn hardware_msaa_supported(&self) -> bool { self.msaa4_supported }
@@ -5816,6 +5855,9 @@ impl Viewport {
         let focus = self.focus_blur.filter(|_| !ortho && !mode.diagnostic());
         let gi_strength=grade.gi.clamp(0.,1.);
         #[cfg(test)] let gi_strength=if self.legacy_ssgi {-gi_strength}else{gi_strength};
+        let reactive = f32::from(reactive_ssr);
+        #[cfg(test)]
+        let reactive = if self.ssr_audit != 0 { -f32::from(self.ssr_audit) } else { reactive };
         let display_values: DisplayValues = [
             [
                 if grade.aces_sdr { 2. } else { f32::from(grade.filmic) },
@@ -5842,7 +5884,7 @@ impl Viewport {
             [grade.lift[0], grade.lift[1], grade.lift[2], grade.wheel_gamma],
             [grade.gain[0], grade.gain[1], grade.gain[2], if grade.neutral_lut { 1.0 } else { 0.0 }],
             // SSR strength, roughness limit, MSAA source-edge guard, reactive radiance.
-            [grade.ssr, grade.ssr_max_roughness, f32::from(msaa), f32::from(reactive_ssr)],
+            [grade.ssr, grade.ssr_max_roughness, f32::from(msaa), reactive],
             [grade.film_toe, grade.film_shoulder, grade.film_black_clip, grade.film_white_clip],
             [grade.shadows[0], grade.shadows[1], grade.shadows[2], self.custom_lut.map_or(0.0, |size| size as f32)],
             [grade.midtones[0], grade.midtones[1], grade.midtones[2], f32::from(ortho)],

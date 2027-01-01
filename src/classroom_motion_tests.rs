@@ -278,6 +278,69 @@ fn native_classroom_motion_capture() -> Result<()> {
     let instances = [Instance { mesh: &mesh, transform: Mat4::IDENTITY, selected: false }];
     let size = [setup.width, setup.height];
     let mut staging = None;
+    if std::env::var_os("RUST3D_SSR_AUDIT").is_some() {
+        // Keep a stock frame for inspection. A temporary polish override
+        // exposes reflections even on the all-rough Sponza conversion.
+        viewport.set_room_lighting(probes.clone());
+        viewport.set_scene_effects([(&spot, pose), (&sky, Mat4::IDENTITY)]);
+        viewport.apply_editor_show_flags(false, false, false, 0, 5);
+        viewport.fov_deg = setup.frames[0].fov_y_deg;
+        viewport.render(size, &frames[0], &instances);
+        viewport.read_rgba(size, &mut staging, fs::File::create_new(output.join("stock.rgba8"))?)?;
+        let mut polished = model;
+        for m in &mut polished.materials {
+            if !m.unlit && !m.alpha_blend {
+                m.roughness = 0.14;
+                m.metallic = 0.45;
+                m.metal_rough_texture = None;
+            }
+        }
+        let asset = viewport.upload(&polished);
+        let scene = [Instance { mesh: &asset, transform: Mat4::IDENTITY, selected: false }];
+        viewport.display_grade.ssr_max_roughness = 0.8;
+        let mut spatial = [0f64; 2];
+        let mut motion = [0f64; 2];
+        let mut previous: [Vec<i16>; 2] = [vec![], vec![]];
+        let mut changed = 0usize;
+        for (i, camera) in frames.iter().enumerate() {
+            viewport.fov_deg = setup.frames[i].fov_y_deg;
+            let mut images = vec![];
+            for (label, budget) in [("old", 1), ("new", 0), ("dense", 24), ("movie", 0)] {
+                viewport.display_grade.ssr = 1.;
+                viewport.set_ssr_audit(budget);
+                if label == "movie" {
+                    viewport.render_movie_sample(size, camera, &scene, None);
+                } else {
+                    viewport.render(size, camera, &scene);
+                }
+                let mut rgba = Vec::new();
+                viewport.read_rgba(size, &mut staging, &mut rgba)?;
+                if label == "movie" {
+                    ensure!(rgba == images[1], "movie differs at frame {i}");
+                } else {
+                    fs::write(output.join(format!("{label}-{i:02}.rgba8")), &rgba)?;
+                    images.push(rgba);
+                }
+            }
+            changed += images[0].chunks_exact(4).zip(images[1].chunks_exact(4))
+                .filter(|(a,b)| (0..3).any(|c| a[c].abs_diff(b[c]) >= 3)).count();
+            for k in 0..2 {
+                let error: Vec<i16> = images[k].iter().zip(&images[2])
+                    .map(|(&x,&r)| i16::from(x) - i16::from(r)).collect();
+                for e in &error { spatial[k] += f64::from(*e).powi(2); }
+                for (e,p) in error.iter().zip(&previous[k]) { motion[k] += f64::from(*e - *p).powi(2); }
+                previous[k] = error;
+            }
+        }
+        let count = f64::from(size[0] * size[1] * 3);
+        let rgb = spatial.map(|e| (e / (count * frames.len() as f64)).sqrt());
+        let delta = motion.map(|e| (e / (count * (frames.len()-1) as f64)).sqrt());
+        eprintln!("SSR march {changed} changed pixel-frames: RGB RMS {rgb:?}, delta RMS {delta:?}");
+        ensure!(changed > 0, "no observable difference");
+        ensure!(rgb[1] < rgb[0] && delta[1] < delta[0],
+            "adaptive SSR must improve both static and motion RMS against dense sampling");
+        return Ok(());
+    }
     if std::env::var_os("RUST3D_SPOT_RELAY").is_some() {
         ensure!(setup.audit_spot_linear && probes.is_none(), "requires unbaked spotlight audit");
         viewport.set_scene_effects([(&spot, pose), (&sky, Mat4::IDENTITY)]);

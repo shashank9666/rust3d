@@ -684,3 +684,44 @@ against a path tracer. Inspect peak errors and improved steps as well as
 the mean. The byte-exact return is checked but not scored. For a separate
 partial-coverage check run the native two_room_native_bounce test on a
 4x-capable adapter.
+
+### Projected reflection stride audit
+
+Use the pinned Sponza and PlaysetLightTest GLBs listed above. For each
+asset, set RUST3D_CLASSROOM_GLB and RUST3D_CLASSROOM_OUT (a fresh
+directory). Generate the match files from this directory:
+
+```python
+import json
+from pathlib import Path
+
+for name, preset in [('sponza','screen-space-sponza'), ('playset','spot-bounce-playset')]:
+    scene = json.loads(Path(preset + '.json').read_text())
+    scene.update(width=480, height=270, compare_screen_space=False, compare_spot_bounce=False)
+    a, b = scene['frames']
+    scene['frames'] = [
+        dict(a, **{key: [x + (y-x) * i / 5 for x,y in zip(a[key], b[key])]
+                   for key in ('eye','target')}) for i in range(6)
+    ]
+    watts = scene['light']['watts']
+    for label, scale in [('normal',1), ('dim',0.1)]:
+        scene['light']['watts'] = watts * scale
+        Path(f'{name}-{label}.json').write_text(json.dumps(scene))
+```
+
+Set RUST3D_CLASSROOM_MATCH to the absolute path of each generated JSON
+in turn. From the repository root:
+
+    RUST3D_SSR_AUDIT=1 cargo test --locked native_classroom_motion_capture -- --ignored --nocapture --test-threads=1
+
+The stock frame is for inspection only. The audit temporarily sets lit,
+non-blended materials to metallic 0.45 and roughness 0.14 and removes
+the packed metallic/roughness map. Otherwise Sponza's uniform 0.85
+roughness would exclude it from the test. Source files are not changed.
+The three RGBA8 series use identical materials, lighting and camera:
+old (single depth test per interval), new (adaptive), dense (up to
+24 depth tests per interval, half-pixel target). Compare RMS of the
+display RGB error and of consecutive differences in that error. Alpha
+is opaque. A separate check requires exact preview/single-sample movie
+equality for the new path. Dense is a sampling reference for the same
+screen-space algorithm, not a ray-traced or full-scene reference.

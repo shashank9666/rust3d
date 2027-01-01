@@ -470,6 +470,8 @@ struct TexturedMesh {
     uv: wgpu::Buffer,
     primitives: Vec<Primitive>,
     blend_centers: Vec<Option<Vec3>>,
+    // Include live class overrides without duplicating texture bindings.
+    rough_glass: std::sync::Arc<[bool]>,
     materials: std::sync::Arc<[wgpu::BindGroup]>,
     bindings: std::sync::Arc<[MaterialBinding]>,
     _texture_lease: Option<std::sync::Arc<crate::texture_telemetry::TextureLease>>,
@@ -544,6 +546,12 @@ struct MaterialData {
     flags: [f32; 4],  // alpha cutoff (negative when off), unlit, alpha blend, AO strength
     emissive: [f32; 4],
     clearcoat: [f32; 4],
+}
+
+impl MaterialData {
+    fn needs_frost(&self) -> bool {
+        self.clearcoat[2] > 0. && self.params[1] > 0.12 && self.flags[1] < 0.5
+    }
 }
 
 // Keep handles, not a second set of texture pixels. A class changes
@@ -656,6 +664,7 @@ impl MaterialResources {
             .unwrap_or_else(|| self.bind_palette(device, queue, &mesh.materials));
         debug_assert_eq!(palette.groups.len(), mesh.materials.len());
         Some(TexturedMesh {
+            rough_glass: palette.bindings.iter().map(|b| b.params.needs_frost()).collect(),
             uv,
             primitives: mesh.primitives.clone(),
             blend_centers: mesh
@@ -2579,6 +2588,7 @@ fn spot_gather_view(device:&wgpu::Device,size:[u32;2])->wgpu::TextureView{
         .create_view(&Default::default())
 }
 struct Target {
+    glass_background: std::sync::OnceLock<viewport_glass::Background>,
     _hdr: wgpu::Texture,
     hdr_view: wgpu::TextureView,
     grade_group: wgpu::BindGroup,
@@ -2712,6 +2722,7 @@ impl Target {
         Self {
             surface,
             spot,spot_dummy,spot_half:None,spot_relay:None,
+            glass_background: Default::default(),
             _hdr: hdr,
             hdr_view,
             grade_group,
@@ -4382,6 +4393,9 @@ impl Viewport {
                     factors.base[..3].copy_from_slice(&surface.color);
                     factors.params[0] = surface.metallic;
                     factors.params[1] = surface.roughness;
+                    if materials.rough_glass[slot] != factors.needs_frost() {
+                        std::sync::Arc::make_mut(&mut materials.rough_glass)[slot] = factors.needs_frost();
+                    }
                     groups[slot] = self.materials.material_group(&self.state.device, binding, factors);
                 }
             }
@@ -5473,6 +5487,7 @@ impl Viewport {
         }
         let shadow_scene=self.camera_history.as_ref().and_then(|h|h.shadow_track.as_ref());
         let mut surface_draws=Vec::new();
+        let mut early_depth = false;
         let msaa_target = self.multisampled_target.as_ref();
         let msaa_scene = self.multisampled_scene.as_ref().filter(|_| msaa);
         {
@@ -5631,6 +5646,60 @@ impl Viewport {
             }
             if !transparent.is_empty() {
                 transparent.sort_by(|a, b| b.0.total_cmp(&a.0));
+                // Only snapshot when a lit, potentially rough pane is visible.
+                // Depth is read-only during transparency. Resolve once, before
+                // this pass rather than after it, for multisampled scenes.
+                let rough = |mesh: &TexturedMesh, index: usize| {
+                    #[cfg(test)]
+                    if self.glass.no_frost { return false; }
+                    mesh.rough_glass[index]
+                };
+                if mode == ViewMode::Lit && !self.unlit && self.material_quality < 2
+                    && !transparent_capture && self.custom_scene_shader.is_none()
+                    && limits.max_sampled_textures_per_shader_stage >= 15
+                    && limits.max_bind_groups >= 3
+                    && transparent.iter().any(|(_,_,_,mesh,p)| rough(mesh, p.material))
+                {
+                    drop(pass);
+                    if let Some((scene, target)) = msaa_scene.zip(msaa_target) {
+                        scene.resolve_depth(&mut encoder, target, &self.target.depth_view);
+                        early_depth = true;
+                    }
+                    let frost = self.glass.frost.get_or_init(|| viewport_glass::Frost::new(device));
+                    let programs = frost.pipelines(device, &self.lake_camera_layout, &self.materials.layout,
+                        msaa, shadow_scene.is_some());
+                    let bg = self.target.glass_background.get_or_init(||
+                        viewport_glass::Background::new(device, &frost.layout, &self.target));
+                    bg.snapshot(&mut encoder, queue, &self.target._hdr, gate);
+                    for attachment in color_attachments.iter_mut().flatten() {
+                        attachment.ops.load = wgpu::LoadOp::Load;
+                    }
+                    pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("filtered background and sorted transparency"),
+                        color_attachments: &color_attachments,
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: msaa_target.map_or(&self.target.depth_view, |t| &t.depth),
+                            depth_ops: None, stencil_ops: None,
+                        }),
+                        timestamp_writes: None, occlusion_query_set: None,
+                    });
+                    pass.set_viewport(gate[0], gate[1], gate[2], gate[3], 0., 1.);
+                    pass.set_bind_group(0, &self.camera_group, &[]);
+                    pass.set_bind_group(2, &bg.group, &[]);
+                    pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+                    for &(_, id, item, mesh, prim) in &transparent {
+                        if !rough(mesh, prim.material) { continue; }
+                        pass.set_vertex_buffer(0, item.mesh.vertices.slice(..));
+                        pass.set_vertex_buffer(2, mesh.uv.slice(..));
+                        pass.set_bind_group(1, &mesh.materials[prim.material], &[]);
+                        let first = usize::from(item.transform.determinant() < 0.);
+                        for side in [first, 1 - first] {
+                            pass.set_pipeline(&programs[side]);
+                            pass.draw(prim.first..prim.first + prim.count, id..id + 1);
+                            work.mesh_draw(prim.count);
+                        }
+                    }
+                }
                 let blend_pipeline = if self.unlit {
                     msaa_scene.map_or(&self.blended_unlit, |s| &s.pipelines[5])
                 } else {
@@ -5673,7 +5742,7 @@ impl Viewport {
             self.surface_passes[surface_index-1].as_ref().unwrap().encode(&mut encoder,&self.target.surface,gate,
                 &self.camera_group,&self.instance_buffer,&surface_draws);
         }
-        if let Some((scene, target)) = msaa_scene.zip(msaa_target) {
+        if let Some((scene, target)) = msaa_scene.zip(msaa_target).filter(|_| !early_depth) {
             scene.resolve_depth(&mut encoder, target, &self.target.depth_view);
         }
         if lake_count > 0 && !mode.diagnostic() {

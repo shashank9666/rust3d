@@ -154,7 +154,16 @@ pub(super) fn scene_pipeline_targets(
     if sky || grid {
         buffers.clear();
     }
-    let blend = if fragment == "glass_filter" || fragment == "taa_glass_filter" {
+    let blend = if matches!(fragment, "glass_frost" | "taa_glass_frost") {
+        Some(wgpu::BlendState {
+            color: wgpu::BlendState::ALPHA_BLENDING.color,
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        })
+    } else if fragment == "glass_filter" || fragment == "taa_glass_filter" {
         Some(wgpu::BlendState {
             color: wgpu::BlendComponent {
                 src_factor: wgpu::BlendFactor::Zero,

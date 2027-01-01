@@ -1,5 +1,5 @@
 //! Sorted transmission for closed, consistently wound convex sections.
-//! No extra render targets. Each face filters the light already behind it,
+//! Each face filters the light already behind it,
 //! then contributes its own lighting, before the next face is considered.
 use super::*;
 use std::sync::OnceLock;
@@ -13,6 +13,9 @@ pub(super) struct Layer {
 pub(super) struct Programs {
     // Normal HDR, 4x HDR, and temporal shadow MRT have different attachments.
     variants: [OnceLock<Vec<Layer>>; 3],
+    pub frost: OnceLock<Frost>,
+    #[cfg(test)]
+    pub no_frost: bool,
     #[cfg(test)]
     legacy: bool,
 }
@@ -83,6 +86,95 @@ impl Programs {
                 layer(Some(wgpu::Face::Front)),
                 layer(Some(wgpu::Face::Back)),
             ]
+        })
+    }
+}
+
+// Per-viewport scratch, never shared between preview and movie targets.
+pub(super) struct Background {
+    image: wgpu::Texture,
+    gate: wgpu::Buffer,
+    pub group: wgpu::BindGroup,
+}
+
+impl Background {
+    pub fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, target: &Target) -> Self {
+        let image = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("glass opaque HDR"),
+            size: target._hdr.size(),
+            mip_level_count: 1, sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: HDR_FORMAT,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = image.create_view(&Default::default());
+        let gate = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("glass gate"), size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("glass background"), layout,
+            entries: &[
+                wgpu::BindGroupEntry {binding: 0, resource: wgpu::BindingResource::TextureView(&view)},
+                wgpu::BindGroupEntry {binding: 1, resource: wgpu::BindingResource::TextureView(&target.depth_view)},
+                wgpu::BindGroupEntry {binding: 2, resource: gate.as_entire_binding()},
+            ],
+        });
+        Self { image, gate, group }
+    }
+
+    pub fn snapshot(&self, encoder: &mut wgpu::CommandEncoder, queue: &wgpu::Queue,
+                    hdr: &wgpu::Texture, gate: [f32;4]) {
+        queue.write_buffer(&self.gate, 0, bytemuck::bytes_of(&gate));
+        encoder.copy_texture_to_texture(hdr.as_image_copy(), self.image.as_image_copy(), hdr.size());
+    }
+}
+
+pub(super) struct Frost {
+    pub layout: wgpu::BindGroupLayout,
+    pipelines: [OnceLock<[wgpu::RenderPipeline;2]>;3],
+}
+
+impl Frost {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding, visibility: wgpu::ShaderStages::FRAGMENT, ty, count: None,
+        };
+        let tex = |sample_type| wgpu::BindingType::Texture {
+            sample_type, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rough glass background"),
+            entries: &[
+                entry(0, tex(wgpu::TextureSampleType::Float {filterable: false})),
+                entry(1, tex(wgpu::TextureSampleType::Depth)),
+                entry(2, wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false, min_binding_size: None,
+                }),
+            ],
+        });
+        Self { layout, pipelines: Default::default() }
+    }
+
+    pub fn pipelines(&self, device: &wgpu::Device, camera: &wgpu::BindGroupLayout,
+        material: &wgpu::BindGroupLayout, msaa: bool, shadow: bool) -> &[wgpu::RenderPipeline; 2] {
+        self.pipelines[if shadow { 2 } else { usize::from(msaa) }].get_or_init(|| {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("frosted glass"),
+                source: wgpu::ShaderSource::Wgsl(concat!(include_str!("shaders/viewport.wgsl"), "\n",
+                    include_str!("shaders/frost.wgsl")).into()),
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("glass filter inputs"),
+                bind_group_layouts: &[camera, material, &self.layout], push_constant_ranges: &[],
+            });
+            [wgpu::Face::Front, wgpu::Face::Back].map(|face| viewport_msaa::scene_pipeline_targets(
+                device, &shader, &layout, &layout, "rough glass", wgpu::PrimitiveTopology::TriangleList,
+                if shadow { "taa_glass_frost" } else { "glass_frost" }, false, false, true,
+                if msaa {4} else {1}, shadow, Some(face)))
         })
     }
 }
@@ -244,7 +336,7 @@ mod tests {
                 );
                 assert!(changed(&wrong, &expected) > 300);
                 assert!(actual == expected);
-                assert_eq!(v.work.mesh_draws, 4);
+                assert_eq!(v.work.mesh_draws, 6);
                 assert!(actual == frame(&mut warm, &camera, &whole, model, size, true)?);
             }
         }
@@ -356,6 +448,74 @@ mod tests {
                     "Outdoor={outdoor} 4x={msaa}: order-sensitive pixels over 7 frames: {errors:?}"
                 );
                 assert!(errors[0] > 100 && errors[1] * 10 < errors[0]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "native GPU; requires RUST3D_GLASS_FIXTURES"]
+    fn rough_glass_import_motion_matches_movie() -> Result<()> {
+        use image::ImageEncoder;
+        let root = std::env::var_os("RUST3D_GLASS_FIXTURES").context("missing fixtures")?;
+        let state = crate::editor::tests::offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;
+        let mut v = Viewport::new_capture(&state);
+        v.show_grid = false;
+        v.temporal_aa = false;
+        v.screen_ambient_occlusion = false;
+        let mut before = old_view(&v)?;
+        before.glass = Arc::new(Programs { no_frost: true, ..Default::default() });
+        let size = [640, 416];
+        for name in ["TransmissionTest", "FlightHelmet"] {
+            let mut mesh = crate::import::load(&Path::new(&root).join(format!("{name}.gltf")))?;
+            let helmet = name == "FlightHelmet";
+            let original = v.upload(&mesh);
+            // A stress variant isolates the new filter without changing
+            // the lighting, tint, transmission masks or surface between A/B.
+            for m in &mut mesh.materials {
+                if m.thin_transmission() > 0. {
+                    m.roughness = 0.95;
+                    // Removing the packed map also removes the blue dielectric mask.
+                    // glTF defaults the scalar to 1, which would make the lens metal.
+                    m.metallic = 0.;
+                    m.metal_rough_texture = None;
+                }
+            }
+            let frosted = v.upload(&mesh);
+            for msaa in [false, true] {
+                for view in [&mut v, &mut before] {
+                    view.msaa4 = msaa;
+                    view.outdoor = helmet;
+                }
+                let mut changes = [0usize; 2];
+                for i in 0..5 {
+                    let camera = OrbitCamera {
+                        target: if helmet { Vec3::new(0.,0.562,0.12) } else { Vec3::new(0.219,0.235,0.02) },
+                        distance: if helmet { 0.28 } else { 0.5 },
+                        yaw: (i as f32 - 2.) * 0.025,
+                        pitch: 0., roll: 0.,
+                    };
+                    for (k, model) in [&original, &frosted].into_iter().enumerate() {
+                        let shot = |view: &mut Viewport, movie| {
+                            frame(view, &camera, model, Mat4::IDENTITY, size, movie)
+                        };
+                        let a = shot(&mut before, false)?;
+                        let b = shot(&mut v, false)?;
+                        changes[k] += changed(&a, &b);
+                        assert!(b == shot(&mut v, true)?, "preview/movie mismatch at {name} {i}");
+                        if msaa && i==2 {
+                            if let Some(dir) = std::env::var_os("RUST3D_GLASS_OUT") {
+                                for (tag, data) in [("before", a), ("after", b)] {
+                                    let path = Path::new(&dir).join(format!("{name}-{k}-{tag}.png"));
+                                    image::codecs::png::PngEncoder::new(std::fs::File::create_new(path)?)
+                                        .write_image(&data, size[0], size[1], image::ExtendedColorType::Rgba8)?;
+                                }
+                            }
+                        }
+                    }
+                }
+                eprintln!("Frost {name} msaa={msaa} original/stress: {changes:?}");
+                assert!(changes[1] > 500);
             }
         }
         Ok(())

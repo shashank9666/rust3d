@@ -2199,3 +2199,56 @@ differed per view. The first temporal shadow frame matched plain HDR
 after display processing. Run `cargo test --locked glass_shell_ -- --ignored
 --nocapture --test-threads=1` with the same RUST3D_GLASS_FIXTURES folder
 and an empty optional RUST3D_GLASS_OUT directory.
+
+### Rough transmission of opaque backgrounds | 2027-01-01
+
+- [x] Roughness controls how sharp opaque detail looks through a thin
+  surface. Keep foreground occluders, uncovered pixels and highlights
+  out of the blur. Test both ordinary and class-overridden materials.
+- [ ] Bending, volume thickness, rough layers behind other glass and
+  overlapping non-convex surfaces remain open. This is a screen-space
+  approximation, not reference-path-traced transmission. See
+  [limits and cost](material-texture-filtering.md#rough-transmission).
+
+Linux, Mesa 25.0.7 llvmpipe Vulkan. A 64x64 linear HDR test measures
+the red-channel difference across two adjacent pixels at a black/white
+boundary. Higher roughness should lower this difference; uniform color
+should remain uniform. The 1x and 4x MSAA results agreed:
+
+| Roughness | Dark side | Bright side | Difference |
+| --- | ---: | ---: | ---: |
+| 0 | 0.0000 | 0.9600 | 0.9600 |
+| 0.45 | 0.1956 | 0.7686 | 0.5730 |
+| 0.95 | 0.3462 | 0.6211 | 0.2749 |
+
+Moving the white card in front of the pane kept the neighboring dark
+sample below 0.09 and the white one above 0.97. The rough class override
+on the clear base mesh matched the directly authored material exactly.
+
+Reproduce with RUST3D_GLASS_FIXTURES pointing at both glTFs and
+optionally set RUST3D_GLASS_OUT to an empty folder:
+
+    cargo test --locked -- --ignored --nocapture --test-threads=2 rough_glass_ glass_shell_ transmission_ warm_movie_preserves_pixels_and_fresh_histories emissive_ao_and_sorted_translucency_reach_the_gpu
+
+The new comparison uses five camera yaws for each asset at 640x416,
+with 1x and 4x MSAA, TAA and screen AO off. Compare the same material
+with the background filter bypassed vs enabled, not two differently lit
+images. Test both original maps and a dielectric stress variant (0.95
+roughness, metalness zero, no packed MR map). An initial test variant
+accidentally left the FlightHelmet lens at scalar metalness 1 after
+removing the map; it correctly showed zero filtering. Reinstating
+dielectric behavior in that test leaves all original imports untouched.
+
+| Asset / lighting | MSAA | Original | Stress |
+| --- | --- | ---: | ---: |
+| Adobe TransmissionTest / studio | off | 2,708 | 24,369 |
+| Adobe TransmissionTest / studio | 4x | 2,699 | 24,353 |
+| FlightHelmet / outdoor | off | 1,408 | 16,778 |
+| FlightHelmet / outdoor | 4x | 2,069 | 17,200 |
+
+Counts are pixel-frames changed by at least three SDR levels in any RGB
+channel, not an accuracy or temporal stability score. The 40 filtered
+frames matched the single-sample movie path byte for byte. The earlier
+28 reverse-order checks stayed at zero order-sensitive pixel-frames.
+463 standard tests and seven targeted checks passed (six together,
+then the corrected fixture separately). Windows and P1000 pending.

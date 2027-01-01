@@ -53,18 +53,45 @@ shell. Negative actor scale reverses the culling order automatically.
 Use consistent outward-facing winding. See also [Epic's transparency
 sorting guide](https://dev.epicgames.com/documentation/en-us/unreal-engine/using-transparency-in-unreal-engine-materials).
 
-A transmitting section now submits four draws instead of two. Face culling
+A clear transmitting section submits four draws instead of two. Face culling
 keeps the opposite side out of each draw. Extra vertex work still applies,
 including to flat panes. Pipelines are compiled on first use per target type
-and shared with seeded captures. No extra scene copy or depth target is
-allocated. Ordinary alpha blending still uses one draw per section.
+and shared with seeded captures. Clear panes need no extra scene copy or depth target. Ordinary alpha blending still uses one draw per section.
 
 Fresnel at a fixed index of 1.5 and the metal and clearcoat weights reduce
 transmission; surface highlights and emission do not fade with the diffuse
 layer. Fully metallic pixels transmit no light.
 
-This is a thin-sheet approximation. There is no bending of rays, rough
-transmission blur, thickness/volume absorption, caustics or colored cast
+### Rough transmission
+
+In Lit view, set **Material Quality** to High or Epic and raise Roughness
+on a transmitting material. Try 0.05 for clear and 0.95 for frosted.
+The green channel of the metallic/roughness map scales roughness, so a
+dark map can keep the material clear. The red transmission mask, metallic
+weight, coverage and cutout still decide where light passes. Material
+class overrides can switch the filter on or off. The normal movie path
+uses the same filter; transparent-background capture, custom scene
+shaders and cheaper material tiers intentionally skip it.
+
+Rust3D snapshots opaque HDR once before sorted transparency. A bounded
+7x7 Gaussian softens the background under rough glass, not the glass
+lighting itself. Taps outside the camera gate or in front of the fragment
+are excluded and remaining weights normalized. The effect starts above
+roughness 0.12 and is limited to three pixels either side; the apparent
+width can shrink at high resolutions. No new project fields. As a
+workflow reference see [Epic's rough refraction overview](https://dev.epicgames.com/documentation/unreal-engine/overview-of-substrate-materials-in-unreal-engine).
+
+Cost when active: a render pass split, one cached 8-byte/pixel copy
+(15.8 MiB at 1920x1080, retained until target replacement), two extra
+face-culled draws per potentially rough section, and up to 49 depth
+and 49 color loads per affected fragment. 4x MSAA also resolves color
+before transparency. Requires at least three bind groups and 15 sampled
+textures per shader stage. This is not a performance claim.
+
+Only opaque scene color, including sky, is filtered. Transparent layers
+behind a pane are not blurred; overlapping panes share a single backdrop,
+not independent light paths. This is a thin-sheet approximation. There
+is no bending of rays, thickness/volume absorption, caustics or colored cast
 shadows. Like other blended primitives, the entire section is excluded
 from opaque depth, shadow and bounce geometry, including opaque portions.
 Faces with the same winding are not individually sorted. Concave shapes,

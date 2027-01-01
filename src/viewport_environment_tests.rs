@@ -453,6 +453,43 @@ fn transmission_thin_pane_linear_energy() -> Result<()> {
         view.set_environment(None);
         pane.transmission = 0.5;
         assert!(draw(&mut view,pane)?.1.abs_diff_eq(tint*0.5,0.003));
+        // Split black/white step edge behind the pane. Measure the two
+        // center pixels in linear HDR before any film or sharpening pass.
+        let edge = |v: &mut Viewport, glass: &GpuMesh, foreground: bool| -> Result<[f32; 2]> {
+            let actors = [
+                Instance {mesh: glass, transform:Mat4::IDENTITY, selected:false},
+                Instance {mesh:&back[0], transform:Mat4::from_translation(-Vec3::Z), selected:false},
+                Instance {mesh:&back[1], transform:Mat4::from_translation(
+                    Vec3::new(2., 0., if foreground {0.5} else {-0.5})), selected:false},
+            ];
+            let hdr = render_linear(v, &cam, size, &actors)?;
+            let i = (32 * 64 + 31) * 8;
+            let left = read_center(&hdr[i..], [1, 1]);
+            let right = read_center(&hdr, size);
+            Ok([left.x, right.x])
+        };
+        let mut pane = clean.clone();
+        pane.transmission = 1.;
+        pane.roughness = 0.;
+        let clear = view.upload(&card(pane.clone()));
+        let mut previous = 2.;
+        for r in [0., 0.45, 0.95] {
+            pane.roughness = r;
+            let glass = view.upload(&card(pane.clone()));
+            let [a,b] = edge(&mut view, &glass, false)?;
+            eprintln!("4x={msaa} roughness={r} step edge {a:.4}/{b:.4} contrast={:.4}",b-a);
+            assert!(b-a < previous - 0.05 && b > a);
+            previous = b-a;
+            if r == 0. { assert!(b-a > 0.94); }
+            if r == 0.95 {
+                assert!(b-a < 0.4);
+                let [near,white] = edge(&mut view,&glass,true)?;
+                assert!(near < 0.09 && white > 0.97, "foreground bleed {near}/{white}");
+                let look = [(0, crate::actor_classes::Surface::from_material(&pane))].into();
+                let variant = view.class_variant(&clear, &look);
+                assert_eq!(edge(&mut view,&variant,false)?, [a,b]);
+            }
+        }
         if msaa { assert!(view.multisampled_target.is_some()); }
     }
     Ok(())

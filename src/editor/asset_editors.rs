@@ -709,7 +709,7 @@ fn material_inspector(ui: &mut egui::Ui, material: &Material, state: &mut AssetE
             }
             if let Some(t) = &mut draft.value.transmission {
                 ui.add(egui::Slider::new(t, 0. ..=1.).text("Thin Transmission"))
-                    .on_hover_text("Pass background light through a thin surface. Multiplies the transmission map’s red channel. Base color filters the light. No refraction or rough blur. Independent of alpha coverage.");
+                    .on_hover_text("Base color tints light passing through the surface. The red transmission channel scales this amount independently of alpha coverage. Raise Roughness to soften the opaque background in High or Epic Lit view. No ray bending.");
             }
             if let Some([factor, roughness]) = &mut draft.value.clearcoat {
                 ui.add(egui::Slider::new(factor, 0. ..=1.).text("Clearcoat"));

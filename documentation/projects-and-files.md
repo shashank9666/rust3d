@@ -75,6 +75,22 @@ before enabling high values. HDR output and display tone mapping differ.
 
 3D model import does not impose a fixed source file-size cap. Large meshes and embedded textures still need enough memory to decode, edit, and render; texture dimensions and geometry validation are checked separately.
 
+For static GLB and packed glTF, Rust3D counts triangles across every
+mesh placement in the selected scene before it decodes the textures.
+The current geometry budget is **1,864,135 candidate triangles**. It comes
+from the larger of two separate buffers: 36 bytes per vertex for positions,
+normals and color, and 48 for UVs, each capped at 256 MiB. Repeated nodes
+count each time. Strips and fans count before degenerate faces are removed.
+Source vertex attributes still have a 3,000,000-element limit; large index
+streams may reference those same vertices more than once. This is not a
+total VRAM estimate. Materials, textures, shadows and render targets need
+additional memory.
+
+If a file exceeds that budget, split it into multiple assets. The importer
+does not decimate the mesh. OBJ, FBX, skinning and modeling tools retain
+their separate limits. A mesh over one million triangles can render but
+is excluded from experimental spotlight bounce.
+
 **File → Export Model** writes the selected static mesh to GLB or OBJ in local coordinates. GLB keeps supported embedded materials and maps; OBJ is for mesh geometry, normals and base UVs. Model export does not include actor placement, rig or animation.
 
 **File > Export Scene to USD** writes the current level as one ASCII USD (.usda)

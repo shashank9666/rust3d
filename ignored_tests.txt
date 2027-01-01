@@ -135,6 +135,7 @@ viewport::tests::hdr_lens_flare_follows_bright_source_and_matches_shutter: test
 viewport::tests::height_and_aerial_fog_compose_independently_at_near_and_far_depths: test
 viewport::tests::imported_glb_maps_and_material_slots_render: test
 viewport::tests::imported_material_normal_filter_ab: test
+viewport::tests::imported_scene_streams_survive_save_reopen_and_render: test
 viewport::tests::infinite_grid_tracks_large_pan_and_zoom_with_correct_depth: test
 viewport::tests::lake_surface_animates_and_respects_opaque_scene_depth: test
 viewport::tests::live_spot_shadows_only_its_own_light_in_preview_and_export: test

@@ -2686,3 +2686,52 @@ for name in DamagedHelmet PlaysetLightTest WaterBottle; do
     cargo test --locked imported_material_normal_filter_ab -- --ignored --nocapture
 done
 ```
+
+### AS-05 · Memory-bounded GLB import (partial)
+
+A full [A Beautiful Game](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/ABeautifulGame)
+previously failed at one million triangles. The shared importer now
+counts placements in the selected scene, including repeated meshes and
+triangle strip/fan expansion, before decoding images. It reserves vertex
+and UV vectors once, based on that forecast. The current layout supports
+1,864,135 candidate triangles within 256 MiB per stream. Degenerate faces
+count toward the expansion budget but are still omitted from the draw.
+This does not add chunk streaming, lift the single position-accessor cap,
+or close the full Bistro acceptance check. Experimental spotlight bounce
+still skips meshes above its own million-triangle ceiling.
+
+Cloud check: Linux software Vulkan, Mesa llvmpipe, 1152×720, filmic
+display, requested 4× MSAA, two fixed views. The project import, placement,
+save and reopen path retained the hash of the vertex stream, six UV sets
+and all primitive ranges and material indices. The reopened viewport and
+single-time-sample movie readbacks matched byte for byte at each angle.
+
+| Khronos GLB | Rendered triangles | Primitives / materials | Vertex buffer | UV buffer |
+| --- | ---: | ---: | ---: | ---: |
+| ABeautifulGame | 1,499,056 | 49 / 15 | 161,898,048 B | 215,864,064 B |
+| WaterBottle | 4,510 | 1 / 1 | 487,080 B | 649,440 B |
+
+An independent traversal of the original chess GLB counted 1,499,072
+candidate faces. Exactly four faces per bishop have collinear positions
+(zero cross product), accounting for all 16 skipped faces. No source edits
+or decimation. Sizes above are buffer lengths, not total memory or a claim
+about Windows, P1000 frame rate, image quality or VRAM headroom.
+
+The ordinary test suite covers the last fitting triangle, first overrun,
+strip/fan accounting, incomplete lists and repeated-node rejection before
+reserving either stream. A refused import leaves no content copy or asset.
+Reproduce with unmodified GLBs from Khronos glTF-Sample-Assets (no bundled
+assets): ABeautifulGame by ASWF and Ed Mackey, CC BY 4.0, SHA-256
+`bd7133b4b322aae97c589b8839dae8155ad2546acb35ae32a127e722a959d007`;
+[WaterBottle](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/WaterBottle)
+by Microsoft, CC0, SHA-256
+`b337e526fd6a162013c2984aeec163f5fbb4f717252724dfc3f3458bd51df94b`.
+
+```sh
+for pair in ABeautifulGame:1499056 WaterBottle:4510; do
+  name=${pair%:*}
+  RUST3D_IMPORT_SCENE="$ASSETS/$name.glb" RUST3D_EXPECT_TRIANGLES="${pair#*:}" \
+    RUST3D_IMPORT_OUT="$OUT/$name" cargo test --locked \
+    imported_scene_streams_survive_save_reopen_and_render -- --ignored --nocapture
+done
+```

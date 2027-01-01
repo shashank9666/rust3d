@@ -13,7 +13,16 @@ use std::{
 };
 
 pub const EXTENSIONS: &[&str] = &["glb", "gltf", "vrm", "vrma", "bvh", "fbx", "obj"];
+// OBJ/FBX and non-index accessor limits are independent of static GPU streams.
 const VERTEX_LIMIT: usize = 3_000_000;
+// The renderer submits separate position/normal/color and material UV buffers.
+// Budget each against the default wgpu device limit, rounding to whole faces.
+const STREAM_BUDGET: usize = 256 * 1024 * 1024;
+const GLTF_TRIANGLES: usize = {
+    let vertex = std::mem::size_of::<[Vertex; 3]>();
+    let uv = std::mem::size_of::<[TexCoords; 3]>();
+    STREAM_BUDGET / if vertex > uv { vertex } else { uv }
+};
 pub(crate) const ALLOCATOR_LIMIT: usize = 256 * 1024 * 1024;
 const COLOR: [f32; 3] = [0.58, 0.68, 0.78];
 
@@ -91,7 +100,7 @@ pub fn load(path: &Path) -> Result<Mesh> {
     Ok(mesh)
 }
 
-fn emit(out: &mut Vec<Vertex>, p: [Vec3; 3], n: [Vec3; 3], color: [f32; 3]) -> Result<()> {
+fn emit<const LIMIT: usize>(out: &mut Vec<Vertex>, p: [Vec3; 3], n: [Vec3; 3], color: [f32; 3]) -> Result<()> {
     ensure!(
         p.iter()
             .all(|v| v.is_finite() && v.abs().max_element() <= 1.0e12),
@@ -102,8 +111,8 @@ fn emit(out: &mut Vec<Vertex>, p: [Vec3; 3], n: [Vec3; 3], color: [f32; 3]) -> R
         return Ok(());
     }
     ensure!(
-        out.len() <= VERTEX_LIMIT - 3,
-        "the asset exceeds the 1,000,000 triangle import limit"
+        out.len() <= LIMIT - 3,
+        "the asset exceeds the {} triangle import limit", LIMIT / 3
     );
     for (position, source_normal) in p.into_iter().zip(n) {
         let source_normal = source_normal.normalize_or_zero();
@@ -158,9 +167,18 @@ fn validate_embedded_accessors(asset: &gltf::Document, binary: &[u8]) -> Result<
             "invalid GLB buffer view"
         );
     }
+    // An indexed primitive can have many more corners than source positions.
+    // Do not lift the cap on unrelated animation, skin or vertex attributes.
+    let index_ids: std::collections::HashSet<_> = asset.meshes()
+        .flat_map(|m| m.primitives())
+        .filter_map(|p| p.indices().map(|a| a.index()))
+        .collect();
     for accessor in asset.accessors() {
+        let limit = if index_ids.contains(&accessor.index())
+            && accessor.dimensions() == gltf::accessor::Dimensions::Scalar
+        { GLTF_TRIANGLES * 3 } else { VERTEX_LIMIT };
         ensure!(
-            (1..=VERTEX_LIMIT).contains(&accessor.count()),
+            (1..=limit).contains(&accessor.count()),
             "invalid or oversized GLB accessor"
         );
         // Out-of-range offsets and size arithmetic must be rejected before constructing
@@ -218,6 +236,21 @@ fn vrma(bytes: &[u8], out: &mut Mesh) -> Result<()> {
     Ok(())
 }
 
+fn budget_faces(current: usize, mode: Mode, count: usize) -> Result<usize> {
+    let added = match mode {
+        Mode::Triangles => {
+            ensure!(count % 3 == 0, "triangle list has an incomplete face");
+            count / 3
+        }
+        Mode::TriangleFan | Mode::TriangleStrip => count.saturating_sub(2),
+        _ => 0,
+    };
+    let total = current.checked_add(added).context("GLB triangle count overflow")?;
+    ensure!(total <= GLTF_TRIANGLES,
+        "GLB expands to at least {total} triangles across scene nodes; maximum {GLTF_TRIANGLES} (256 MiB per geometry buffer). Split the scene into separate assets.");
+    Ok(total)
+}
+
 fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
     ensure!(
         bytes.starts_with(b"glTF"),
@@ -257,11 +290,36 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
         .default_scene()
         .or_else(|| asset.scenes().next())
         .context("missing glTF scene")?;
+    // Count instances, not just unique meshes, before decoding any images.
+    // Strips and fans expand to n-2 faces. Count degenerate candidates too
+    // to bound expansion work; emit still omits zero-area faces as before.
     let mut stack: Vec<_> = scene
         .nodes()
         .map(|node| (node, Mat4::IDENTITY, 0))
         .collect();
     let mut visited = 0;
+    let mut draws = Vec::new();
+    let mut faces = 0;
+    while let Some((node, parent, depth)) = stack.pop() {
+        visited += 1;
+        ensure!(
+            depth <= 128 && visited <= 100_000,
+            "glTF scene hierarchy exceeds import limits"
+        );
+        let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
+        ensure!(world.is_finite(), "invalid glTF node transform");
+        stack.extend(node.children().map(|child| (child, world, depth + 1)));
+        let Some(mesh) = node.mesh() else { continue };
+        for prim in mesh.primitives() {
+            let count = prim.indices().or_else(|| prim.get(&gltf::Semantic::Positions))
+                .map_or(0, |a| a.count());
+            faces = budget_faces(faces, prim.mode(), count)?;
+        }
+        draws.push((node, world, mesh));
+    }
+    let corners = faces * 3;
+    out.vertices.try_reserve_exact(corners).context("reserve GLB vertex stream")?;
+    out.uvs.try_reserve_exact(corners).context("reserve GLB UV stream")?;
     let mut rig = match crate::rig::Rig::read(&asset, binary) {
         Ok(value) => value,
         Err(err) => {
@@ -278,16 +336,7 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
     };
     let mut images = ImageCache::default();
     let mut material_indices = HashMap::new();
-    while let Some((node, parent, depth)) = stack.pop() {
-        visited += 1;
-        ensure!(
-            depth <= 128 && visited <= 100_000,
-            "glTF scene hierarchy exceeds import limits"
-        );
-        let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
-        ensure!(world.is_finite(), "invalid glTF node transform");
-        stack.extend(node.children().map(|child| (child, world, depth + 1)));
-        let Some(mesh) = node.mesh() else { continue };
+    for (node, world, mesh) in draws {
         let determinant = world.determinant();
         let direction = world.inverse().transpose();
         for prim in mesh.primitives() {
@@ -324,7 +373,7 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
             let indices: Vec<u32> = if let Some(indices) = reader.read_indices() {
                 let indices = indices.into_u32();
                 ensure!(
-                    indices.len() <= VERTEX_LIMIT,
+                    indices.len() <= GLTF_TRIANGLES * 3,
                     "index accessor exceeds import limits"
                 );
                 indices.collect()
@@ -473,7 +522,7 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
                         .unwrap_or(Vec3::ZERO)
                 });
                 let offset = out.vertices.len();
-                emit(&mut out.vertices, p, n, [1.; 3])?;
+                emit::<{ GLTF_TRIANGLES * 3 }>(&mut out.vertices, p, n, [1.; 3])?;
                 if offset != out.vertices.len() {
                     if let Some(colors) = &vertex_colors {
                         for (vertex, index) in out.vertices[offset..].iter_mut().zip(ids) {
@@ -564,6 +613,12 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
                 });
             }
         }
+    }
+    if out.vertices.len() > VERTEX_LIMIT {
+        out.warnings.push(format!(
+            "Large mesh: {} triangles. Experimental spotlight bounce skips this mesh.",
+            out.vertices.len() / 3
+        ));
     }
     if let Some(mut rig) = rig.filter(|value| !value.spans.is_empty()) {
         rig.binary_morphs = mouth.binary;
@@ -982,7 +1037,7 @@ pub(crate) fn ufbx_node_triangles(
                 }
             });
             let first = out.len();
-            emit(out, p, n, color)?;
+            emit::<VERTEX_LIMIT>(out, p, n, color)?;
             if out.len() != first {
                 on_triangle(ids, first)?;
             }
@@ -1490,6 +1545,59 @@ mod tests {
             mesh.uvs[first.first as usize].base,
             mesh.uvs[first.first as usize].normal
         );
+    }
+
+    #[test]
+    fn expanded_geometry_is_bounded_by_both_gpu_streams() -> Result<()> {
+        let max = GLTF_TRIANGLES;
+        assert!(max > 1_499_072);
+        let bytes = |n: usize| n * 3 * std::mem::size_of::<Vertex>().max(std::mem::size_of::<TexCoords>());
+        assert!(bytes(max) <= STREAM_BUDGET && bytes(max + 1) > STREAM_BUDGET);
+        assert!(STREAM_BUDGET as u64 <= wgpu::Limits::downlevel_defaults().max_buffer_size);
+        assert_eq!(budget_faces(0, Mode::Triangles, max * 3)?, max);
+        assert!(budget_faces(1, Mode::Triangles, max * 3).is_err());
+        assert!(budget_faces(0, Mode::Triangles, 4).is_err());
+        for mode in [Mode::TriangleFan, Mode::TriangleStrip] {
+            assert_eq!(budget_faces(0, mode, max + 2)?, max);
+            assert!(budget_faces(0, mode, max + 3).is_err());
+            assert_eq!(budget_faces(9, mode, 1)?, 9);
+        }
+        assert_eq!(budget_faces(max, Mode::Lines, 12)?, max);
+        assert!(budget_faces(usize::MAX, Mode::Triangles, 3).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_nodes_over_budget_fail_before_allocating_or_copying() -> Result<()> {
+        use serde_json::json;
+        let mut glb_file = gltf::binary::Glb::from_slice(include_bytes!("../fixtures/import/triangle.glb"))?;
+        let mut doc: serde_json::Value = serde_json::from_slice(&glb_file.json)?;
+        // A tiny indexed mesh can expand beyond the device budget by instancing.
+        const COPIES: usize = 2048;
+        let faces = GLTF_TRIANGLES / COPIES + 1;
+        let mut bin = glb_file.bin.take().unwrap()[..36].to_vec();
+        bin.extend([0_u8, 0, 1, 0, 2, 0].repeat(faces));
+        doc["buffers"][0]["byteLength"] = json!(bin.len());
+        doc["bufferViews"][1]["byteLength"] = json!(faces * 6);
+        doc["accessors"][1]["count"] = json!(faces * 3);
+        doc["nodes"] = json!(vec![json!({"mesh":0}); COPIES]);
+        doc["scenes"][0]["nodes"] = json!((0..COPIES).collect::<Vec<_>>());
+        glb_file.json = std::borrow::Cow::Owned(serde_json::to_vec(&doc)?);
+        glb_file.bin = Some(std::borrow::Cow::Owned(bin));
+        let bytes = glb_file.to_vec()?;
+        let mut mesh = Mesh::default();
+        let error = glb(&bytes, &mut mesh).unwrap_err().to_string();
+        assert!(error.contains("Split the scene"), "{error}");
+        assert_eq!((mesh.vertices.capacity(), mesh.uvs.capacity()), (0,0));
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("Oversize.glb");
+        std::fs::write(&source, bytes)?;
+        let mut project = crate::project::Project::create(dir.path(), "Limit")?;
+        let count = project.assets.len();
+        assert!(project.import(&source).is_err());
+        assert_eq!(project.assets.len(), count);
+        assert_eq!(std::fs::read_dir(project.root.join("Content"))?.count(), 0);
+        Ok(())
     }
 
     #[test]

@@ -7427,6 +7427,95 @@ mod tests {
 
 
     #[test]
+    #[ignore = "native wgpu; set RUST3D_IMPORT_SCENE to a textured GLB"]
+    fn imported_scene_streams_survive_save_reopen_and_render() -> anyhow::Result<()> {
+        use crate::project::{LightSettings, Project, SceneActor};
+        use anyhow::Context;
+        use sha2::{Digest, Sha256};
+        let source = std::env::var_os("RUST3D_IMPORT_SCENE").context("set RUST3D_IMPORT_SCENE")?;
+        let dir = tempfile::tempdir()?;
+        let mut project = Project::create(dir.path(), "Large scene")?;
+        let asset = project.import(std::path::Path::new(&source))?;
+        let actor = project.place(asset)?;
+        let fingerprint = |mesh: &Mesh| {
+            let mut hash = Sha256::new();
+            hash.update(bytemuck::cast_slice::<_, u8>(&mesh.vertices));
+            hash.update(bytemuck::cast_slice::<_, u8>(&mesh.uvs));
+            for p in &mesh.primitives {
+                hash.update(p.first.to_le_bytes());
+                hash.update(p.count.to_le_bytes());
+                hash.update(p.material.to_le_bytes());
+            }
+            hash.finalize()
+        };
+        let mesh = &project.assets[asset].mesh;
+        eprintln!("Imported {} triangles, {} primitives, {} materials; warnings: {:?}",
+            mesh.vertices.len()/3, mesh.primitives.len(), mesh.materials.len(), mesh.warnings);
+        if let Ok(expected) = std::env::var("RUST3D_EXPECT_TRIANGLES") {
+            assert_eq!(mesh.vertices.len()/3, expected.parse::<usize>()?);
+        }
+        let original = fingerprint(mesh);
+        project.save()?;
+        let root = project.root.clone();
+        drop(project);
+        let reopened = Project::open_existing(&root)?;
+        let mesh = &reopened.assets[reopened.actors[actor].asset].mesh;
+        assert_eq!(original, fingerprint(mesh));
+        let transform = reopened.actors[actor].transform();
+        let state = gpu_fixture();
+        let mut view = Viewport::new_capture(&state);
+        let gpu = view.upload(mesh);
+        let uv = &gpu.textured.as_ref().context("missing material buffers")?.uv;
+        assert_eq!(gpu.count as usize, mesh.vertices.len());
+        assert_eq!(mesh.uvs.len(), mesh.vertices.len());
+        assert_eq!(gpu.vertices.size(), std::mem::size_of_val(mesh.vertices.as_slice()) as u64);
+        assert_eq!(uv.size(), std::mem::size_of_val(mesh.uvs.as_slice()) as u64);
+        eprintln!("{:?}: vertices {} B, UV {} B", state.adapter.get_info(), gpu.vertices.size(), uv.size());
+        let (lo,hi) = mesh.vertices.iter().map(|v| transform.transform_point3(Vec3::from_array(v.position)))
+            .fold((Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+                |(lo,hi), p| (lo.min(p), hi.max(p)));
+        let span = (hi - lo).max_element();
+        let light = LightSettings {
+            intensity: 2.1, color: [1., 0.87, 0.70], range: 10., cone_deg: 45., width: 1., height: 1.,
+            atmosphere_sun: false, live_shadows: Some(true), shadow_source_size: Some(0.04),
+            contact_shadow_length: None, temperature_kelvin: None, spot_inner_cone_deg: None,
+            inverse_square_falloff: false,
+        };
+        let sun = SceneActor::DirectionalLight(light);
+        let sky = SceneActor::SkyLight(LightSettings {
+            intensity: 0.32, color: [0.72, 0.83, 1.], ..light
+        });
+        let rotation = Mat4::from_rotation_y(-1.9) * Mat4::from_rotation_x(-0.82);
+        view.set_scene_effects([(&sun, rotation), (&sky, Mat4::IDENTITY)]);
+        view.show_grid = false;
+        view.msaa4 = true;
+        view.fov_deg = 36.;
+        view.near_clip = Some(span * 0.01);
+        view.far_clip = Some(span * 8.);
+        view.display_grade.filmic = true;
+        let size = [1152, 720];
+        let instances = [Instance { mesh: &gpu, transform, selected: false }];
+        let mut staging = None;
+        for (i, (yaw, pitch, distance)) in [(0.42, 0.68, 1.75), (-0.39, 0.33, 1.06)].into_iter().enumerate() {
+            let camera = OrbitCamera { target: (lo + hi) * 0.5, distance: span * distance, yaw, pitch, roll: 0. };
+            view.render(size, &camera, &instances);
+            let mut preview = Vec::new();
+            view.read_rgba(size, &mut staging, &mut preview)?;
+            view.render_movie_sample(size, &camera, &instances, None);
+            let mut movie = Vec::new();
+            view.read_rgba(size, &mut staging, &mut movie)?;
+            assert!(preview == movie, "preview/export mismatch in view {i}");
+            assert!(preview.chunks_exact(4).filter(|p| p[..3] != preview[..3]).count() > 5000);
+            if let Some(output) = std::env::var_os("RUST3D_IMPORT_OUT") {
+                std::fs::create_dir_all(&output)?;
+                image::save_buffer(std::path::Path::new(&output).join(format!("Rust3D-view-{i}.png")),
+                    &preview, size[0], size[1], image::ColorType::Rgba8)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires a wgpu adapter and a local textured GLB; set RUST3D_PBR_ASSET"]
     fn imported_material_normal_filter_ab() -> anyhow::Result<()> {
         use crate::project::{LightSettings, SceneActor};

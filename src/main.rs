@@ -29,6 +29,7 @@ mod actor_classes;
 mod play_package;
 mod pose_ik;
 mod pose_library;
+mod presentation;
 mod project;
 mod rig;
 mod room_light;
@@ -157,9 +158,13 @@ fn main() -> eframe::Result {
 }
 
 fn native_graphics() -> egui_wgpu::WgpuConfiguration {
+    let config = egui_wgpu::WgpuConfiguration {
+        present_mode: presentation::present_mode(),
+        ..Default::default()
+    };
     #[cfg(windows)]
     {
-        let mut config = egui_wgpu::WgpuConfiguration::default();
+        let mut config = config;
         if wgpu::Backends::from_env().is_none() {
             if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut config.wgpu_setup {
                 // Prefer DX12 hardware for a Windows scene that may contain water.
@@ -191,7 +196,7 @@ fn native_graphics() -> egui_wgpu::WgpuConfiguration {
         config
     }
     #[cfg(not(windows))]
-    egui_wgpu::WgpuConfiguration::default()
+    config
 }
 
 fn run_game(path: std::path::PathBuf) -> eframe::Result {

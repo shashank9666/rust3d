@@ -319,6 +319,29 @@ fn native_classroom_motion_capture() -> Result<()> {
     let instances = [Instance { mesh: &mesh, transform: Mat4::IDENTITY, selected: false }];
     let size = [setup.width, setup.height];
     let mut staging = None;
+    if std::env::var_os("RUST3D_DETAIL_AUDIT").is_some() {
+        viewport.set_scene_effects([(&spot, pose), (&sky, Mat4::IDENTITY)]);
+        viewport.apply_editor_show_flags(false, false, false, 0, 5);
+        viewport.display_grade.filmic = true;
+        for (i, camera) in frames.iter().enumerate() {
+            viewport.fov_deg = setup.frames[i].fov_y_deg;
+            for (mode, amount) in [("off", 0.), ("on", 0.65)] {
+                viewport.display_grade.sharpen = amount;
+                viewport.render(size, camera, &instances);
+                let mut preview = Vec::new();
+                viewport.read_rgba(size, &mut staging, &mut preview)?;
+                viewport.render_movie_sample(size, camera, &instances, None);
+                let mut movie = Vec::new();
+                viewport.read_rgba(size, &mut staging, &mut movie)?;
+                ensure!(preview == movie, "preview/movie mismatch at {i} with Sharpen {mode}");
+                fs::write(output.join(format!("{i:04}-{mode}.rgba8")), movie)?;
+                for s in 0..4 { viewport.render_movie_sample(size, camera, &instances, Some((s,4))); }
+                viewport.read_rgba(size, &mut staging,
+                    fs::File::create(output.join(format!("{i:04}-{mode}-4x.rgba8")))?)?;
+            }
+        }
+        return Ok(());
+    }
     if std::env::var_os("RUST3D_METER_AUDIT").is_some() {
         viewport.set_scene_effects([(&spot, pose), (&sky, Mat4::IDENTITY)]);
         viewport.apply_editor_show_flags(false, false, false, 0, 5);

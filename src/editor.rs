@@ -3489,7 +3489,7 @@ impl Editor {
                     );
                     post_show.apply(grade)
                 } else {
-                    Default::default()
+                    crate::viewport::DisplayGrade { bypass_custom_lut: true, ..Default::default() }
                 };
                 self.gpu.display_grade.edge_aa = performance.edge_aa;
                 self.gpu.display_grade.fxaa = performance.fxaa;
@@ -3689,7 +3689,7 @@ impl Editor {
                         );
                         post_show.apply(grade)
                     } else {
-                        Default::default()
+                        crate::viewport::DisplayGrade { bypass_custom_lut: true, ..Default::default() }
                     };
                     inset_grade.edge_aa = performance.edge_aa;
                     inset_grade.fxaa = performance.fxaa;
@@ -3703,6 +3703,7 @@ impl Editor {
                     preview.near_clip = inset_view.near_clip;
                     preview.far_clip = inset_view.far_clip;
                     preview.exposure_ev = lens_settings.exposure_ev.unwrap_or(fallback_ev);
+                    preview.sync_color_lut(&self.gpu);
                     preview.display_grade = inset_grade;
                     preview.screen_ambient_occlusion = post_show.ambient_occlusion;
                     preview.finish_frame = self.gpu.finish_frame;

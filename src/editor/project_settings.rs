@@ -36,6 +36,20 @@ struct Defaults {
     aces_sdr: bool,
     contrast: f32,
     saturation: f32,
+    #[serde(default, skip_serializing_if = "zero")]
+    sharpen: f32,
+    #[serde(default, skip_serializing_if = "zero")]
+    temperature: f32,
+    #[serde(default, skip_serializing_if = "zero")]
+    tint: f32,
+    #[serde(default = "unit", skip_serializing_if = "is_unit")]
+    gamma: f32,
+    #[serde(default, skip_serializing_if = "zero")]
+    chromatic_aberration: f32,
+    #[serde(default, skip_serializing_if = "zero")]
+    chromatic_aberration_start: f32,
+    #[serde(default, skip_serializing_if = "zero")]
+    lens_distortion: f32,
     #[serde(default)]
     vignette: f32,
     #[serde(default)]
@@ -91,6 +105,8 @@ fn default_exposure_min_ev() -> f32 { -2. }
 fn default_exposure_max_ev() -> f32 { 2. }
 
 fn default_ssr_max_roughness() -> f32 { 0.6 }
+fn unit() -> f32 { 1. }
+fn is_unit(v: &f32) -> bool { *v == 1. }
 fn zero(v:&f32)->bool {*v==0.}
 fn default_spot_reach()->f32 { 8. }
 fn is_default_spot_reach(v:&f32)->bool { *v == default_spot_reach() }
@@ -116,6 +132,13 @@ impl Default for Defaults {
             aces_sdr: false,
             contrast: 1.,
             saturation: 1.,
+            sharpen: 0.,
+            temperature: 0.,
+            tint: 0.,
+            gamma: 1.,
+            chromatic_aberration: 0.,
+            chromatic_aberration_start: 0.,
+            lens_distortion: 0.,
             vignette: 0.,
             film_grain: 0.,
             bloom: 0.,
@@ -145,6 +168,13 @@ impl Defaults {
             aces_sdr: self.aces_sdr,
             contrast: self.contrast,
             saturation: self.saturation,
+            sharpen: self.sharpen,
+            temperature: self.temperature,
+            tint: self.tint,
+            gamma: self.gamma,
+            chromatic_aberration: self.chromatic_aberration,
+            chromatic_aberration_start: self.chromatic_aberration_start,
+            lens_distortion: self.lens_distortion,
             vignette: self.vignette,
             film_grain: self.film_grain,
             bloom: self.bloom,
@@ -190,6 +220,13 @@ impl Defaults {
             (-8. ..=8.).contains(&self.exposure)
                 && (0.6..=1.6).contains(&self.contrast)
                 && (0. ..=1.5).contains(&self.saturation)
+                && (0. ..=1.).contains(&self.sharpen)
+                && (-1. ..=1.).contains(&self.temperature)
+                && (-1. ..=1.).contains(&self.tint)
+                && (0.1..=4.).contains(&self.gamma)
+                && (0. ..=1.).contains(&self.chromatic_aberration)
+                && (0. ..=1.).contains(&self.chromatic_aberration_start)
+                && (-1. ..=1.).contains(&self.lens_distortion)
                 && (0. ..=1.).contains(&self.vignette)
                 && (0. ..=1.).contains(&self.film_grain)
                 && (0. ..=2.).contains(&self.bloom)
@@ -306,32 +343,7 @@ impl PageKind {
         }
     }
 }
-const PAGES: &[(&str, Option<PageKind>)] = &[
-    ("General Settings", Some(PageKind::General)),
-    ("Interchange", None),
-    ("Landscape", None),
-    ("Level Sequence", None),
-    ("Mass", None),
-    ("MaterialX Settings", None),
-    ("Mesh Budget", None),
-    ("Mesh Stats", None),
-    ("Navigation Mesh", None),
-    ("Navigation System", None),
-    ("Network", None),
-    ("Object Mixer Editor Settings", None),
-    ("Physics", None),
-    ("Property Binding Settings", None),
-    ("Rendering", Some(PageKind::Rendering)),
-    ("Rendering Overrides (Local)", None),
-    ("Slate Settings", None),
-    ("StateTree", None),
-    ("Streaming", Some(PageKind::Streaming)),
-    ("Texture Encoding", None),
-    ("User Interface", None),
-    ("Virtual Texture Pool", None),
-    ("VisualLogger", None),
-    ("World Partition", None),
-];
+const PAGES: [PageKind; 3] = [PageKind::General, PageKind::Rendering, PageKind::Streaming];
 
 #[derive(Default)]
 pub(super) struct ProjectSettingsUi {
@@ -414,7 +426,8 @@ impl Editor {
     pub(super) fn open_color_grading_settings(&mut self) {
         self.open_project_settings();
         self.project_settings.page = PageKind::Rendering;
-        self.project_settings.search = "Default Postprocessing".into();
+        self.project_settings.filter = "Default Postprocessing";
+        self.project_settings.search.clear();
     }
 
     pub(super) fn project_settings_window(&mut self, ctx: &egui::Context) {
@@ -443,18 +456,6 @@ impl Editor {
                 let w = ui.available_width();
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.;
-                    ui.allocate_ui(egui::vec2(27., h), |ui| {
-                        let (rect, _) = ui.allocate_exact_size(egui::vec2(26., h), Sense::hover());
-                        ui.painter().rect_filled(rect, 1., BG);
-                        let galley = ui.painter().layout_no_wrap("Settings".into(), egui::FontId::proportional(14.), TEXT);
-                        ui.painter().add(egui::Shape::Text(egui::epaint::TextShape::new(
-                            rect.left_top() + egui::vec2(5., 70.), galley, TEXT
-                        ).with_angle(-std::f32::consts::FRAC_PI_2)));
-                        let tile = Rect::from_min_size(rect.left_top() + egui::vec2(3., 82.), egui::vec2(20., 21.));
-                        ui.painter().rect_filled(tile, 2., BLUE);
-                        ui.painter().rect_stroke(tile.shrink(3.), 1., Stroke::new(1_f32, TEXT), StrokeKind::Inside);
-                        ui.painter().hline(tile.left()+3. ..=tile.right()-3., tile.center().y, Stroke::new(1_f32, TEXT));
-                    });
                     let nav = (w * 0.205).clamp(114., 255.);
                     ui.allocate_ui_with_layout(egui::vec2(nav + 10., h), egui::Layout::top_down(egui::Align::Min), |ui| {
                         egui::Frame::new().fill(BG).inner_margin(5).show(ui, |ui| {
@@ -462,32 +463,38 @@ impl Editor {
                         ui.set_max_width(nav);
                         egui::ScrollArea::vertical().id_salt("ps-navigation").max_height(h - 10.).auto_shrink([false; 2]).show(ui, |ui| {
                             ui.small(RichText::new("ENGINE").color(DIM).strong());
-                            for &(label, page) in PAGES {
-                                let active = page == Some(state.page);
-                                let button = egui::Button::new(RichText::new(label).size(14.))
-                                    .truncate().min_size(egui::vec2(ui.available_width(), 25.))
-                                    .fill(if active { BLUE } else { C::TRANSPARENT });
-                                let r = ui.add_enabled(page.is_some(), button);
-                                if page.is_none() { r.clone().on_disabled_hover_text("Not configurable in Rust3D."); }
-                                if r.clicked() {
-                                    if let Some(page) = page {
-                                        state.page = page;
-                                        state.filter = "All";
-                                        state.search.clear();
-                                    }
+                            for page in PAGES {
+                                let button = egui::Button::new(RichText::new(page.label()).size(14.))
+                                    .truncate().min_size(egui::vec2(ui.available_width(), 27.))
+                                    .fill(if page == state.page { BLUE } else { C::TRANSPARENT });
+                                if ui.add(button).clicked() {
+                                    state.page = page;
+                                    state.filter = "All";
+                                    state.search.clear();
                                 }
+                            }
+                            ui.add_space(12.);
+                            ui.separator();
+                            ui.small("Project defaults");
+                            ui.small("Apply saves changes to this project.");
+                            if state.draft != state.saved {
+                                ui.colored_label(egui::Color32::from_rgb(239, 181, 85), "Unapplied changes");
                             }
                         });
                         });
                     });
-                    ui.allocate_ui_with_layout(egui::vec2((w - nav - 50.).max(240.), h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.allocate_ui_with_layout(egui::vec2((w - nav - 23.).max(240.), h), egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.horizontal(|ui| {
-                            ui.toggle_value(&mut state.show_keys, "CVar").on_hover_text("Show native settings keys. Unreal console variables are not supported.");
+                            ui.toggle_value(&mut state.show_keys, "Keys").on_hover_text("Show a Copy button beside each setting for its native key.");
                             let wide = ui.available_width() > 490.;
                             let controls = if wide { 228. } else { 132. };
-                            ui.add(egui::TextEdit::singleline(&mut state.search)
-                                .hint_text(format!("Search in {}...", state.page.label()))
-                                .desired_width((ui.available_width() - controls).max(65.)));
+                            let search = ui.add(egui::TextEdit::singleline(&mut state.search)
+                                .hint_text(format!("Search {}...", state.page.label()))
+                                .desired_width((ui.available_width() - controls - 32.).max(65.)));
+                            if search.changed() { state.filter = "All"; }
+                            if !state.search.is_empty() && ui.small_button("×").on_hover_text("Clear search").clicked() {
+                                state.search.clear();
+                            }
                             ui.menu_button("⚙", |ui| {
                                 if ui.button("Reset this page").clicked() {
                                     state.draft.merge(Defaults::default(), state.page);
@@ -505,21 +512,27 @@ impl Editor {
                                 action = Some((false, None));
                             }
                         });
-                        ui.horizontal_wrapped(|ui| {
-                            for filter in ["General", "Audio", "LOD", "Misc", "Physics", "Rendering", "Streaming", "All"] {
-                                let active = state.filter == filter;
-                                let b = egui::Button::new(RichText::new(filter).size(11.))
-                                    .min_size(egui::vec2(48., 20.))
-                                    .fill(if active { BLUE } else { C::from_rgb(48,48,48) });
-                                if ui.add(b).clicked() { state.filter = filter; }
-                            }
-                        });
+                        if state.page == PageKind::Rendering {
+                            ui.horizontal_wrapped(|ui| {
+                                for (name, group) in [
+                                    ("All", "All"), ("Viewport", "Default Viewport"),
+                                    ("Postprocessing", "Default Postprocessing"),
+                                ] {
+                                    let r = ui.selectable_label(state.filter == group, name);
+                                    if group == "Default Postprocessing" { record(ui, "ps-post-tab", &r); }
+                                    if r.clicked() {
+                                        state.filter = group;
+                                        state.search.clear();
+                                    }
+                                }
+                            });
+                        }
                         egui::Frame::new().fill(BG).inner_margin(6).show(ui, |ui| {
-                            egui::ScrollArea::vertical().id_salt(("ps-page", state.page.label())).auto_shrink([false; 2])
+                            egui::ScrollArea::vertical().id_salt(("ps-page", state.page.label(), state.filter, !state.search.is_empty())).auto_shrink([false; 2])
                                 .max_height((h - 66.).max(120.)).show(ui, |ui| {
-                                ui.heading(RichText::new(format!("Engine - {}", state.page.label())).size(26.));
+                                ui.heading(RichText::new(state.page.label()).size(22.));
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new(format!("{} settings.", state.page.label())).color(DIM));
+                                    ui.label(RichText::new(if state.page == PageKind::Rendering { "Native desktop  ·  Linear HDR" } else { "Project settings" }).color(DIM));
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if ui.button("Export...").clicked() { action = Some((false, Some(state.page))); }
                                         if ui.button("Import...").clicked() { action = Some((true, Some(state.page))); }
@@ -600,13 +613,16 @@ impl Editor {
 }
 
 fn visible(query: &str, label: &str) -> bool {
-    query.is_empty() || label.to_ascii_lowercase().contains(query)
+    let label = label.to_ascii_lowercase();
+    query.is_empty() || label.contains(query)
+        || (query == "aa" && label.contains("anti-aliasing"))
+        || (query == "reflections" && label.contains("ssr"))
 }
 
-fn section(ui: &mut egui::Ui, name: &str, body: impl FnOnce(&mut egui::Ui)) {
+fn section(ui: &mut egui::Ui, name: &str, expanded: bool) -> bool {
     let id = ui.make_persistent_id(("settings-section", name));
-    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(true);
-    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 25.), Sense::click());
+    let mut open = expanded || ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(true);
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 25.), if expanded { Sense::hover() } else { Sense::click() });
     let fill = if r.hovered() {
         C::from_gray(56)
     } else {
@@ -643,9 +659,7 @@ fn section(ui: &mut egui::Ui, name: &str, body: impl FnOnce(&mut egui::Ui)) {
         egui::FontId::proportional(12.),
         TEXT,
     );
-    if open {
-        body(ui);
-    }
+    open
 }
 
 fn row(ui: &mut egui::Ui, label: &str, key: &str, keys: bool, widget: impl FnOnce(&mut egui::Ui)) {
@@ -671,22 +685,22 @@ fn row(ui: &mut egui::Ui, label: &str, key: &str, keys: bool, widget: impl FnOnc
                     },
                 );
                 ui.separator();
-                let value_width = (ui.available_width() - 32.).max(55.);
+                let value_width = (ui.available_width() - if keys { 54. } else { 4. }).max(55.);
                 ui.allocate_ui_with_layout(
                     egui::vec2(value_width, 23.),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
                         ui.set_width(value_width);
                         ui.add_space(4.);
+                        // Make unchecked controls visible against the dark row.
+                        let widgets = &mut ui.visuals_mut().widgets;
+                        widgets.inactive.bg_fill = C::from_gray(22);
+                        widgets.inactive.weak_bg_fill = C::from_gray(22);
+                        widgets.inactive.bg_stroke = Stroke::new(1., C::from_gray(98));
                         widget(ui);
                     },
                 );
-                let r = ui.small_button(">_").on_hover_text(if key.is_empty() {
-                    "Unavailable in the native renderer"
-                } else {
-                    key
-                });
-                if keys && r.clicked() && !key.is_empty() {
+                if keys && !key.is_empty() && ui.small_button("Copy").on_hover_text(key).clicked() {
                     ui.ctx().copy_text(key.to_owned());
                 }
             });
@@ -695,467 +709,420 @@ fn row(ui: &mut egui::Ui, label: &str, key: &str, keys: bool, widget: impl FnOnc
 
 fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
     let query = state.search.trim().to_ascii_lowercase();
+    let query = match query.as_str() {
+        "fxaa" | "edge aa" => "spatial edge aa",
+        "taa" | "msaa" | "msaa4" | "reprojected_taa" | "temporal aa" => "anti-aliasing method",
+        "ssr" => "reflections",
+        "ssgi" => "screen space gi",
+        "dirt" => "lens dirt",
+        other => other,
+    };
     let filter = state.filter;
     let keys = state.show_keys;
+    #[cfg(windows)]
     let root = state.root.clone();
-    let mut shown = false;
+    let mut last_section = None;
     let msaa4_supported = state.msaa4_supported;
     let v = &mut state.draft;
 
-    macro_rules! group {
-        ($name:literal, $tag:literal, [$($label:literal),+], $body:expr) => {
-            if (filter.is_empty() || filter == "All" || filter == $tag)
-                && (visible(&query, $name) $(|| visible(&query, $label))+)
-            {
-                shown = true;
-                section(ui, $name, $body);
-            }
-        };
-    }
+    // Build the header on the first matching row. A separate group index
+    // had drifted out of sync and quietly hid matches like Spatial Edge AA.
     macro_rules! field {
         ($ui:expr, $group:literal, $name:literal, $key:literal, $body:expr) => {
-            if visible(&query, $group) || visible(&query, $name) {
-                row($ui, $name, $key, keys, $body);
+            if (filter.is_empty() || filter == "All" || filter == $group)
+                && (visible(query, $group) || visible(query, $name) || $key.contains(query))
+            {
+                let open = match last_section {
+                    Some(($group, open)) => open,
+                    _ => {
+                        let open = section($ui, $group, !query.is_empty() || filter == $group);
+                        last_section = Some(($group, open));
+                        open
+                    }
+                };
+                if open { row($ui, $name, $key, keys, $body); }
             }
         };
     }
     match state.page {
         PageKind::General => {
-            group!("Viewport", "General", ["Realtime Viewport"], |ui| {
-                field!(ui, "Viewport", "Realtime Viewport", "realtime", |ui| {
-                    ui.checkbox(&mut v.realtime, "");
-                });
+            field!(ui, "Viewport", "Realtime Viewport", "realtime", |ui| {
+                ui.checkbox(&mut v.realtime, "");
             });
         }
         PageKind::Streaming => {
-            group!("Visibility", "Streaming", ["Draw Distance Limit"], |ui| {
-                field!(
-                    ui,
-                    "Visibility",
-                    "Draw Distance Limit",
-                    "draw_distance",
-                    |ui| {
-                        let mut enabled = v.draw_distance.is_some();
-                        if ui.checkbox(&mut enabled, "").changed() {
-                            v.draw_distance = enabled.then_some(150.);
-                        }
-                        if let Some(distance) = &mut v.draw_distance {
-                            ui.add(
-                                egui::DragValue::new(distance)
-                                    .range(1. ..=100_000.)
-                                    .speed(1.)
-                                    .suffix(" m"),
-                            );
-                        }
+            field!(
+                ui,
+                "Visibility",
+                "Draw Distance Limit",
+                "draw_distance",
+                |ui| {
+                    let mut enabled = v.draw_distance.is_some();
+                    if ui.checkbox(&mut enabled, "Override").changed() {
+                        v.draw_distance = enabled.then_some(150.);
                     }
-                );
+                    if let Some(distance) = &mut v.draw_distance {
+                        ui.add(
+                            egui::DragValue::new(distance)
+                                .range(1. ..=100_000.)
+                                .speed(1.)
+                                .suffix(" m"),
+                        );
+                    }
+                }
+            );
+            if matches!(last_section, Some((_, true))) {
                 ui.small("Viewport only. Does not change movie export or stream assets.");
-            });
+            }
         }
         PageKind::Rendering => {
-            const MOBILE: &[(&str, Option<&str>)] = &[
-                ("Mobile Shading", Some("Desktop renderer only")),
-                ("Extended GBuffer", None),
-                ("Anti-Aliasing Method", Some("Not available on mobile")),
-                ("Float Precision Mode", Some("Not available on mobile")),
-                ("Allow Dithered LOD Transition", None),
-                ("Support movable light CSM shader culling", None),
-                (
-                    "Local Light Setting (When using Forward Shading)",
-                    Some("Not available on mobile"),
-                ),
-                ("Clustered reflections (When using Forward Shading)", None),
-                ("Ambient Occlusion (When using Forward Shading)", None),
-                (
-                    "Screen Space Reflections (When using Forward Shading)",
-                    None,
-                ),
-                ("Mobile DBuffer Decals", None),
-                ("Mobile Alpha Output", None),
-            ];
-            if (filter.is_empty() || filter == "All" || filter == "Rendering")
-                && (visible(&query, "Mobile")
-                    || MOBILE.iter().any(|(label, _)| visible(&query, label)))
-            {
-                shown = true;
-                section(ui, "Mobile", |ui| {
-                    for &(label, text) in MOBILE {
-                        if visible(&query, "Mobile") || visible(&query, label) {
-                            row(ui, label, "", keys, |ui| {
-                                if let Some(text) = text {
-                                    ui.add_enabled(false, egui::Button::new(text));
-                                } else {
-                                    ui.add_enabled(false, egui::Checkbox::new(&mut false, ""));
-                                }
+            field!(
+                ui,
+                "Default Viewport",
+                "Anti-Aliasing Method",
+                "temporal_aa",
+                |ui: &mut egui::Ui| {
+                    let old = if v.msaa4 {2}else if v.temporal_aa && v.reprojected_taa{3}else{u8::from(v.temporal_aa)};
+                    let mut aa = old;
+                    egui::ComboBox::from_id_salt("ps-aa")
+                        .selected_text(match aa {
+                            2 if !msaa4_supported => "4× Hardware MSAA (unavailable)",
+                            2 => "4× Hardware MSAA",
+                            1 => "Temporal AA (stationary)",
+                            3 => "Temporal AA (camera + animated objects, experimental)",
+                            _ => "None",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut aa, 0, "None");
+                            ui.selectable_value(&mut aa, 1, "Temporal AA (stationary)");
+                            ui.selectable_value(&mut aa, 3, "Temporal AA (camera + animated objects, experimental)");
+                            ui.add_enabled_ui(msaa4_supported, |ui| {
+                                ui.selectable_value(&mut aa, 2, "4× Hardware MSAA");
                             });
+                        });
+                    if aa != old {
+                        v.temporal_aa = aa == 1 || aa == 3;
+                        v.reprojected_taa=aa==3;
+                        v.msaa4 = aa == 2;
+                        if v.temporal_aa {
+                            v.occlusion = false;
+                        }
+                        if v.msaa4 {
+                            v.edge_aa = false;
+                            v.fxaa = false;
                         }
                     }
-                });
-            }
-            group!(
-                "Materials",
-                "Rendering",
-                ["Native HDR Surface Shading"],
-                |ui: &mut egui::Ui| {
-                    field!(
-                        ui,
-                        "Materials",
-                        "Native HDR Surface Shading",
-                        "",
-                        |ui: &mut egui::Ui| {
-                            ui.label(RichText::new("Linear HDR (native)").color(DIM));
-                        }
-                    );
                 }
             );
-            group!(
+            field!(
+                ui,
                 "Default Viewport",
-                "Rendering",
-                [
-                    "Anti-Aliasing Method",
-                    "Occlusion Culling",
-                    "GPU Instancing (static meshes)",
-                    "Screen Percentage",
-                    "Field of View"
-                ],
-                |ui| {
-                    field!(
-                        ui,
-                        "Default Viewport",
-                        "Anti-Aliasing Method",
-                        "temporal_aa",
-                        |ui: &mut egui::Ui| {
-                            let old = if v.msaa4 {2}else if v.temporal_aa && v.reprojected_taa{3}else{u8::from(v.temporal_aa)};
-                            let mut aa = old;
-                            egui::ComboBox::from_id_salt("ps-aa")
-                                .selected_text(match aa {
-                                    2 if !msaa4_supported => "4× Hardware MSAA (unavailable)",
-                                    2 => "4× Hardware MSAA",
-                                    1 => "Temporal AA (stationary)",
-                                    3 => "Temporal AA (camera + animated objects, experimental)",
-                                    _ => "None",
-                                })
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut aa, 0, "None");
-                                    ui.selectable_value(&mut aa, 1, "Temporal AA (stationary)");
-                                    ui.selectable_value(&mut aa, 3, "Temporal AA (camera + animated objects, experimental)");
-                                    ui.add_enabled_ui(msaa4_supported, |ui| {
-                                        ui.selectable_value(&mut aa, 2, "4× Hardware MSAA");
-                                    });
-                                });
-                            if aa != old {
-                                v.temporal_aa = aa == 1 || aa == 3;
-                                v.reprojected_taa=aa==3;
-                                v.msaa4 = aa == 2;
-                                if v.temporal_aa {
-                                    v.occlusion = false;
-                                }
-                                if v.msaa4 {
-                                    v.edge_aa = false;
-                                    v.fxaa = false;
-                                }
-                            }
-                        }
-                    );
-                    field!(
-                        ui,
-                        "Default Viewport",
-                        "Spatial Edge AA",
-                        "edge_aa",
-                        |ui: &mut egui::Ui| {
-                            ui.add_enabled_ui(!v.msaa4, |ui| {
-                                super::workspace::spatial_aa_picker(ui, &mut v.edge_aa, &mut v.fxaa);
-                            });
-                        }
-                    );
-                    field!(
-                        ui,
-                        "Default Viewport",
-                        "Occlusion Culling",
-                        "occlusion",
-                        |ui: &mut egui::Ui| {
-                            ui.add_enabled(
-                                !v.temporal_aa,
-                                egui::Checkbox::new(&mut v.occlusion, "Stationary"),
-                            );
-                        }
-                    );
-                    field!(
-                        ui,
-                        "Default Viewport",
-                        "GPU Instancing (static meshes)",
-                        "gpu_instancing",
-                        |ui: &mut egui::Ui| {
-                            ui.checkbox(&mut v.gpu_instancing, "Enabled")
-                                .on_hover_text("Viewport only. Actors remain individually editable.");
-                        }
-                    );
-                    field!(
-                        ui,
-                        "Default Viewport",
-                        "Screen Percentage",
-                        "screen_percent",
-                        |ui: &mut egui::Ui| {
-                            let mut enabled = v.screen_percent.is_some();
-                            if ui.checkbox(&mut enabled, "").changed() {
-                                v.screen_percent = enabled.then_some(100);
-                            }
-                            if let Some(percent) = &mut v.screen_percent {
-                                ui.add(egui::DragValue::new(percent).range(25..=200).suffix("%"));
-                            }
-                        }
-                    );
-                    field!(
-                        ui,
-                        "Default Viewport",
-                        "Field of View",
-                        "fov",
-                        |ui: &mut egui::Ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut v.fov)
-                                    .range(5. ..=170.)
-                                    .speed(0.5)
-                                    .suffix("°"),
-                            );
-                        }
+                "Spatial Edge AA",
+                "edge_aa",
+                |ui: &mut egui::Ui| {
+                    ui.add_enabled_ui(!v.msaa4, |ui| {
+                        super::workspace::spatial_aa_picker(ui, &mut v.edge_aa, &mut v.fxaa);
+                    }).response.on_disabled_hover_text("Switch off hardware MSAA before using a spatial filter.");
+                }
+            );
+            field!(
+                ui,
+                "Default Viewport",
+                "Occlusion Culling",
+                "occlusion",
+                |ui: &mut egui::Ui| {
+                    ui.add_enabled(
+                        !v.temporal_aa,
+                        egui::Checkbox::new(&mut v.occlusion, "Stationary"),
                     );
                 }
             );
-            group!(
-                "Default Postprocessing",
-                "Rendering",
-                [
-                    "Filmic Tonemapping",
-                    "ACES 1.3 SDR (sRGB)",
-                    "Exposure Compensation",
-                    "Contrast",
-                    "Saturation",
-                    "Vignette",
-                    "Film Grain",
-                    "Bloom Intensity",
-                    "Bloom Threshold",
-                    "Lens Flare Intensity",
-                    "Lens Flare Threshold",
-                    "Auto Exposure Strength",
-                    "Auto Exposure Min EV",
-                    "Auto Exposure Max EV",
-                    "Screen Space Reflections",
-                    "SSR Max Roughness",
-                    "Screen Space GI",
-                    "GI Radius (px)",
-                    "Spotlight Bounce (Experimental)",
-                    "Spotlight Bounce Full Resolution",
-                    "Spotlight Bounce Reach (m)",
-                    "Second Spotlight Bounce",
-                    "Spotlight Bounce Dense Sources",
-                    "Lens Dirt (uses bloom)",
-                    "Outline Intensity",
-                    "Color LUT (.cube)"
-                ],
+            field!(
+                ui,
+                "Default Viewport",
+                "GPU Instancing (static meshes)",
+                "gpu_instancing",
                 |ui: &mut egui::Ui| {
-                    field!(
-                        ui,
-                        "Default Postprocessing",
-                        "Filmic Tonemapping",
-                        "filmic",
-                        |ui: &mut egui::Ui| {
-                            let r = ui.add_enabled(!v.aces_sdr, egui::Checkbox::without_text(&mut v.filmic))
-                                .on_disabled_hover_text("Turn off ACES to use the legacy Filmic curve.");
-                            record(ui, "ps-test-filmic", &r);
-                        }
+                    ui.checkbox(&mut v.gpu_instancing, "Batch compatible meshes")
+                        .on_hover_text("Viewport only. Actors remain individually editable.");
+                }
+            );
+            field!(
+                ui,
+                "Default Viewport",
+                "Screen Percentage",
+                "screen_percent",
+                |ui: &mut egui::Ui| {
+                    let mut enabled = v.screen_percent.is_some();
+                    if ui.checkbox(&mut enabled, "Override").changed() {
+                        v.screen_percent = enabled.then_some(100);
+                    }
+                    if let Some(percent) = &mut v.screen_percent {
+                        ui.add(egui::DragValue::new(percent).range(25..=200).suffix("%"));
+                    }
+                }
+            );
+            field!(
+                ui,
+                "Default Viewport",
+                "Field of View",
+                "fov",
+                |ui: &mut egui::Ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut v.fov)
+                            .range(5. ..=170.)
+                            .speed(0.5)
+                            .suffix("°"),
                     );
-                    field!(
-                        ui,
-                        "Default Postprocessing",
-                        "ACES 1.3 SDR (sRGB)",
-                        "aces_sdr",
-                        |ui: &mut egui::Ui| {
-                            ui.checkbox(&mut v.aces_sdr, "")
-                                .on_hover_text("Use the OCIO ACES SDR display transform instead of legacy Filmic.");
-                        }
+                }
+            );
+            field!(
+                ui,
+                "Default Postprocessing",
+                "Filmic Tonemapping",
+                "filmic",
+                |ui: &mut egui::Ui| {
+                    let r = ui.add_enabled(!v.aces_sdr, egui::Checkbox::without_text(&mut v.filmic))
+                        .on_disabled_hover_text("Turn off ACES to use the legacy Filmic curve.");
+                    record(ui, "ps-test-filmic", &r);
+                }
+            );
+            field!(
+                ui,
+                "Default Postprocessing",
+                "ACES 1.3 SDR (sRGB)",
+                "aces_sdr",
+                |ui: &mut egui::Ui| {
+                    ui.checkbox(&mut v.aces_sdr, "")
+                        .on_hover_text("Use the OCIO ACES SDR display transform instead of legacy Filmic.");
+                }
+            );
+            field!(
+                ui,
+                "Default Postprocessing",
+                "Exposure Compensation",
+                "exposure",
+                |ui: &mut egui::Ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut v.exposure)
+                            .range(-8. ..=8.)
+                            .speed(0.05)
+                            .suffix(" EV"),
                     );
-                    field!(
-                        ui,
-                        "Default Postprocessing",
-                        "Exposure Compensation",
-                        "exposure",
-                        |ui: &mut egui::Ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut v.exposure)
-                                    .range(-8. ..=8.)
-                                    .speed(0.05)
-                                    .suffix(" EV"),
-                            );
-                        }
+                }
+            );
+            field!(
+                ui, "Default Postprocessing", "Auto Exposure Strength", "auto_exposure",
+                |ui: &mut egui::Ui| {
+                    ui.add(egui::DragValue::new(&mut v.auto_exposure).range(0. ..=1.).speed(0.01));
+                }
+            );
+            field!(
+                ui, "Default Postprocessing", "Auto Exposure Min EV", "exposure_min_ev",
+                |ui: &mut egui::Ui| {
+                    ui.add(egui::DragValue::new(&mut v.exposure_min_ev).range(-8. ..=v.exposure_max_ev).speed(0.01));
+                }
+            );
+            field!(
+                ui, "Default Postprocessing", "Auto Exposure Max EV", "exposure_max_ev",
+                |ui: &mut egui::Ui| {
+                    ui.add(egui::DragValue::new(&mut v.exposure_max_ev).range(v.exposure_min_ev..=8.).speed(0.01));
+                }
+            );
+            field!(
+                ui, "Default Postprocessing", "Screen Space Reflections", "ssr",
+                |ui: &mut egui::Ui| {
+                    ui.add(egui::DragValue::new(&mut v.ssr).range(0. ..=1.).speed(0.01));
+                }
+            );
+            field!(
+                ui, "Default Postprocessing", "SSR Max Roughness", "ssr_max_roughness",
+                |ui: &mut egui::Ui| {
+                    ui.add(egui::DragValue::new(&mut v.ssr_max_roughness).range(0. ..=1.).speed(0.01));
+                }
+            );
+            field!(ui, "Default Postprocessing", "Screen Space GI", "gi",
+                |ui:&mut egui::Ui|{ui.add(egui::DragValue::new(&mut v.gi).range(0. ..=1.).speed(0.01));});
+            field!(ui, "Default Postprocessing", "GI Radius (px)", "gi_radius",
+                |ui:&mut egui::Ui|{ui.add(egui::DragValue::new(&mut v.gi_radius).range(1. ..=64.).speed(0.5));});
+            field!(ui, "Default Postprocessing", "Spotlight Bounce (Experimental)", "spot_bounce",
+                |ui:&mut egui::Ui|{ui.add(egui::DragValue::new(&mut v.spot_bounce).range(0. ..=1.).speed(0.01))
+                    .on_hover_text("One shadow-casting spotlight. No baked room lighting. Approximate diffuse transport with limited occlusion.");});
+            field!(ui, "Default Postprocessing", "Spotlight Bounce Reach (m)", "spot_bounce_reach",
+                |ui:&mut egui::Ui|{ui.add(egui::DragValue::new(&mut v.spot_bounce_reach).range(1. ..=32.).speed(0.1))
+                    .on_hover_text("Maximum reflected-light distance, limited by the spotlight range. Longer paths can cost more. Does not change direct light.");});
+            field!(ui, "Default Postprocessing", "Second Spotlight Bounce", "spot_bounce_second",
+                |ui:&mut egui::Ui|{ui.checkbox(&mut v.spot_bounce_second,"")
+                    .on_hover_text("Relay diffuse light between spotlight-visible surfaces before it reaches the receiver. Requires Spotlight Bounce and no room bake.");});
+            field!(ui, "Default Postprocessing", "Spotlight Bounce Dense Sources", "spot_bounce_dense_sources",
+                |ui:&mut egui::Ui|{ui.checkbox(&mut v.spot_bounce_dense_sources,"")
+                    .on_hover_text("Samples 64 instead of 16 light patches. Costs more GPU time. For cinematic SDR export use 4, 8 or 16 samples.");});
+            field!(ui, "Default Postprocessing", "Spotlight Bounce Full Resolution", "spot_bounce_full_res",
+                |ui:&mut egui::Ui|{ui.checkbox(&mut v.spot_bounce_full_res,"")
+                    .on_hover_text("Off: half-resolution trace with geometry-aware reconstruction. On: full-resolution reference quality.");});
+            field!(
+                ui, "Default Postprocessing", "Lens Dirt (uses bloom)", "lens_dirt",
+                |ui: &mut egui::Ui| {
+                    ui.add(egui::DragValue::new(&mut v.lens_dirt).range(0. ..=2.).speed(0.01));
+                }
+            );
+            field!(
+                ui, "Default Postprocessing", "Outline Intensity", "outline",
+                |ui: &mut egui::Ui| {
+                    ui.add(egui::DragValue::new(&mut v.outline).range(0. ..=1.).speed(0.01));
+                }
+            );
+            field!(
+                ui,
+                "Default Postprocessing",
+                "Contrast",
+                "contrast",
+                |ui: &mut egui::Ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut v.contrast)
+                            .range(0.6..=1.6)
+                            .speed(0.01),
                     );
-                    field!(
-                        ui, "Default Postprocessing", "Auto Exposure Strength", "auto_exposure",
-                        |ui: &mut egui::Ui| {
-                            ui.add(egui::DragValue::new(&mut v.auto_exposure).range(0. ..=1.).speed(0.01));
-                        }
+                }
+            );
+            field!(
+                ui,
+                "Default Postprocessing",
+                "Saturation",
+                "saturation",
+                |ui: &mut egui::Ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut v.saturation)
+                            .range(0. ..=1.5)
+                            .speed(0.01),
                     );
-                    field!(
-                        ui, "Default Postprocessing", "Auto Exposure Min EV", "exposure_min_ev",
-                        |ui: &mut egui::Ui| {
-                            ui.add(egui::DragValue::new(&mut v.exposure_min_ev).range(-8. ..=v.exposure_max_ev).speed(0.01));
-                        }
+                }
+            );
+            field!(
+                ui,
+                "Default Postprocessing",
+                "Vignette",
+                "vignette",
+                |ui: &mut egui::Ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut v.vignette)
+                            .range(0. ..=1.)
+                            .speed(0.01),
                     );
-                    field!(
-                        ui, "Default Postprocessing", "Auto Exposure Max EV", "exposure_max_ev",
-                        |ui: &mut egui::Ui| {
-                            ui.add(egui::DragValue::new(&mut v.exposure_max_ev).range(v.exposure_min_ev..=8.).speed(0.01));
-                        }
+                }
+            );
+            field!(
+                ui,
+                "Default Postprocessing",
+                "Film Grain",
+                "film_grain",
+                |ui: &mut egui::Ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut v.film_grain)
+                            .range(0. ..=1.)
+                            .speed(0.01),
                     );
-                    field!(
-                        ui, "Default Postprocessing", "Screen Space Reflections", "ssr",
-                        |ui: &mut egui::Ui| {
-                            ui.add(egui::DragValue::new(&mut v.ssr).range(0. ..=1.).speed(0.01));
+                }
+            );
+            field!(ui, "Default Postprocessing", "Sharpen", "sharpen",
+                |ui: &mut egui::Ui| {
+                    ui.add(egui::DragValue::new(&mut v.sharpen).range(0. ..=1.).speed(0.01))
+                        .on_hover_text("Enhance local luminance detail without increasing saturation. Zero is off.");
+                }
+            );
+            field!(ui, "Default Postprocessing", "White Balance Temperature", "temperature",
+                |ui: &mut egui::Ui| {
+                    ui.add(egui::DragValue::new(&mut v.temperature).range(-1. ..=1.).speed(0.01))
+                        .on_hover_text("Positive warms the picture; negative cools it.");
+                }
+            );
+            field!(ui, "Default Postprocessing", "White Balance Tint", "tint",
+                |ui: &mut egui::Ui| {
+                    ui.add(egui::DragValue::new(&mut v.tint).range(-1. ..=1.).speed(0.01))
+                        .on_hover_text("Adjust the green to magenta balance.");
+                }
+            );
+            field!(ui, "Default Postprocessing", "Display Gamma", "gamma",
+                |ui: &mut egui::Ui| {
+                    ui.add(egui::DragValue::new(&mut v.gamma).range(0.1..=4.).speed(0.01))
+                        .on_hover_text("One is neutral. Applied after the tone curve.");
+                }
+            );
+            field!(ui, "Default Postprocessing", "Chromatic Aberration", "chromatic_aberration",
+                |ui: &mut egui::Ui| {
+                    ui.add(egui::DragValue::new(&mut v.chromatic_aberration).range(0. ..=1.).speed(0.01))
+                        .on_hover_text("Separate the red and blue channels near the lens edges.");
+                }
+            );
+            field!(ui, "Default Postprocessing", "Chromatic Aberration Start", "chromatic_aberration_start",
+                |ui: &mut egui::Ui| {
+                    ui.add(egui::DragValue::new(&mut v.chromatic_aberration_start).range(0. ..=1.).speed(0.01))
+                        .on_hover_text("Radial start of the effect. Set Chromatic Aberration above zero.");
+                }
+            );
+            field!(ui, "Default Postprocessing", "Lens Distortion", "lens_distortion",
+                |ui: &mut egui::Ui| {
+                    ui.add(egui::DragValue::new(&mut v.lens_distortion).range(-1. ..=1.).speed(0.01))
+                        .on_hover_text("Barrel or pincushion distortion around the picture centre.");
+                }
+            );
+            field!(ui, "Default Postprocessing", "Bloom Intensity", "bloom",
+                |ui: &mut egui::Ui| {
+                    ui.add(egui::DragValue::new(&mut v.bloom).range(0. ..=2.).speed(0.01));
+                }
+            );
+            field!(ui, "Default Postprocessing", "Bloom Threshold", "bloom_threshold",
+                |ui: &mut egui::Ui| {
+                    ui.add(egui::DragValue::new(&mut v.bloom_threshold).range(0. ..=16.).speed(0.05))
+                        .on_hover_text("Minimum scene brightness for bloom, after exposure and before tonemapping.");
+                }
+            );
+            field!(ui, "Default Postprocessing", "Lens Flare Intensity", "lens_flare",
+                |ui: &mut egui::Ui| {
+                    ui.add(egui::DragValue::new(&mut v.lens_flare).range(0. ..=1.).speed(0.01))
+                        .on_hover_text("Screen-space lens ghosts from bright highlights. Zero turns the effect off.");
+                }
+            );
+            field!(ui, "Default Postprocessing", "Lens Flare Threshold", "lens_flare_threshold",
+                |ui: &mut egui::Ui| {
+                    ui.add(egui::DragValue::new(&mut v.lens_flare_threshold).range(0. ..=16.).speed(0.05))
+                        .on_hover_text("Minimum exposed HDR luminance for lens ghosts.");
+                }
+            );
+            field!(ui, "Default Postprocessing", "Color LUT (.cube)", "color_lut",
+                |ui: &mut egui::Ui| {
+                    ui.horizontal(|ui| {
+                        let shown = v.color_lut.as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "None (ACES 1.3 SDR)".into());
+                        ui.label(RichText::new(shown).color(DIM));
+                        #[cfg(windows)]
+                        if ui.small_button("Browse...").clicked() {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("Cube LUT", &["cube"])
+                                .set_directory(&root)
+                                .pick_file()
+                            {
+                                v.color_lut = Some(path.strip_prefix(&root)
+                                    .map(std::path::Path::to_path_buf)
+                                    .unwrap_or(path));
+                            }
                         }
-                    );
-                    field!(
-                        ui, "Default Postprocessing", "SSR Max Roughness", "ssr_max_roughness",
-                        |ui: &mut egui::Ui| {
-                            ui.add(egui::DragValue::new(&mut v.ssr_max_roughness).range(0. ..=1.).speed(0.01));
+                        if v.color_lut.is_some() && ui.small_button("Clear").clicked() {
+                            v.color_lut = None;
                         }
-                    );
-                    field!(ui, "Default Postprocessing", "Screen Space GI", "gi",
-                        |ui:&mut egui::Ui|{ui.add(egui::DragValue::new(&mut v.gi).range(0. ..=1.).speed(0.01));});
-                    field!(ui, "Default Postprocessing", "GI Radius (px)", "gi_radius",
-                        |ui:&mut egui::Ui|{ui.add(egui::DragValue::new(&mut v.gi_radius).range(1. ..=64.).speed(0.5));});
-                    field!(ui, "Default Postprocessing", "Spotlight Bounce (Experimental)", "spot_bounce",
-                        |ui:&mut egui::Ui|{ui.add(egui::DragValue::new(&mut v.spot_bounce).range(0. ..=1.).speed(0.01))
-                            .on_hover_text("One shadow-casting spotlight. No baked room lighting. Approximate diffuse transport with limited occlusion.");});
-                    field!(ui, "Default Postprocessing", "Spotlight Bounce Reach (m)", "spot_bounce_reach",
-                        |ui:&mut egui::Ui|{ui.add(egui::DragValue::new(&mut v.spot_bounce_reach).range(1. ..=32.).speed(0.1))
-                            .on_hover_text("Maximum reflected-light distance, limited by the spotlight range. Longer paths can cost more. Does not change direct light.");});
-                    field!(ui, "Default Postprocessing", "Second Spotlight Bounce", "spot_bounce_second",
-                        |ui:&mut egui::Ui|{ui.checkbox(&mut v.spot_bounce_second,"")
-                            .on_hover_text("Relay diffuse light between spotlight-visible surfaces before it reaches the receiver. Requires Spotlight Bounce and no room bake.");});
-                    field!(ui, "Default Postprocessing", "Spotlight Bounce Dense Sources", "spot_bounce_dense_sources",
-                        |ui:&mut egui::Ui|{ui.checkbox(&mut v.spot_bounce_dense_sources,"")
-                            .on_hover_text("Samples 64 instead of 16 light patches. Costs more GPU time. For cinematic SDR export use 4, 8 or 16 samples.");});
-                    field!(ui, "Default Postprocessing", "Spotlight Bounce Full Resolution", "spot_bounce_full_res",
-                        |ui:&mut egui::Ui|{ui.checkbox(&mut v.spot_bounce_full_res,"")
-                            .on_hover_text("Off: half-resolution trace with geometry-aware reconstruction. On: full-resolution reference quality.");});
-                    field!(
-                        ui, "Default Postprocessing", "Lens Dirt (uses bloom)", "lens_dirt",
-                        |ui: &mut egui::Ui| {
-                            ui.add(egui::DragValue::new(&mut v.lens_dirt).range(0. ..=2.).speed(0.01));
-                        }
-                    );
-                    field!(
-                        ui, "Default Postprocessing", "Outline Intensity", "outline",
-                        |ui: &mut egui::Ui| {
-                            ui.add(egui::DragValue::new(&mut v.outline).range(0. ..=1.).speed(0.01));
-                        }
-                    );
-                    field!(
-                        ui,
-                        "Default Postprocessing",
-                        "Contrast",
-                        "contrast",
-                        |ui: &mut egui::Ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut v.contrast)
-                                    .range(0.6..=1.6)
-                                    .speed(0.01),
-                            );
-                        }
-                    );
-                    field!(
-                        ui,
-                        "Default Postprocessing",
-                        "Saturation",
-                        "saturation",
-                        |ui: &mut egui::Ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut v.saturation)
-                                    .range(0. ..=1.5)
-                                    .speed(0.01),
-                            );
-                        }
-                    );
-                    field!(
-                        ui,
-                        "Default Postprocessing",
-                        "Vignette",
-                        "vignette",
-                        |ui: &mut egui::Ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut v.vignette)
-                                    .range(0. ..=1.)
-                                    .speed(0.01),
-                            );
-                        }
-                    );
-                    field!(
-                        ui,
-                        "Default Postprocessing",
-                        "Film Grain",
-                        "film_grain",
-                        |ui: &mut egui::Ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut v.film_grain)
-                                    .range(0. ..=1.)
-                                    .speed(0.01),
-                            );
-                        }
-                    );
-                    field!(ui, "Default Postprocessing", "Bloom Intensity", "bloom",
-                        |ui: &mut egui::Ui| {
-                            ui.add(egui::DragValue::new(&mut v.bloom).range(0. ..=2.).speed(0.01));
-                        }
-                    );
-                    field!(ui, "Default Postprocessing", "Bloom Threshold", "bloom_threshold",
-                        |ui: &mut egui::Ui| {
-                            ui.add(egui::DragValue::new(&mut v.bloom_threshold).range(0. ..=16.).speed(0.05))
-                                .on_hover_text("Minimum scene brightness for bloom, after exposure and before tonemapping.");
-                        }
-                    );
-                    field!(ui, "Default Postprocessing", "Lens Flare Intensity", "lens_flare",
-                        |ui: &mut egui::Ui| {
-                            ui.add(egui::DragValue::new(&mut v.lens_flare).range(0. ..=1.).speed(0.01))
-                                .on_hover_text("Screen-space lens ghosts from bright highlights. Zero turns the effect off.");
-                        }
-                    );
-                    field!(ui, "Default Postprocessing", "Lens Flare Threshold", "lens_flare_threshold",
-                        |ui: &mut egui::Ui| {
-                            ui.add(egui::DragValue::new(&mut v.lens_flare_threshold).range(0. ..=16.).speed(0.05))
-                                .on_hover_text("Minimum exposed HDR luminance for lens ghosts.");
-                        }
-                    );
-                    field!(ui, "Default Postprocessing", "Color LUT (.cube)", "color_lut",
-                        |ui: &mut egui::Ui| {
-                            ui.horizontal(|ui| {
-                                let shown = v.color_lut.as_ref()
-                                    .map(|p| p.display().to_string())
-                                    .unwrap_or_else(|| "None (ACES 1.3 SDR)".into());
-                                ui.label(RichText::new(shown).color(DIM));
-                                #[cfg(windows)]
-                                if ui.small_button("Browse...").clicked() {
-                                    if let Some(path) = rfd::FileDialog::new()
-                                        .add_filter("Cube LUT", &["cube"])
-                                        .set_directory(&root)
-                                        .pick_file()
-                                    {
-                                        v.color_lut = Some(path.strip_prefix(&root)
-                                            .map(std::path::Path::to_path_buf)
-                                            .unwrap_or(path));
-                                    }
-                                }
-                                if v.color_lut.is_some() && ui.small_button("Clear").clicked() {
-                                    v.color_lut = None;
-                                }
-                            });
-                            ui.small("A .cube LUT replaces the ACES display LUT and grades the sRGB-encoded image. Paths are relative to the project.");
-                        }
-                    );
+                    });
+                    ui.small("A .cube LUT replaces the ACES display LUT and grades the sRGB-encoded image. Paths are relative to the project.");
                 }
             );
         }
     }
-    if !shown {
-        ui.small("No settings match this search and category.");
+    if last_section.is_none() {
+        ui.small("No matching settings on this page.");
+        if ui.small_button("Show all settings on this page").clicked() {
+            state.filter = "All";
+            state.search.clear();
+        }
     }
 }
 
@@ -1167,6 +1134,36 @@ fn color_lut_paths_stay_relative_to_the_project() {
         values.color_lut = Some(path.into());
         assert!(values.validate().is_err(), "{path} must be rejected");
     }
+}
+
+#[test]
+fn finish_defaults_round_trip_and_reset_without_changing_other_pages() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join(FILE);
+    let mut values = Defaults {
+        sharpen: 0.52, gamma: 1.2, tint: -0.35, temperature: 0.8,
+        chromatic_aberration: 0.2, chromatic_aberration_start: 0.7, lens_distortion: -0.1,
+        ..Defaults::default()
+    };
+    values.write(&path, false)?;
+    let saved = Defaults::read(File::open(&path)?)?;
+    assert_eq!(saved, values);
+    let mut grade = saved.display_grade();
+    assert_eq!((grade.sharpen, grade.temperature, grade.tint, grade.gamma), (0.52, 0.8, -0.35, 1.2));
+    assert_eq!((grade.chromatic_aberration, grade.chromatic_aberration_start, grade.lens_distortion), (0.2, 0.7, -0.1));
+    let post = crate::project::PostProcessSettings { sharpen: Some(0.), ..Default::default() };
+    grade = post.apply(grade);
+    assert_eq!(grade.sharpen, 0.);
+    assert_eq!(grade.gamma, 1.2);
+    values.sharpen = 1.1;
+    assert!(values.write(&path, true).is_err());
+    assert_eq!(Defaults::read(File::open(&path)?)?, saved);
+    let legacy = serde_json::to_value(Defaults::default())?;
+    assert!(legacy.get("sharpen").is_none() && legacy.get("gamma").is_none());
+    let reset = serde_json::from_value::<Defaults>(legacy)?;
+    values.merge(reset, PageKind::Rendering);
+    assert_eq!((values.sharpen, values.gamma, values.tint), (0., 1., 0.));
+    Ok(())
 }
 
 #[test]

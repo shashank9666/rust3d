@@ -989,6 +989,7 @@ impl Editor {
             ui.set_min_width(224.);
             let realtime = ui.checkbox(&mut settings.realtime, "Realtime Viewport");
             record(ui, "test-realtime-viewport", &realtime);
+            crate::presentation::menu(ui);
             ui.label(
                 RichText::new("PERFORMANCE & SCALABILITY")
                     .small()
@@ -2847,45 +2848,207 @@ pub(super) struct ShowFlags {
 
 #[derive(Clone, Copy)]
 pub(super) struct PostShowFlags {
-    pub(super) bloom: bool,
-    pub(super) color_grading: bool,
-    pub(super) depth_of_field: bool,
     pub(super) ambient_occlusion: bool,
-    pub(super) film_grain: bool,
+    pub(super) gi: bool,
+    pub(super) ssr: bool,
+    pub(super) spot_bounce: bool,
+    pub(super) auto_exposure: bool,
+    pub(super) color_grading: bool,
     pub(super) tonemapper: bool,
+    pub(super) bloom: bool,
+    pub(super) lens_dirt: bool,
+    pub(super) lens_flare: bool,
+    pub(super) depth_of_field: bool,
+    pub(super) chromatic_aberration: bool,
+    pub(super) lens_distortion: bool,
     pub(super) vignette: bool,
+    pub(super) film_grain: bool,
+    pub(super) sharpen: bool,
+    pub(super) outline: bool,
+    pub(super) pixelation: bool,
 }
 
 impl Default for PostShowFlags {
     fn default() -> Self {
         Self {
-            bloom: true,
-            color_grading: true,
-            depth_of_field: true,
             ambient_occlusion: false,
-            film_grain: true,
+            gi: true,
+            ssr: true,
+            spot_bounce: true,
+            auto_exposure: true,
+            color_grading: true,
             tonemapper: true,
+            bloom: true,
+            lens_dirt: true,
+            lens_flare: true,
+            depth_of_field: true,
+            chromatic_aberration: true,
+            lens_distortion: true,
             vignette: true,
+            film_grain: true,
+            sharpen: true,
+            outline: true,
+            pixelation: true,
         }
     }
 }
 
 impl PostShowFlags {
+    // Both panels edit these same flags, never the camera or project settings.
+    fn rows(&mut self) -> [(&'static str, &'static str, &'static str, &mut bool); 18] {
+        [
+            ("Lighting", "Ambient Occlusion (Experimental)", "test-viewport-show-ssao", &mut self.ambient_occlusion),
+            ("Lighting", "Screen-space GI", "test-viewport-show-gi", &mut self.gi),
+            ("Lighting", "Reflections (SSR)", "test-viewport-show-ssr", &mut self.ssr),
+            ("Lighting", "Spotlight Bounce", "test-viewport-show-spot-bounce", &mut self.spot_bounce),
+            ("Color", "Auto Exposure", "test-viewport-show-exposure", &mut self.auto_exposure),
+            ("Color", "Color Grading + LUT", "test-viewport-show-color-grading", &mut self.color_grading),
+            ("Color", "Tonemapper", "test-viewport-show-tonemapper", &mut self.tonemapper),
+            ("Lens", "Bloom", "test-viewport-show-bloom", &mut self.bloom),
+            ("Lens", "Lens Dirt (needs Bloom)", "test-viewport-show-dirt", &mut self.lens_dirt),
+            ("Lens", "Lens Flare", "test-viewport-show-flare", &mut self.lens_flare),
+            ("Lens", "Depth of Field", "test-viewport-show-dof", &mut self.depth_of_field),
+            ("Lens", "Chromatic Aberration", "test-viewport-show-aberration", &mut self.chromatic_aberration),
+            ("Lens", "Lens Distortion", "test-viewport-show-distortion", &mut self.lens_distortion),
+            ("Lens", "Vignette", "test-viewport-show-vignette", &mut self.vignette),
+            ("Finish", "Film Grain", "test-viewport-show-grain", &mut self.film_grain),
+            ("Finish", "Sharpen", "test-viewport-show-sharpen", &mut self.sharpen),
+            ("Finish", "Outline", "test-viewport-show-outline", &mut self.outline),
+            ("Finish", "Pixelation", "test-viewport-show-pixelation", &mut self.pixelation),
+        ]
+    }
+
+    pub(super) fn preview_panel(&mut self, ui: &mut egui::Ui, low: bool) {
+        ui.small("Checked effects follow the scene. These switches never change the export.");
+        if low {
+            ui.weak("Low scalability bypasses the grade. DOF and AO are independent.");
+        }
+        let reset = ui.small_button("Reset preview switches");
+        record(ui, "test-post-reset-preview", &reset);
+        if reset.clicked() {
+            *self = Self::default();
+        }
+        let mut rows = self.rows().into_iter().peekable();
+        while let Some(&(group, _, _, _)) = rows.peek() {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(group);
+                while rows.peek().is_some_and(|row| row.0 == group) {
+                    let (_, name, id, flag) = rows.next().unwrap();
+                    let response = ui.checkbox(flag, name);
+                    record(ui, id, &response);
+                }
+            });
+        }
+    }
+
     pub(super) fn apply(self, mut grade: crate::viewport::DisplayGrade) -> crate::viewport::DisplayGrade {
         let default = crate::viewport::DisplayGrade::default();
-        if !self.bloom { grade.bloom = default.bloom; }
+        if !self.gi { grade.gi = default.gi; }
+        if !self.ssr { grade.ssr = default.ssr; }
+        if !self.spot_bounce { grade.spot_bounce = default.spot_bounce; }
+        if !self.auto_exposure { grade.auto_exposure = default.auto_exposure; }
         if !self.color_grading {
+            grade.temperature = default.temperature;
+            grade.tint = default.tint;
             grade.contrast = default.contrast;
             grade.saturation = default.saturation;
+            grade.gamma = default.gamma;
+            grade.lift = default.lift;
+            grade.wheel_gamma = default.wheel_gamma;
+            grade.gain = default.gain;
+            grade.shadows = default.shadows;
+            grade.midtones = default.midtones;
+            grade.highlights = default.highlights;
+            // neutral_lut would also turn off the ACES lookup.
+            grade.bypass_custom_lut = true;
         }
-        if !self.film_grain { grade.film_grain = default.film_grain; }
         if !self.tonemapper {
             grade.filmic = default.filmic;
             grade.aces_sdr = default.aces_sdr;
+            grade.film_toe = default.film_toe;
+            grade.film_shoulder = default.film_shoulder;
+            grade.film_black_clip = default.film_black_clip;
+            grade.film_white_clip = default.film_white_clip;
         }
+        if !self.bloom { grade.bloom = default.bloom; }
+        if !self.lens_dirt { grade.lens_dirt = default.lens_dirt; }
+        if !self.lens_flare { grade.lens_flare = default.lens_flare; }
+        if !self.chromatic_aberration { grade.chromatic_aberration = default.chromatic_aberration; }
+        if !self.lens_distortion { grade.lens_distortion = default.lens_distortion; }
         if !self.vignette { grade.vignette = default.vignette; }
+        if !self.film_grain { grade.film_grain = default.film_grain; }
+        if !self.sharpen { grade.sharpen = default.sharpen; }
+        if !self.outline { grade.outline = default.outline; }
+        if !self.pixelation { grade.pixelation = default.pixelation; }
         grade
     }
+}
+
+#[test]
+fn post_preview_color_and_film_are_independent() {
+    use crate::viewport::DisplayGrade;
+    let color = DisplayGrade {
+        contrast: 0.8, saturation: 1.2, gamma: 1.1, temperature: 0.3, tint: -0.1,
+        lift: [0.2; 3], gain: [1.1; 3], wheel_gamma: 0.7, shadows: [1.2; 3],
+        midtones: [0.8; 3], highlights: [0.6; 3], ..Default::default()
+    };
+    let authored = DisplayGrade {
+        aces_sdr: true, filmic: true, film_black_clip: 0.1, film_white_clip: 0.8,
+        film_toe: 0.25, film_shoulder: 0.4, ..color
+    };
+    let mut flags = PostShowFlags::default();
+    assert_eq!(flags.apply(authored), authored);
+    flags.tonemapper = false;
+    assert_eq!(flags.apply(authored), color);
+    flags.color_grading = false;
+    assert_eq!(flags.apply(authored), DisplayGrade {
+        bypass_custom_lut: true, ..Default::default()
+    });
+    flags.tonemapper = true;
+    assert_eq!(flags.apply(authored), DisplayGrade {
+        aces_sdr: true, filmic: true, film_black_clip: 0.1, film_white_clip: 0.8,
+        film_toe: 0.25, film_shoulder: 0.4, bypass_custom_lut: true, ..Default::default()
+    });
+}
+
+#[test]
+fn post_preview_switches_are_clickable_and_reset_without_changing_the_shot() {
+    use crate::viewport::DisplayGrade;
+    let ctx = egui::Context::default();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(330., 780.));
+    let frame = |flags: &mut PostShowFlags, events| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(screen), events, ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| flags.preview_panel(ui, false));
+        });
+    };
+    let click = |flags: &mut PostShowFlags, id: &'static str| {
+        let pos = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(id))).unwrap().center();
+        assert!(screen.contains(pos), "{id} is off screen");
+        for pressed in [true, false] {
+            frame(flags, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+    };
+    let shot = DisplayGrade {
+        gi: 0.25, ssr: 0.4, spot_bounce: 0.2, auto_exposure: 0.7, bloom: 0.9,
+        lens_dirt: 0.5, lens_flare: 0.1, chromatic_aberration: 0.2, lens_distortion: -0.1,
+        vignette: 0.1, film_grain: 0.1, sharpen: 0.7, outline: 0.2, pixelation: 4.,
+        edge_aa: true, gi_radius: 21., ..Default::default()
+    };
+    let mut flags = PostShowFlags::default();
+    for _ in 0..3 { frame(&mut flags, vec![]); }
+    let ids = flags.rows().map(|(_, _, id, _)| id);
+    for id in ids { click(&mut flags, id); }
+    assert!(flags.ambient_occlusion && !flags.depth_of_field);
+    assert_eq!(flags.apply(shot), DisplayGrade {
+        bypass_custom_lut: true, edge_aa: true, gi_radius: 21., ..Default::default()
+    });
+    click(&mut flags, "test-post-reset-preview");
+    assert!(!flags.ambient_occlusion && flags.depth_of_field && flags.tonemapper);
+    assert_eq!(flags.apply(shot), shot);
 }
 
 impl Default for ShowFlags {
@@ -3179,29 +3342,31 @@ impl Editor {
                 }
                 ui.weak("ALL SHOW FLAGS");
                 let post = &mut self.chrome.show.post;
-                let rows = [
-                    ("Ambient Occlusion (Experimental)", "test-viewport-show-ssao", &mut post.ambient_occlusion),
-                    ("Bloom", "test-viewport-show-bloom", &mut post.bloom),
-                    ("Color Grading", "test-viewport-show-color-grading", &mut post.color_grading),
-                    ("Depth of Field", "test-viewport-show-dof", &mut post.depth_of_field),
-                    ("Film Grain", "test-viewport-show-grain", &mut post.film_grain),
-                    ("Tonemapper", "test-viewport-show-tonemapper", &mut post.tonemapper),
-                    ("Vignette", "test-viewport-show-vignette", &mut post.vignette),
-                ];
+                let rows = post.rows();
                 let whole_group = matches("Post Processing");
-                if whole_group || rows.iter().any(|(name, _, _)| matches(name)) {
+                let visible = |group: &str, name: &str| whole_group || matches(group) || matches(name);
+                if rows.iter().any(|(group, name, _, _)| visible(group, name)) {
                     let menu = ui.menu_button("Post Processing", |ui| {
-                        ui.set_min_width(166.);
+                        ui.set_width(254.);
+                        ui.small("Preview only • Export unchanged");
                         if self.chrome.performance.bloom_taps() == 0 {
-                            ui.weak("Hidden by the current scalability preset.");
+                            ui.weak("Low bypasses the grade, not DOF or AO.");
                         }
-                        for (name, test_id, enabled) in rows {
-                            if whole_group || matches(name) {
-                                let row = ui.checkbox(enabled, name)
-                                    .on_hover_text("Viewport preview only. Does not change the exported shot.");
-                                record(ui, test_id, &row);
-                            }
-                        }
+                        egui::ScrollArea::vertical().id_salt("post-show-scroll")
+                            .max_height((ui.ctx().screen_rect().height() * 0.55).min(520.))
+                            .show(ui, |ui| {
+                                let mut last = "";
+                                for (group, name, test_id, enabled) in rows {
+                                    if !visible(group, name) { continue; }
+                                    if last != group {
+                                        ui.weak(group);
+                                        last = group;
+                                    }
+                                    let row = ui.checkbox(enabled, name)
+                                        .on_hover_text("Preview the effect if configured in the scene. Export is unchanged.");
+                                    record(ui, test_id, &row);
+                                }
+                            });
                     });
                     record(ui, "test-viewport-show-post", &menu.response);
                 }

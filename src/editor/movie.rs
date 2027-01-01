@@ -2169,6 +2169,7 @@ impl Editor {
         options.ambient_occlusion = self.chrome.show.post.ambient_occlusion;
         let scene = self.movie_snapshot(&options)?;
         let preview = monitor.get_or_insert_with(|| Viewport::new(&self.gpu.render_state()));
+        preview.sync_color_lut(&self.gpu);
         preview.set_baked_shadow(scene.baked_shadow.clone());
         scene.render_at_camera(preview, size, shot.source, shot.source_sample(shot.subframe), shot.camera, None)?;
         preview.texture_id().context("No Shot Edit display texture")

@@ -6,6 +6,47 @@ Use Lit, Unlit, Wireframe, and available material views to inspect lights, geome
 
 The viewport uses a linear HDR scene target before converting for display. Exposure, filmic grading, vignette and grain can change the output look. MP4 is SDR. Viewport scalability and screen percentage affect the working viewport, not the export size. Cinematic shadows use a 2048×2048 live directional shadow map instead of 1024×1024 and a 1024×1024 live spotlight map instead of 512×512 on supported adapters. Baked shadows do not change. The five AA presets range from Off to spatial AA combined with stationary temporal accumulation. Ambient occlusion remains an optional contact effect, not global illumination. Reflections in the root build have limited coverage.
 
+### Find a setting and compare it safely
+
+Use **Edit > Project Settings > Rendering** for saved defaults. **Viewport**
+filters to interactive quality options; **Postprocessing** goes to the
+authored look. Search accepts labels, native keys such as `temporal_aa`,
+and aliases such as MSAA, TAA, FXAA, SSR and SSGI.
+**Keys** exposes a Copy button for settings names, not a console. The
+desktop editor lists configurable pages only. Apply writes project defaults;
+a camera or higher-priority volume can still change the result.
+
+- New defaults: white-balance temperature and tint, display gamma, sharpen,
+  chromatic aberration and its start radius, and lens distortion. Older
+  projects keep the neutral settings. Non-default values use new keys;
+  older strict readers may reject those files.
+- **Show > Post Processing** and **Post Effects > Viewport Render Status &
+  Show Flags** share 18 preview switches. A check permits an effect, it
+  does not turn up a zero intensity. **Reset preview switches** restores
+  preview defaults including experimental AO off. These controls don't
+  overwrite project, camera, volume, or export settings. Low scalability
+  hides the finish; DOF and AO have separate switches.
+- **Color Grading + LUT** now bypasses custom .cube grading, white balance,
+  wheels, range gains, contrast, saturation and gamma together, without
+  selecting a different tone mapper. **Tonemapper** resets the film curve
+  as well as the built-in transform. Custom cubes replace the built-in
+  lookup. Camera inset, animation preview and Shot Edit monitor follow
+  the loaded project cube; the monitor uses the authored look rather than
+  the main view's color comparison switches.
+- **Sharpen** is an edge-detail adjustment, not saturation. Start around
+  0.2. It limits contrast near very sharp edges, avoids letterbox taps and
+  skips intentionally pixelated blocks. Shutter renders apply it to the
+  normalized composite; raw linear output remains unaffected. Previously
+  authored nonzero Sharpen values will now look different.
+
+### VSync at launch
+
+The viewport performance menu has **VSync (next launch)**. It defaults on
+and is saved separately from the project for this OS user. Restart the
+editor or relaunch the standalone player to change presentation. Off asks
+for unsynchronized presentation; the driver or compositor may still sync.
+It changes neither game simulation timing settings nor movie FPS.
+
 ### SDR display transforms
 
 In **Edit > Project Settings > Rendering > Default Postprocessing**, choose

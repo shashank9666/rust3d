@@ -296,7 +296,7 @@ impl Editor {
             );
             post_show.apply(grade)
         } else {
-            crate::viewport::DisplayGrade::default()
+            crate::viewport::DisplayGrade { bypass_custom_lut: true, ..Default::default() }
         };
         grade.edge_aa = performance.edge_aa;
         grade.fxaa = performance.fxaa;
@@ -354,6 +354,7 @@ impl Editor {
         preview.near_clip = config.near_clip;
         preview.far_clip = config.far_clip;
         preview.exposure_ev = exposure;
+        preview.sync_color_lut(&self.gpu);
         preview.display_grade = grade;
         preview.screen_ambient_occlusion = post_show.ambient_occlusion;
         preview.finish_frame = self.transport.frame();

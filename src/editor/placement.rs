@@ -288,8 +288,16 @@ impl Editor {
                         else if grade.edge_aa { "Edge AA" } else { "Off" };
                     ui.label(format!("Anti-aliasing: {aa}{}", if taa { " + stationary temporal AA" } else { "" }));
                     let defaults = crate::viewport::DisplayGrade::default();
-                    ui.label(format!("Tone mapping: {}", if grade.aces_sdr { "ACES Filmic" }
-                        else if grade.filmic { "Filmic" } else { "Off" }));
+                    let transform = if self.gpu.preview_uses_custom_lut() {
+                        "Project .cube LUT"
+                    } else if grade.aces_sdr && !grade.neutral_lut {
+                        "ACES 1.3 SDR"
+                    } else if grade.filmic || grade.aces_sdr {
+                        "Filmic"
+                    } else {
+                        "None"
+                    };
+                    ui.label(format!("Display transform: {transform}"));
                     ui.horizontal_wrapped(|ui| {
                         for (name, on) in [
                             ("Depth of Field", dof), ("Ambient Occlusion", ao),
@@ -301,7 +309,13 @@ impl Editor {
                             ("Lens Distortion", grade.lens_distortion.abs() > 0.001),
                             ("Lens Flare", grade.lens_flare > 0.), ("Reflections (SSR)", grade.ssr > 0.),
                             ("Screen-space GI", grade.gi > 0.), ("Spotlight Bounce (configured)",grade.spot_bounce>0.), ("Auto Exposure", grade.auto_exposure > 0.),
-                            ("Contrast / Saturation", grade.contrast != defaults.contrast || grade.saturation != defaults.saturation),
+                            ("White Balance", grade.temperature != 0. || grade.tint != 0.),
+                            ("Color Grading", grade.contrast != defaults.contrast || grade.saturation != defaults.saturation
+                                || grade.gamma != 1. || grade.wheel_gamma != 1. || grade.gain != defaults.gain
+                                || grade.lift != defaults.lift || grade.shadows != defaults.shadows
+                                || grade.midtones != defaults.midtones || grade.highlights != defaults.highlights),
+                            ("Film Curve", grade.film_toe != 0. || grade.film_shoulder != 0.
+                                || grade.film_black_clip != 0. || grade.film_white_clip != 1.),
                         ] {
                             let color = if on { egui::Color32::from_rgb(128, 213, 166) } else { ui.visuals().weak_text_color() };
                             ui.colored_label(color, format!("{name}: {}", if on { "On" } else { "Off" }));
@@ -313,19 +327,7 @@ impl Editor {
                 self.chrome.performance.draw_msaa_toggle(ui, self.gpu.hardware_msaa_supported());
                 ui.separator();
                 ui.strong("Viewport Visibility Toggles");
-                let post = &mut self.chrome.show.post;
-                for (label, flag) in [
-                    ("Depth of Field", &mut post.depth_of_field),
-                    ("Ambient Occlusion", &mut post.ambient_occlusion),
-                    ("Bloom", &mut post.bloom),
-                    ("Tone Mapper", &mut post.tonemapper),
-                    ("Contrast / Saturation", &mut post.color_grading),
-                    ("Film Grain", &mut post.film_grain),
-                    ("Vignette", &mut post.vignette),
-                ] {
-                    ui.checkbox(flag, label);
-                }
-                ui.small("These visibility switches do not change the exported shot.");
+                self.chrome.show.post.preview_panel(ui, self.chrome.performance.bloom_taps() == 0);
             });
     }
 
@@ -403,6 +405,11 @@ impl Editor {
                     ui.weak("Add a Post Process Volume or place a camera to edit overrides.");
                     return;
                 };
+                if matches!(self.project.actors[i].scene, Some(SceneActor::Camera(_) | SceneActor::CineCamera(_)))
+                    && self.active_camera_index() != Some(i)
+                {
+                    ui.weak("Not the main view. Pilot this camera to preview its overrides.");
+                }
                 match self.project.actors[i].scene {
                     Some(SceneActor::CineCamera(mut lens)) => {
                         let original = lens;
@@ -462,8 +469,14 @@ impl Editor {
                         let transform = self.widget_ui.actor_transform(i, self.actor_visual_transform(i, actor));
                         if !self.widget_ui.actor_visible(i, actor.visible) {
                             ui.weak("Hidden in the viewport. Show the volume in the Outliner to preview its grade.");
-                        } else if volume.influence_at(eye, transform) <= 0. {
-                            ui.weak("No influence at the current viewing camera. Check Blend Weight or enable Infinite Extent to preview.");
+                        } else {
+                            let influence = volume.influence_at(eye, transform);
+                            if influence <= 0. {
+                                ui.weak("No influence here. Check Blend Weight, bounds or Infinite Extent.");
+                            } else {
+                                ui.small(format!("Volume influence here: {:.0}%  ·  Priority {}", influence * 100., volume.priority))
+                                    .on_hover_text("Applies after the camera. Later, higher-priority volumes can override it. Switches apply above 50% influence.");
+                            }
                         }
                         egui::CollapsingHeader::new("Post Process Volume Settings")
                             .default_open(true)
@@ -1823,7 +1836,10 @@ fn post_process_fields(
                 ui.weak("Image Effects");
                 if show("Vignette") { changed |= optional_number(ui, "Vignette", &mut post.vignette, 0.5, 0. ..=2., 0.01); }
                 if show("Lens Distortion") { changed |= optional_number(ui, "Lens Distortion", &mut post.lens_distortion, 0., -1. ..=1., 0.01); }
-                if show("Sharpen") { changed |= optional_number(ui, "Sharpen", &mut post.sharpen, 0.25, 0. ..=1., 0.01); }
+                if show("Sharpen") {
+                    changed |= optional_number(ui, "Sharpen", &mut post.sharpen, 0.25, 0. ..=1., 0.01);
+                    ui.small("Enhances local detail. Off at zero or with block pixelation.");
+                }
             }
         });
     }

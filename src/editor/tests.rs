@@ -981,6 +981,9 @@ fn project_settings_shortcut_and_apply_update_and_reopen() -> Result<()> {
             );
         }
     };
+    editor.project_settings.search = "Spatial Edge AA".into();
+    click(&mut editor, "ps-post-tab");
+    assert!(editor.project_settings.search.is_empty());
     editor.project_settings.search = "Filmic".into();
     click(&mut editor, "ps-test-filmic");
     assert!(

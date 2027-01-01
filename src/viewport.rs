@@ -960,6 +960,8 @@ pub struct DisplayGrade {
     pub midtones: [f32; 3],
     pub highlights: [f32; 3],
     pub neutral_lut: bool,
+    /// Transient preview mask; do not serialize it or disable the selected ACES curve.
+    pub bypass_custom_lut: bool,
     pub auto_exposure: f32,
     pub ssr: f32,
     pub ssr_max_roughness: f32,
@@ -1016,6 +1018,7 @@ impl Default for DisplayGrade {
             midtones: [1., 1., 1.],
             highlights: [1., 1., 1.],
             neutral_lut: false,
+            bypass_custom_lut: false,
             auto_exposure: 0.,
             ssr: 0.,
             ssr_max_roughness: 0.6,
@@ -1326,6 +1329,40 @@ fn spatial_edge(pixel: vec2<i32>, source: vec3<f32>) -> vec3<f32> {
     let opposite = (x * abs(gx) + y * abs(gy)) / max(abs(gx) + abs(gy), 0.00001);
     let amount = 0.30 * smoothstep(0.15, 0.68, slope);
     return mix(source, max(opposite, vec3<f32>(0.0)), amount);
+}
+
+// Filter real spatial detail, not chroma. A single luminance ratio keeps
+// RGB proportions intact. Resolved shutter inputs carry accumulated weight
+// in alpha, unlike the regular HDR target, whose alpha holds material data.
+fn detail_luma(rgb: vec3f) -> f32 {
+    return max(0., dot(rgb, vec3f(0.2126, 0.7152, 0.0722)));
+}
+fn detail_tap(pixel: vec2i, resolved: bool) -> f32 {
+    let sample = textureLoad(scene, pixel, 0);
+    return detail_luma(sample.rgb) / select(1., max(sample.a, 0.00001), resolved);
+}
+fn sharpen_detail(pixel: vec2i, rgb: vec3f, resolved: bool) -> vec3f {
+    let amount = display.flare.w;
+    if amount <= 0. || display.extra3.z * display.gate.w / 1080. >= 1.5 { return rgb; }
+    let lo = vec2i(display.gate.xy) + 1;
+    let hi = vec2i(display.gate.xy + display.gate.zw) - 2;
+    if any(pixel < lo) || any(pixel > hi) { return rgb; }
+    let c = detail_luma(rgb);
+    if c <= 0.0001 { return rgb; }
+    let a = detail_tap(pixel-vec2i(1,0), resolved);
+    let b = detail_tap(pixel+vec2i(1,0), resolved);
+    let d = detail_tap(pixel-vec2i(0,1), resolved);
+    let e = detail_tap(pixel+vec2i(0,1), resolved);
+    let low = min(c, min(min(a,b),min(d,e)));
+    let high = max(c, max(max(a,b),max(d,e)));
+    let span = high-low;
+    // Attenuate near-flat noise and high-contrast silhouettes. Do not
+    // recreate hard stair steps at an MSAA resolve or bright HDR boundary.
+    let contrast = span / (high+0.025);
+    let gain = smoothstep(0.018,0.09,contrast)*(1.-smoothstep(0.55,0.94,contrast));
+    let detail = (c-0.25*(a+b+d+e))*gain*amount;
+    let bound = min(c*0.16,span*0.24);
+    return rgb * (1.+clamp(detail,-bound,bound)/c);
 }
 
 fn pixel_noise(pixel: vec2<u32>, frame: u32) -> f32 {
@@ -2239,10 +2276,6 @@ fn apply_grade(source: vec3<f32>, pixel: vec2<f32>) -> vec4<f32> {
     }
     let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     rgb = max(mix(vec3<f32>(luma), rgb, grade.z), vec3<f32>(0.0));
-    let sharp = display.flare.w;
-    if sharp > 0.0001 {
-        rgb = max(mix(vec3<f32>(luma), rgb, 1.0 + sharp * 0.5), vec3<f32>(0.0));
-    }
     let lut_mode = display.wheels1.w;
     let lut_size = display.shadows.w;
     if lut_size > 0.5 && lut_mode < 0.5 {
@@ -2305,7 +2338,16 @@ fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let inspect = display.highlights.w < 0.;
     let pixel = select(display_pixel(vec2<i32>(p.xy)), vec2<i32>(p.xy), inspect);
     var lit = vec3<f32>(0.);
-    if !inspect { lit = ssgi(pixel, spatial_edge(pixel, scene_with_focus(pixel))); }
+    if !inspect {
+        var focused = scene_with_focus(pixel);
+        if display.flare.w > 0. {
+            let src = distorted_pixel(pixel);
+            if inside_gate(src-vec2i(1)) && inside_gate(src+vec2i(1)) && sharp_neighborhood(src,1) {
+                focused = sharpen_detail(src, focused, false);
+            }
+        }
+        lit = ssgi(pixel, spatial_edge(pixel, focused));
+    }
     let bounced = spot_indirect(pixel,lit);
     if inspect { return vec4<f32>(bounced*32.,1.); }
     let base = ssr(pixel, bounced);
@@ -2328,7 +2370,7 @@ fn resolve_motion(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = display_pixel(vec2<i32>(p.xy));
     let accumulated = textureLoad(scene, pixel, 0);
     let rgb = accumulated.rgb / max(accumulated.a, 0.00001);
-    return apply_grade(rgb, vec2<f32>(pixel) + 0.5);
+    return apply_grade(sharpen_detail(pixel, rgb, true), vec2<f32>(pixel) + 0.5);
 }
 "#;
 
@@ -3447,6 +3489,7 @@ pub(crate) struct CapturePipelineSeed {
     material_layout: wgpu::BindGroupLayout,
     depth: DepthPrograms,
     grade_layout: wgpu::BindGroupLayout,
+    stock_aces: wgpu::BindGroup,
     aces_lut_group: wgpu::BindGroup,
     lut_layout: wgpu::BindGroupLayout,
     custom_lut: Option<u32>,
@@ -3587,6 +3630,7 @@ pub struct Viewport {
     #[cfg(test)] legacy_meter: bool,
     grade_buffer: wgpu::Buffer,
     grade_layout: wgpu::BindGroupLayout,
+    stock_aces: wgpu::BindGroup,
     aces_lut_group: wgpu::BindGroup,
     aces_lut_layout: wgpu::BindGroupLayout,
     /// Edge size when a user .cube LUT replaced the ACES display LUT.
@@ -3689,6 +3733,7 @@ impl Viewport {
             material_layout: self.materials.layout.clone(),
             depth: self.live_sun.programs.clone(),
             grade_layout: self.grade_layout.clone(),
+            stock_aces: self.stock_aces.clone(),
             aces_lut_group: self.aces_lut_group.clone(),
             lut_layout: self.aces_lut_layout.clone(),
             custom_lut: self.custom_lut,
@@ -4335,6 +4380,7 @@ impl Viewport {
             #[cfg(test)] legacy_meter: false,
             grade_buffer,
             grade_layout,
+            stock_aces: seed.map_or_else(|| aces_lut_group.clone(), |s| s.stock_aces.clone()),
             aces_lut_group,
             aces_lut_layout: lut_layout,
             custom_lut,
@@ -4506,13 +4552,28 @@ impl Viewport {
         true
     }
 
+    /// Reuse the project look in secondary viewports on this device. Comparing
+    /// the binding, not just the cube dimensions, catches same-size replacements.
+    pub(crate) fn sync_color_lut(&mut self, source: &Self) {
+        if self.custom_lut.is_none() && source.custom_lut.is_none() { return; }
+        if self.aces_lut_group != source.aces_lut_group {
+            self.aces_lut_group = source.aces_lut_group.clone();
+            self.custom_lut = source.custom_lut;
+            self.lut_revision = self.lut_revision.wrapping_add(1);
+        }
+    }
+
     /// Replace the display LUT. `None` restores the baked ACES 1.3 SDR LUT.
     pub(crate) fn set_color_lut(&mut self, lut: Option<&crate::lut_cube::CubeLut>) {
         let device = &self.state.device;
-        let (label, size, data) = match lut {
-            Some(lut) => ("color grade LUT", lut.size, lut.data_rgba16f.as_slice()),
-            None => ("ACES 1.3 / sRGB SDR LUT", ACES_LUT_SIZE, ACES_LUT.as_slice()),
+        let Some(lut) = lut else {
+            if self.custom_lut.take().is_some() {
+                self.aces_lut_group = self.stock_aces.clone();
+                self.lut_revision = self.lut_revision.wrapping_add(1);
+            }
+            return;
         };
+        let (label, size, data) = ("color grade LUT", lut.size, lut.data_rgba16f.as_slice());
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
@@ -4567,7 +4628,7 @@ impl Viewport {
                 },
             ],
         });
-        self.custom_lut = lut.map(|lut| lut.size);
+        self.custom_lut = Some(size);
         self.lut_revision = self.lut_revision.wrapping_add(1);
     }
 
@@ -5032,6 +5093,12 @@ impl Viewport {
     }
 
     pub(crate) fn hardware_msaa_supported(&self) -> bool { self.msaa4_supported }
+
+    pub(crate) fn preview_uses_custom_lut(&self) -> bool {
+        self.custom_lut.is_some() && self.last_lut_revision == self.lut_revision
+            && self.last_grade.is_some_and(|grade| !grade.bypass_custom_lut && !grade.neutral_lut)
+            && !self.active_view_mode().diagnostic()
+    }
 
     /// The last composited main view, not the selected camera's authored overrides.
     pub(crate) fn post_preview_snapshot(&self) -> Option<(DisplayGrade, bool, bool, bool, bool)> {
@@ -5885,6 +5952,9 @@ impl Viewport {
         let reactive = f32::from(reactive_ssr);
         #[cfg(test)]
         let reactive = if self.ssr_audit != 0 { -f32::from(self.ssr_audit) } else { reactive };
+        // Never sample a custom texture using the baked ACES lookup coordinates.
+        let bypass_lut = grade.bypass_custom_lut || mode.diagnostic();
+        let lut_group = if bypass_lut { &self.stock_aces } else { &self.aces_lut_group };
         let display_values: DisplayValues = [
             [
                 if grade.aces_sdr { 2. } else { f32::from(grade.filmic) },
@@ -5913,7 +5983,7 @@ impl Viewport {
             // SSR strength, roughness limit, MSAA source-edge guard, reactive radiance.
             [grade.ssr, grade.ssr_max_roughness, f32::from(msaa), reactive],
             [grade.film_toe, grade.film_shoulder, grade.film_black_clip, grade.film_white_clip],
-            [grade.shadows[0], grade.shadows[1], grade.shadows[2], self.custom_lut.map_or(0.0, |size| size as f32)],
+            [grade.shadows[0], grade.shadows[1], grade.shadows[2], if bypass_lut { 0. } else { self.custom_lut.unwrap_or(0) as f32 }],
             [grade.midtones[0], grade.midtones[1], grade.midtones[2], f32::from(ortho)],
             [grade.highlights[0], grade.highlights[1], grade.highlights[2], if inspect_spot { -1. } else { f32::from(linear_capture) }],
             [gi_strength, grade.gi_radius, grade.exposure_min_ev, grade.exposure_max_ev],
@@ -5979,7 +6049,7 @@ impl Viewport {
             pass.set_pipeline(&self.accumulation_pipeline);
             pass.set_bind_group(2, bloom_group, &[]);
             pass.set_bind_group(0, reactive_group.as_ref().unwrap_or(&self.target.grade_group), &[]);
-            pass.set_bind_group(1, &self.aces_lut_group, &[]);
+            pass.set_bind_group(1, lut_group, &[]);
             pass.draw(0..3, 0..1);
         }
         if !linear_capture && (taa || temporal.is_none_or(|(i, count)| i + 1 == count)) {
@@ -6027,7 +6097,7 @@ impl Viewport {
                 pass.set_bind_group(2, bloom_group, &[]);
                 pass.set_bind_group(0, reactive_group.as_ref().unwrap_or(&self.target.grade_group), &[]);
             }
-            pass.set_bind_group(1, &self.aces_lut_group, &[]);
+            pass.set_bind_group(1, lut_group, &[]);
             pass.draw(0..3, 0..1);
         }
         if !movie_jitter && (taa || temporal.is_none_or(|(i, count)| i + 1 == count))

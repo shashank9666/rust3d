@@ -102,6 +102,26 @@ fn film_curve_and_range_grades_change_rendered_pixels() -> Result<()> {
     assert_eq!(view.custom_lut, None);
     let restored = draw(&mut view, DisplayGrade::default())?;
     assert_eq!(restored, base, "clearing restores the ACES path");
+    // An installed cube must not leak through the viewport grading switch.
+    // Re-enabling it should not allocate a new LUT or lose the exported look.
+    let aces = DisplayGrade { aces_sdr: true, ..Default::default() };
+    let stock = draw(&mut view, aces)?;
+    let mut inset = Viewport::new(&state);
+    inset.show_grid = false;
+    inset.temporal_aa = false;
+    view.set_color_lut(Some(&black));
+    inset.sync_color_lut(&view);
+    let revision = inset.lut_revision;
+    assert_eq!(draw(&mut inset, DisplayGrade::default())?, dark);
+    assert_eq!(draw(&mut inset, DisplayGrade { bypass_custom_lut: true, ..aces })?, stock);
+    inset.sync_color_lut(&view);
+    assert_eq!(revision, inset.lut_revision);
+    view.set_color_lut(Some(&identity));
+    inset.sync_color_lut(&view);
+    assert_eq!(draw(&mut inset, DisplayGrade::default())?, graded);
+    view.set_color_lut(None);
+    inset.sync_color_lut(&view);
+    assert_eq!(draw(&mut inset, aces)?, stock);
     Ok(())
 }
 
@@ -161,5 +181,47 @@ fn exposure_meter_uses_picture_and_normalized_samples() -> Result<()> {
     view.exposure_ev = 0.;
     view.render(size, &camera, &scene);
     assert_eq!(center(&view)?, manual, "stale adaptation after disabling");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a native graphics adapter"]
+fn sharpen_changes_detail_not_solid_color_in_preview_and_shutter() -> Result<()> {
+    let state = crate::editor::tests::offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;
+    let mut view = Viewport::new_capture(&state);
+    view.show_grid = false;
+    view.unlit = true;
+    view.temporal_aa = false;
+    let mut vertices = vec![];
+    // A grayscale transition: chroma-only gain cannot sharpen this.
+    for (left, right, value) in [(-10., 0., 0.21), (0., 10., 0.42)] {
+        for [x,y] in [[left,-10.],[right,-10.],[right,10.],[left,-10.],[right,10.],[left,10.]] {
+            vertices.push(Vertex { position: [x, y, 0.], normal: [0.,0.,1.], color: [value;3] });
+        }
+    }
+    let mesh = view.upload(&Mesh { vertices, ..Mesh::default() });
+    let instances = [Instance { mesh: &mesh, transform: Mat4::IDENTITY, selected: false }];
+    let size = [96,64];
+    let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0., roll: 0. };
+    let mut draw = |amount: f32, shutter: bool| -> Result<Vec<u8>> {
+        view.display_grade.sharpen = amount;
+        if shutter {
+            for i in 0..4 { view.render_movie_sample(size, &camera, &instances, Some((i,4))); }
+        } else {
+            view.render(size, &camera, &instances);
+        }
+        pixels(&view, size)
+    };
+    for shutter in [false,true] {
+        let off = draw(0., shutter)?;
+        let on = draw(1., shutter)?;
+        let channel = |p: &[u8], x: usize| i32::from(p[(32*96+x)*4]);
+        let contrast = |p: &[u8]| channel(p,48) - channel(p,47);
+        assert!(contrast(&on)>contrast(&off), "shutter={shutter} off={} on={}", contrast(&off), contrast(&on));
+        for x in 0..96 {
+            if !(46..=49).contains(&x) { assert_eq!(channel(&on,x), channel(&off,x)); }
+        }
+        assert_eq!(off, draw(0., shutter)?);
+    }
     Ok(())
 }

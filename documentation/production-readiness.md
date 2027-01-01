@@ -2590,3 +2590,36 @@ for off in 0 1; do
 done
 python tools/environment-lighting/compare_hdr.py "$WORK"
 ```
+
+### UI-03 / UI-04: render controls and local detail | 2027-01-01
+
+The previous Sharpen operation increased saturation around each pixel's
+own luma. It could not change a grayscale edge. It now takes four adjacent
+luminance samples and applies a bounded scalar gain before single-frame
+edge AA or after shutter reconstruction. Zero strength avoids extra taps.
+Non-accumulated frames skip out-of-focus neighborhoods. The shutter path
+uses already filtered samples and never reads the last sample's depth.
+
+Cloud software Vulkan (llvmpipe), 384×216, two camera positions each,
+Sharpen 0 vs 0.65. Mean absolute horizontal/vertical difference of display
+luma, in 8-bit code values:
+
+| Scene | Single sample | Four shutter samples |
+| --- | --- | --- |
+| Khronos Playset | 2.669 → 3.081 | 2.357 → 2.697 |
+| Sponza | 5.726 → 6.591 | 5.212 → 5.945 |
+
+The single-sample viewport and movie readbacks matched byte-for-byte
+for both settings in both scenes. Higher local contrast is not a realism
+score. No frame-rate or Windows GPU claim. Repeat using the existing
+`native_classroom_motion_capture` harness with `RUST3D_DETAIL_AUDIT=1`,
+`RUST3D_CLASSROOM_GLB`, `RUST3D_CLASSROOM_OUT` and `RUST3D_CLASSROOM_MATCH`
+set to the matching spot-bounce-playset or spot-bounce-sponza JSON from
+tools/environment-lighting, with width 384 and height 216. The audit
+records off/on RGBA8 pairs with and without four-sample integration.
+
+The UI tests cover clicks on 18 preview switches, reset, new saved
+defaults, and a VSync toggle in a temporary profile. Native checks cover
+grayscale contrast, flat areas, LUT switching and two-view synchronization.
+Verify physical display pacing, narrow Windows layouts and animated detail
+on the target workstation before closing these checklist entries.

@@ -211,3 +211,19 @@ back to 32px restores the old depth-mode cache identity (rebake as needed).
 No extra textures or passes. A four-room mixed/high-resolution cube array is bounded at about
 1 MiB of raw radiance/depth payload; extra CPU bake work and glossy
 shader queries are still real costs.
+
+## Matching a point or spot lamp by power
+
+Select the light and enable **Details > Inverse Square Falloff**. Enter
+**Source Power** in equivalent radiant watts (not a bulb's electrical
+wattage). It edits the same value as **Intensity** in Details and the
+Light Mixer. There is no extra multiplier, file format change, or automatic
+change to old project brightness. Rebuild static room lighting after editing.
+
+The reference is a white isotropic point source before tint, distance
+window or spotlight masking. At one metre it gives W/(4π) incident power
+per unit area. Rust3D uses a π-scaled material response, so its relative
+intensity is W/(4π²). A narrower spot masks more light, it does not
+redistribute the same flux into a smaller cone. This is not a conversion
+from lumens, measured IES data, or a guarantee of matching another renderer's
+falloff, near-source model or indirect light.

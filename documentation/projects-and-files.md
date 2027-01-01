@@ -60,10 +60,18 @@ Normal saves stage and sync the manifest in the same directory before replacing 
 **Embedded lights and bright materials.** GLB mesh import accepts
 `KHR_lights_punctual` and reports the number of declared lights. It does
 not spawn scene actors: add lights separately. `KHR_materials_emissive_strength`
-scales linear emissive RGB before texture sampling. If a color would exceed
-the material editor's peak of 64, all three channels scale down together and
-the importer warns. A glowing surface is not a replacement for a light actor.
+scales linear emissive RGB before texture sampling. Old projects keep the
+default peak of 64. For brighter imports, open **Material Details → Advanced
+PBR → Use Source HDR** to recover the source color up to 2048, then Apply,
+Save and rebuild any static room lighting. Values above the limit scale
+together to preserve hue. This changes the shared material, not the source
+file. The default remains 64 on a fresh import of a re-exported GLB;
+the original strength is available again in the editor.
+
 GLB export writes normalized RGB plus the strength extension above 1.
+An emissive mesh alone does not cast dynamic light on its surroundings;
+add a light actor or bake static room lighting. Check exposure and bloom
+before enabling high values. HDR output and display tone mapping differ.
 
 3D model import does not impose a fixed source file-size cap. Large meshes and embedded textures still need enough memory to decode, edit, and render; texture dimensions and geometry validation are checked separately.
 

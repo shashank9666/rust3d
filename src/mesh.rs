@@ -15,6 +15,9 @@ pub struct Mesh {
     pub uvs: Vec<TexCoords>,
     pub primitives: Vec<Primitive>,
     pub materials: Vec<Material>,
+    /// Source GLB peaks above the compatibility ceiling, indexed by local
+    /// material slot. Never uploaded until the artist opts in for that slot.
+    pub source_hdr: std::collections::BTreeMap<usize, [f32; 3]>,
     pub warnings: Vec<String>,
     pub rig: Option<std::sync::Arc<crate::rig::Rig>>,
 }
@@ -144,6 +147,9 @@ fn is_identity_tiling(value: &[f32; 2]) -> bool {
     *value == identity_tiling()
 }
 
+// Keep headroom below binary16 saturation for direct light and grading.
+pub(crate) const MAX_MATERIAL_EMISSION: f32 = 2048.;
+
 impl MaterialParams {
     pub fn from_material(material: &Material) -> Self {
         Self {
@@ -169,7 +175,7 @@ impl MaterialParams {
             && (-16. ..=16.).contains(&self.normal_scale)
             && self.uv_tiling.iter().all(|v| (0.01..=64.).contains(v))
             && !matches!(self.alpha, Some(MaterialAlpha::Masked(v)) if !(0. ..=1.).contains(&v))
-            && self.emissive.is_none_or(|rgb| rgb.into_iter().all(|v| (0. ..=64.).contains(&v)))
+            && self.emissive.is_none_or(|rgb| rgb.into_iter().all(|v| (0. ..=MAX_MATERIAL_EMISSION).contains(&v)))
             && self.occlusion_strength.is_none_or(|v| (0. ..=1.).contains(&v))
             && self.transmission.is_none_or(|v| (0. ..=1.).contains(&v))
             && self.clearcoat.is_none_or(|coat| coat.into_iter().all(|v| (0. ..=1.).contains(&v)))

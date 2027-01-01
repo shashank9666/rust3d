@@ -751,3 +751,35 @@ maximum-channel difference ≥16 codes and ≥12 above all eight neighbours;
 the outer pixel border is excluded. Count across the six poses. Also
 check for lost signal and RMS error. This is not a test against full
 ray tracing, and an isolated bright response can be correct.
+
+## Fixed-exposure source power comparison
+
+Use fresh external directories. Supply the pinned Sponza mesh above as
+`sponza.glb`, [shared Classroom](../classroom-comparison/README.md) as
+`classroom.glb`, and optionally the Khronos
+[PlaysetLightTest](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/PlaysetLightTest)
+binary as `playset.glb` (Inter IKEA Systems B.V., CC BY-NC-SA 4.0).
+Use Blender 4.3.2, a Vulkan adapter, NumPy, scikit-image and NVIDIA's
+[flip-evaluator](https://github.com/NVlabs/flip) 1.7. No assets are distributed here.
+
+    python tools/environment-lighting/run_source_power.py /absolute/work sponza classroom playset
+    python tools/environment-lighting/compare_source_power.py /absolute/work sponza classroom playset
+
+Each case uses two 480×270 camera views. Cycles uses 256 fixed samples
+per pixel (128 for Classroom), no denoising, five maximum bounces, fixed
+seed, and only the shared world, mesh emission and authored spot. Rust3D
+uses 4× MSAA and the same spot settings, with a spatial room bake on
+Sponza and Classroom, no room bake on Playset. Do not enable audit
+environment variables. The two Rust3D runs differ only in the lamp power
+conversion applied to live and baked lighting. The historic conversion
+was a test convention, not how all existing scenes were lit.
+
+Compare full linear plates after a common Standard sRGB transfer, clipped
+to [0,1], no fitted gain or post-render registration. Report per-view
+LDR-FLIP at 67 pixels per degree (lower is better), RGB SSIM (7×7 uniform
+window) and PSNR (higher is better), plus unclipped linear MAE and fraction
+of pixels over 1 in any channel. Average the two per-view scores per case.
+These include differences in the visible background, finite light radius,
+spot feather, materials, GI, shadow algorithms and reference sampling noise.
+These are still-image diagnostics, not a temporal or hardware performance
+test. Old results using a fitted exposure are not comparable.

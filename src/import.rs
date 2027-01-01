@@ -340,6 +340,9 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
                 .entry(source_material.index())
                 .or_insert_with(|| {
                     let index = out.materials.len();
+                    if let Some(rgb) = source_hdr(&source_material) {
+                        out.source_hdr.insert(index, rgb);
+                    }
                     out.materials.push(read_material(
                         &asset,
                         source_material,
@@ -792,6 +795,22 @@ fn scalar_clearcoat(
     result
 }
 
+// Keep legacy project appearance on reopen. Recover authored linear color
+// separately, clamping all channels by one common multiplier before any
+// extreme strength can overflow. The texture is still applied exactly once.
+fn source_hdr(material: &gltf::Material<'_>) -> Option<[f32; 3]> {
+    use crate::mesh::MAX_MATERIAL_EMISSION;
+    let strength = material.emissive_strength()?;
+    let rgb = material.emissive_factor();
+    if !strength.is_finite() || !rgb.iter().all(|v| v.is_finite() && *v >= 0.) {
+        return None;
+    }
+    let peak = rgb.into_iter().fold(0_f32, f32::max);
+    if peak <= 0. || strength <= 64. / peak { return None; }
+    let gain = strength.min(MAX_MATERIAL_EMISSION / peak);
+    Some(rgb.map(|v| (v * gain).min(MAX_MATERIAL_EMISSION)))
+}
+
 fn read_material(
     document: &gltf::Document,
     material: gltf::Material<'_>,
@@ -830,11 +849,11 @@ fn read_material(
     if let Some(strength) = material.emissive_strength() {
         if strength.is_finite() && strength >= 0. {
             // Scale linear RGB before the existing texture multiplication.
-            // Preserve hue at the editor's material override ceiling.
+            // Preserve the original scene lighting unless a slot opts in.
             let peak = emissive.into_iter().fold(0_f32, f32::max);
             let limit = if peak > 0. { 64. / peak } else { f32::MAX };
             if strength > limit {
-                warnings.push(format!("Material {name}: emissive peak limited to 64 to retain editable HDR color."));
+                warnings.push(format!("Material {name}: emissive peak limited to 64 by default. Use Source HDR in Material Details (up to 2048)."));
             }
             emissive = emissive.map(|v| (v * strength.min(limit)).min(64.));
         } else {
@@ -1389,13 +1408,16 @@ mod tests {
         doc["extensions"][lights] = json!({"lights":[{"type":"point","intensity":4}]});
         doc["nodes"][0]["extensions"][lights] = json!({"light":0});
         doc["materials"][0]["emissiveFactor"] = json!([1,0.5,0.25]);
-        for (factor, peak) in [(8.,8.), (1500.,64.), (0.,0.), (-1.,1.)] {
+        for (factor, peak) in [(8.,8.), (64.,64.), (1500.,64.), (9000.,64.), (0.,0.), (-1.,1.)] {
             doc["materials"][0]["extensions"][strength] = json!({"emissiveStrength":factor});
             source.json = std::borrow::Cow::Owned(serde_json::to_vec(&doc)?);
             let mut mesh = Mesh::default();
             glb(&source.to_vec()?, &mut mesh)?;
             assert!(!mesh.vertices.is_empty());
             assert_eq!(mesh.materials[0].emissive, [peak, peak*0.5, peak*0.25]);
+            let hdr = (factor as f32).min(crate::mesh::MAX_MATERIAL_EMISSION);
+            assert_eq!(mesh.source_hdr.get(&0).copied(),
+                (factor > 64.).then_some([hdr, hdr * 0.5, hdr * 0.25]));
             assert_eq!(mesh.warnings.iter().filter(|w| w.contains(lights)).count(), 1);
             assert_eq!(mesh.warnings.iter().any(|w| w.contains("limited to 64")), factor > 64.);
             assert_eq!(mesh.warnings.iter().any(|w| w.contains("invalid emissiveStrength")), factor < 0.);

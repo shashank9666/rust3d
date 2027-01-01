@@ -24,6 +24,8 @@ struct Spot {
     spot_inner_cone_deg: Option<f32>,
     radius_m: f32,
     watts: f32,
+    #[serde(default)]
+    source_power: bool,
 }
 
 #[derive(Deserialize)]
@@ -143,7 +145,20 @@ fn native_classroom_motion_capture() -> Result<()> {
     fs::create_dir_all(&output)?;
     let state = tests::gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
     eprintln!("Classroom motion adapter: {:?}", state.adapter.get_info());
-    let model = crate::import::load(&glb)?;
+    let mut model = crate::import::load(&glb)?;
+    let emission = std::env::var("RUST3D_EMISSION_AUDIT").ok();
+    match emission.as_deref() {
+        Some("source") => {
+            for (&slot, &rgb) in &model.source_hdr {
+                model.materials[slot].emissive = rgb;
+            }
+        }
+        Some("off") => {
+            for material in &mut model.materials { material.emissive = [0.; 3]; }
+        }
+        Some("default") | None => {}
+        Some(_) => anyhow::bail!("Expected source, default or off"),
+    }
     let bounds = model.bounds().context("Shared GLB must have rendered vertices")?;
     eprintln!("Shared Classroom mesh: {} triangles, {} materials, bounds {:?}",
         model.vertices.len() / 3, model.materials.len(), bounds);
@@ -158,8 +173,15 @@ fn native_classroom_motion_capture() -> Result<()> {
     viewport.display_grade = DisplayGrade::default();
     viewport.near_clip = Some(setup.near_clip);
     viewport.far_clip = Some(setup.far_clip);
+    let intensity = if setup.light.source_power {
+        ensure!(setup.light.watts <= LightSettings::MAX_SOURCE_WATTS, "Source power exceeds editor limit");
+        LightSettings::intensity_from_watts(setup.light.watts)
+    } else {
+        // Keep legacy relative-intensity captures reproducible.
+        setup.light.watts / (4. * std::f32::consts::PI)
+    };
     let light_settings = LightSettings {
-        intensity: setup.light.watts / (4. * std::f32::consts::PI),
+        intensity,
         range: 30.,
         color: setup.light.color,
         cone_deg: setup.light.cone_deg,
@@ -232,6 +254,25 @@ fn native_classroom_motion_capture() -> Result<()> {
                     output.join(format!("{index:04}-{name}.rgba16f")))?)?;
             }
         }
+        return Ok(());
+    }
+    if emission.is_some() {
+        ensure!(setup.room_bake.is_none(), "Isolate direct emission without probes");
+        let mesh = viewport.upload(&model);
+        let instances = [Instance { mesh: &mesh, transform: Mat4::IDENTITY, selected: false }];
+        viewport.set_scene_effects([(&spot, pose), (&sky, Mat4::IDENTITY)]);
+        viewport.apply_editor_show_flags(false, false, false, 0, 5);
+        viewport.linear_capture = true;
+        viewport.transparent_capture = true;
+        let mut staging = None;
+        let size = [setup.width, setup.height];
+        for (index, (frame, camera)) in setup.frames.iter().zip(&frames).enumerate() {
+            viewport.fov_deg = frame.fov_y_deg;
+            viewport.render_movie_sample(size, camera, &instances, None);
+            viewport.read_linear_rgba(size, &mut staging,
+                fs::File::create(output.join(format!("{index:04}.rgba16f")))?)?;
+        }
+        eprintln!("Captured {emission:?}, {} HDR sources", model.source_hdr.len());
         return Ok(());
     }
     let mut legacy_transport = None;
@@ -1058,7 +1099,8 @@ fn native_classroom_motion_capture() -> Result<()> {
         "capture_elapsed_s": start.elapsed().as_secs_f64(), "shadow_tier": "Cinematic",
         "aa": "4x MSAA", "motion_blur": false, "direct_light": "spot inverse square",
         "rust3d_inner_cone_deg": setup.light.spot_inner_cone_deg,
-        "rust3d_relative_power": setup.light.watts / (4. * std::f32::consts::PI),
+        "rust3d_relative_power": intensity,
+        "source_power": setup.light.source_power,
         "rust3d_constant_fill": setup.world_strength.unwrap_or(0.16),
         "isolated_lighting": setup.isolate_lighting,
         "compare_visibility": setup.compare_visibility,
@@ -1076,7 +1118,11 @@ fn native_classroom_motion_capture() -> Result<()> {
         "probe_visibility_disabled": setup.room_bake.as_ref().is_some_and(|r| r.disable_probe_visibility),
         "rust3d_spatial_diffuse": setup.room_bake.as_ref().is_some_and(|r| r.spatial_diffuse),
         "rust3d_baked_room_sky_strength": setup.room_bake.as_ref().map(|r| r.sky_strength),
-        "notes": "Rust3D intensity is relative; division by 4pi is an approximation, not photometric calibration."
+        "notes": if setup.light.source_power {
+            "Equivalent source power: W/(4pi²) in pi-scaled shader units, before cone masking and finite range."
+        } else {
+            "Legacy relative intensity W/(4pi), not photometric calibration."
+        }
     }))?)?;
     Ok(())
 }

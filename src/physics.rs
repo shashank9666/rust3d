@@ -60,6 +60,9 @@ pub struct PhysicsSettings {
     /// Cosmetic, bounded collision dents for simulated, non-skinned rigid meshes.
     #[serde(skip_serializing_if = "is_false")]
     pub impact_dents: bool,
+    /// Static Play Test collision only. Cinematic bodies keep their proxy.
+    #[serde(skip_serializing_if = "is_false")]
+    pub play_mesh: bool,
 }
 
 impl Default for PhysicsSettings {
@@ -75,6 +78,7 @@ impl Default for PhysicsSettings {
             lock_rotation: false,
             friction: DEFAULT_FRICTION,
             impact_dents: false,
+            play_mesh: false,
         }
     }
 }

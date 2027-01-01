@@ -7,13 +7,33 @@ asset=Path(os.getenv('CYCLES_ASSET', root/'classroom-shared.glb')).resolve()
 linear=os.getenv('CYCLES_LINEAR') == '1'
 bpy.ops.wm.read_factory_settings(use_empty=True)
 bpy.ops.import_scene.gltf(filepath=str(asset))
+raw_reference = os.getenv("CYCLES_RAW_REFERENCE") == "1"
+if raw_reference:
+    # Rust3D imports meshes, not the GLB's punctual light actors.
+    for ob in list(bpy.data.objects):
+        if ob.type == 'LIGHT':
+            bpy.data.objects.remove(ob, do_unlink=True)
+    if os.getenv('CYCLES_EMISSION_OFF') == '1':
+        for mat in bpy.data.materials:
+            if not mat.use_nodes:
+                continue
+            for node in mat.node_tree.nodes:
+                if node.type == 'BSDF_PRINCIPLED':
+                    strength = node.inputs['Emission Strength']
+                    if strength.is_linked:
+                        raise ValueError('Expected scalar emissive strength')
+                    strength.default_value = 0.
 s=bpy.context.scene
 s.render.engine='CYCLES'
 s.cycles.device='CPU'
 s.cycles.samples=int(os.getenv("CYCLES_SPP","12"))
-s.cycles.use_denoising=True
-s.cycles.denoiser="OPENIMAGEDENOISE"
-s.cycles.denoising_input_passes="RGB_ALBEDO_NORMAL"
+if raw_reference:
+    s.cycles.use_denoising = False
+    s.cycles.use_adaptive_sampling = False
+else:
+    s.cycles.use_denoising=True
+    s.cycles.denoiser="OPENIMAGEDENOISE"
+    s.cycles.denoising_input_passes="RGB_ALBEDO_NORMAL"
 s.render.use_persistent_data=True
 s.cycles.max_bounces=5
 s.cycles.diffuse_bounces=int(os.getenv("CYCLES_DIFFUSE_BOUNCES", "3"))

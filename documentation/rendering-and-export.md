@@ -20,6 +20,12 @@ a camera or higher-priority volume can still change the result.
   chromatic aberration and its start radius, and lens distortion. Older
   projects keep the neutral settings. Non-default values use new keys;
   older strict readers may reject those files.
+- **Lens Distortion** bends the scene inside the camera gate. The SDR
+  preview and each movie shutter sample use the same source position for
+  colour, depth of field, spatial AA, screen-space lighting, outlines and
+  bloom. The gate bars stay clear. Grain, vignette and the lens dirt mask
+  stay fixed to the output. This is a nearest-pixel radial effect, not
+  calibrated lens correction; strong settings can stretch border pixels.
 - **Show > Post Processing** and **Post Effects > Viewport Render Status &
   Show Flags** share 18 preview switches. A check permits an effect, it
   does not turn up a zero intensity. **Reset preview switches** restores

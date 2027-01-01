@@ -1464,3 +1464,126 @@ fn lighting_scale_capture(contact: bool) -> Result<()> {
     }
     Ok(())
 }
+
+/// A radial warp must remap completed scene samples, not just the central RGB tap.
+/// Keep the oracle independent of shader code, including pixel centres and gate bars.
+#[test]
+#[ignore = "native GPU; RUST3D_LENS_SCENES points to pinned sponza.glb and playset.glb"]
+fn native_lens_registration_in_motion() -> Result<()> {
+    let root =
+        PathBuf::from(std::env::var_os("RUST3D_LENS_SCENES").context("set RUST3D_LENS_SCENES")?);
+    let state = tests::gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+    eprintln!("Lens registration: {:?}", state.adapter.get_info());
+    let mut v = Viewport::new_capture(&state);
+    v.show_grid = false;
+    v.temporal_aa = false;
+    v.msaa4 = true;
+    v.screen_ambient_occlusion = false;
+    let size = [240, 144];
+    let sky = crate::project::SceneActorKind::SkyLight.settings();
+    v.set_scene_effects([(&sky, Mat4::IDENTITY)]);
+    let mut worst = 0;
+    for (name, path, aspect, focus) in [
+        ("sponza", "sponza-direct", 1.5, 7.0),
+        ("playset", "spot-bounce-playset", 2.0, 2.3),
+    ] {
+        let setup: Match = serde_json::from_slice(&fs::read(format!(
+            "tools/environment-lighting/{path}.json"
+        ))?)?;
+        let model = crate::import::load(&root.join(format!("{name}.glb")))?;
+        let mesh = v.upload(&model);
+        let draw = [Instance {
+            mesh: &mesh,
+            transform: Mat4::IDENTITY,
+            selected: false,
+        }];
+        v.near_clip = Some(setup.near_clip);
+        v.far_clip = Some(setup.far_clip);
+        v.sensor_aspect = Some(aspect);
+        let [ox, oy, w, h] = film_gate(size, v.sensor_aspect).map(|x| x as f64);
+        let mut cameras = vec![];
+        for frame in &setup.frames[..2] {
+            cameras.push(sample_camera(frame)?);
+        }
+        v.fov_deg = setup.frames[0].fov_y_deg;
+        let mut capture = |mode: usize, distortion: f32, effects: bool| -> Result<Vec<u8>> {
+            v.focus_blur = effects.then_some(FocusBlur {
+                focal_distance: focus,
+                normalized_radius: 0.10,
+            });
+            v.display_grade = DisplayGrade {
+                lens_distortion: distortion,
+                bloom: 0.28,
+                bloom_threshold: 0.08,
+                gi: 0.35,
+                ssr: 0.5,
+                fxaa: true,
+                outline: 0.25,
+                ..DisplayGrade::default()
+            };
+            if mode == 2 {
+                for (i, camera) in cameras.iter().enumerate() {
+                    v.render_movie_sample(size, camera, &draw, Some((i, 2)));
+                }
+            } else {
+                v.render(size, &cameras[mode], &draw);
+            }
+            let mut rgb = vec![];
+            v.read_rgba(size, &mut None, &mut rgb)?;
+            Ok(rgb)
+        };
+        for mode in 0..=2 {
+            let base = capture(mode, 0., true)?;
+            let sharp = capture(mode, 0., false)?;
+            let active = base
+                .chunks_exact(4)
+                .zip(sharp.chunks_exact(4))
+                .filter(|(a, b)| a != b)
+                .count();
+            ensure!(active > 100, "{name}: no measurable focus signal");
+            for k in [0.00025_f32, -0.12, 0.12] {
+                let warped = capture(mode, k, true)?;
+                let mut changed = 0;
+                let mut peak = 0;
+                let mut bars = 0;
+                for (i, rgba) in warped.chunks_exact(4).enumerate() {
+                    let x = (i % size[0] as usize) as f64 + 0.5 - ox;
+                    let y = (i / size[0] as usize) as f64 + 0.5 - oy;
+                    let inside = x >= 0. && y >= 0. && x < w && y < h;
+                    let mut j = i;
+                    if inside {
+                        let dx = x - w * 0.5;
+                        let dy = y - h * 0.5;
+                        let r2 = 4. * ((dx / w).powi(2) + (dy / h).powi(2));
+                        let sx = x + dx * r2 * f64::from(k);
+                        let sy = y + dy * r2 * f64::from(k);
+                        // Ignore nearest-texel ties subject to CPU/GPU rounding.
+                        if (sx - sx.round()).abs() < 0.0001 || (sy - sy.round()).abs() < 0.0001 {
+                            continue;
+                        }
+                        let col = ox + sx.floor().clamp(0., w - 1.);
+                        let row = oy + sy.floor().clamp(0., h - 1.);
+                        j = row as usize * size[0] as usize + col as usize;
+                    }
+                    let err = rgba[..3]
+                        .iter()
+                        .zip(&base[4 * j..])
+                        .map(|(a, b)| a.abs_diff(*b))
+                        .max()
+                        .unwrap();
+                    peak = peak.max(err);
+                    if err > 1 {
+                        changed += 1;
+                    }
+                    if !inside && err > 0 {
+                        bars += 1;
+                    }
+                }
+                eprintln!("{name} mode={mode} k={k} focus={active} mismatched={changed} peak={peak} bars={bars}");
+                worst = worst.max(changed).max(bars);
+            }
+        }
+    }
+    ensure!(worst == 0, "wrong source texels or modified bars: {worst}");
+    Ok(())
+}

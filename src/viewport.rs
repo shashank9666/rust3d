@@ -1146,27 +1146,29 @@ fn distorted_pixel(pixel: vec2<i32>) -> vec2<i32> {
     if abs(dist) <= 0.0001 { return pixel; }
     let gate_min = vec2<i32>(display.gate.xy);
     let gate_max = gate_min + vec2<i32>(display.gate.zw) - 1;
-    let center = vec2<f32>(gate_min) + 0.5 * display.gate.zw;
-    let p = (vec2<f32>(pixel) - center) / max(display.gate.zw * 0.5, vec2<f32>(1.0));
-    let r2 = dot(p, p);
-    let warped = center + p * (1.0 + dist * r2) * (display.gate.zw * 0.5);
-    return vec2<i32>(clamp(round(warped), vec2<f32>(gate_min), vec2<f32>(gate_max)));
+    // Gate bars are not part of the lens. Work in texel-index coordinates
+    // so opposite pixel centres see equal and opposite radial displacements.
+    if any(pixel < gate_min) || any(pixel > gate_max) { return pixel; }
+    let half_size = 0.5 * display.gate.zw;
+    let offset = vec2<f32>(pixel - gate_min) + 0.5 - half_size;
+    let p = offset / max(half_size, vec2<f32>(0.5));
+    let shift = vec2<i32>(round(offset * (dist * dot(p, p))));
+    return clamp(pixel + shift, gate_min, gate_max);
 }
 
 fn scene_with_focus(pixel: vec2<i32>) -> vec3<f32> {
-    let src_pixel = distorted_pixel(pixel);
-    var color = max(textureLoad(scene, src_pixel, 0).rgb, vec3<f32>(0.0));
+    var color = max(textureLoad(scene, pixel, 0).rgb, vec3<f32>(0.0));
     let ca = display.flare.z;
     let gate_min = vec2<i32>(display.gate.xy);
     let gate_max = gate_min + vec2<i32>(display.gate.zw) - 1;
-    if ca > 0.0 && all(src_pixel >= gate_min) && all(src_pixel <= gate_max) {
+    if ca > 0.0 && all(pixel >= gate_min) && all(pixel <= gate_max) {
         let center = vec2<f32>(gate_min) + 0.5 * display.gate.zw;
-        let dir = (vec2<f32>(src_pixel) - center) / max(display.gate.zw * 0.5, vec2<f32>(1.0));
+        let dir = (vec2<f32>(pixel) - center) / max(display.gate.zw * 0.5, vec2<f32>(1.0));
         let start = clamp(display.extra3.x, 0.0, 0.999);
         let fade = smoothstep(start, 1.0, length(dir));
         let shift = vec2<i32>(round(dir * ca * 4.0 * fade));
-        let pr = clamp(src_pixel + shift, gate_min, gate_max);
-        let pb = clamp(src_pixel - shift, gate_min, gate_max);
+        let pr = clamp(pixel + shift, gate_min, gate_max);
+        let pb = clamp(pixel - shift, gate_min, gate_max);
         color = max(vec3<f32>(textureLoad(scene, pr, 0).r, color.g, textureLoad(scene, pb, 0).b), vec3<f32>(0.0));
     }
     if display.lens.w <= 0.0 { return color; }
@@ -1212,7 +1214,7 @@ fn lens_dirt_mask(uv: vec2<f32>) -> f32 {
     return spot * 0.73 + smudge * 0.27;
 }
 
-fn bloom_light(pixel: vec2<i32>) -> vec3<f32> {
+fn bloom_light(pixel: vec2<i32>, sensor: vec2<i32>) -> vec3<f32> {
     let budget = display.bloom.z;
     if display.bloom.x <= 0. || budget <= 0. { return vec3<f32>(0.); }
     let lo = vec2<i32>(display.gate.xy);
@@ -1228,7 +1230,7 @@ fn bloom_light(pixel: vec2<i32>) -> vec3<f32> {
     }
     if budget >= 24. { glow += 0.20 * bloom_band(uv, 0.14); }
     if display.extra3.y > 0. {
-        let gate_uv = (vec2<f32>(pixel - lo) + 0.5) / display.gate.zw;
+        let gate_uv = (vec2<f32>(sensor - lo) + 0.5) / display.gate.zw;
         let scatter = bloom_band(uv, 0.18);
         glow += scatter * lens_dirt_mask(gate_uv) * display.extra3.y * vec3<f32>(1.0, 0.86, 0.70);
     }
@@ -1418,15 +1420,14 @@ fn with_depth_outline(pixel: vec2<i32>, color: vec3<f32>) -> vec3<f32> {
     let lo = vec2<i32>(display.gate.xy);
     let hi = lo + vec2<i32>(display.gate.zw) - vec2<i32>(1);
     if any(pixel < lo) || any(pixel > hi) { return color; }
-    let center = distorted_pixel(pixel);
-    let center_z = depth_at(center);
+    let center_z = depth_at(pixel);
     if center_z >= 1.0 { return color; }
     let reach = max(1, i32(round(display.gate.w / 720.0)));
     let horizontal = vec2<i32>(reach, 0);
     let vertical = vec2<i32>(0, reach);
     let farthest = max(
-        max(depth_at(clamp(center + horizontal, lo, hi)), depth_at(clamp(center - horizontal, lo, hi))),
-        max(depth_at(clamp(center + vertical, lo, hi)), depth_at(clamp(center - vertical, lo, hi))),
+        max(depth_at(clamp(pixel + horizontal, lo, hi)), depth_at(clamp(pixel - horizontal, lo, hi))),
+        max(depth_at(clamp(pixel + vertical, lo, hi)), depth_at(clamp(pixel - vertical, lo, hi))),
     );
     let foreground = outline_view_depth(center_z);
     let gap = (outline_view_depth(farthest) - foreground) / max(foreground, 0.1);
@@ -2411,21 +2412,23 @@ fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     // Isolate before adding to the beauty signal, avoiding cancellation.
     let inspect = display.highlights.w < 0.;
     let pixel = select(display_pixel(vec2<i32>(p.xy)), vec2<i32>(p.xy), inspect);
+    // Remap once: depth, AA taps, lighting and bloom all belong to the
+    // same source texel. Grain, vignette and lens dirt stay on the sensor.
+    let src = select(distorted_pixel(pixel), pixel, inspect);
     var lit = vec3<f32>(0.);
     if !inspect {
-        var focused = scene_with_focus(pixel);
+        var focused = scene_with_focus(src);
         if display.flare.w > 0. {
-            let src = distorted_pixel(pixel);
             if inside_gate(src-vec2i(1)) && inside_gate(src+vec2i(1)) && sharp_neighborhood(src,1) {
                 focused = sharpen_detail(src, focused, false);
             }
         }
-        lit = ssgi(pixel, spatial_edge(pixel, focused));
+        lit = ssgi(src, spatial_edge(src, focused));
     }
-    let bounced = spot_indirect(pixel,lit);
+    let bounced = spot_indirect(src,lit);
     if inspect { return vec4<f32>(bounced*32.,1.); }
-    let base = ssr(pixel, bounced);
-    return apply_grade(with_depth_outline(pixel, base) + bloom_light(pixel) + lens_ghosts(pixel), vec2<f32>(pixel) + 0.5);
+    let base = ssr(src, bounced);
+    return apply_grade(with_depth_outline(src, base) + bloom_light(src, pixel) + lens_ghosts(src), vec2<f32>(pixel) + 0.5);
 }
 
 @fragment
@@ -2434,8 +2437,9 @@ fn accumulate(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     if display.highlights.w > 0.5 { return textureLoad(scene, pixel, 0) * display.grade.w; }
     // Bloom extraction includes a threshold, so filtering the resolved exposure
     // would erase a highlight that crosses the threshold for only part of the shutter.
-    let base = ssr(pixel, spot_indirect(pixel,ssgi(pixel, scene_with_focus(pixel))));
-    let rgb = with_depth_outline(pixel, base) + bloom_light(pixel) + lens_ghosts(pixel);
+    let src = distorted_pixel(pixel);
+    let base = ssr(src, spot_indirect(src, ssgi(src, scene_with_focus(src))));
+    let rgb = with_depth_outline(src, base) + bloom_light(src, pixel) + lens_ghosts(src);
     return vec4<f32>(rgb * display.grade.w, display.grade.w);
 }
 

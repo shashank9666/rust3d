@@ -3392,3 +3392,44 @@ to 104; 2 mm reach did not. Blue fill stayed unchanged. All three 256×256
 preview and single-sample movie pairs matched exactly. This is a check of
 scale behavior, not offline accuracy. Screen-edge losses, full moving
 sequences, thin silhouettes and P1000 performance remain open.
+
+### RN-12 · Keep post effects registered under radial distortion (partial)
+
+At f4f41dd, radial distortion moved the central colour lookup but left
+focus depth, bokeh taps and several lighting terms at the output position.
+It could also stretch the last colour into the camera bars. Both the SDR
+preview and the shutter accumulator now choose the scene coordinate once,
+using the pixel centre relative to the film gate. The lens dirt mask,
+vignette and grain remain in output coordinates. This does not add a
+render target, a geometry pass or extra bokeh taps.
+
+**Reproduction.** Use the [pinned GLBs](../tools/environment-lighting/README.md)
+named `sponza.glb` and `playset.glb`. The check imports them without changing
+materials. It takes the first two cameras and clip limits from
+`sponza-direct.json` and `spot-bounce-playset.json`, not those presets' lights.
+For the baseline, apply only the new test to f4f41dd.
+
+    RUST3D_LENS_SCENES=/path/to/glbs cargo test --locked --bin rust3d native_lens_registration_in_motion -- --ignored --nocapture
+
+Cloud Vulkan, Mesa 25.0.7 llvmpipe, 240×144, 4× MSAA, no TAA or screen
+AO. Skylight, bloom 0.28 (threshold 0.08), SSR 0.5, GI 0.35, outline 0.25,
+preview FXAA and an intentionally strong normalized blur radius of 0.10.
+Sponza: 1.5 aspect, 7 m focus. Playset: 2.0 aspect, 2.3 m focus. Each
+scene covers two previews plus one moving two-sample movie exposure at
+distortion +0.00025, −0.12 and +0.12. The CPU independently remaps the
+zero-distortion result of each path in double precision, skipping samples
+within 0.0001 pixel of a texel tie. Count a pixel if any RGB channel differs
+by more than one 8-bit code; also require the bars to be unchanged.
+
+| Scene | Mismatches across nine frames, before → after | Movie at −0.12, before → after |
+| --- | ---: | ---: |
+| Sponza | 131,684 → 0 | 21,595 → 0 |
+| Playset | 40,254 → 0 | 7,647 → 0 |
+
+The Sponza mismatches included 3,456 changed bar pixels per frame.
+This checks registration, not photorealism or a calibrated physical lens.
+Nearest-texel resampling and edge clamping can still cause shimmer and
+stretch; raw linear EXR is deliberately outside this display effect.
+No hardware performance or Windows result. Reference: Epic's
+[camera calibration overview](https://dev.epicgames.com/documentation/unreal-engine/camera-lens-calibration-overview)
+and [cinematic depth of field](https://dev.epicgames.com/documentation/unreal-engine/cinematic-depth-of-field-in-unreal-engine).

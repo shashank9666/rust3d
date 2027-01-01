@@ -1035,6 +1035,16 @@ impl Options {
         (w * h * bytes_per_pixel + scanline_overhead) * u64::from(frames) + STAGING_RESERVE
     }
 
+    fn validate_display_lut(&self, issue: Option<&str>) -> Result<()> {
+        // Data-only passes and linear EXR do not consume the display LUT.
+        if self.format != ExportFormat::ExrSequence || (self.aov.beauty && !self.linear_beauty()) {
+            if let Some(error) = issue {
+                anyhow::bail!("{error}. Fix or clear Color LUT in Project Settings and apply again.");
+            }
+        }
+        Ok(())
+    }
+
     fn linear_beauty(&self) -> bool {
         self.format == ExportFormat::ExrSequence && self.aov.beauty
             && self.aov.beauty_mode != ExrBeauty::DisplayGraded
@@ -2095,6 +2105,7 @@ impl Editor {
     }
 
     fn movie_snapshot(&mut self, opts: &Options) -> Result<MovieScene> {
+        opts.validate_display_lut(self.project_settings.lut_error.as_deref())?;
         self.prepare_asset_modes(false);
         let physics = super::physics_inputs(&self.project, |_, a| self.meshes.get(a.asset));
         let has_grounding = self.project.actors.iter().any(|actor| actor.visible && actor.landscape_foot_ik);
@@ -2978,6 +2989,9 @@ pub(crate) fn run_headless_mrq(queue_path: &Path, project_override: Option<&Path
 
     let state = crate::editor::headless_graphics("headless MRQ")?;
     let mut editor = Editor::from_project(Viewport::new_capture(&state), project)?;
+    // Keep the selected project LUT and device programs, but start every
+    // job with fresh render targets and history, as in the editor.
+    let seed = editor.gpu.capture_pipeline_seed();
     let total_pending = queue.jobs.iter().filter(|j| eligible(j)).count();
     println!("Rust3D MRQ: running {total_pending} pending job(s) from {}", queue_path.display());
     let mut attempted = 0;
@@ -3015,12 +3029,13 @@ pub(crate) fn run_headless_mrq(queue_path: &Path, project_override: Option<&Path
                 }
             }
             report.preflight(&opts.preflight(&editor.project.sequence)?);
+            editor.prepare_headless_environment()?;
             let scene = editor.movie_snapshot(&opts)?;
             if opts.resume_key.is_some() {
                 ensure!(saved.as_ref() == Some(&checkpoint::project_key(&root)?),
                     "Saved render inputs changed while opening the project. Restart the command after saving.");
             }
-            export_movie_inner(&scene, &state, &opts, &progress, None)
+            export_movie_inner(&scene, &state, &opts, &progress, Some(&seed))
         });
         report.finish(&outcome, &progress, started.elapsed());
         println!("Rust3D MRQ report: {}", serde_json::to_string(&report)?);
@@ -4587,6 +4602,70 @@ mod tests {
             }
             assert_eq!(std::fs::read(&first)?, saved);
         }
+        Ok(())
+    }
+
+    fn saved_look_queue(project: &Project) -> Result<PathBuf> {
+        project.save()?;
+        let path = project.root.join("look.mrq.json");
+        let job = MrqQueueItem {
+            format: ExportFormat::PngSequence, output: "take".into(), size: [96, 64],
+            first: 0, last: 0, ..Default::default()
+        };
+        MrqQueueFile { version: 1, jobs: vec![job] }.save(&path)?;
+        Ok(path)
+    }
+
+    #[test]
+    #[ignore = "native wgpu; actual --mrq PNG readback with project color transform"]
+    fn headless_saved_look_uses_cube() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let project = Project::create(root.path(), "Studio grade")?;
+        super::super::project_settings::save_test_lut_settings(&project.root)?;
+        std::fs::write(project.root.join("look.cube"), format!("LUT_3D_SIZE 2\n{}", "1 0 0\n".repeat(8)))?;
+        let queue = saved_look_queue(&project)?;
+        run_headless_mrq(&queue, None, false)?;
+        let frame = image::open(project.root.join("take/frame_0000.png"))?.to_rgb8();
+        let [r, g, b] = frame.get_pixel(48, 32).0;
+        eprintln!("Headless cube: {r} {g} {b}");
+        assert!(r > 240 && g < 10 && b < 10, "saved LUT was lost during capture");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "native wgpu; saved environment without an editor update loop"]
+    fn headless_saved_look_restores_hdri() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut project = Project::create(root.path(), "Outdoor HDRI")?;
+        project.outdoor = true;
+        let asset = "green.hdr";
+        let content = project.root.join("Content");
+        std::fs::create_dir_all(&content)?;
+        image::codecs::hdr::HdrEncoder::new(std::fs::File::create(content.join(asset))?)
+            .encode(&vec![image::Rgb([0.01, 4., 0.01]); 128 * 64], 128, 64)?;
+        project.sequence.environment = Some(crate::environment_probe::Settings {
+            asset: asset.into(), label: "Green".into(), strength: 1., yaw_degrees: 30., background: true,
+        });
+        let queue = saved_look_queue(&project)?;
+        run_headless_mrq(&queue, None, true)?;
+        let frame = image::open(project.root.join("take/frame_0000.png"))?.to_rgb8();
+        let [r, g, b] = frame.get_pixel(48, 32).0;
+        eprintln!("Headless HDRI: {r} {g} {b}");
+        assert!(g > 150 && r < 100 && b < 100, "missing authored background");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "native wgpu; no fallback output for broken saved looks"]
+    fn headless_saved_look_rejects_missing_cube() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let project = Project::create(root.path(), "Missing grade")?;
+        super::super::project_settings::save_test_lut_settings(&project.root)?;
+        let path = saved_look_queue(&project)?;
+        let error = run_headless_mrq(&path, None, false).unwrap_err();
+        assert!(format!("{error:#}").contains("look.cube"));
+        assert_eq!(MrqQueueFile::load(&path)?.jobs[0].status, MrqJobStatus::Failed);
+        assert!(!project.root.join("take").exists());
         Ok(())
     }
 

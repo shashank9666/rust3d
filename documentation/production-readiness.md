@@ -2990,3 +2990,30 @@ the red discrepancy from 1.888 to 0.187. This isolates a contribution
 from mapped detail, not a reason to remove it: the shipped path keeps
 all the maps. The slope estimate helped on average but did not fix this
 particular sample. The bottle peak was also unchanged at 19.672 vs 18.936.
+
+### RN-07 / EX-08 · Keep saved lighting and grading in headless jobs
+
+- [x] Prepare the owned HDR panorama without relying on a GUI tick.
+- [x] Share the editor's color LUT binding and immutable capture programs
+  with headless jobs. Each job still owns its frame history.
+- [x] Reject a failed project LUT on display exports before publishing.
+  Allow scene-linear and data-only EXR to bypass the display LUT.
+- [ ] Check a full film sequence and MP4 / EXR output on Windows hardware.
+
+Regression check against 643a295, Linux software Vulkan (llvmpipe
+LLVM 19.1.7). Each 96×64 test saves a project, reopens it through the
+headless queue and checks the actual PNG or the failed-job record.
+
+| Test | Before | After |
+| --- | --- | --- |
+| Studio, constant red 2³ cube | Center RGB 35, 42, 52 | 255, 0, 0 |
+| Outdoor, green 2:1 HDR backdrop, resume enabled | HDRI not ready | 0, 255, 0 |
+| Selected cube missing | Reported success and wrote a frame | Failed with the file path; no output folder |
+
+These are signal checks, not realism or speed scores. Separate headless
+tests verified checkpoint reuse, rejection of a changed scene and
+protection of existing output. The format rule for MP4 and EXR was
+unit-tested, not validated via encoded movies or EXR pixel readback here.
+
+    cargo test --locked failed_lut_only_blocks_display_outputs
+    cargo test --locked -- --ignored --test-threads=1 headless_saved_look headless_resume_reuses_checkpoint headless_mrq_reports_success

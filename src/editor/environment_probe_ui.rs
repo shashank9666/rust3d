@@ -55,6 +55,23 @@ impl Editor {
         Some(Resolved { settings:settings.clone(),data:Arc::clone(data) })
     }
 
+    /// Queue workers have no egui update loop to drive the asynchronous
+    /// import path. Resolve the saved project asset once, on the MRQ thread.
+    pub(super) fn prepare_headless_environment(&mut self) -> anyhow::Result<()> {
+        use anyhow::Context;
+        let Some(settings) = self.project.sequence.environment.as_ref() else { return Ok(()); };
+        if self.active_environment_probe().is_some() { return Ok(()); }
+        let data = settings.resolve(&self.project.root)
+            .and_then(|path| Data::load(&path))
+            .with_context(|| format!("Load saved HDRI {} for movie export", settings.asset))?;
+        self.environment_probe_ui = EnvironmentProbeUi {
+            scope: Some((self.project.root.clone(), self.project.level_name().to_owned())),
+            loaded: Some((settings.asset.clone(), data)),
+            ..Default::default()
+        };
+        Ok(())
+    }
+
     pub(super) fn tick_environment_probe(&mut self, cx:&egui::Context) {
         let ui = &mut self.environment_probe_ui;
         if !ui.scope.as_ref().is_some_and(|(root,level)| root == &self.project.root && level == self.project.level_name()) {

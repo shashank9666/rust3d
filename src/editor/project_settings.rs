@@ -347,6 +347,8 @@ const PAGES: [PageKind; 3] = [PageKind::General, PageKind::Rendering, PageKind::
 
 #[derive(Default)]
 pub(super) struct ProjectSettingsUi {
+    /// Persist a failed look independently of transient editor status messages.
+    pub(super) lut_error: Option<String>,
     saved: Defaults,
     draft: Defaults,
     /// Project root, for resolving the Color LUT file picker.
@@ -405,6 +407,7 @@ impl Editor {
             None => (None, None),
         };
         self.gpu.set_color_lut(lut.as_ref());
+        self.project_settings.lut_error = error.clone();
         if let Some(error) = error {
             self.status = (false, error);
         }
@@ -602,6 +605,9 @@ impl Editor {
                     state.saved = values.clone();
                     state.message = "Project settings saved.".into();
                     self.apply_project_defaults(values);
+                    if let Some(error) = &self.project_settings.lut_error {
+                        self.project_settings.message = format!("Settings saved. {error}. Fix or clear the LUT and apply again.");
+                    }
                 }
                 Err(e) => state.message = format!("{e:#}"),
             }
@@ -1330,4 +1336,10 @@ fn gpu_instancing_viewport_preference_is_opt_in_and_round_trips() -> Result<()> 
     assert!(saved.gpu_instancing);
     assert_eq!(serde_json::from_slice::<Defaults>(&serde_json::to_vec(&saved)?)?, saved);
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn save_test_lut_settings(root: &Path) -> Result<()> {
+    Defaults { color_lut: Some("look.cube".into()), ..Defaults::default() }
+        .write(&root.join(FILE), false)
 }

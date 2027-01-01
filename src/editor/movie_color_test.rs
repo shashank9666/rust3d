@@ -1,6 +1,27 @@
 use super::*;
 
 #[test]
+fn failed_lut_only_blocks_display_outputs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let issue = Some("Missing look.cube");
+    let mut opts = Options::for_format(dir.path(), "take", [64, 64], 0, 0, ExportFormat::PngSequence)?;
+    for format in [ExportFormat::PngSequence, ExportFormat::Mp4, ExportFormat::ExrSequence] {
+        opts.format = format;
+        opts.validate_display_lut(None)?;
+        assert!(opts.validate_display_lut(issue).unwrap_err().to_string().contains("look.cube"));
+    }
+    for mode in [ExrBeauty::SceneLinear, ExrBeauty::SceneLinearAlpha] {
+        opts.aov.beauty_mode = mode;
+        opts.validate_display_lut(issue)?;
+    }
+    opts.aov.beauty_mode = ExrBeauty::DisplayGraded;
+    opts.aov.beauty = false;
+    opts.aov.depth = true;
+    opts.validate_display_lut(issue)?;
+    Ok(())
+}
+
+#[test]
 fn legacy_exr_jobs_keep_display_grade_and_linear_jobs_reject_conflicting_settings() -> Result<()> {
     let passes: AovPasses = serde_json::from_str(r#"{"beauty":true,"depth":false}"#)?;
     assert_eq!(passes.beauty_mode, ExrBeauty::DisplayGraded);

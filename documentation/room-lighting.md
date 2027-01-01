@@ -248,3 +248,19 @@ This is **static** lighting. Changing emission, moving a blocker or turning
 a light off still requires a rebake. Tiny bright patches in otherwise dark
 textures, many small emitters competing for samples, and sharp glossy
 reflections can still lose detail. No extra runtime textures or passes.
+
+### Signs and other partially glowing surfaces
+
+Use a material with an emissive texture rather than making the whole mesh
+glow. For example, put a thin bright stripe on a dark sign. With emission
+above 1 on at least one channel, **Build > Bake Room Lighting** now directs
+more samples toward the bright areas. Rebuild older bakes that use these
+textures. No new material toggle is needed.
+
+The baker estimates brightness on equal-area patches of each eligible
+triangle using the emissive UVs, texture filter and alpha cutoff. It shares
+up to 32,768 patch samples per room across probe locations and bounces.
+This adds CPU setup and lookup work, not another rendering pass or a larger
+saved probe. Very fine details between samples can still be missed. Faces
+too small for a 16-cell allocation keep uniform area sampling. This does
+not animate the lighting or make a sharper mirror reflection.

@@ -1167,9 +1167,20 @@ fn offscreen_emission_survives_camera_tilt() -> Result<()> {
         half: Vec3::splat(1.6),
     };
     let size = [160, 120];
-    for (outdoor, offset) in [(false, 0.), (true, 1. / 32.)] {
+    for (outdoor, offset, strip) in [
+        (false, 0., None),
+        (true, 1. / 32., None),
+        (false, 0., Some((14, 64, false))),
+        (true, 0., Some((96, 128, true))),
+    ] {
         v.outdoor = outdoor;
-        let card = ceiling_emitter(0.01, offset)?;
+        let card = if let Some((column, width, linear)) = strip {
+            let mut panel = strip_emitter(column, width, linear)?;
+            panel.materials[0].emissive = [48., 12., 1.5];
+            panel
+        } else {
+            ceiling_emitter(0.01, offset)?
+        };
         let light = v.upload(&card);
         let actors = [&floor, &light].map(|mesh| Instance {
             mesh,
@@ -1221,11 +1232,84 @@ fn offscreen_emission_survives_camera_tilt() -> Result<()> {
             v.read_rgba(size, &mut None, &mut movie)?;
             assert!(pixels == movie);
         }
-        eprintln!("outdoor={outdoor} fixed floor point red: {red:?}");
+        eprintln!("outdoor={outdoor} strip={strip:?} fixed floor point red: {red:?}");
         assert!(
             *red.iter().min().unwrap() > 50
                 && red.iter().max().unwrap() - red.iter().min().unwrap() <= 1
         );
     }
+    Ok(())
+}
+
+// The same two triangles model the entire sign. Only a narrow vertical
+// strip of its emissive map is lit, not the entire material.
+fn strip_emitter(column: usize, width: usize, linear: bool) -> Result<Mesh> {
+    use crate::mesh::{ImportedImage, TextureMap, Wrap};
+    let mut card = ceiling_emitter(0.5, 0.)?;
+    let mut rgba = vec![0; width * 4];
+    rgba[column * 4..column * 4 + 4].fill(255);
+    card.materials[0].emissive_texture = Some(TextureMap {
+        image: Arc::new(ImportedImage {
+            name: "strip".into(),
+            width: width as u32,
+            height: 1,
+            rgba,
+        }),
+        tex_coord: 1,
+        uv_transform: glam::Affine2::IDENTITY,
+        wrap_u: Wrap::Clamp,
+        wrap_v: Wrap::Clamp,
+        mag_linear: linear,
+        min_linear: linear,
+        mip_linear: None,
+    });
+    for (uv, v) in card.uvs.iter_mut().zip(&card.vertices) {
+        uv.emissive = [v.position[0] + 0.5, v.position[2] + 0.5];
+    }
+    Ok(card)
+}
+
+#[test]
+fn textured_emitter_recovers_narrow_strips() -> Result<()> {
+    let bounds = Bounds {
+        centre: Vec3::ZERO,
+        half: Vec3::splat(1.6),
+    };
+    let mut worst = 0f32;
+    for (width, column, linear) in [
+        (64, 0, false),
+        (64, 14, false),
+        (64, 32, false),
+        (64, 41, false),
+        (128, 63, false),
+        (64, 21, true),
+        (128, 96, true),
+    ] {
+        let card = strip_emitter(column, width, linear)?;
+        let probe = bake(&[bounds], &[primary_input(&card)], &[])?;
+        let x0 = column as f32 / width as f32 - 0.5;
+        let x1 = x0 + 1. / width as f32;
+        // Solid angle of the strip at the origin. For interior bilinear
+        // texels use the mean over shifted rectangles (tent footprint).
+        let angle = |x: f32| 2. * (0.5 * x / (1.25 + x * x).sqrt()).atan();
+        let exact = (0..64)
+            .map(|i| {
+                let shift = if linear {
+                    ((i as f32 + 0.5) / 64. - 0.5) / width as f32
+                } else {
+                    0.
+                };
+                angle(x1 + shift) - angle(x0 + shift)
+            })
+            .sum::<f32>()
+            / 64.
+            * 1024.
+            * 0.2820948;
+        let got = probe.probes[0].sh[0][0];
+        let error = (got / exact - 1.).abs();
+        eprintln!("strip width={width} col={column} linear={linear} red={got:.5} analytic={exact:.5} relative={error:.5}");
+        worst = worst.max(error);
+    }
+    assert!(worst < 0.04, "worst strip DC error {worst}");
     Ok(())
 }

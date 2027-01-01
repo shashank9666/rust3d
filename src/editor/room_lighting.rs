@@ -257,6 +257,9 @@ impl Editor {
                 if !m.uses_blending() && Vec3::from_array(m.emissive).max_element() > 1. {
                     // Primary diffuse samples now include emitter-area sampling.
                     hash.integer(0x454d_4954_4d49_5332);
+                    if m.emissive_texture.as_ref().is_some_and(|map| map.image.width.max(map.image.height) > 1) {
+                        hash.integer(0x454d_4954_4d41_534b);
+                    }
                 }
                 // Level-zero filtering changes the derived cache only for
                 // relevant linear samplers. Retain all-nearest cache keys.

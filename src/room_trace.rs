@@ -449,7 +449,7 @@ fn surface_hit(
     bounds: Bounds,
     origin: Vec3,
     ray: Vec3,
-) -> Option<(Vec3, Vec3, Vec3, Vec3, usize)> {
+) -> Option<(Vec3, Vec3, Vec3, Vec3, (usize, Vec3))> {
     // All probe rays start inside the padded bounds. Stop each ray at its
     // own exit so a bounce beside a wall cannot see a neighboring room.
     let exit = ((bounds.half - (origin - bounds.centre) * ray.signum())
@@ -461,7 +461,7 @@ fn surface_hit(
     let (color, glow) = face.optics(bary)?;
     let normal = face.normal();
     let n = if normal.dot(ray) > 0. { -normal } else { normal };
-    Some((origin + ray * t, n, color, glow, index))
+    Some((origin + ray * t, n, color, glow, (index, bary)))
 }
 
 fn direct(bvh: &Bvh<'_>, lights: &[Light], p: Vec3, n: Vec3) -> Vec3 {
@@ -611,9 +611,9 @@ fn secondary_gather(
         let (r2, phi, seed) = local.sample(i, phase);
         let (sin, cos) = phi.sin_cos();
         let ray = (tangent * cos + bitangent * sin) * r2.sqrt() + n * (1. - r2).sqrt();
-        if let Some((q, qn, color, glow, index)) = surface_hit(bvh, bounds, origin, ray) {
+        if let Some((q, qn, color, glow, hit)) = surface_hit(bvh, bounds, origin, ray) {
             if glow != Vec3::ZERO {
-                incoming += glow * emitters.weight(bvh, index, q - origin, n, qn);
+                incoming += glow * emitters.weight(bvh, hit, q - origin, n, qn);
             }
             if color != Vec3::ZERO {
                 incoming += color * direct(bvh, lights, q, qn);
@@ -1032,7 +1032,7 @@ fn bake_impl(
             let unguided = Emitters::default();
             let secondary = if matches!(local, LocalRule::Guided) { &emitters } else { &unguided };
             let evaluate = |origin, ray, edge| {
-                let Some((p, n, color, glow, index)) = surface_hit(&bvh, bounds, origin, ray) else {
+                let Some((p, n, color, glow, hit)) = surface_hit(&bvh, bounds, origin, ray) else {
                     let air = escaped_sky(&bvh, origin, ray, sky);
                     return (air, 1., air);
                 };
@@ -1040,7 +1040,7 @@ fn bake_impl(
                 // very large rooms cannot overflow the existing cube payload.
                 let depth = (p.distance(origin) / distance_scale).clamp(0.000001, 0.999);
                 let diffuse_glow = emitters.grid_emission(
-                    &bvh, index, ray, p.distance_squared(origin), edge, glow,
+                    &bvh, hit, ray, p.distance_squared(origin), edge, glow,
                 );
                 if color == Vec3::ZERO {
                     return (glow, depth, diffuse_glow);

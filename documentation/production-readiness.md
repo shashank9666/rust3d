@@ -3225,3 +3225,48 @@ space GI or camera-specific gain was required.
 
     cargo test --locked primary_mesh_emission_is_stable_between_probe_rays -- --nocapture
     cargo test --locked offscreen_emission_survives_camera_tilt -- --ignored --nocapture
+
+### RN-02 · Textured mesh-light sampling
+
+[Emissive mask workflow reference](https://dev.epicgames.com/documentation/en-us/unreal-engine/using-the-emissive-material-input-in-unreal-engine).
+A mostly black material can have a large emitting triangle but only a
+narrow lit region. The old proposal used the same density over that
+entire triangle. The new room bake builds an equal-area hierarchy from
+filtered surface brightness and samples both the face and a patch within
+it. A small uniform sampling component preserves coverage away from bright
+patches. Primary and secondary gathers use the corresponding density when
+weighting their other rays. The hierarchy guides sampling only: a normal
+visibility query must still hit the selected face.
+
+Measured against 5789740. Each case uses a one-metre square one metre
+above a probe. Only one column of the texture emits. Metric: absolute
+relative error in the constant red diffuse SH coefficient against the
+strip solid angle. Linear-filter references integrate the tent footprint
+with 64 shifted rectangles. This is not an image-wide or UE parity score.
+
+| Texture width / column | Filter | Before | After |
+| --- | --- | ---: | ---: |
+| 64 / 0 | nearest | 62.21% | 0.98% |
+| 64 / 14 | nearest | 86.85% | 1.37% |
+| 64 / 32 | nearest | 60.51% | 0.13% |
+| 64 / 41 | nearest | 4.94% | 0.20% |
+| 128 / 63 | nearest | 25.93% | 0.82% |
+| 64 / 21 | linear | 49.80% | 2.39% |
+| 128 / 96 | linear | 70.64% | 0.47% |
+
+Mean across seven cases: 51.56% → 0.91%. The first version still
+overweighted a nearest-filter edge. At an exact patch boundary, the
+denser adjacent proposal now wins over the dark cell. A separate
+secondary gather measured 0.06882 red against a 0.06872 numerical
+reference and zero behind a solid blocker.
+
+Cloud Mesa llvmpipe Vulkan, 160×120: the fixed matte floor point stayed
+at red code 104 in the studio (64/14 nearest) and 155 outdoors (128/96
+linear) over five tilt positions each as the bright strip left the view.
+The uniform panel controls remained 91 and 162 respectively. All 20
+preview frames matched the corresponding movie samples. No P1000 timing,
+animated light updates or production city-scale validation yet.
+
+    cargo test --locked textured_
+    cargo test --locked every_mask_cell
+    cargo test --locked offscreen_emission_survives_camera_tilt -- --ignored --nocapture

@@ -1011,7 +1011,11 @@ impl Editor {
             editor.status = (false, error);
         }
         if let Err(error) = editor.load_project_settings() {
-            editor.status = (false, format!("{error:#}"));
+            // Opening for repair is still possible. Exports must not
+            // silently bake fallback defaults into a completed job.
+            let issue = format!("{error:#}");
+            editor.project_settings.load_error = Some(issue.clone());
+            editor.status = (false, issue);
         }
         if opening.is_none() {
             if let Some(i) = editor.project.actors.iter().position(|a| a.visible && a.scene.is_none()) {

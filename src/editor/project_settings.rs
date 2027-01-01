@@ -349,6 +349,7 @@ const PAGES: [PageKind; 3] = [PageKind::General, PageKind::Rendering, PageKind::
 pub(super) struct ProjectSettingsUi {
     /// Persist a failed look independently of transient editor status messages.
     pub(super) lut_error: Option<String>,
+    pub(super) load_error: Option<String>,
     saved: Defaults,
     draft: Defaults,
     /// Project root, for resolving the Color LUT file picker.
@@ -376,6 +377,7 @@ impl Editor {
     }
 
     fn apply_project_defaults(&mut self, values: Defaults) {
+        self.project_settings.load_error = None;
         let performance = &mut self.chrome.performance;
         performance.realtime = values.realtime;
         performance.temporal_aa = values.temporal_aa;

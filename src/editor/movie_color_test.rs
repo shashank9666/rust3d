@@ -131,38 +131,7 @@ fn exr_hdr_and_associated_alpha_and_sdr_mp4_match_contract() -> Result<()> {
     scene.display_grade.bloom = 0.6;
     let rendered = export_movie(&scene, &gpu, &opts, &Progress::default())?;
     let ffmpeg = std::env::var_os("RE5_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
-    let decode_exr = |p: &Path| -> Result<Vec<[f32; 4]>> {
-        let raw = Command::new(&ffmpeg)
-            .args(["-v", "error", "-i"])
-            .arg(p)
-            .args([
-                "-frames:v",
-                "1",
-                "-pix_fmt",
-                "gbrapf32le",
-                "-threads",
-                "1",
-                "-f",
-                "rawvideo",
-                "-",
-            ])
-            .output()?;
-        ensure!(
-            raw.status.success(),
-            "{}",
-            String::from_utf8_lossy(&raw.stderr)
-        );
-        let plane = (width * height) as usize;
-        ensure!(raw.stdout.len() == plane * 16, "Invalid EXR decode length");
-        let v: Vec<_> = raw
-            .stdout
-            .chunks_exact(4)
-            .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
-            .collect();
-        Ok((0..plane)
-            .map(|i| [v[plane * 2 + i], v[i], v[plane + i], v[plane * 3 + i]])
-            .collect())
-    };
+    let decode_exr = |p: &Path| decode_exr(p, [width, height]);
     for frame in 0..=1 {
         let path = rendered.join(format!("frame_{frame:04}.exr"));
         let bytes = std::fs::read(&path)?;
@@ -298,5 +267,131 @@ fn exr_hdr_and_associated_alpha_and_sdr_mp4_match_contract() -> Result<()> {
     eprintln!(
         "SDR MP4: limited-range BT.709 + sRGB, decoded mean RGB error {mae:.3}/255 against PNG"
     );
+    Ok(())
+}
+
+fn decode_exr(p: &Path, [width, height]: [u32; 2]) -> Result<Vec<[f32; 4]>> {
+    let ffmpeg = std::env::var_os("RE5_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
+    let raw = Command::new(&ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(p)
+        .args([
+            "-frames:v",
+            "1",
+            "-pix_fmt",
+            "gbrapf32le",
+            "-threads",
+            "1",
+            "-f",
+            "rawvideo",
+            "-",
+        ])
+        .output()?;
+    ensure!(
+        raw.status.success(),
+        "{}",
+        String::from_utf8_lossy(&raw.stderr)
+    );
+    let plane = (width * height) as usize;
+    ensure!(raw.stdout.len() == plane * 16, "Invalid EXR decode length");
+    let v: Vec<_> = raw
+        .stdout
+        .chunks_exact(4)
+        .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
+        .collect();
+    Ok((0..plane)
+        .map(|i| [v[plane * 2 + i], v[i], v[plane + i], v[plane * 3 + i]])
+        .collect())
+}
+
+#[test]
+#[ignore = "Headless Vulkan, FFmpeg; saved project with interleaved display and scene-linear jobs"]
+fn mixed_queue_keeps_linear_radiance_separate_from_project_grade() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let mut project = crate::project::Project::create(folder.path(), "Mixed queue")?;
+    let root = &project.root;
+    let sky = "sky.hdr";
+    std::fs::create_dir_all(root.join("Content"))?;
+    image::codecs::hdr::HdrEncoder::new(std::fs::File::create(root.join("Content").join(sky))?)
+        .encode(&vec![image::Rgb([0.125, 4., 0.25]); 128 * 64], 128, 64)?;
+    project.outdoor = true;
+    project.sequence.environment = Some(crate::environment_probe::Settings {
+        asset: sky.into(), label: "HDR test".into(), strength: 1., yaw_degrees: 0., background: true,
+    });
+    project.save()?;
+    // A constant colored display transform makes accidental omission or
+    // application to the linear EXR unambiguous even with 4:2:0 encoding.
+    crate::editor::project_settings::save_test_lut_settings(root)?;
+    std::fs::write(root.join("look.cube"), format!("LUT_3D_SIZE 2\n{}", "0.75 0.25 0.5\n".repeat(8)))?;
+    let size = [96, 64];
+    let job = |output: &str, format, beauty_mode| MrqQueueItem {
+        output: output.into(), label: output.into(), size, format, first: 0, last: 1,
+        aov: AovPasses {
+            beauty_mode, depth: false, normals: false, motion_vectors: false, ..Default::default()
+        },
+        ..Default::default()
+    };
+    let path = root.join("mixed.mrq.json");
+    let display = ExrBeauty::DisplayGraded;
+    MrqQueueFile {
+        version: 1,
+        jobs: vec![
+            job("png", ExportFormat::PngSequence, display),
+            job("linear", ExportFormat::ExrSequence, ExrBeauty::SceneLinear),
+            job("graded.mp4", ExportFormat::Mp4, display),
+            job("graded", ExportFormat::ExrSequence, display),
+        ],
+    }.save(&path)?;
+    run_headless_mrq(&path, None, false)?;
+    let queue = MrqQueueFile::load(&path)?;
+    assert!(queue.jobs.iter().all(|j| j.status == MrqJobStatus::Completed));
+    let ffmpeg = std::env::var_os("RE5_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
+    let raw = Command::new(ffmpeg).args(["-v", "error", "-i"]).arg(root.join("graded.mp4"))
+        .args(["-pix_fmt", "rgb24", "-threads", "1", "-f", "rawvideo", "-"])
+        .output()?;
+    ensure!(raw.status.success(), "{}", String::from_utf8_lossy(&raw.stderr));
+    let pixels = (size[0] * size[1]) as usize;
+    assert_eq!(raw.stdout.len(), 2 * pixels * 3);
+    for (n, rgb) in raw.stdout.chunks_exact(3 * pixels).enumerate() {
+        let name = format!("frame_{n:04}");
+        let png = image::open(root.join(format!("png/{name}.png")))?.to_rgb8();
+        let graded = decode_exr(&root.join(format!("graded/{name}.exr")), size)?;
+        let linear = decode_exr(&root.join(format!("linear/{name}.exr")), size)?;
+        let center = pixels / 2 + size[0] as usize / 2;
+        let display_rgb = &png.as_raw()[center * 3..center * 3 + 3];
+        let encoded = &rgb[center * 3..center * 3 + 3];
+        eprintln!("Mixed {n}: PNG {display_rgb:?}, MP4 {encoded:?}, display EXR {:?}, scene EXR {:?}",
+            graded[center], linear[center]);
+        for c in 0..3 {
+            assert!(display_rgb[c].abs_diff([191, 64, 128][c]) <= 1);
+            assert!(encoded[c].abs_diff(display_rgb[c]) <= 5);
+            assert!((graded[center][c] - srgb_to_linear(display_rgb[c])).abs() < 0.002);
+        }
+        assert!(linear[center][1] > 1. && linear[center][1] > 10. * linear[center][0]);
+        assert_eq!(linear[center][3], 1.);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "Headless Vulkan; a malformed settings file must not silently reset the look"]
+fn broken_saved_settings_stop_queue_before_output() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let project = crate::project::Project::create(folder.path(), "Corrupt settings")?;
+    project.save()?;
+    let root = &project.root;
+    std::fs::write(root.join("project-settings.re5.json"), "{")?;
+    let path = root.join("broken.mrq.json");
+    MrqQueueFile {
+        version: 1,
+        jobs: vec![MrqQueueItem {
+            output: "take".into(), size: [64, 48], first: 0, last: 0,
+            format: ExportFormat::PngSequence, ..Default::default()
+        }],
+    }.save(&path)?;
+    let error = run_headless_mrq(&path, None, false).unwrap_err();
+    assert!(format!("{error:#}").contains("Project Settings"));
+    assert_eq!(MrqQueueFile::load(&path)?.jobs[0].status, MrqJobStatus::Failed);
+    assert!(!root.join("take").exists());
     Ok(())
 }

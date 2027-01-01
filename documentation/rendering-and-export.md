@@ -417,12 +417,21 @@ the engine prepares the environment. Subsequent jobs in the same queue
 reuse that environment, not the previous frame's exposure or history.
 
 PNG, MP4 and **Display Graded** EXR beauty use the project Color LUT.
-If a selected cube cannot be loaded, these exports stop rather than
-publishing an ungraded image. Restore the file, or fix or clear **Color LUT**
+Custom cubes expect sRGB input and output. The display shader uses the
+piecewise sRGB transfer, including the linear segment near black. Looks
+tuned against the previous 2.2 power approximation may need review,
+particularly in the shadows. If a selected cube cannot be loaded, these
+exports stop rather than publishing an ungraded image. Restore the file, or fix or clear **Color LUT**
 in Project Settings and apply again before retrying. Scene-linear EXR
 and data-only passes do not require a display LUT. The separate resume
 checks below still apply; use a new output folder after changing inputs
 or upgrading the renderer.
+
+An absent project settings file still means defaults. A present but
+unreadable or invalid settings file blocks export, including scene-linear
+output: the engine cannot safely infer the camera and rendering defaults.
+Repair the file and reopen the project. The editor remains available for
+inspection and the original settings file is left intact.
 
 ### Resume headless PNG or EXR sequences
 

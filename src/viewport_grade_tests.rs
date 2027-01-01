@@ -91,6 +91,18 @@ fn film_curve_and_range_grades_change_rendered_pixels() -> Result<()> {
         brightness(&base),
         brightness(&graded)
     );
+    // Exercise both sides of the sRGB toe and a midtone. A pure
+    // power pair would pass the identity check but not this one.
+    let swatch = crate::lut_cube::parse_cube(&format!(
+        "LUT_3D_SIZE 2\n{}", "0.02 0.06 0.5\n".repeat(8)
+    ))?;
+    view.set_color_lut(Some(&swatch));
+    let codes = draw(&mut view, DisplayGrade::default())?;
+    let center = (output[1] / 2 * output[0] + output[0] / 2) as usize * 4;
+    eprintln!("sRGB LUT codes {:?}", &codes[center..center + 3]);
+    for (channel, code) in [5, 15, 128].into_iter().enumerate() {
+        assert!(codes[center + channel].abs_diff(code) <= 1);
+    }
     let black = crate::lut_cube::parse_cube(&format!(
         "LUT_3D_SIZE 2\n{}",
         "0 0 0\n".repeat(8)

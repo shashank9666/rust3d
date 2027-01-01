@@ -2105,6 +2105,9 @@ impl Editor {
     }
 
     fn movie_snapshot(&mut self, opts: &Options) -> Result<MovieScene> {
+        if let Some(issue) = &self.project_settings.load_error {
+            anyhow::bail!("{issue}. Repair project-settings.re5.json and reopen the project before export.");
+        }
         opts.validate_display_lut(self.project_settings.lut_error.as_deref())?;
         self.prepare_asset_modes(false);
         let physics = super::physics_inputs(&self.project, |_, a| self.meshes.get(a.asset));

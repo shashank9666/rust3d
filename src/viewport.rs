@@ -2293,12 +2293,15 @@ fn apply_grade(source: vec3<f32>, pixel: vec2<f32>) -> vec4<f32> {
     if lut_size > 0.5 && lut_mode < 0.5 {
         // A user .cube LUT grades the display-referred image: encode to sRGB,
         // sample the volume at texel centers, then decode to display-linear.
-        let encoded = pow(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+        // Use the same piecewise transfer as the sRGB output attachment.
+        // A 2.2 power approximation crushes low codes in non-identity cubes.
+        let lin = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        let encoded = select(1.055 * pow(lin, vec3<f32>(1.0 / 2.4)) - 0.055,
+            lin * 12.92, lin <= vec3<f32>(0.0031308));
         let uv = (encoded * (lut_size - 1.0) + 0.5) / lut_size;
-        rgb = pow(
-            max(textureSampleLevel(aces_lut, aces_sampler, uv, 0.).rgb, vec3<f32>(0.0)),
-            vec3<f32>(2.2),
-        );
+        let mapped = max(textureSampleLevel(aces_lut, aces_sampler, uv, 0.).rgb, vec3<f32>(0.0));
+        rgb = select(pow((mapped + 0.055) / 1.055, vec3<f32>(2.4)),
+            mapped / 12.92, mapped <= vec3<f32>(0.04045));
     } else if grade.x > 1.5 && lut_mode < 0.5 {
         rgb = aces_sdr(rgb);
     } else if grade.x > 0.5 {

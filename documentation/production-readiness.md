@@ -3017,3 +3017,29 @@ unit-tested, not validated via encoded movies or EXR pixel readback here.
 
     cargo test --locked failed_lut_only_blocks_display_outputs
     cargo test --locked -- --ignored --test-threads=1 headless_saved_look headless_resume_reuses_checkpoint headless_mrq_reports_success
+
+### RN-07 follow-up · Verify mixed deliverables and protect saved settings
+
+- [x] Decode display and linear exports from the same saved HDRI project.
+- [x] Honor the sRGB toe in .cube input and output instead of using gamma 2.2.
+- [x] Reject a corrupt project settings file before publishing any frame.
+- [ ] Verify on Windows/P1000 and on a full-duration complex sequence.
+
+On Linux software Vulkan (llvmpipe), a 96×64, two-frame headless queue
+alternated PNG, scene-linear EXR, MP4 and display-graded EXR. Against
+00edd4d the constant (0.75, 0.25, 0.5) sRGB transform changed the PNG
+center from (193, 62, 128) to (191, 64, 127); decoded MP4 changed from
+(192, 60, 127) to (190, 62, 126). Both frames agreed. Display EXR matched
+the linearized PNG within 0.002 per channel; linear EXR preserved the
+source (0.125, 4.0, 0.25, 1.0) without applying the cube. The studio
+viewport returned (5, 15, 127) for a dark (0.02, 0.06, 0.5) swatch.
+The separate 64×48 emitter test preserved the 4.0 peak and associated
+alpha and measured 3.002/255 mean absolute decoded MP4 vs PNG RGB error.
+
+A malformed settings file previously produced a completed job with
+fallback settings. That case now fails with a repair message and no
+output directory. The failure is tracked separately from the editor's
+transient status. Projects with no settings file still open normally.
+The shared render path is tested using FFmpeg and ffprobe for file checks:
+
+    cargo test --locked -- --ignored --test-threads=2 mixed_queue_keeps broken_saved_settings_stop film_curve_and_range_grades_change_rendered_pixels headless_saved_look exr_hdr_and_associated_alpha_and_sdr_mp4_match_contract

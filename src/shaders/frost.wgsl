@@ -5,7 +5,10 @@
 @group(2) @binding(2) var<uniform> film_gate: vec4f;
 
 fn frost(in: Projected) -> vec4f {
-    let alpha = textureSample(base_map, base_sampler, in.uv_base).a * material.base.a;
+    return frost_base(in, textureSample(base_map, base_sampler, in.uv_base).a * material.base.a);
+}
+
+fn frost_base(in: Projected, alpha: f32) -> vec4f {
     let mr = textureSample(mr_map, mr_sampler, in.uv_mr);
     let rough = clamp(material.params.y * mr.g, 0., 1.);
     let metal = clamp(material.params.x * mr.b, 0., 1.);
@@ -39,6 +42,12 @@ fn frost(in: Projected) -> vec4f {
     // Sorted tint + surface blending will subsequently multiply by 1-c+t.
     // Blur only the transmitted fraction, never uncovered background.
     return vec4f(sum / count, smoothstep(0.12, 0.32, rough) * t / max(1. - c + t, 1e-7));
+}
+
+@fragment
+fn msaa_glass_frost(in: Projected) -> MaskedBeauty {
+    let base = msaa_base(in.uv_base);
+    return MaskedBeauty(frost_base(in, base.color.a), base.coverage);
 }
 
 @fragment

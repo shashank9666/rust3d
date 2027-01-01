@@ -1638,7 +1638,10 @@ fn glass_through(in: Projected, metal: f32, transmission: f32) -> f32 {
 // Factor per-channel transmittance into a destination tint and scalar
 // source-over. Uncovered samples must not be tinted, including alpha BLEND.
 fn glass_tint(in: Projected) -> vec4f {
-    let rgba = textureSample(base_map, base_sampler, in.uv_base) * material.base;
+    return glass_tint_base(in, textureSample(base_map, base_sampler, in.uv_base) * material.base);
+}
+
+fn glass_tint_base(in: Projected, rgba: vec4f) -> vec4f {
     var metal = material.params.x;
     if camera.view_settings.w < 1.5 {
         metal *= textureSample(mr_map, mr_sampler, in.uv_mr).b;
@@ -2444,9 +2447,9 @@ fn sky_impl(in: SkyVarying) -> vec4<f32> {
     return exposed(sky_radiance(ray) + flash_glow + scatter);
 }
 
-// Only the depth-writing 4x beauty pipelines use this output. Intersect
-// the material's coverage with raster coverage, without blending depth or
-// running the lighting and shadow loops four times.
+// Intersect material and raster coverage. The 4x opaque pass and all
+// three transmitting passes use this same mask, without running lighting,
+// shadows or the background blur four times.
 struct MaskedBeauty {
     @location(0) color: vec4f,
     @builtin(sample_mask) coverage: u32,
@@ -2476,6 +2479,12 @@ fn msaa_base(uv: vec2f) -> MaskedBeauty {
     // Never mix in the RGB of a rejected sample. Coverage, not alpha
     // blending, now determines which depth and color samples get written.
     return MaskedBeauty(vec4f(sum / f32(countOneBits(bits)), 1.), bits);
+}
+
+@fragment
+fn msaa_glass_filter(in: Projected) -> MaskedBeauty {
+    let base = msaa_base(in.uv_base);
+    return MaskedBeauty(glass_tint_base(in, base.color), base.coverage);
 }
 
 @fragment

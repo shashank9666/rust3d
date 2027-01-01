@@ -99,3 +99,21 @@ intersecting shells and nested panes can still overlap incorrectly. Separate
 independent layers into distinct sections where possible. Transparent
 background exports cannot encode arbitrary RGB filtering in a single
 alpha channel; composite against the intended background inside Rust3D.
+
+### Masked glass edges
+
+Use **4× Hardware MSAA** for cutouts in transmitting materials in Lit
+view. Enable it separately in Movie Export. A base-color alpha cutoff
+controls which samples exist; the red transmission map still controls
+how much light passes through them. The frost, tint and surface passes
+now test the same four positions, so an opening cannot be tinted or
+blurred by a different mask. A positive cutoff uses four base-map reads
+instead of one per participating pass, with the original mip gradients.
+Lighting and the frost kernel still run once per fragment. No new
+render targets, draws or saved settings.
+
+This smooths cutouts, not all texture detail. The sample pattern assumes
+a standard rotated grid. Transparent blends without a cutoff, 1×, TAA,
+and the single-sample diagnostic views do not gain extra mask samples.
+See [Epic’s forward shading guide](https://dev.epicgames.com/documentation/en-us/unreal-engine/forward-shading-renderer-in-unreal-engine)
+for the masked-material use case. Rust3D uses an explicit coverage mask.

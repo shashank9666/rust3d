@@ -59,10 +59,15 @@ impl Programs {
                     cull,
                 )
             };
+            // Keep older live shader overrides on their paired centre-sample
+            // entries. Mixing masks between passes leaves coloured fringes.
+            let masked = msaa && source.contains("fn msaa_glass_filter(");
             let layer = |cull| Layer {
                 filter: pipeline(
                     if shadow {
                         "taa_glass_filter"
+                    } else if masked {
+                        "msaa_glass_filter"
                     } else {
                         "glass_filter"
                     },
@@ -71,6 +76,8 @@ impl Programs {
                 surface: pipeline(
                     if shadow {
                         "taa_shadow_textured"
+                    } else if masked {
+                        "msaa_textured"
                     } else {
                         "mesh_textured"
                     },
@@ -173,7 +180,8 @@ impl Frost {
             });
             [wgpu::Face::Front, wgpu::Face::Back].map(|face| viewport_msaa::scene_pipeline_targets(
                 device, &shader, &layout, &layout, "rough glass", wgpu::PrimitiveTopology::TriangleList,
-                if shadow { "taa_glass_frost" } else { "glass_frost" }, false, false, true,
+                if shadow { "taa_glass_frost" } else if msaa { "msaa_glass_frost" } else { "glass_frost" },
+                false, false, true,
                 if msaa {4} else {1}, shadow, Some(face)))
         })
     }
@@ -517,6 +525,110 @@ mod tests {
                 eprintln!("Frost {name} msaa={msaa} original/stress: {changes:?}");
                 assert!(changes[1] > 500);
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "native 4x MSAA; set RUST3D_GLASS_FIXTURES to Adobe TransmissionTest folder"]
+    fn glass_mask_motion_against_spatial_reference() -> Result<()> {
+        // Compare in scene-linear RGB. The error in consecutive differences
+        // discounts legitimate changes caused by camera movement.
+        fn linear(view: &Viewport, size: [u32; 2], scale: usize) -> Result<Vec<Vec3>> {
+            let mut bytes = vec![];
+            view.read_linear_rgba(size, &mut None, &mut bytes)?;
+            let width = size[0] as usize;
+            let mut out = vec![Vec3::ZERO; bytes.len() / (8 * scale * scale)];
+            for (i, pixel) in bytes.chunks_exact(8).enumerate() {
+                let ch = |k: usize| crate::exr::f16_to_f32(u16::from_le_bytes([pixel[k], pixel[k+1]]));
+                let dst = i / width / scale * (width / scale) + (i % width) / scale;
+                out[dst] += Vec3::new(ch(0), ch(2), ch(4)) / (scale * scale) as f32;
+            }
+            Ok(out)
+        }
+
+        let root = std::env::var_os("RUST3D_GLASS_FIXTURES").context("missing fixtures")?;
+        let state = crate::editor::tests::offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;
+        eprintln!("Glass mask: {:?}", state.adapter.get_info());
+        let mut v = Viewport::new_capture(&state);
+        anyhow::ensure!(v.hardware_msaa_supported(), "4x MSAA required");
+        v.show_grid = false;
+        v.temporal_aa = false;
+        v.screen_ambient_occlusion = false;
+        let mesh = crate::import::load(&Path::new(&root).join("TransmissionTest.gltf"))?;
+        assert!(mesh.materials.iter().any(|m| m.thin_transmission() > 0. && m.alpha_cutoff.is_some()));
+        let model = v.upload(&mesh);
+        let size = [288, 192];
+        for outdoor in [false, true] {
+            v.outdoor = outdoor;
+            let mut previous: [Vec<Vec3>; 2] = [vec![], vec![]];
+            let mut spatial = [0f64; 2];
+            let mut motion = [0f64; 2];
+            // The blue cutout is centred near (201, 96), radius ~48 px.
+            // Stay inside the silhouette throughout the pan. Whole-frame
+            // squared error also includes unrelated HDR specular highlights.
+            let interior = |i: usize| {
+                let x = (i % size[0] as usize) as i32 - 201;
+                let y = (i / size[0] as usize) as i32 - 96;
+                x*x + y*y <= 40*40
+            };
+            let mut mask = [0f64; 2];
+            let mut mask_delta = [0f64; 2];
+            for i in 0..6 {
+                let cam = OrbitCamera {
+                    target: Vec3::new(0.219, 0.235, 0.02),
+                    distance: 0.50,
+                    yaw: (i as f32 - 3.) * 0.013,
+                    pitch: 0.,
+                    roll: 0.,
+                };
+                v.msaa4 = false;
+                let big = size.map(|n| 4 * n);
+                frame(&mut v, &cam, &model, Mat4::IDENTITY, big, false)?;
+                let reference = linear(&v, big, 4)?;
+                for k in 0..2 {
+                    v.msaa4 = k == 1;
+                    let shot = frame(&mut v, &cam, &model, Mat4::IDENTITY, size, false)?;
+                    let mut error = linear(&v, size, 1)?;
+                    assert_eq!(error.len(), reference.len());
+                    for (j, (e, r)) in error.iter_mut().zip(&reference).enumerate() {
+                        *e -= *r;
+                        spatial[k] += f64::from(e.length_squared());
+                        if interior(j) {
+                            mask[k] += f64::from(e.abs().element_sum());
+                        }
+                    }
+                    for (j, (e, p)) in error.iter().zip(&previous[k]).enumerate() {
+                        let d = *e - *p;
+                        motion[k] += f64::from(d.length_squared());
+                        if interior(j) {
+                            mask_delta[k] += f64::from(d.abs().element_sum());
+                        }
+                    }
+                    previous[k] = error;
+                    if k == 1 {
+                        assert!(shot == frame(&mut v, &cam, &model, Mat4::IDENTITY, size, true)?);
+                        if i == 3 {
+                            if let Some(dir) = std::env::var_os("RUST3D_GLASS_OUT") {
+                                let path = Path::new(&dir).join(format!("mask-{outdoor}.png"));
+                                use image::ImageEncoder;
+                                image::codecs::png::PngEncoder::new(std::fs::File::create_new(path)?)
+                                    .write_image(&shot, size[0], size[1], image::ExtendedColorType::Rgba8)?;
+                            }
+                        }
+                    }
+                }
+            }
+            let n = f64::from(size[0] * size[1] * 3);
+            let rgb = spatial.map(|x| (x / (6. * n)).sqrt());
+            let delta = motion.map(|x| (x / (5. * n)).sqrt());
+            eprintln!("Mask outdoor={outdoor}, [1x, MSAA4] RMS {rgb:?}, delta RMS {delta:?}");
+            let count = (0..previous[0].len()).filter(|&j| interior(j)).count() as f64 * 3.;
+            let mae = mask.map(|x| x / (6. * count));
+            let change = mask_delta.map(|x| x / (5. * count));
+            eprintln!("Blue interior, [1x, MSAA4] MAE {mae:?}, delta MAE {change:?}");
+            assert!(rgb.iter().chain(&delta).all(|x| x.is_finite()));
+            assert!(mae[1] < mae[0] && change[1] < change[0]);
         }
         Ok(())
     }

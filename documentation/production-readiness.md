@@ -2252,3 +2252,43 @@ frames matched the single-sample movie path byte for byte. The earlier
 28 reverse-order checks stayed at zero order-sensitive pixel-frames.
 463 standard tests and seven targeted checks passed (six together,
 then the corrected fixture separately). Windows and P1000 pending.
+
+### Masked transmission at 4× MSAA | 2027-01-01
+
+- [x] Share sample coverage between background blur, tint and lit glass.
+  Previously the raster silhouette was antialiased but a cutout within
+  the triangle was all or nothing. See [cost and limits](material-texture-filtering.md#masked-glass-edges).
+- [ ] Investigate the remaining high-intensity outdoor error separately.
+  This change is not a whole-frame or general specular AA fix.
+
+Linux software Vulkan (llvmpipe, Mesa 25.0.7). On a black/white step
+behind a tinted pane, moving the cutout by quarters of one pixel gave
+linear red levels 1.000, 0.882, 0.764, 0.646, 0.527 for clear and 1.000,
+0.835, 0.671, 0.507, 0.343 for roughness 0.95. Both stay within 0.005
+of interpolating the two endpoints.
+
+Adobe TransmissionTest, six camera yaws per light setup, 288×192 versus
+1152×768 at 1× box-averaged in linear RGB (not a path tracer). Same
+camera, material and lighting; TAA and screen AO off. Compare 4× before
+(83db577 with the measurement harness) and after. Inside the blue sphere
+(radius 40 px at 201,96 to avoid the outer silhouette), mean absolute
+error and error of consecutive frame differences, lower is better:
+
+| Light | RGB before | RGB after | Motion before | Motion after |
+| --- | ---: | ---: | ---: | ---: |
+| Studio | 0.014200 | 0.011824 | 0.017308 | 0.015288 |
+| Outdoor | 0.002567 | 0.001328 | 0.002306 | 0.001176 |
+
+The original test assumption that 4× always beats 1× on whole-frame HDR
+RMS failed outdoors on **both** revisions: 1.237770 before and 1.237757
+after, versus 1.210560 at 1×. Studio RMS went 0.304592 to 0.304460.
+The test reports both global RMS values but gates the change on interior
+RGB and motion MAE against 1× and the separate quarter-step control.
+The 12 MSAA frames matched movie output exactly in SDR. FlightHelmet
+outdoor rough-glass checks and all 28 reverse-order comparisons passed.
+463 standard tests and nine targeted native checks passed across runs.
+Windows and P1000 untested.
+
+Use the same two glTF fixtures and environment variables as above:
+
+    cargo test --locked -- --ignored --nocapture --test-threads=2 glass_mask_motion_against transmission_ msaa_mask_tracks glass_shell_ rough_glass_ warm_movie_preserves_pixels_and_fresh_histories emissive_ao_and_sorted_translucency_reach_the_gpu

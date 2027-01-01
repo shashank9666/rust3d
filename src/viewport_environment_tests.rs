@@ -490,7 +490,43 @@ fn transmission_thin_pane_linear_energy() -> Result<()> {
                 assert_eq!(edge(&mut view,&variant,false)?, [a,b]);
             }
         }
-        if msaa { assert!(view.multisampled_target.is_some()); }
+        if msaa {
+            use crate::mesh::{ImportedImage, TextureMap, Wrap};
+            assert!(view.multisampled_target.is_some());
+            // Move the cutout, not the backdrop or the specular highlight.
+            // With a 90 degree FOV the right centre pixel spans x=[0,1/8].
+            view.fov_deg = 90.;
+            pane.alpha_cutoff = Some(0.5);
+            pane.base_color = [0.55, 0.75, 1., 1.];
+            pane.base_color_texture = Some(TextureMap {
+                image: std::sync::Arc::new(ImportedImage {
+                    name: "mask step".into(), width: 2, height: 1,
+                    rgba: vec![255,255,255,0, 255,255,255,255],
+                }),
+                tex_coord: 0, uv_transform: glam::Affine2::IDENTITY,
+                wrap_u: Wrap::Clamp, wrap_v: Wrap::Clamp,
+                min_linear: true, mag_linear: true, mip_linear: None,
+            });
+            for roughness in [0., 0.95] {
+                pane.roughness = roughness;
+                let mut red = [0.; 5];
+                for (step, value) in red.iter_mut().enumerate() {
+                    let mut masked = card(pane.clone());
+                    let boundary = (4 - step) as f32 / 32.;
+                    for (uv, vertex) in masked.uvs.iter_mut().zip(&masked.vertices) {
+                        uv.base = [0.5 + (vertex.position[0] - boundary) * 0.25, 0.5];
+                    }
+                    let gpu = view.upload(&masked);
+                    *value = edge(&mut view, &gpu, false)?[1];
+                }
+                eprintln!("Glass mask roughness={roughness}, red={red:?}");
+                assert!(red[0] > 0.99 && red[0] - red[4] > 0.3);
+                for (step, value) in red.iter().enumerate() {
+                    let expected = red[0] + (red[4] - red[0]) * step as f32 / 4.;
+                    assert!((value - expected).abs() < 0.005, "{red:?}");
+                }
+            }
+        }
     }
     Ok(())
 }

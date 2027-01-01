@@ -310,3 +310,27 @@ for shared Play Test input, indoor/outdoor curbs, Game Logic UI and standalone
 pause/quit. Not Windows packaging, a hardware performance test or a server.
 
     cargo test --locked --bin rust3d -- --ignored play_test_walks_curbs_but_not_jump_barriers play_test_capture_pause_and_focus_restore_authoring_safely standalone_pause_quit_closes_instead_of_opening_editor game_graph_ui_wires_and_runs_key_exit
+
+### CH-09 · Playable camera handoff (partial)
+
+Mission Setup's Cutscenes tab now edits intro/outro camera shots without
+manual JSON. An optional timed camera blend targets the controller's
+actual eye and aim after spawn corrections. It does not reposition the
+capsule or write Sequencer keys. Hard cuts remain the default. The
+standalone player and Play Test share the same transition; the headless
+runner reports the same camera path and phase. See [Play Test](play-test.md).
+
+Cloud Linux, Mesa llvmpipe Vulkan: the native editor test captured both
+tracks, enabled the blend, saved, reopened and entered Play Test without
+modifying the Main manifest. Standalone entered the blend and accepted
+Enter to skip. Unit checks cover the yaw seam, corrected eye height,
+10/30/60/120 Hz, skip and the final outro pose. The 60 Hz CLI replay
+kept the player still during a 0.25 s intro and 0.5 s handoff, measured
+the camera midpoint at tick 30, returned control at tick 45, and accepted
+movement after that. No Windows package or P1000 evidence. Character
+pose blending, arbitrary Sequencer playback, obstruction avoidance, and
+full input-capture testing across transitions remain open.
+
+    cargo test --locked intro_handoff
+    cargo test --locked --test headless_cli cli_handoff
+    cargo test --locked --bin rust3d -- --ignored --test-threads=1 mission_setup_saves_reopens_and_enters_play_test standalone_intro_blends_and_allows_skip game_graph_ui_wires_and_runs_key_exit

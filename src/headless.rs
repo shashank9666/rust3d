@@ -157,7 +157,10 @@ fn simulate(path: &Path, replay: Replay) -> Result<Value> {
         .flatten()
         .map(|e| json!({"node":e.id,"seconds":e.at,"branch":e.branch,"score":e.score}))
         .collect();
+    let player_view = player.camera();
+    let camera = run.map_or(player_view, |r| r.view_camera(player_view));
     Ok(json!({
+        "camera":{"eye":camera.eye(),"yaw_rad":camera.yaw,"pitch_rad":camera.pitch},
         "ok":ok, "mode":"headless", "hz":HZ, "ticks":ticks, "actors":project.actors.len(),
         "phase":result, "expected":replay.expect, "feet":player.feet(),
         "objective":run.map(Run::objective), "failure":run.filter(|r| r.phase == Phase::Failed).and_then(Run::failure_text),

@@ -154,6 +154,29 @@ items](game-development-readiness.md).
 
 ## Optional course and cutscenes
 
+Open **File → Mission Setup → Cutscenes** on a saved Main level.
+Set up the viewport before opening the dialog. **+ From view** copies
+that perspective eye and viewing direction into a stationary shot;
+**+ From spawn** uses the draft spawn and aim instead. Change **From**,
+**To**, **Look at** and the duration to make a moving shot. **End at view**
+copies the captured eye and aim, leaving the start intact. Keep the aim
+point more than 10 cm from the whole path. Reorder or remove shots with
+the row buttons. Each track allows up to eight shots, 0.1–15 seconds each.
+
+For a smoother start, turn on **Blend to player** after adding an intro.
+This adds 0.1–5 seconds after its last shot (initially 0.75). Only the
+camera moves, easing to the actual first-person eye and aim, including
+ground and pitch corrections. Check that the straight path is unobstructed;
+there is no camera collision sweep. This does not animate the character,
+change lenses or import Sequencer tracks. Leave the option off to keep a
+hard cut. **Save & Play** tests the saved course. Enter skips the remaining
+intro including the blend, or jumps to the final outro pose. Movement
+begins on the next gameplay tick. Restart bypasses the intro.
+
+In JSON the optional field is `intro_blend_seconds`. Omit it for a cut.
+Headless replays report the final view under `camera` (`eye`, `yaw_rad`,
+`pitch_rad`), separately from the collision controller’s `feet`.
+
 A saved project can supply a `play-course.json` beside its scene manifest. The
 file defines a title, goal center and radius, a spawn eye and aim point, and
 optional `intro` and `outro` shot lists. Each shot defines `eye_from`,

@@ -19,7 +19,7 @@ pub(crate) struct Shot {
 }
 
 impl Shot {
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         // Keep the fixed aim point outside the complete camera move segment.
         let path = self.eye_to - self.eye_from;
         let along = if path.length_squared() > 0. {
@@ -135,6 +135,9 @@ pub(crate) struct Course {
     pub footstep_gain: Option<f32>,
     #[serde(default)]
     pub intro: Vec<Shot>,
+    /// Additional time after the last intro shot. Absent preserves legacy cuts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intro_blend_seconds: Option<f32>,
     #[serde(default)]
     pub outro: Vec<Shot>,
 }
@@ -182,6 +185,8 @@ impl Course {
             "Exit center or radius is invalid; choose a radius between 0.1 and 30 m");
         ensure!([&self.intro, &self.outro].into_iter().all(|shots|
             shots.len() <= 8 && shots.iter().all(Shot::valid)), "Play course has invalid camera shots");
+        ensure!(self.intro_blend_seconds.is_none_or(|s| !self.intro.is_empty() && (0.1..=5.).contains(&s)),
+            "Blending to the player needs an intro shot and a duration of 0.1–5 seconds");
         ensure!(self.challenge.as_ref().is_none_or(|c| c.valid() && self.goal_radius <= 3.),
             "Timed missions need valid text, 2–16 steps, a valid countdown, and an exit radius of at most 3 m");
         if let Some(graph) = &self.logic {
@@ -228,7 +233,8 @@ pub(crate) struct Run {
     pub course: Course,
     pub phase: Phase,
     pub logic: logic::State,
-    time: f32,
+    // Accumulate at full precision so frame-aligned handoffs do not slip a tick.
+    time: f64,
     completed_steps: usize,
     time_left: Option<f32>,
     noise_level: f32,
@@ -250,8 +256,11 @@ impl Run {
             Phase::Outro => (&self.course.outro, Phase::Complete),
             _ => return,
         };
-        self.time += crate::gameplay::simulation_dt(dt);
-        if skip || self.time >= shots.iter().map(|shot| shot.seconds).sum::<f32>() {
+        self.time += f64::from(crate::gameplay::simulation_dt(dt));
+        let blend = if self.phase == Phase::Intro { self.course.intro_blend_seconds.unwrap_or(0.) } else { 0. };
+        let duration = shots.iter().map(|shot| f64::from(shot.seconds)).sum::<f64>() + f64::from(blend);
+        if skip || self.time + 1e-6 >= duration {
+            self.time = duration;
             self.phase = next;
         }
     }
@@ -305,7 +314,7 @@ impl Run {
         let Some(motion) = self.course.challenge.as_ref().and_then(|c| c.success_motion.as_ref())
             else { return Vec3::ZERO; };
         let t = match self.phase {
-            Phase::Outro => (self.time / motion.seconds).clamp(0., 1.),
+            Phase::Outro => (self.time as f32 / motion.seconds).clamp(0., 1.),
             Phase::Complete => 1.,
             _ => 0.,
         };
@@ -353,13 +362,39 @@ impl Run {
         }
     }
 
-    pub(crate) fn shot_camera(&self) -> Option<OrbitCamera> {
+    /// Only the view interpolates. The capsule stays at its resolved spawn;
+    /// the controller may have lifted the feet or clamped the authored pitch.
+    pub(crate) fn view_camera(&self, player: OrbitCamera) -> OrbitCamera {
+        if let (Phase::Intro, Some(seconds)) = (self.phase, self.course.intro_blend_seconds) {
+            let start = self.course.intro.iter().map(|s| f64::from(s.seconds)).sum::<f64>();
+            if self.time >= start {
+                let Some(last) = self.course.intro.last() else { return player; };
+                let from = last.sample(last.seconds);
+                let t = ((self.time - start) as f32 / seconds).clamp(0., 1.);
+                let w = t * t * (3. - 2. * t);
+                let yaw_delta = player.yaw - from.yaw;
+                let mut camera = OrbitCamera {
+                    yaw: from.yaw + yaw_delta.sin().atan2(yaw_delta.cos()) * w,
+                    pitch: from.pitch + (player.pitch - from.pitch) * w,
+                    roll: 0., distance: 1., target: Vec3::ZERO,
+                };
+                camera.target = from.eye().lerp(player.eye(), w) - camera.eye();
+                return camera;
+            }
+        }
+        self.shot_camera().unwrap_or(player)
+    }
+
+    fn shot_camera(&self) -> Option<OrbitCamera> {
         let shots = match self.phase {
             Phase::Intro => &self.course.intro,
             Phase::Outro | Phase::Complete => &self.course.outro,
             Phase::Playing | Phase::Failed => return None,
         };
-        let mut time = self.time;
+        if self.phase == Phase::Complete {
+            return shots.last().map(|shot| shot.sample(shot.seconds));
+        }
+        let mut time = self.time as f32;
         for shot in shots {
             if time < shot.seconds { return Some(shot.sample(time)); }
             time -= shot.seconds;
@@ -391,7 +426,7 @@ mod tests {
             logic: None,
             title: "Night Shift".into(), objective: "Open exit".into(), success: "Escaped".into(),
             spawn_eye: Vec3::new(0., 1.6, 3.), spawn_look_at: Vec3::new(0., 1.6, 0.),
-            goal: Vec3::new(0., 0., -10.), goal_radius: 0.8, movement: None, footstep_gain: None, intro: vec![], outro: vec![],
+            goal: Vec3::new(0., 0., -10.), goal_radius: 0.8, movement: None, footstep_gain: None, intro_blend_seconds: None, intro: vec![], outro: vec![],
             challenge: Some(Challenge {
                 seconds: 3., steps: vec![step(1.), step(-5.)], focus_height: None, exit_prompt: "Open door".into(),
                 failed: "Out of time".into(),
@@ -584,6 +619,54 @@ mod tests {
     }
 
     #[test]
+    fn intro_handoff_uses_resolved_eye_shortest_yaw_and_explicit_skip() -> Result<()> {
+        let mut course = challenge_course();
+        assert!(!serde_json::to_value(&course)?.as_object().unwrap().contains_key("intro_blend_seconds"));
+        course.intro_blend_seconds = Some(0.4);
+        assert!(course.validate().is_err());
+        let eye = Vec3::new(4., 3., -4.);
+        let aim = eye + Vec3::new(-0.02, 0., 1.);
+        course.intro.push(Shot { eye_from: eye + Vec3::X, eye_to: eye, look_at: aim, seconds: 0.2 });
+        course.spawn_eye = Vec3::new(0., 0.2, -4.);
+        course.spawn_look_at = course.spawn_eye + Vec3::new(0.02, 0., 1.);
+        for bad in [-1., 0., 0.09, 5.1, f32::NAN] {
+            course.intro_blend_seconds = Some(bad);
+            assert!(course.validate().is_err());
+        }
+        course.intro_blend_seconds = Some(0.4);
+        course.validate()?;
+        let player = crate::gameplay::PlaySession::new(course.spawn(), [], None).camera();
+        assert!(player.eye().y > 1.);
+        let mut run = Run::new(course.clone());
+        for _ in 0..2 { run.update_shot(0.1, false); }
+        assert!(run.view_camera(player).eye().distance(eye) < 1e-5);
+        for _ in 0..2 { run.update_shot(0.1, false); }
+        assert_eq!(run.phase, Phase::Intro);
+        let mid = run.view_camera(player);
+        assert!(mid.eye().distance(eye.lerp(player.eye(), 0.5)) < 1e-5);
+        assert!(mid.yaw.cos() < -0.999, "do not rotate the long way at the yaw seam");
+        run.update_shot(0., true);
+        assert_eq!(run.phase, Phase::Playing);
+        assert_eq!(run.view_camera(player), player);
+        for hz in [10, 30, 60, 120] {
+            let mut run = Run::new(course.clone());
+            for _ in 0..hz {
+                run.update_shot(1. / hz as f32, false);
+                if run.phase == Phase::Playing { break; }
+            }
+            assert_eq!(run.phase, Phase::Playing);
+            assert_eq!(run.view_camera(player), player);
+        }
+        let mut run = Run::new(course);
+        run.course.outro = run.course.intro.clone();
+        run.finish();
+        run.update_shot(0., true);
+        assert_eq!(run.phase, Phase::Complete);
+        assert!(run.view_camera(player).eye().distance(eye) < 1e-5);
+        Ok(())
+    }
+
+    #[test]
     fn course_timing_blocks_goal_before_play_and_cuts_without_blending() {
         let shot = Shot { eye_from: Vec3::new(5., 3., 4.), eye_to: Vec3::new(3., 2., 1.),
             look_at: Vec3::ZERO, seconds: 0.2 };
@@ -593,7 +676,7 @@ mod tests {
             logic: None,
             title: "Relay".into(), objective: "Reach relay".into(), success: "Online".into(),
             spawn_eye: Vec3::Y, spawn_look_at: Vec3::ZERO, goal: Vec3::ZERO, goal_radius: 1., challenge: None, movement: None, footstep_gain: None,
-            intro: vec![shot.clone(), next.clone()], outro: vec![shot],
+            intro_blend_seconds: None, intro: vec![shot.clone(), next.clone()], outro: vec![shot],
         });
         let start = run.shot_camera().unwrap().eye();
         run.update_play(Vec3::ZERO, false, false, 0., |_| true);

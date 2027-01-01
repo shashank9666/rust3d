@@ -173,3 +173,35 @@ fn cli_respects_collision_geometry_and_visibility() {
         }
     }
 }
+
+#[test]
+fn cli_handoff_keeps_input_locked_until_play_or_skip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    scene(root);
+    let mut game = mission();
+    game["intro"] =
+        json!([{"eye_from":[4,1.6,3],"eye_to":[4,1.6,3],"look_at":[4,1.6,0],"seconds":0.25}]);
+    game["intro_blend_seconds"] = json!(0.5);
+    fs::write(root.join("play-course.json"), game.to_string()).unwrap();
+    let sample = |ticks, skip| {
+        let path = root.join("input.json");
+        let script = json!({"steps":[{"ticks":ticks,"forward":1,"skip":skip}]});
+        fs::write(&path, script.to_string()).unwrap();
+        report(
+            run(&["--headless", "--replay", path.to_str().unwrap()], root),
+            0,
+        )
+    };
+    let mid = sample(30, false);
+    assert_eq!(mid["phase"], "intro");
+    assert_eq!(mid["feet"][2], 3.0);
+    assert!((mid["camera"]["eye"][0].as_f64().unwrap() - 2.).abs() < 0.001);
+    let skip = sample(1, true);
+    assert_eq!(skip["phase"], "playing");
+    let end = sample(45, false);
+    assert_eq!(end["phase"], "playing");
+    assert_eq!(end["camera"], skip["camera"]);
+    assert_eq!(end["feet"], skip["feet"]);
+    assert!(sample(48, false)["feet"][2].as_f64().unwrap() < 3.);
+}

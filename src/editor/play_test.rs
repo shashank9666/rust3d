@@ -324,7 +324,8 @@ impl Editor {
             if !play.player_active() { play.set_capture(ctx, false); }
             if play.captured { ctx.set_cursor_icon(egui::CursorIcon::None); }
 
-            let view = play.course.as_ref().and_then(Run::shot_camera).unwrap_or_else(|| play.session.camera());
+            let player = play.session.camera();
+            let view = play.course.as_ref().map_or(player, |run| run.view_camera(player));
             let grade = self.display_grade();
             let exposure = self.viewport_exposure_ev();
             let room = self.active_room_lighting();
@@ -462,7 +463,7 @@ fn play_test_capture_pause_and_focus_restore_authoring_safely() -> anyhow::Resul
         goal: Vec3::new(0., 0., -20.), goal_radius: 0.7,
         challenge: Some(Challenge { seconds: 14., steps: vec![step(0.), step(-10.)],
             failed: "Time ran out".into(), exit_prompt: "Exit".into(), focus_height: None, noise: None, success_motion: None }),
-        movement: None, footstep_gain: None, intro: vec![], outro: vec![],
+        movement: None, footstep_gain: None, intro_blend_seconds: None, intro: vec![], outro: vec![],
     };
     std::fs::write(project.root.join(Course::FILE), serde_json::to_vec_pretty(&course)?)?;
     let mut app = Editor::from_project(Viewport::new(&state), project)?;
@@ -609,7 +610,7 @@ fn relay_course_plays_intro_jumps_barrier_and_reaches_outro() -> anyhow::Result<
         movement: None,
         footstep_gain: None,
         goal_radius: 0.75,
-        intro: vec![
+        intro_blend_seconds: None, intro: vec![
             shot(Vec3::new(8.,5.,7.), Vec3::new(5.,3.8,4.), Vec3::new(0.,1.,-7.), 1.4),
             shot(Vec3::new(-2.5,1.8,4.), Vec3::new(-0.7,1.55,2.8), Vec3::new(0.,1.6,-8.), 0.85),
         ],

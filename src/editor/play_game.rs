@@ -106,3 +106,51 @@ fn standalone_pause_quit_closes_instead_of_opening_editor() -> Result<()> {
     assert!(game.editor.play_test.is_none());
     Ok(())
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "native GPU; same saved course and handoff in the standalone player"]
+fn standalone_intro_blends_and_allows_skip() -> Result<()> {
+    use crate::game_course::Phase;
+    use eframe::egui::{self, Event, Key, Modifiers, Pos2, Rect, Vec2};
+    let root = tempfile::tempdir()?;
+    Project::open(root.path())?.save()?;
+    std::fs::write(root.path().join("play-course.json"), br#"{
+        "title":"Handoff","objective":"Find exit","success":"Escaped",
+        "spawn_eye":[0,1.6,3],"spawn_look_at":[0,1.6,0],
+        "goal":[0,0,-8],"goal_radius":0.5,
+        "intro":[{"eye_from":[3,1.6,3],"eye_to":[3,1.6,3],"look_at":[3,1.6,0],"seconds":0.1}],
+        "intro_blend_seconds":0.4
+    }"#)?;
+    let gpu = crate::editor::tests::offscreen_gpu()?;
+    let mut game = StandaloneGame::open(&gpu, root.path())?;
+    game.editor.chrome.performance.override_percent = Some(25);
+    game.editor.chrome.performance.shadow_tier = 0;
+    let ctx = egui::Context::default();
+    super::theme(&ctx);
+    let draw = |game: &mut StandaloneGame, events| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640., 400.))),
+            predicted_dt: 0.05, events, ..Default::default()
+        }, |ctx| game.editor.draw_play_session(ctx, true));
+    };
+    let mut saw_blend = false;
+    for _ in 0..40 {
+        draw(&mut game, vec![]);
+        let run = game.editor.graph_test_run();
+        let x = run.view_camera(run.course.spawn()).eye().x;
+        if (0.2..2.8).contains(&x) {
+            assert_eq!(run.phase, Phase::Intro);
+            saw_blend = true;
+            break;
+        }
+    }
+    assert!(saw_blend);
+    draw(&mut game, vec![Event::Key {
+        key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+    }]);
+    let run = game.editor.graph_test_run();
+    assert_eq!(run.phase, Phase::Playing);
+    assert_eq!(run.view_camera(run.course.spawn()), run.course.spawn());
+    Ok(())
+}

@@ -9,8 +9,12 @@ use anyhow::{ensure, Result};
 #[path = "game_logic_ui.rs"]
 mod game_logic_ui;
 
+#[path = "game_cutscenes_ui.rs"]
+mod game_cutscenes_ui;
+
 pub(super) struct MissionSetup {
     graph: game_logic_ui::GraphUi,
+    show_shots: bool,
     confirm_cancel: bool,
     root: std::path::PathBuf,
     original: Option<Course>,
@@ -57,7 +61,7 @@ fn starting_course(view: Option<(Vec3, Vec3)>) -> Course {
         challenge: None,
         movement: None,
         footstep_gain: None,
-        intro: Vec::new(),
+        intro_blend_seconds: None, intro: Vec::new(),
         outro: Vec::new(),
     }
 }
@@ -94,7 +98,7 @@ impl Editor {
                 saved_selected_actor(&self.project, selection)
             };
             let draft = original.clone().unwrap_or_else(|| starting_course(viewport));
-            Ok(MissionSetup { root, original, draft, graph: Default::default(), confirm_cancel: false, inactive_challenge: None,
+            Ok(MissionSetup { root, original, draft, graph: Default::default(), show_shots: false, confirm_cancel: false, inactive_challenge: None,
                 viewport, selected, error: None })
         })();
         match result {
@@ -115,6 +119,7 @@ impl Editor {
     pub(super) fn open_game_logic(&mut self) {
         self.open_mission_setup();
         if let Some(setup) = &mut self.mission_setup {
+            setup.show_shots = false;
             setup.graph.open = true;
             // A new game starts at walk height, not the elevated orbit camera.
             if setup.original.is_none() {
@@ -134,10 +139,16 @@ impl Editor {
             ui.horizontal_wrapped(|ui| {
                 ui.heading("Game");
                 ui.separator();
-                if ui.selectable_label(!setup.graph.open, "Mission").clicked() { setup.graph.open = false; }
+                if ui.selectable_label(!setup.graph.open && !setup.show_shots, "Mission").clicked() {
+                    setup.graph.open = false;
+                    setup.show_shots = false;
+                }
+                let shots = ui.selectable_label(setup.show_shots, "Cutscenes");
+                note_test_control(ui, "cutscenes-tab", &shots);
+                if shots.clicked() { setup.graph.open = false; setup.show_shots = true; }
                 let tab = ui.selectable_label(setup.graph.open, "Game Logic");
                 note_test_control(ui, "logic-tab", &tab);
-                if tab.clicked() { setup.graph.open = true; }
+                if tab.clicked() { setup.graph.open = true; setup.show_shots = false; }
                 ui.separator();
                 ui.small("Main  /  play-course.json");
             });
@@ -152,15 +163,18 @@ impl Editor {
                 if previous.is_some_and(|old| old != setup.draft.logic) { setup.error = None; }
             } else {
                 egui::ScrollArea::vertical()
-                    .id_salt("mission-fields")
+                    .id_salt(("mission-fields", setup.show_shots))
                     .max_height((ctx.screen_rect().height() - 196.).clamp(140., 570.))
                     .auto_shrink([false, true])
-                    .show(ui, |ui| mission_fields(ui, &mut setup));
+                    .show(ui, |ui| {
+                        if setup.show_shots { game_cutscenes_ui::draw(ui, &mut setup); }
+                        else { mission_fields(ui, &mut setup); }
+                    });
             }
             ui.separator();
             if setup.confirm_cancel {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Discard unsaved game logic?");
+                    ui.label("Discard unsaved game changes?");
                     if ui.button("Discard changes").clicked() { action = Some(FormAction::Cancel); }
                     if ui.button("Keep editing").clicked() { setup.confirm_cancel = false; }
                 });
@@ -168,7 +182,12 @@ impl Editor {
             }
             ui.horizontal_wrapped(|ui| {
                 if mission_button(ui, "cancel", "Cancel", true).clicked() {
-                    if setup.draft.logic.as_ref() != setup.original.as_ref().and_then(|c|c.logic.as_ref()) {
+                    let original = setup.original.as_ref();
+                    let shots_changed = original.map_or(
+                        !setup.draft.intro.is_empty() || !setup.draft.outro.is_empty(),
+                        |c| c.intro != setup.draft.intro || c.outro != setup.draft.outro
+                            || c.intro_blend_seconds != setup.draft.intro_blend_seconds);
+                    if shots_changed || setup.draft.logic.as_ref() != original.and_then(|c| c.logic.as_ref()) {
                         setup.confirm_cancel = true;
                     } else {
                         action = Some(FormAction::Cancel);
@@ -458,11 +477,18 @@ mod tests {
                 exposure_seconds: 2., recovery_per_second: 0.5, failure: "Heard you".into(),
             });
         }
+        action(&mut app, "cutscenes-tab");
+        action(&mut app, "add-intro");
+        action(&mut app, "blend-intro");
+        action(&mut app, "add-outro");
         action(&mut app, "save");
         assert!(app.mission_setup.is_none());
         assert!(app.play_test.is_none());
         let saved = Course::load(&root)?.unwrap();
         assert_eq!(saved.title, "Real save click");
+        assert_eq!(saved.intro[0].eye_from, view.0);
+        assert_eq!(saved.outro[0].look_at, view.1);
+        assert_eq!(saved.intro_blend_seconds, Some(0.75));
         assert_eq!(saved.goal, Vec3::new(1., 0., -3.));
         assert_eq!(saved.goal_radius, 1.25);
         assert_eq!(saved.challenge.as_ref().unwrap().focus_height, Some(1.6));
@@ -474,6 +500,9 @@ mod tests {
         assert!(app.play_test.is_some());
         let reopened = Course::load(&root)?.unwrap();
         assert_eq!(reopened.success, "Reopened and edited");
+        assert_eq!(reopened.intro, saved.intro);
+        assert_eq!(reopened.outro, saved.outro);
+        assert_eq!(reopened.intro_blend_seconds, saved.intro_blend_seconds);
         assert_eq!(reopened.footstep_gain, Some(0.6));
         assert_eq!(reopened.movement.unwrap().walk_mps, 1.65);
         assert_eq!(reopened.challenge.as_ref().unwrap().focus_height, Some(1.6));

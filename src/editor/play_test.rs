@@ -740,3 +740,74 @@ mod outdoor_play_record;
 #[cfg(test)]
 #[path = "horror_play_record.rs"]
 mod horror_play_record;
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a wgpu adapter; walks saved courses through Play Test"]
+fn play_test_walks_curbs_but_not_jump_barriers() -> anyhow::Result<()> {
+    use crate::project::{Builtin, Starter};
+    let state = super::tests::offscreen_gpu()?;
+    eprintln!("Curb traversal adapter: {:?}", state.adapter.get_info());
+    let dir = tempfile::tempdir()?;
+    for outdoor in [false, true] {
+        let mut project = if outdoor {
+            Project::create_with_starter(dir.path(), "Trail", Starter::Outdoor)?
+        } else {
+            play_course_fixture::stage_relay_level(dir.path())?
+        };
+        let id = if outdoor {
+            let stage = project.assets.iter().position(|a| a.builtin == Some(Builtin::Stage)).unwrap();
+            project.place(stage)?
+        } else {
+            project.actors.iter().position(|a| a.name.contains("Jump interlock")).unwrap()
+        };
+        let floor = project.physics_landscape().map_or(0., |(_, ground, terrain)| {
+            ground.height(terrain, 0., -1.).unwrap()
+        });
+        let (min, max) = project.assets[project.actors[id].asset].mesh.bounds().unwrap();
+        for height in [0.15, 0.40] {
+            let actor = &mut project.actors[id];
+            actor.physics = Some(crate::physics::PhysicsSettings {
+                collider: crate::physics::ColliderShape::Box, ..Default::default()
+            });
+            actor.scale = 1.;
+            actor.scale_axes = Vec3::new(3., height, 2.) / (max - min);
+            actor.position = Vec3::new(0., floor + height, -1.)
+                - Vec3::new((min.x + max.x) * 0.5, max.y, max.z) * actor.scale_axes;
+            project.save()?;
+            let reopened = Project::open_existing(&project.root)?;
+            let mut app = Editor::from_project(Viewport::new(&state), reopened)?;
+            app.chrome.performance.override_percent = Some(25);
+            app.chrome.performance.shadow_tier = 0;
+            app.camera = OrbitCamera {
+                target: Vec3::new(0., floor + 1.7, -1.), yaw: 0., pitch: 0., roll: 0., distance: 1.,
+            };
+            app.start_play_test();
+            let ctx = egui::Context::default();
+            theme(&ctx);
+            for frame in 0..42 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 450.))),
+                    time: Some(frame as f64 / 60.), focused: true, ..Default::default()
+                };
+                if frame == 3 {
+                    input.events.push(egui::Event::Key {
+                        key: Key::W, physical_key: None, pressed: true, repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let _ = ctx.run(input, |ctx| app.draw(ctx));
+            }
+            let feet = app.play_test.as_ref().unwrap().session.feet();
+            eprintln!("outdoor={outdoor} rise={height} floor={floor} feet={feet:?}");
+            if height < 0.2 {
+                assert!(feet.z < -1.2 && (feet.y - floor - height).abs() < 0.025);
+            } else {
+                assert!((-0.8..-0.6).contains(&feet.z));
+            }
+            app.stop_play_test(&ctx);
+            assert_eq!(app.project.actors[id].position, project.actors[id].position);
+        }
+    }
+    Ok(())
+}

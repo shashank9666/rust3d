@@ -23,6 +23,12 @@ const JUMP_BUFFER_SECONDS: f32 = 0.12;
 const EYE_HEIGHT: f32 = 1.6;
 const HALF_HEIGHT: f32 = 0.85;
 const RADIUS: f32 = 0.28;
+// Explicitly preserve Rapier's 1% separation for the 1.7 m capsule.
+const SKIN: f32 = 2. * HALF_HEIGHT * 0.01;
+const CURB_LIMIT: f32 = 0.19;
+// A 15 cm lip hits the rounded bottom at about 60 degrees. Never
+// relax the normal limit for a vertical face or the side of a ramp.
+const LIP_ANGLE: f32 = 70_f32.to_radians();
 const GRAVITY: f32 = 9.81;
 
 pub(crate) fn valid_pace(walk_mps: f32, sprint_mps: f32) -> bool {
@@ -175,7 +181,10 @@ impl PlaySession {
             walk_mps: WALK_SPEED, sprint_mps: SPRINT_SPEED, ground_speed: 0., step_contact: None,
             sway: CameraSway::default(),
             grounded: false, accumulator: 0., jump_buffer: 0.,
-            controller: KinematicCharacterController::default(),
+            controller: KinematicCharacterController {
+                offset: rapier3d::control::CharacterLength::Absolute(SKIN),
+                ..Default::default()
+            },
             capsule: Capsule::new_y(HALF_HEIGHT - RADIUS, RADIUS),
             bodies: RigidBodySet::new(), colliders, queries,
         };
@@ -270,6 +279,20 @@ impl PlaySession {
         self.sway.reset();
     }
 
+    // On a square curb the *capsule* hits a rounded contact normal before
+    // reaching the flat tread. A normal alone cannot distinguish that edge
+    // from a steep hillside. Only retry the sweep for a low, level box top.
+    fn low_tread(&self, handle: ColliderHandle) -> bool {
+        let collider = &self.colliders[handle];
+        let Some(shape) = collider.shape().as_cuboid() else { return false; };
+        let up = collider.rotation().inverse_transform_vector(&Vector::y());
+        let half = shape.half_extents;
+        let top = collider.translation().y + half.y;
+        let rise = top - (self.position.y - SKIN);
+        up.y.abs() > 0.999999 && half.x.min(half.z) >= 0.10
+            && (0.0..=CURB_LIMIT).contains(&rise)
+    }
+
     pub(crate) fn tick(&mut self, dt: f32, right: f32, forward: f32, look: glam::Vec2, jump: bool, sprint: bool) {
         self.step_contact = None;
         if look.is_finite() {
@@ -309,18 +332,60 @@ impl PlaySession {
             let motion = (self.planar_velocity + Vec3::Y * self.velocity_y) * STEP;
             let mut planar_velocity = self.planar_velocity;
             let mut hit_ceiling = false;
-            let result = self.controller.move_shape(
+            let min_up = self.controller.max_slope_climb_angle.cos();
+            let lip_up = LIP_ANGLE.cos();
+            let mut edge = None;
+            let mut stop = None;
+            let pose = Isometry::translation(offset.x, offset.y, offset.z);
+            let desired_motion = Vector::new(motion.x, motion.y, motion.z);
+            let mut result = self.controller.move_shape(
                 STEP, &self.bodies, &self.colliders, &self.queries, &self.capsule,
-                &Isometry::translation(offset.x, offset.y, offset.z),
-                Vector::new(motion.x, motion.y, motion.z), QueryFilter::default(), |collision| {
+                &pose, desired_motion, QueryFilter::default(), |collision| {
                     let normal = collision.hit.normal1;
                     hit_ceiling |= normal.y < -0.15;
-                    if normal.y.abs() < 0.70 {
+                    if was_grounded && (lip_up..min_up).contains(&normal.y) {
+                        edge = Some(collision.handle);
+                    }
+                    if normal.y.abs() < min_up {
                         let flat = Vec3::new(normal.x, 0., normal.z).normalize_or_zero();
-                        planar_velocity -= flat * planar_velocity.dot(flat).min(0.);
+                        let into = planar_velocity.dot(flat).min(0.);
+                        planar_velocity -= flat * into;
+                        if was_grounded && into < 0. && planar_velocity.length_squared() < 0.0001 {
+                            stop.get_or_insert(collision.translation_applied);
+                        }
                     }
                 },
             );
+            // Iterative collision nudges can slowly lift a capsule pushing
+            // straight into a steep face. Keep travel up to contact, without
+            // taking away wall slides, falling or the jump impulse.
+            if let Some(at_wall) = stop {
+                if result.translation.y > at_wall.y && result.grounded {
+                    result.translation = at_wall;
+                }
+            }
+            if let Some(handle) = edge.filter(|&h| self.low_tread(h)) {
+                // Follow the rounded foot over the lip for one fixed tick,
+                // rather than teleporting up. Sweep the full capsule and
+                // discard this retry if it would climb any other surface.
+                let climb = KinematicCharacterController {
+                    max_slope_climb_angle: LIP_ANGLE,
+                    min_slope_slide_angle: LIP_ANGLE,
+                    ..self.controller
+                };
+                let mut blocked = false;
+                let retry = climb.move_shape(
+                    STEP, &self.bodies, &self.colliders, &self.queries, &self.capsule,
+                    &pose, desired_motion, QueryFilter::default(), |collision| {
+                        let y = collision.hit.normal1.y;
+                        blocked |= y < lip_up || (collision.handle != handle && y < min_up);
+                    },
+                );
+                if !blocked && retry.grounded && retry.translation.y >= result.translation.y {
+                    result = retry;
+                    planar_velocity = self.planar_velocity;
+                }
+            }
             self.planar_velocity = planar_velocity;
             let moved = result.translation;
             self.position += Vec3::new(moved.x, moved.y, moved.z);
@@ -361,6 +426,103 @@ mod tests {
         assert!(player.set_pace(1.65, 4.));
         player.set_camera_sway(true);
         player
+    }
+
+    fn obstacle(height: f32, degrees: f32) -> crate::physics::Body {
+        crate::physics::Body {
+            transform: Mat4::from_rotation_translation(
+                glam::Quat::from_rotation_x(degrees.to_radians()), Vec3::new(0., height, -1.)),
+            bounds_min: Vec3::new(-2., -0.4, -8.),
+            bounds_max: Vec3::new(2., 0., 0.),
+            settings: crate::physics::PhysicsSettings {
+                collider: crate::physics::ColliderShape::Box, ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn walkable_curbs_and_slopes_keep_contact_without_jumps() {
+        for (height, angle) in [(0.15, 0.), (0., 25.)] {
+            let make = || authored_session(vec![obstacle(height, angle)]);
+            let mut player = make();
+            let mut slow = make();
+            let mut peak = 0f32;
+            for tick in 0..216 {
+                let before = player.feet();
+                player.tick(STEP, 0., 1., glam::Vec2::ZERO, false, false);
+                if tick > 15 {
+                    assert!(player.grounded, "lost ground at {tick}: {:?}", player.feet());
+                    let rise = player.feet().y - before.y;
+                    assert!(rise >= -0.001, "dip at {tick}: {rise}");
+                    peak = peak.max(rise);
+                }
+                if tick == 209 {
+                    eprintln!("1.75s rise={height} angle={angle} feet={:?}", player.feet());
+                }
+                if tick % 12 == 11 {
+                    slow.tick(0.1, 0., 1., glam::Vec2::ZERO, false, false);
+                    assert!(slow.feet().distance(player.feet()) < 0.0001);
+                }
+            }
+            let feet = player.feet();
+            eprintln!("height={height} slope={angle} feet={feet:?} peak={peak}");
+            assert!(feet.z < -2.0 && peak < 0.02);
+            let expected = height + (-feet.z - 1.) * angle.to_radians().tan();
+            assert!((feet.y - expected).abs() < 0.06);
+        }
+    }
+
+    #[test]
+    fn high_barrier_and_steep_incline_stay_blocked() {
+        for (height, angle) in [(0.22, 0.), (0.4, 0.), (0., 55.)] {
+            let mut player = authored_session(vec![obstacle(height, angle)]);
+            let mut max_y = 0f32;
+            let mut min_y = f32::MAX;
+            for tick in 0..240 {
+                player.tick(STEP, 0., 1., glam::Vec2::ZERO, false, true);
+                if tick > 90 {
+                    max_y = max_y.max(player.feet().y);
+                    min_y = min_y.min(player.feet().y);
+                    assert!(player.take_step_contact().is_none());
+                }
+            }
+            eprintln!("blocked height={height} slope={angle} feet={:?} range={}", player.feet(), max_y-min_y);
+            assert!(player.feet().z > -1. && max_y < 0.04 && max_y - min_y < 0.002);
+        }
+    }
+
+    #[test]
+    fn successive_steps_require_headroom_and_preserve_wall_sliding() {
+        let mut stairs = vec![];
+        for i in 0..3 {
+            let mut step = obstacle(0.15 * (i + 1) as f32, 0.);
+            step.transform.w_axis.z -= 0.4 * i as f32;
+            stairs.push(step);
+        }
+        let mut player = authored_session(stairs.clone());
+        for _ in 0..240 {
+            player.tick(STEP, 0., 1., glam::Vec2::ZERO, false, false);
+            assert!(player.grounded);
+        }
+        let feet = player.feet();
+        assert!(feet.z < -2. && (feet.y - 0.45).abs() < 0.025, "{feet:?}");
+
+        // Enough space to walk underneath, but not to climb the curb.
+        let mut roof = obstacle(2.2, 0.);
+        roof.transform.w_axis.z = 0.5;
+        stairs.push(roof);
+        let mut confined = authored_session(stairs);
+        for _ in 0..180 {
+            confined.tick(STEP, 0., 1., glam::Vec2::ZERO, false, false);
+            assert!(confined.feet().y + 2. * HALF_HEIGHT <= 1.8);
+        }
+        assert!(confined.feet().z > -1.);
+
+        let mut slide = authored_session(vec![obstacle(0.4, 0.)]);
+        for _ in 0..120 {
+            slide.tick(STEP, 0.65, 1., glam::Vec2::ZERO, false, false);
+        }
+        assert!(slide.feet().x > 0.8 && slide.feet().z > -0.75);
     }
 
     fn eye_offset(player: &PlaySession) -> Vec3 {

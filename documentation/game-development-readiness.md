@@ -54,7 +54,7 @@
 - [x] **PH-02** Landscape collision matches authored terrain heights and holes, including translated/scaled/yawed terrain and below-zero valleys.
 - [ ] **PH-03** Authored collision layers and masks. Separate player, triggers, props and query-only geometry; verify no unintended contacts.
 - [ ] **PH-04** Practical static mesh collision. Import a doorway/stairs mesh; generated triangles or proxy hulls preserve an opening and can be visualized/edit-corrected.
-- [ ] **PH-05** Grounded stairs and slopes. Ascend a 15 cm step and approved slope; reject a too-high step and steep slope without repeated micro-jumps.
+- [x] **PH-05** Grounded stairs and slopes. Ascend a 15 cm step and approved slope; reject a too-high step and steep slope without repeated micro-jumps.
 - [ ] **PH-06** Runtime rigid bodies. Push a crate that collides with the scene, settles, and resets; collision/audio hooks cannot overwrite the authored transform.
 - [ ] **PH-07** Moving/rotating platforms. Carry a standing player and launch with platform momentum; no accumulating drift or ghost collision.
 - [ ] **PH-08** Physics trigger events. Enter, stay, and exit overlap volumes without blocking movement; teleport and deletion produce recoverable exit state.
@@ -246,3 +246,42 @@ Standard tests cover the locked branch, restart, cycle and invalid-edge
 rejection, zone entry, timer, score, failure and old courses. GP-09 does
 not include actor binding, a physical key/door, saved checkpoints, or
 proof that authored game logic can always be won.
+
+### PH-05 · First-person curb and incline contact
+
+The lower hemisphere of the capsule can hit a level step at a steep
+normal. Previously the controller stripped forward velocity every tick
+as if the player had walked into a wall. For a grounded player at a low,
+upright static box, retry at most one full capsule sweep with a relaxed
+angle on that lip alone. The candidate must stay grounded and clear
+other steep contacts and overhead blockers. Limit the retry to an
+estimated rise of 19 cm and box spans of at least 20 cm on both
+horizontal axes. A head-on stop now discards upward solver nudges past
+the blocking contact. Reference for distinguishing slopes from steps:
+[Epic Walkable Slope](https://dev.epicgames.com/documentation/unreal-engine/walkable-slope-in-unreal-engine).
+
+Linux cloud checks, in metres, Y up:
+
+    cargo test --locked gameplay:: -- --nocapture
+    cargo test --locked -- --ignored --nocapture play_test_walks_curbs play_test_capture_pause
+
+- Forward walk at 1.65 m/s, 15 cm box starting 1 m ahead: after 210
+  fixed ticks (1.75 s), forward progress went from 0.871 m at 6411714
+  to 2.646 m. Peak upward increment 6.51 mm or less, with no lost
+  support after startup. Walking up a 25 degree ramp still covered
+  2.457 m horizontally. Positions matched to 0.1 mm at 10 and 120 Hz
+  input updates over 1.8 s. Simulation ran at 120 Hz in both cases.
+- Three 15 cm rises at 40 cm spacing passed. A low ceiling blocked
+  ascent; diagonal travel along a wall remained possible. Holding
+  sprint head-on at 22 and 40 cm barriers and a 55 degree ramp produced
+  no step cues and under 2 mm vertical variation over the final 149 ticks.
+- Offscreen Play Test on Mesa llvmpipe Vulkan: reopened both the Relay
+  level and Outdoor starter with a resized existing obstacle. W input
+  crossed a 15 cm static box and stopped at the 40 cm version in both.
+  This checks simulated input and resulting positions, not render speed.
+  Pause, capture and return to authoring also passed.
+
+This is capsule traversal, not animated shoe placement (CH-02 remains
+open), arbitrary triangle stairs, a broad slope sweep or dynamic
+platform support. Skin clearance, approach direction and uneven terrain
+can change the effective rise. No Windows or P1000 result yet.

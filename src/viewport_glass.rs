@@ -674,12 +674,19 @@ mod tests {
         check_highlights(HighlightBaseline::FixedView)
     }
 
+    #[test]
+    #[ignore = "native 4x MSAA; requires RUST3D_GLASS_FIXTURES"]
+    fn mapped_highlights_in_motion() -> Result<()> {
+        check_highlights(HighlightBaseline::NoMappedSlopes)
+    }
+
     #[derive(Clone, Copy)]
     enum HighlightBaseline {
         NoCurvature,
         Centre,
         FourSites,
         FixedView,
+        NoMappedSlopes,
     }
 
     fn check_highlights(baseline: HighlightBaseline) -> Result<()> {
@@ -693,6 +700,7 @@ mod tests {
         let (tag, switch) = match baseline {
             HighlightBaseline::NoCurvature => ("glint", "CURVATURE_AA"),
             HighlightBaseline::Centre => ("msaa", "SAMPLE_GLINTS"),
+            HighlightBaseline::NoMappedSlopes => ("mapped", "RESOLVED_NORMAL_SLOPES"),
             HighlightBaseline::FixedView => ("view", "VIEW_GLINT_FOOTPRINT"),
             HighlightBaseline::FourSites => ("narrow", "RESOLVE_NARROW_GLINTS"),
         };
@@ -712,13 +720,23 @@ mod tests {
         });
         let size = [288, 192];
         let big = size.map(|n| 4 * n);
-        for (name, outdoor) in [
+        let mut cases = vec![
             ("TransmissionTest", true),
             ("TransmissionTest", false),
             ("FlightHelmet", true),
-        ] {
+        ];
+        let bottle = std::env::var_os("RUST3D_GLINT_BOTTLE");
+        if matches!(baseline, HighlightBaseline::NoMappedSlopes) && bottle.is_some() {
+            cases.push(("WaterBottle", true));
+        }
+        for (name, outdoor) in cases {
             let helmet = name == "FlightHelmet";
-            let mesh = crate::import::load(&Path::new(&root).join(format!("{name}.gltf")))?;
+            let path = if name == "WaterBottle" {
+                Path::new(bottle.as_ref().context("missing WaterBottle")?).to_owned()
+            } else {
+                Path::new(&root).join(format!("{name}.gltf"))
+            };
+            let mesh = crate::import::load(&path)?;
             let model = after.upload(&mesh);
             for v in [&mut before, &mut after] {
                 v.outdoor = outdoor;
@@ -733,7 +751,9 @@ mod tests {
             let mut peaks = [0f32; 3];
             for i in 0..6 {
                 let camera = OrbitCamera {
-                    target: if helmet {
+                    target: if name == "WaterBottle" {
+                        Vec3::ZERO
+                    } else if helmet {
                         Vec3::new(0., 0.562, 0.12)
                     } else {
                         Vec3::new(0.219, 0.235, 0.02)
@@ -782,7 +802,12 @@ mod tests {
             assert!(rgb.iter().chain(&delta).all(|x| x.is_finite()));
             // Do not pass by simply suppressing illumination. Only demand
             // a large win on the known under-sampled polished surfaces.
-            if matches!(baseline, HighlightBaseline::FourSites | HighlightBaseline::FixedView) {
+            if matches!(baseline, HighlightBaseline::NoMappedSlopes) {
+                assert!((energy[1] / energy[0] - 1.).abs() < 0.01);
+                let limit = if helmet { 0.995 } else { 1.01 };
+                assert!(rgb[1] <= limit * rgb[0] && delta[1] <= limit * delta[0]);
+                assert!((peaks[1] - peaks[2]).abs() <= (peaks[0] - peaks[2]).abs() + 0.01 * peaks[2]);
+            } else if matches!(baseline, HighlightBaseline::FourSites | HighlightBaseline::FixedView) {
                 assert!((energy[1] / energy[0] - 1.).abs() < 0.01);
                 if !helmet && matches!(baseline, HighlightBaseline::FixedView) {
                     // Check the brightest channel before tone mapping. RMS

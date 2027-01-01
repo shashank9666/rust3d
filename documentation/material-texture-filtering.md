@@ -226,3 +226,20 @@ exposure adjustment or extra texture reads are needed. The new math
 costs two ray derivatives per textured MSAA fragment and extra vector
 arithmetic on qualifying highlights. It does not integrate the light's
 direction change near a local emitter or solve reflected HDRI detail.
+
+### Resolved normal-map slopes
+
+The 4× textured pass estimates the variation still visible between
+neighboring tangent-space normal samples, before transforming them into
+the mesh frame. The estimate is the sum of the squared screen derivatives
+of scaled tangent XY divided by 12. It is capped at 0.0025 (0.05 RMS
+slope) to limit softening at abrupt transitions. Only the positive
+remainder above the existing lost-length estimate contributes to the
+direct base lobe. This is a conservative heuristic, not an exact
+reconstruction of microscopic surface normals.
+
+The clearcoat, environment lookup, 1× path and authored material values
+are unchanged. This adds derivative arithmetic but no texture reads or
+new render targets. It cannot recover variation that leaves nearly
+identical samples on adjacent pixels. High-resolution comparison is
+still needed for isolated glints.

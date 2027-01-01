@@ -1807,6 +1807,9 @@ fn mesh_textured_unlit(in: Projected) -> @location(0) vec4<f32> {
     return material_output(select_color(color.rgb * in.color, in.selection), color.a);
 }
 
+const RESOLVED_NORMAL_SLOPES = true;
+var<private> mapped_slope_variance: f32;
+
 fn mapped_normal(in: Projected, n: vec3<f32>) -> vec4<f32> {
     // Build the local tangent frame from world-space and UV derivatives, so
     // normal maps work on static files without authored tangents.
@@ -1816,6 +1819,8 @@ fn mapped_normal(in: Projected, n: vec3<f32>) -> vec4<f32> {
     let uy = dpdy(in.uv_normal);
     let tex = textureSample(normal_map, normal_sampler, in.uv_normal).xyz * 2.0 - 1.0;
     let value = vec3<f32>(tex.xy * material.params.z, tex.z);
+    let tx = dpdx(value.xy);
+    let ty = dpdy(value.xy);
     let determinant = ux.x * uy.y - ux.y * uy.x;
     if material.params.w < 0.5 || abs(determinant) < 1e-10 { return vec4<f32>(n, 0.0); }
     let inv = 1.0 / determinant;
@@ -1832,6 +1837,12 @@ fn mapped_normal(in: Projected, n: vec3<f32>) -> vec4<f32> {
     let variance = clamp(1.0 - dot(tex, tex) - 0.016, 0.0, 1.0);
     let scale_sq = material.params.z * material.params.z;
     let spread = min(0.22, 0.25 * variance * scale_sq);
+    // Only the base direct lobe sees variation in the authored tangent map.
+    // Stay in tangent space: mesh curvature already has its own filter.
+    if RESOLVED_NORMAL_SLOPES && glint_mask != 0u {
+        let slopes = (dot(tx, tx) + dot(ty, ty)) / 12.;
+        mapped_slope_variance = max(0., min(slopes, 0.0025) - spread);
+    }
     if dot(value, value) < 1e-10 { return vec4<f32>(n, spread); }
     return vec4<f32>(normalize(mat3x3<f32>(t, b, n) * value), spread);
 }
@@ -1943,7 +1954,7 @@ fn shade_textured(in: Projected, facing: bool, rgba: vec4f) -> vec4<f32> {
         let analytic_sky=analytic_base_specular(reflection,rough,f0,dot(n,view_dir));
         let weight = coat_weight(geometry_normal, view_dir, material.clearcoat.x);
         let direct = authored_direct_pbr(reflectance_color * (1. - transmission), f0, metal,
-            direct_roughness(rough, curvature), n, geometry_normal, view_dir, in.world, receiver_plane,
+            direct_roughness(rough, curvature + mapped_slope_variance), n, geometry_normal, view_dir, in.world, receiver_plane,
             vec2<f32>(weight, direct_roughness(material.clearcoat.y, curvature)));
         var ambient_visibility = 1.0;
         let plane_n = contact_plane_normal(geometry_normal, receiver_plane);
@@ -1975,7 +1986,7 @@ fn shade_textured(in: Projected, facing: bool, rgba: vec4f) -> vec4<f32> {
     let nv = max(dot(n, v), 1e-4);
     let nh = max(dot(n, h), 0.0);
     let vh = max(dot(v, h), 0.0);
-    let filtered = direct_roughness(rough, curvature);
+    let filtered = direct_roughness(rough, curvature + mapped_slope_variance);
     let a = filtered * filtered;
     let a2 = a * a;
     let den = nh * nh * (a2 - 1.0) + 1.0;

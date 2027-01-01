@@ -2956,3 +2956,37 @@ The helmet's motion error increased 0.004% and peak remained 7.8% high.
 The glass regression test requires the previous frame and motion error
 limits plus a halving of peak error or agreement within 1% of reference.
 See [view-direction filtering](material-texture-filtering.md#view-direction-within-a-pixel).
+
+### RN-05 follow-up · Normal-mapped metal in motion
+
+- [x] Check resolved tangent-space slope filtering on two textured
+  objects and the glass controls, using the same camera sequences.
+- [ ] Resolve the single brightest metal sample without darkening the
+  surface. Profile on the P1000 before recommending a performance tier.
+
+Use the same RUST3D_GLASS_FIXTURES as above. Set RUST3D_GLINT_BOTTLE to
+the Khronos glTF Sample Assets WaterBottle.glb to include the holdout.
+The bottle uses a zero target, distance 0.50 and the same six yaw angles.
+
+    cargo test --locked mapped_highlights_in_motion -- --ignored --nocapture
+
+Software Vulkan, 4× MSAA, 3336a81 vs resolved slopes. Same high-resolution
+1× reference and pre-tone-map linear measurements as the view-ray test.
+The 24 new previews matched their corresponding movie samples byte for byte.
+
+| Setup | RGB RMS, old → new | Motion RMS, old → new |
+| --- | ---: | ---: |
+| FlightHelmet, outdoor | 0.05058654 → 0.04973772 | 0.05162149 → 0.05112214 |
+| WaterBottle, outdoor | 0.00974895 → 0.00973347 | 0.00355335 → 0.00355096 |
+| Glass, outdoor | 0.153683 → 0.153683 | 0.150521 → 0.150521 |
+| Glass, studio | 0.026458 → 0.026458 | 0.031367 → 0.031367 |
+
+The helmet's mean RGB changed by −0.020%. Its brightest channel remained
+8.328 versus a sequence reference maximum of 7.726. A separate unlit
+material-ID capture located that sample on MetalPartsMat at (217, 71)
+in the sixth frame. At that exact pixel the reference red was 6.440,
+not 7.726. Temporarily omitting normal maps from both renders reduced
+the red discrepancy from 1.888 to 0.187. This isolates a contribution
+from mapped detail, not a reason to remove it: the shipped path keeps
+all the maps. The slope estimate helped on average but did not fix this
+particular sample. The bottle peak was also unchanged at 19.672 vs 18.936.

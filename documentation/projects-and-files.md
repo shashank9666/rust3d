@@ -88,8 +88,9 @@ additional memory.
 
 If a file exceeds that budget, split it into multiple assets. The importer
 does not decimate the mesh. OBJ, FBX, skinning and modeling tools retain
-their separate limits. A mesh over one million triangles can render but
-is excluded from experimental spotlight bounce.
+their separate limits. Experimental spotlight bounce can test the opaque
+rigid triangles of large imports when they fit the device's shared
+visibility atlas. See [Rendering and export](rendering-and-export.md).
 
 **File → Export Model** writes the selected static mesh to GLB or OBJ in local coordinates. GLB keeps supported embedded materials and maps; OBJ is for mesh geometry, normals and base UVs. Model export does not include actor placement, rig or animation.
 

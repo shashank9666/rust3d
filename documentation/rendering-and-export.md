@@ -144,7 +144,14 @@ The same spotlight intensity (0–1, default off) is available in camera/volume
 spotlight with light-space surface capture, so some bounce can come from
 outside the camera. It is deliberately disabled when a room lighting bake
 is active. Opaque rigid mesh primitives receive bounded software BVH segment tests
-(up to one million unique triangles and 64 instances). Masked, deformed
+(up to 1,864,135 unique triangles and 64 instances, subject to adapter
+texture limits). One rigid mesh shared by multiple actors counts once
+toward the triangle budget. Whole meshes nearest the lamp are considered
+first. A device limited to 2048×2048 can fit roughly 1,048,576 triangles;
+a 4096-pixel texture limit accommodates the full triangle budget. This
+can require about 114 MiB of atlas storage on the GPU plus a CPU copy
+and up to 36 bytes per eligible triangle for retained positions. These
+aren't total memory estimates. Masked, deformed
 and over-budget geometry still use incomplete depth evidence. With
 Dense Sources and complete rigid opaque coverage, an object visible
 in front of a light path no longer blocks it unless the path intersects

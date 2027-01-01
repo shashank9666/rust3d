@@ -18,7 +18,7 @@ const VERTEX_LIMIT: usize = 3_000_000;
 // The renderer submits separate position/normal/color and material UV buffers.
 // Budget each against the default wgpu device limit, rounding to whole faces.
 const STREAM_BUDGET: usize = 256 * 1024 * 1024;
-const GLTF_TRIANGLES: usize = {
+pub(crate) const GLTF_TRIANGLES: usize = {
     let vertex = std::mem::size_of::<[Vertex; 3]>();
     let uv = std::mem::size_of::<[TexCoords; 3]>();
     STREAM_BUDGET / if vertex > uv { vertex } else { uv }
@@ -613,12 +613,6 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
                 });
             }
         }
-    }
-    if out.vertices.len() > VERTEX_LIMIT {
-        out.warnings.push(format!(
-            "Large mesh: {} triangles. Experimental spotlight bounce skips this mesh.",
-            out.vertices.len() / 3
-        ));
     }
     if let Some(mut rig) = rig.filter(|value| !value.spans.is_empty()) {
         rig.binary_morphs = mouth.binary;

@@ -3,16 +3,31 @@
 //! Geometry is shared between instances; transforms do not rebuild trees.
 use super::*;
 use std::collections::BTreeMap;
-pub(super) const MAX_TRIANGLES:usize=1_000_000;
+const MAX_TRIANGLES: usize = crate::import::GLTF_TRIANGLES;
 pub(super) const MAX_INSTANCES:usize=64;
 const LEAF:usize=8;
 const WIDTH:u32=2048;
+// Each leaf packs an offset and a length in a single numeric f32.
+// A zero-based length saves one bit, keeping all keys exactly representable
+// even beyond the old 2^20-face boundary. Match spot_bvh_visible in WGSL.
+const _: () = assert!(LEAF == 8 && MAX_TRIANGLES <= (1 << 24) / LEAF);
+fn leaf_key(first: usize, count: usize) -> f32 {
+    debug_assert!((1..=LEAF).contains(&count) && first + count <= MAX_TRIANGLES);
+    (first * LEAF + (count - 1)) as f32
+}
+
+// Three position texels per face plus two per BVH node. For n >= 2
+// this fits 4n (SAH children contain at least four faces). A single
+// triangle has a root leaf and needs five, not four, texels.
+fn atlas_cost(faces: usize) -> usize {
+    faces * 4 + usize::from(faces == 1)
+}
 type Triangle=[Vec3;3];
 type Texel=[f32;4];
 
 pub(super) fn opaque_triangles(mesh:&Mesh,textured:bool)->std::sync::Arc<[Triangle]> {
     if mesh.rig.is_some() || mesh.vertices.len()>MAX_TRIANGLES*3 {return std::sync::Arc::from([]);}
-    let mut out=Vec::new();
+    let mut out=Vec::with_capacity(mesh.vertices.len()/3);
     let mut append=|vertices:&[Vertex]|{
         out.extend(vertices.chunks_exact(3).map(|t|[Vec3::from_array(t[0].position),Vec3::from_array(t[1].position),Vec3::from_array(t[2].position)])
             .filter(|t|t.iter().all(|p|p.is_finite())));
@@ -94,7 +109,7 @@ fn tree(nodes:&mut Vec<[Texel;2]>,faces:&mut [Face],first:usize) {
     let (mut clo,mut chi)=(lo,hi);
     for f in faces.iter(){lo=lo.min(f.lo);hi=hi.max(f.hi);clo=clo.min(f.centre);chi=chi.max(f.centre);}
     let index=nodes.len();nodes.push([[0.;4];2]);
-    let leaf=if faces.len()<=LEAF {(first*16+faces.len()) as f32} else {
+    let leaf=if faces.len()<=LEAF {leaf_key(first, faces.len())} else {
         let mid=sah_split(faces,clo,chi);
         let (left,right)=faces.split_at_mut(mid);
         tree(nodes,left,first);tree(nodes,right,first+mid);
@@ -152,17 +167,19 @@ impl Cache {
         candidates.sort_by(|a,b|a.0.total_cmp(&b.0));
         let max_edge=device.limits().max_texture_dimension_2d;
         let width=WIDTH.min(max_edge);
-        // Four RGBA32F texels per triangle is a conservative upper bound,
-        // including nodes. Index integers remain exact in f32 at this cap.
-        let budget=MAX_TRIANGLES.min((width as usize*max_edge as usize)/4);
+        let capacity = width as usize * max_edge as usize;
+        let mut texels = 0usize;
         let mut unique:BTreeMap<u64,&[Triangle]>=BTreeMap::new();
         let mut selected=Vec::new();let mut total=0usize;
         for (_,i,inverse) in candidates{
             if selected.len()>=MAX_INSTANCES {break;}
             if !unique.contains_key(&i.mesh.id){
                 let tris=&i.mesh.bounce_triangles;
-                if total+tris.len()>budget{continue;}
-                total+=tris.len();unique.insert(i.mesh.id,tris);
+                let cost = atlas_cost(tris.len());
+                if total + tris.len() > MAX_TRIANGLES || texels + cost > capacity { continue; }
+                texels += cost;
+                total += tris.len();
+                unique.insert(i.mesh.id,tris);
             }
             selected.push((i.mesh.id,inverse));
         }
@@ -170,6 +187,12 @@ impl Cache {
         let rebuild=!self.ranges.keys().eq(unique.keys());
         if rebuild{
             self.packed.clear();self.ranges.clear();
+            // Avoid successive reallocations as large meshes are packed.
+            // Never keep a partially built atlas if reservation fails.
+            let padded = texels.next_multiple_of(width as usize);
+            if self.packed.try_reserve_exact(padded).is_err() {
+                return (0, self.clear_gpu(device));
+            }
             for (id,triangles) in unique{
                 let r=pack(&mut self.packed,triangles);self.ranges.insert(id,r);
             }
@@ -208,7 +231,7 @@ fn spot_bvh_packed_preorder_covers_every_triangle() {
         let a=packed[(r.nodes+n*2) as usize];let b=packed[(r.nodes+n*2+1) as usize];
         assert!((n+1..=r.count).contains(&(a[3] as u32)));
         if b[3]>=0.{
-            let key=b[3] as usize;let start=key/16;let count=key%16;
+            let key=b[3] as usize;let start=key/LEAF;let count=key%LEAF+1;
             assert!((1..=LEAF).contains(&count));
             for slot in start..start+count {assert!(!seen[slot]);seen[slot]=true;
                 for v in 0..3{let q=packed[r.triangles as usize+slot*3+v];for axis in 0..3{assert!(q[axis]>=a[axis]&&q[axis]<=b[axis]);}}
@@ -238,8 +261,23 @@ fn spot_bvh_sah_separates_clusters_and_bounds_atlas() {
         let mut packed=Vec::new();
         let source:Vec<_>=(0..n).map(|i|faces[i%faces.len()].p).collect();
         let r=pack(&mut packed,&source);
-        assert!(packed.len()<=4*n+2);
+        assert!(packed.len()<=atlas_cost(n));
         assert_eq!(r.triangle_count,n);
         if n>LEAF{assert!(packed.len()<=4*n);}
     }
+}
+
+#[cfg(test)]
+#[test]
+fn spot_leaf_addresses_are_exact_across_large_mesh_boundaries() {
+    for count in 1..=LEAF {
+        for first in [0, 999_999, (1 << 20) - 1, 1 << 20, 1_499_048, MAX_TRIANGLES - count] {
+            let key = leaf_key(first, count) as u32;
+            assert_eq!(key / 8, first as u32);
+            assert_eq!((key % 8) + 1, count as u32);
+        }
+    }
+    assert_eq!(atlas_cost(1), 5);
+    assert!(atlas_cost(MAX_TRIANGLES) < 1 << 24);
+    assert!(atlas_cost(MAX_TRIANGLES) <= WIDTH as usize * 4096);
 }

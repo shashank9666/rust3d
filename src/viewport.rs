@@ -1932,7 +1932,8 @@ fn spot_bvh_visible(center:vec3<f32>,source:vec3<f32>)->bool{
             let escape=u32(lo.w);
             if !spot_bvh_aabb(o,inverse,parallel,lo.xyz,hi.xyz,margin){node=escape;continue;}
             if hi.w<0.{node+=1u;continue;}
-            let key=u32(hi.w);let first=key/16u;let len=key%16u;
+            // Three low bits store count minus one; see leaf_key on the CPU.
+            let key=u32(hi.w);let first=key/8u;let len=key%8u+1u;
             for(var j=0u;j<len;j+=1u){
                 if spot_bvh_triangle(o,ray,triangles+3u*(first+j),margin){return false;}
             }

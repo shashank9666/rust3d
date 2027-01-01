@@ -2735,3 +2735,72 @@ for pair in ABeautifulGame:1499056 WaterBottle:4510; do
     imported_scene_streams_survive_save_reopen_and_render -- --ignored --nocapture
 done
 ```
+
+### RN-03 / AS-05 · Spotlight coverage after the large-GLB import change
+
+**Two independent problems.** The light-space reflectance pass selected
+the main viewport vertex shader. Its stable perspective correction now
+reads the scene camera interval, which is absent in the spotlight layout.
+Before the shader fix, both imported scenes and the hidden-surface test
+failed Vulkan pipeline validation at group 0 binding 1. Dedicated plain
+and textured source entry points now share the world-space transform
+but project with the light's own matrix. The camera still uses stable
+depth. The distant city layers and reopened GLB projection checks pass.
+
+A mesh above one million faces previously had no triangle visibility
+tree. That meant reliance on depth evidence, **not** necessarily no
+indirect lighting. The atlas now accepts up to the GLB stream budget of
+1,864,135 unique, eligible triangles, with lower limits on small devices.
+Packing a first-face index times 16 plus a leaf length could lose low
+bits in an f32 above 1,048,575. Store count minus one in three bits instead.
+All addresses remain exact below 2²⁴. The atlas budget counts singleton
+trees as five texels, not four. The 64-instance and 384-node visit limits
+remain; incomplete coverage still allows fallback. No ray-tracing hardware
+is required.
+
+**Software Vulkan checks, Mesa llvmpipe.** In the controlled room,
+a 2,048-face divider blocked all measured red bounce, and moving the
+divider clear restored the unobstructed sum (79,381 at full resolution,
+79,301 with four shutter samples and MSAA), without a rebuild. An
+unrelated foreground strip preserved the red patch (80 codes summed),
+whereas a strip across the light path reduced it to zero. The four-sample
+long-range and second-bounce checks also passed.
+
+Dense Sources at strength 0.5, filmic, two external scenes, two camera
+positions each. The two columns of pixel counts compare to a depth-only
+visibility control with the same geometry and lighting, using an absolute
+difference above 2 in any 8-bit RGB channel. This measures changed
+coverage, not accuracy against a path tracer.
+
+| Scene | Opaque faces | Atlas bytes | Camera 1 | Camera 2 |
+| --- | ---: | ---: | ---: | ---: |
+| Sponza, 480×270 | 227,326 | 13,402,112 | 16,203 | 20,434 |
+| ABeautifulGame, 480×300 | 1,463,728 | 86,147,072 | 60 | 145 |
+
+Each atlas was built once for both camera positions. Native viewport
+and single-time movie captures matched exactly. Switching the effect
+off released the resident atlas. Chess is a mixed-material case: both
+pawn-top materials use transmission, totaling 35,328 faces. Those are
+**not** treated as solid blockers. The first regression check expected
+every face to be opaque; it failed correctly. The revised check counts
+all eligible faces from the original material ranges, requires an exact
+match, and verifies that conservative depth fallback stays active for the
+mixed model. Sponza is entirely opaque and does not need that fallback.
+
+Use the same chess GLB as AS-05 and the Radiance Sponza conversion
+pinned in [the lighting guide](../tools/environment-lighting/README.md).
+Set `$ASSETS` to the directory with those two files and `$OUT` to a
+writable output directory. These are geometry and consistency checks, not
+a physical accuracy score or Windows/P1000 timing. BVH construction and
+initial mesh upload can still be expensive. Streaming remains open.
+
+```sh
+cargo test --locked spotlight_bounce_recovers_hidden_surface_and_tracks_light -- --ignored --nocapture
+for pair in ABeautifulGame:chess sponza:sponza; do
+  case_name=${pair#*:}
+  RUST3D_SPOT_MESH_AUDIT=1 RUST3D_CLASSROOM_GLB="$ASSETS/${pair%:*}.glb" \
+    RUST3D_CLASSROOM_MATCH="tools/environment-lighting/spot-bounce-$case_name.json" \
+    RUST3D_CLASSROOM_OUT="$OUT/$case_name" \
+    cargo test --locked native_classroom_motion_capture -- --ignored --nocapture
+done
+```

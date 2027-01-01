@@ -82,9 +82,14 @@ impl Pass {
                 step_mode:wgpu::VertexStepMode::Vertex,attributes:&UV_ATTRIBUTES
             }); }
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label:Some("SSR material surface"),
+                label: Some(if source_capture { "spotlight indirect source" } else { "screen material surface" }),
                 layout:Some(if textured {&textured_layout} else {&plain_layout}),
-                vertex:wgpu::VertexState {module:&shader,entry_point:Some(if textured {"vs_textured"} else {"vs"}),
+                vertex:wgpu::VertexState {module:&shader,entry_point:Some(match (source_capture, textured) {
+                    (true, true) => "spot_source_vs_textured",
+                    (true, false) => "spot_source_vs",
+                    (false, true) => "vs_textured",
+                    (false, false) => "vs",
+                }),
                     compilation_options:Default::default(),buffers:&buffers},
                 primitive:Default::default(),
                 depth_stencil:Some(wgpu::DepthStencilState {format:DEPTH,depth_write_enabled:!transparent,

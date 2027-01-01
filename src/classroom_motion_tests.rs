@@ -319,6 +319,62 @@ fn native_classroom_motion_capture() -> Result<()> {
     let instances = [Instance { mesh: &mesh, transform: Mat4::IDENTITY, selected: false }];
     let size = [setup.width, setup.height];
     let mut staging = None;
+    if std::env::var_os("RUST3D_SPOT_MESH_AUDIT").is_some() {
+        ensure!(probes.is_none(), "Use an unbaked scene for dynamic spotlight visibility");
+        viewport.set_scene_effects([(&spot, pose), (&sky, Mat4::IDENTITY)]);
+        viewport.apply_editor_show_flags(false, false, false, 0, 5);
+        viewport.display_grade.spot_bounce_dense_sources = true;
+        viewport.display_grade.filmic = true;
+        // A mixed GLB still needs depth fallback for masked or transmissive
+        // surfaces. Independently count eligible faces from the draw ranges.
+        let expected: usize = model.primitives.iter().filter(|p| {
+            let mat = &model.materials[p.material];
+            !mat.uses_blending() && mat.alpha_cutoff.is_none()
+        }).map(|p| p.count as usize / 3).sum();
+        ensure!(expected > 0, "Use a scene with opaque triangles");
+        let fully_opaque = expected * 3 == model.vertices.len();
+        let mut depth = mesh.clone();
+        depth.bounce_triangles = std::sync::Arc::from([]);
+        let mut previous = Vec::new();
+        for (name, geometry) in [("depth", &depth), ("atlas", &mesh)] {
+            for (i, camera) in frames.iter().enumerate() {
+                viewport.fov_deg = setup.frames[i].fov_y_deg;
+                viewport.display_grade.spot_bounce = 0.5;
+                viewport.last_grade = None;
+                let draws = [Instance { mesh: geometry, transform: Mat4::IDENTITY, selected: false }];
+                viewport.render(size, camera, &draws);
+                let mut rgba = Vec::new();
+                viewport.read_rgba(size, &mut staging, &mut rgba)?;
+                let spot_pass = &viewport.target.spot;
+                let stats = spot_pass.bvh.stats();
+                eprintln!("{name} {i}: trees, faces, bytes {stats:?}, builds {}, complete {}",
+                    spot_pass.bvh.builds, spot_pass.complete_visibility);
+                if name == "depth" {
+                    ensure!(!spot_pass.complete_visibility && stats.1 == 0, "missing fallback");
+                    previous.push(rgba);
+                    continue;
+                }
+                ensure!(stats.0 == 1 && stats.1 == expected && stats.2 > 0,
+                    "Expected {expected} opaque faces, got {stats:?}");
+                ensure!(spot_pass.complete_visibility == fully_opaque,
+                    "Mixed-material fallback did not match primitive coverage");
+                ensure!(spot_pass.bvh.builds == 1, "Camera motion rebuilt static geometry");
+                let changed = rgba.chunks_exact(4).zip(previous[i].chunks_exact(4))
+                    .filter(|(a,b)| (0..3).any(|c| a[c].abs_diff(b[c]) > 2)).count();
+                eprintln!("View {i}: {changed} pixels changed by more than 2 codes vs depth fallback");
+                viewport.render_movie_sample(size, camera, &draws, None);
+                let mut movie = Vec::new();
+                viewport.read_rgba(size, &mut staging, &mut movie)?;
+                ensure!(movie == rgba, "Spotlight view {i} differs in movie");
+                image::save_buffer(output.join(format!("spot-{i}.png")), &rgba,
+                    size[0], size[1], image::ColorType::Rgba8)?;
+            }
+        }
+        viewport.display_grade.spot_bounce = 0.;
+        viewport.render(size, &frames[0], &instances);
+        ensure!(viewport.target.spot.bvh.stats().2 == 0, "Atlas stayed resident after disabling");
+        return Ok(());
+    }
     if std::env::var_os("RUST3D_DETAIL_AUDIT").is_some() {
         viewport.set_scene_effects([(&spot, pose), (&sky, Mat4::IDENTITY)]);
         viewport.apply_editor_show_flags(false, false, false, 0, 5);

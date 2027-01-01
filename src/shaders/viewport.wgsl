@@ -125,12 +125,12 @@ fn project_occluder(model: mat4x4<f32>, position: vec3<f32>) -> vec4<f32> {
     return stable_clip(camera.view_projection * (model * p), camera.eye.zw);
 }
 
-fn project(in: Inputs, vertex: u32, actor_id: u32) -> Projected {
+fn world_vertex(in: Inputs, vertex: u32, actor_id: u32) -> Projected {
     var out: Projected;
     let world =
         mat4x4<f32>(in.model_x, in.model_y, in.model_z, in.model_w) *
         vec4<f32>(in.position, 1.0);
-    out.position = project_camera(world);
+    out.position = world;
     out.room_world = world.xyz;
     out.world = world.xyz; out.local = in.position; out.surface = in.selection.y;
     // Cofactors transform normals correctly under rotation and non-uniform scale.
@@ -146,6 +146,34 @@ fn project(in: Inputs, vertex: u32, actor_id: u32) -> Projected {
     out.selection = in.selection.x;
     out.terrain_half_extent = in.selection.zw;
     out.sun_visibility = clamp(2.0 * length(in.normal) - 1.0, 0.0, 1.0);
+    return out;
+}
+
+fn project(in: Inputs, vertex: u32, actor_id: u32) -> Projected {
+    var out = world_vertex(in, vertex, actor_id);
+    out.position = project_camera(out.position);
+    return out;
+}
+
+// The spotlight capture has its own light matrix and only binds group 0,
+// binding 0. It must not read the viewer's scene depth interval (binding 1).
+fn project_spot_source(in: Inputs) -> Projected {
+    var out = world_vertex(in, 0u, 0u);
+    out.position = camera.view_projection * out.position;
+    return out;
+}
+
+@vertex
+fn spot_source_vs(in: Inputs) -> Projected {
+    return project_spot_source(in);
+}
+
+@vertex
+fn spot_source_vs_textured(in: Inputs, @location(8) base: vec2<f32>,
+    @location(9) mr: vec2<f32>) -> Projected {
+    var out = project_spot_source(in);
+    out.uv_base = base;
+    out.uv_mr = mr;
     return out;
 }
 

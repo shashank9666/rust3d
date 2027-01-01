@@ -2412,3 +2412,38 @@ interpret the error reduction as a flicker or photorealism percentage.
 All 24 preview frames matched the corresponding SDR movie output.
 The production display shader validated, cargo check and 463 standard
 tests passed, plus projection, rough reflection and GI material checks.
+
+### RN-11: isolated source hits in screen-space reflections | 2027-01-01
+
+- [x] Avoid full-strength nearest sampling on an isolated source when
+  screen-space depth cannot reconstruct a local plane. Use only the
+  hit texel's own bilinear weight. Leave the rest to the environment
+  already on the receiver. No extra depth/color reads or render targets.
+- [ ] This does not recover offscreen geometry or interpolate through
+  the sky. Thin reflections can still break up when the ray misses.
+
+[Audit method, inputs and attribution](../tools/environment-lighting/README.md#isolated-reflection-support-audit).
+See [Epic's screen-space reflections overview](https://dev.epicgames.com/documentation/en-us/unreal-engine/screen-space-reflections-in-unreal-engine).
+Linux llvmpipe software Vulkan, 480×270, six views per case. Count
+isolated bright contributions across the sequence. Errors are in SDR
+codes relative to the previous shader with four jittered samples.
+
+| Playset light | Spikes old → new (reference) | RMS old → new | Motion RMS old → new | Absolute signal retained |
+| --- | --- | --- | --- | --- |
+| 5 W | 304 → 236 (140) | 5.410 → 5.393 | 7.000 → 6.970 | 99.59% |
+| 50 W | 711 → 658 (406) | 4.023 → 4.008 | 5.165 → 5.136 | 99.45% |
+
+Rejected a broad low-support fade: it suppressed legitimate reflections
+near the bright sphere and raised 5 W Playset RMS to 5.573. Rejecting
+plane-less taps entirely also erased thin detail under the abacus.
+The final path keeps partial contribution and avoids changing supported
+surfaces. Sponza produced identical captures at both light levels. The
+initial test incorrectly required a change in every environment; the
+explicit control mode instead requires exact equality and checks that
+turning SSR off changes every frame.
+
+463 standard tests and seven native runs passed, plus the spike metric
+unit test. All 24 single-sample SDR movie frames matched preview.
+The separate different-depth control measured no green contamination
+in 231 edge pixels for mirror and rough receivers in preview and movie.
+GPU cost on the P1000 is not measured.

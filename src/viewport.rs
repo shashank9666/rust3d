@@ -1528,16 +1528,26 @@ fn ssr_hit_differential(offset:vec2<f32>,p:vec3<f32>,geometric:vec3<f32>,n:vec3<
     return delta_screen*min(1.,4./max(length(delta_screen),0.0001));
 }
 
+fn ssr_guard() -> bool { return true; }
+
 fn ssr_rough_radiance(hit_pixel:vec2<i32>,hit_uv:vec2<f32>,roughness:f32,
                       travel:f32,footprint:f32,dx:vec2<f32>,dy:vec2<f32>) -> vec4<f32> {
-    let sharp=ssr_source_radiance(hit_pixel);
     // Roughness is perceptual; GGX alpha = roughness squared. Convert a
     // compact angular footprint into screen pixels at the actual hit depth.
     let radius=clamp(0.45*roughness*roughness*travel/max(footprint,0.0001),0.,12.);
     let blend=smoothstep(0.10,0.20,roughness)*smoothstep(0.65,1.5,radius);
     let center=view_pos(hit_pixel,depth_at(hit_pixel));
     let normal=view_normal(hit_pixel,center);
-    if dot(normal,normal)<0.5 {return vec4<f32>(sharp,1.);}
+    if dot(normal,normal)<0.5 {
+        // An isolated texel (e.g. a wire against the sky) has no plane
+        // with which to validate neighbours. Trust only its own bilinear
+        // footprint, not a full-strength nearest sample. Uncovered weight
+        // retains the receiver's existing directional probe contribution.
+        let offset = display.gate.xy + hit_uv * display.gate.zw - (vec2<f32>(hit_pixel) + 0.5);
+        let tent = max(vec2<f32>(0.), 1. - abs(offset));
+        let weight = tent.x * tent.y;
+        return vec4<f32>(ssr_source_radiance(hit_pixel),select(1., weight, ssr_guard()));
+    }
     let tolerance=max(0.006,footprint*0.6);
     let pos=display.gate.xy+hit_uv*display.gate.zw-0.5;
     // Interpolate at the actual fractional hit, even on a mirror. Retain
@@ -4126,7 +4136,9 @@ impl Viewport {
             #[cfg(test)]
             let grade_source = if std::env::var_os("RUST3D_SSR_AUDIT").is_some() {
                 std::borrow::Cow::Owned(grade_source.replace("let ssr_budget = 3u;",
-                    "let ssr_budget = select(3u, u32(max(0., -display.extra.w)), display.extra.w < 0.);"))
+                    "let ssr_budget = select(3u, u32(max(0., -display.extra.w)), display.extra.w < 0.);")
+                    .replace("fn ssr_guard() -> bool { return true; }",
+                        "fn ssr_guard() -> bool { return display.extra.w != -3.; }"))
             } else {
                 std::borrow::Cow::Borrowed(grade_source)
             };

@@ -725,3 +725,29 @@ display RGB error and of consecutive differences in that error. Alpha
 is opaque. A separate check requires exact preview/single-sample movie
 equality for the new path. Dense is a sampling reference for the same
 screen-space algorithm, not a ray-traced or full-scene reference.
+
+### Isolated reflection support audit
+
+Use the six-pose normal and dim matches above, 480×270 with 4× MSAA.
+The same temporary material overrides apply, not changes to the assets.
+PlaysetLightTest © 2024 Inter IKEA Systems B.V. ([source and terms](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/PlaysetLightTest),
+[CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)).
+These external fixtures and rendered images are not part of the engine.
+
+Set the same three RUST3D_CLASSROOM paths and use a fresh output folder
+for each run. Set RUST3D_SSR_SUPPORT=1 for Playset, or use the literal
+value control for Sponza (the unchanged-output check).
+
+    RUST3D_SSR_AUDIT=1 RUST3D_SSR_SUPPORT=1 cargo test --locked native_classroom_motion_capture -- --ignored --nocapture --test-threads=1
+    python tools/environment-lighting/compare_ssr_support.py "$RUST3D_CLASSROOM_OUT" "$RUST3D_CLASSROOM_MATCH"
+    python tools/environment-lighting/test_ssr_support.py
+
+Budget 3 in the test override bypasses only isolated-hit weighting.
+All candidates retain adaptive ray steps. The audit subtracts matched
+SSR-off images from the display output. Compare the resulting signed
+RGB differences to those from the previous method with four jittered
+movie samples (also with its own SSR-off control). A spike is a positive
+maximum-channel difference ≥16 codes and ≥12 above all eight neighbours;
+the outer pixel border is excluded. Count across the six poses. Also
+check for lost signal and RMS error. This is not a test against full
+ray tracing, and an isolated bright response can be correct.

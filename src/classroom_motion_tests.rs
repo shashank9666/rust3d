@@ -298,6 +298,55 @@ fn native_classroom_motion_capture() -> Result<()> {
         let asset = viewport.upload(&polished);
         let scene = [Instance { mesh: &asset, transform: Mat4::IDENTITY, selected: false }];
         viewport.display_grade.ssr_max_roughness = 0.8;
+        if let Some(kind) = std::env::var_os("RUST3D_SSR_SUPPORT") {
+            // Capture the independent reflected contribution by subtracting
+            // matched SSR-off frames, including on the jittered control.
+            let mut changed = 0;
+            for (i, camera) in frames.iter().enumerate() {
+                viewport.fov_deg = setup.frames[i].fov_y_deg;
+                let mut candidate = Vec::new();
+                let mut previous = Vec::new();
+                for (label, budget, strength, samples) in [
+                    ("old", 3, 1., 1), ("new", 0, 1., 1), ("movie", 0, 1., 1),
+                    ("off", 0, 0., 1), ("ref", 3, 1., 4), ("ref-off", 3, 0., 4),
+                ] {
+                    viewport.display_grade.ssr = strength;
+                    viewport.set_ssr_audit(budget);
+                    if samples > 1 {
+                        for j in 0..samples {
+                            viewport.render_movie_sample(size, camera, &scene, Some((j, samples)));
+                        }
+                    } else if label == "movie" {
+                        viewport.render_movie_sample(size, camera, &scene, None);
+                    } else {
+                        viewport.render(size, camera, &scene);
+                    }
+                    let mut rgba = Vec::new();
+                    viewport.read_rgba(size, &mut staging, &mut rgba)?;
+                    if label == "movie" {
+                        ensure!(rgba == candidate, "movie differs at frame {i}");
+                        continue;
+                    }
+                    fs::write(output.join(format!("{label}-{i:02}.rgba8")), &rgba)?;
+                    match label {
+                        "old" => previous = rgba,
+                        "new" => {
+                            changed += previous.iter().zip(&rgba).filter(|(a,b)| a != b).count();
+                            candidate = rgba;
+                        }
+                        "off" => ensure!(rgba != previous && rgba != candidate, "missing SSR at frame {i}"),
+                        _ => {}
+                    }
+                }
+            }
+            if kind == "control" {
+                ensure!(changed == 0, "control reflected channels changed: {changed}");
+            } else {
+                ensure!(changed > 0, "no reflected support changes");
+            }
+            eprintln!("SSR support: {changed} changed channels");
+            return Ok(());
+        }
         let mut spatial = [0f64; 2];
         let mut motion = [0f64; 2];
         let mut previous: [Vec<i16>; 2] = [vec![], vec![]];

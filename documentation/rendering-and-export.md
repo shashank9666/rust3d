@@ -407,3 +407,20 @@ normalized average of nearby bright pixels. This avoids strong false glow
 from sparse or back-facing samples. It is intentionally a subtler addition
 to baked/direct lighting; it cannot calculate off-screen or multiple
 bounces, and it does not yet apply the receiving material's full diffuse BRDF.
+
+### Auto exposure in motion
+
+Raise **Auto Exposure Strength** in Rendering → Default Postprocessing,
+or use a camera/volume override. Set minimum and maximum EV to the same
+value to lock the correction. Leave strength at zero to keep manual
+exposure. Filmic or ACES maps bright HDR values to SDR; metering alone
+cannot recover a clipped input or guarantee that SDR highlights won't clip.
+
+Compute-capable adapters now meter up to 64×64 fixed stratified samples
+inside the picture gate once per SDR resolve, instead of using the same
+16 positions in every output pixel. The meter keeps the original log
+luminance calibration and 18% target. On partially accumulated stationary
+AA frames it divides by the accumulated sample weight before measuring.
+No previous-camera history is required, so scrubbing and cuts do not
+depend on playback order. This is not time-based eye adaptation. Unsupported
+devices keep the 4×4 fallback. Raw linear export bypasses the meter.

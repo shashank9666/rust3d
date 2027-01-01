@@ -104,3 +104,62 @@ fn film_curve_and_range_grades_change_rendered_pixels() -> Result<()> {
     assert_eq!(restored, base, "clearing restores the ACES path");
     Ok(())
 }
+
+#[test]
+#[ignore = "native GPU auto exposure and shutter/preview normalization"]
+fn exposure_meter_uses_picture_and_normalized_samples() -> Result<()> {
+    let state = crate::editor::tests::offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;
+    let mut view = Viewport::new(&state);
+    view.show_grid = false;
+    view.unlit = true;
+    view.temporal_aa = false;
+    view.sensor_aspect = Some(2.4);
+    let size = [95, 79];
+    let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0., roll: 0. };
+    let mesh = view.upload(&Mesh {
+        vertices: [[-20.,-20.,0.],[20.,-20.,0.],[0.,20.,0.]]
+            .map(|position| Vertex { position, normal: [0.,0.,1.], color: [0.09;3] }).to_vec(),
+        ..Mesh::default()
+    });
+    let scene = [Instance { mesh: &mesh, transform: Mat4::IDENTITY, selected: false }];
+    let center = |v: &Viewport| -> Result<u8> {
+        let rgba = pixels(v,size)?;
+        Ok(rgba[((size[1]/2 * size[0] + size[0]/2)*4) as usize])
+    };
+    view.render(size, &camera, &scene);
+    let manual = center(&view)?;
+    assert!(view.meter.is_none());
+    view.display_grade.auto_exposure = 1.;
+    view.render(size, &camera, &scene);
+    assert!(view.meter.is_some());
+    let neutral = center(&view)?;
+    assert!(neutral.abs_diff(118) <= 1, "18% gray should be sRGB 118, got {neutral}");
+    for i in 0..4 {
+        view.render_movie_sample(size, &camera, &scene, Some((i,4)));
+    }
+    assert!(center(&view)?.abs_diff(neutral) <= 1);
+    view.temporal_aa = true;
+    view.reprojected_taa = false;
+    view.last_grade = None;
+    for i in 0..4 {
+        view.render(size, &camera, &scene);
+        assert_eq!(view.taa_samples, i+1);
+        assert!(center(&view)?.abs_diff(neutral) <= 1, "brightness changed on sample {i}");
+    }
+    view.temporal_aa = false;
+    view.display_grade.exposure_max_ev = 0.;
+    view.render(size, &camera, &scene);
+    assert_eq!(center(&view)?, manual, "upper EV bound");
+    view.display_grade.exposure_max_ev = 2.;
+    view.exposure_ev = 2.;
+    view.display_grade.exposure_min_ev = 0.;
+    view.render(size, &camera, &scene);
+    let bounded = center(&view)?;
+    view.display_grade.auto_exposure = 0.;
+    view.render(size, &camera, &scene);
+    assert_eq!(center(&view)?, bounded, "lower EV bound");
+    view.exposure_ev = 0.;
+    view.render(size, &camera, &scene);
+    assert_eq!(center(&view)?, manual, "stale adaptation after disabling");
+    Ok(())
+}

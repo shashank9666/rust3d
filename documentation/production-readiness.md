@@ -2447,3 +2447,42 @@ unit test. All 24 single-sample SDR movie frames matched preview.
 The separate different-depth control measured no green contamination
 in 231 edge pixels for mirror and rough receivers in preview and movie.
 GPU cost on the P1000 is not measured.
+
+### Auto exposure: moving picture meter | 2027-01-01
+
+- [x] Replace sparse 4×4 metering on compute-capable devices, keep
+  authored EV limits, and meter normalized shutter/TAA weights.
+- [ ] Profile the extra compute dispatch on P1000. Test wider lighting
+  ranges, small bright sources and artistic time-dependent adaptation.
+
+One 128-thread workgroup reduces up to 4096 stratified HDR samples.
+The GPU copies the result into the two EV bounds of the per-resolve
+uniform, not the project or camera. There is no readback or persistent
+exposure history. The next frame uploads fresh authored bounds. Manual,
+pinned and raw linear paths skip the dispatch. See [usage](rendering-and-export.md#auto-exposure-in-motion)
+and [Epic's exposure overview](https://dev.epicgames.com/documentation/en-us/unreal-engine/auto-exposure-in-unreal-engine).
+
+Use the [six-pose match files](../tools/environment-lighting/README.md#projected-reflection-stride-audit)
+and pinned external GLBs, setting the same three RUST3D_CLASSROOM paths.
+Do not enable any SSR audits. The meter audit keeps imported materials
+unchanged, with 4× MSAA, filmic SDR, strength 1 and a ±2 EV range.
+Compare to the CPU log meter over every HDR pixel, using the same display
+shader with the reference EV pinned. These are SDR RGB RMS code errors
+and RMS of the change in error across adjacent frames, not a lighting
+reference or a general flicker score. Linux llvmpipe Vulkan, 480×270.
+
+| Scene / spot | RGB RMS before → after | Motion RMS before → after |
+| --- | --- | --- |
+| Sponza 5500 W | 4.871 → 0.536 | 5.994 → 0.739 |
+| Sponza 550 W | 0 → 0 | 0 → 0 |
+| Playset 50 W | 2.574 → 0.315 | 4.077 → 0.382 |
+| Playset 5 W | 1.298 → 0.335 | 1.903 → 0.382 |
+
+All 24 single-sample movie frames matched preview. No all-white (255
+in all channels) pixels were observed before or after with filmic on.
+Dim Sponza was already at the EV limit. A separate uniform 0.09 gray
+test uses a 95×79 letterboxed viewport and verifies all four partial
+TAA resolves, four-sample movie resolve, EV bounds and disabling auto.
+
+    RUST3D_METER_AUDIT=1 cargo test --locked native_classroom_motion_capture -- --ignored --nocapture --test-threads=1
+    cargo test --locked -- --ignored --test-threads=2 exposure_meter_uses_picture film_curve_and_range_grades aces_sdr_matches_reference filmic_rolloff_preserves_overbright warm_movie_preserves_pixels_and_fresh_histories

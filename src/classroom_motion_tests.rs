@@ -278,6 +278,68 @@ fn native_classroom_motion_capture() -> Result<()> {
     let instances = [Instance { mesh: &mesh, transform: Mat4::IDENTITY, selected: false }];
     let size = [setup.width, setup.height];
     let mut staging = None;
+    if std::env::var_os("RUST3D_METER_AUDIT").is_some() {
+        viewport.set_scene_effects([(&spot, pose), (&sky, Mat4::IDENTITY)]);
+        viewport.apply_editor_show_flags(false, false, false, 0, 5);
+        viewport.display_grade.filmic = true;
+        viewport.display_grade.auto_exposure = 1.;
+        let mut previous: [Vec<i16>; 2] = [vec![], vec![]];
+        let mut spatial = [0f64; 2];
+        let mut motion = [0f64; 2];
+        for (i, camera) in frames.iter().enumerate() {
+            viewport.fov_deg = setup.frames[i].fov_y_deg;
+            let mut images = Vec::new();
+            viewport.display_grade.exposure_min_ev = -2.;
+            viewport.display_grade.exposure_max_ev = 2.;
+            let mut raw = Vec::new();
+            for mode in ["legacy", "meter", "movie", "reference"] {
+                viewport.legacy_meter = mode == "legacy";
+                viewport.last_grade = None;
+                if mode == "reference" {
+                    // Same log-luminance calibration, every visible pixel.
+                    let mut sum = 0f64;
+                    for p in raw.chunks_exact(8) {
+                        let ch = |k: usize| crate::exr::f16_to_f32(u16::from_le_bytes([p[k],p[k+1]])).clamp(0.,64.) as f64;
+                        sum += (1. + 100. * (0.2126*ch(0) + 0.7152*ch(2) + 0.0722*ch(4))).log2();
+                    }
+                    let luma = ((sum / f64::from(size[0]*size[1])).exp2() - 1.) / 100.;
+                    let ev = (0.18/luma.max(0.0001)).log2().clamp(-2., 2.) as f32;
+                    viewport.display_grade.exposure_min_ev = ev;
+                    viewport.display_grade.exposure_max_ev = ev;
+                }
+                if mode == "movie" {
+                    viewport.render_movie_sample(size, camera, &instances, None);
+                } else {
+                    viewport.render(size, camera, &instances);
+                }
+                let mut rgba = Vec::new();
+                viewport.read_rgba(size, &mut staging, &mut rgba)?;
+                if mode == "movie" {
+                    ensure!(rgba == images[1], "preview/movie mismatch at frame {i}");
+                    continue;
+                }
+                if mode == "meter" {
+                    ensure!(viewport.meter.is_some(), "GPU meter was not used");
+                    viewport.read_linear_rgba(size, &mut None, &mut raw)?;
+                }
+                fs::write(output.join(format!("{mode}-{i:02}.rgba8")), &rgba)?;
+                images.push(rgba);
+            }
+            for k in 0..2 {
+                let error: Vec<i16> = images[k].iter().zip(&images[2])
+                    .map(|(&x,&r)| i16::from(x) - i16::from(r)).collect();
+                for e in &error { spatial[k] += f64::from(*e).powi(2); }
+                for (e,p) in error.iter().zip(&previous[k]) { motion[k] += f64::from(*e - *p).powi(2); }
+                previous[k] = error;
+            }
+        }
+        let count = f64::from(size[0] * size[1] * 3);
+        let rgb = spatial.map(|e| (e / (count * frames.len() as f64)).sqrt());
+        let delta = motion.map(|e| (e / (count * (frames.len()-1) as f64)).sqrt());
+        eprintln!("Auto EV legacy/meter: RGB RMS {rgb:?}, delta RMS {delta:?}");
+        ensure!(rgb[1] <= rgb[0] && delta[1] <= delta[0], "metering error increased");
+        return Ok(());
+    }
     if std::env::var_os("RUST3D_SSR_AUDIT").is_some() {
         // Keep a stock frame for inspection. A temporary polish override
         // exposes reflections even on the all-rough Sponza conversion.

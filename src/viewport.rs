@@ -2189,7 +2189,7 @@ fn spot_indirect(pixel:vec2<i32>,color:vec3<f32>)->vec3<f32>{
     return color+response.rgb*mix(sum/max(total,0.0001),darkest,bias);
 }
 
-/// Average frame luminance from a fixed 4x4 stratified sample. Every pixel
+/// Fallback for devices without compute: 4x4 samples. Every pixel
 /// meters the same image, so exposure is global instead of local.
 fn metered_luminance() -> f32 {
     let lo = vec2<i32>(display.gate.xy);
@@ -2213,13 +2213,12 @@ fn apply_grade(source: vec3<f32>, pixel: vec2<f32>) -> vec4<f32> {
     // (strength in display.color.w).
     let auto_exp = clamp(display.color.w, 0.0, 1.0);
     if auto_exp > 0.0001 {
-        let target_luma = 0.18;
-        let adapt = exp2(clamp(
-            log2(target_luma / metered_luminance()),
-            display.extra2.z,
-            display.extra2.w,
-        ));
-        rgb *= mix(1.0, adapt, auto_exp);
+        // Equal bounds mean pinned EV, either authored or GPU-metered.
+        var ev = display.extra2.z;
+        if display.extra2.w > ev {
+            ev = clamp(log2(0.18 / metered_luminance()), ev, display.extra2.w);
+        }
+        rgb *= mix(1.0, exp2(ev), auto_exp);
     }
     if grade.y != 1.0 {
         rgb = 0.18 * pow(rgb / 0.18, vec3<f32>(grade.y));
@@ -3514,6 +3513,9 @@ impl SkinProgram {
     }
 }
 
+#[path = "viewport_meter.rs"]
+mod viewport_meter;
+
 #[path = "viewport_camera_taa.rs"]
 mod viewport_camera_taa;
 
@@ -3575,6 +3577,8 @@ pub struct Viewport {
     pub(crate) draw_distance: Option<f32>,
     last_draw_distance: Option<f32>,
     last_focus_blur: Option<FocusBlur>,
+    meter: Option<viewport_meter::Meter>,
+    #[cfg(test)] legacy_meter: bool,
     grade_buffer: wgpu::Buffer,
     grade_layout: wgpu::BindGroupLayout,
     aces_lut_group: wgpu::BindGroup,
@@ -4321,6 +4325,8 @@ impl Viewport {
             previous_taa: false,
             draw_distance: None,
             last_draw_distance: None,
+            meter: None,
+            #[cfg(test)] legacy_meter: false,
             grade_buffer,
             grade_layout,
             aces_lut_group,
@@ -5968,6 +5974,20 @@ impl Viewport {
             pass.draw(0..3, 0..1);
         }
         if !linear_capture && (taa || temporal.is_none_or(|(i, count)| i + 1 == count)) {
+            let meter = !inspect_spot && grade.auto_exposure > 0.0001
+                && grade.exposure_min_ev < grade.exposure_max_ev
+                && viewport_meter::Meter::supported(&limits);
+            #[cfg(test)]
+            let meter = meter && !self.legacy_meter;
+            if meter {
+                let picture = if temporal.is_some() {
+                    &self.temporal_target.as_ref().expect("shutter exposure").view
+                } else {
+                    resolved.unwrap_or(&self.target.hdr_view)
+                };
+                self.meter.get_or_insert_with(|| viewport_meter::Meter::new(device))
+                    .encode(device, &mut encoder, picture, &self.grade_buffer);
+            }
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("HDR to display"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {

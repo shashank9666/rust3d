@@ -61,7 +61,7 @@ fn starting_course(view: Option<(Vec3, Vec3)>) -> Course {
         challenge: None,
         movement: None,
         footstep_gain: None,
-        intro_blend_seconds: None, intro: Vec::new(),
+        intro_blend_seconds: None, intro_blend_control: None, intro: Vec::new(),
         outro: Vec::new(),
     }
 }
@@ -186,7 +186,8 @@ impl Editor {
                     let shots_changed = original.map_or(
                         !setup.draft.intro.is_empty() || !setup.draft.outro.is_empty(),
                         |c| c.intro != setup.draft.intro || c.outro != setup.draft.outro
-                            || c.intro_blend_seconds != setup.draft.intro_blend_seconds);
+                            || c.intro_blend_seconds != setup.draft.intro_blend_seconds
+                            || c.intro_blend_control != setup.draft.intro_blend_control);
                     if shots_changed || setup.draft.logic.as_ref() != original.and_then(|c| c.logic.as_ref()) {
                         setup.confirm_cancel = true;
                     } else {
@@ -480,6 +481,7 @@ mod tests {
         action(&mut app, "cutscenes-tab");
         action(&mut app, "add-intro");
         action(&mut app, "blend-intro");
+        action(&mut app, "curve-intro");
         action(&mut app, "add-outro");
         action(&mut app, "save");
         assert!(app.mission_setup.is_none());
@@ -489,6 +491,7 @@ mod tests {
         assert_eq!(saved.intro[0].eye_from, view.0);
         assert_eq!(saved.outro[0].look_at, view.1);
         assert_eq!(saved.intro_blend_seconds, Some(0.75));
+        assert!(saved.intro_blend_control.is_some());
         assert_eq!(saved.goal, Vec3::new(1., 0., -3.));
         assert_eq!(saved.goal_radius, 1.25);
         assert_eq!(saved.challenge.as_ref().unwrap().focus_height, Some(1.6));
@@ -501,6 +504,7 @@ mod tests {
         let reopened = Course::load(&root)?.unwrap();
         assert_eq!(reopened.success, "Reopened and edited");
         assert_eq!(reopened.intro, saved.intro);
+        assert_eq!(reopened.intro_blend_control, saved.intro_blend_control);
         assert_eq!(reopened.outro, saved.outro);
         assert_eq!(reopened.intro_blend_seconds, saved.intro_blend_seconds);
         assert_eq!(reopened.footstep_gain, Some(0.6));

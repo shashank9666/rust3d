@@ -166,16 +166,29 @@ the row buttons. Each track allows up to eight shots, 0.1–15 seconds each.
 For a smoother start, turn on **Blend to player** after adding an intro.
 This adds 0.1–5 seconds after its last shot (initially 0.75). Only the
 camera moves, easing to the actual first-person eye and aim, including
-ground and pitch corrections. Check that the straight path is unobstructed;
-there is no camera collision sweep. This does not animate the character,
-change lenses or import Sequencer tracks. Leave the option off to keep a
+ground and pitch corrections. Turn on **Curve path to player** to steer
+the move around scenery. Adjust **Curve control** in world metres: the
+camera bends toward this point, not through it. For example, placing
+the control 2 m above the midpoint raises the midpoint by 1 m.
+
+At launch Rust3D sweeps an 8 cm sphere along the handoff path against
+the static Play Test collision world, including terrain and opted-in mesh
+colliders. A blocked blend holds the last intro pose and cuts at the
+scheduled time instead of flying through the obstruction. Play Test
+flags the blocked path during the intro. Move the control point and
+try **Save & Play** again. A straight path needs one check, a curved path
+uses 32 segments. This only checks the final handoff, not the authored
+shots, the full camera frustum, moving actors or meshes without collision.
+It does not animate the character, change lenses or import Sequencer tracks. Leave the option off to keep a
 hard cut. **Save & Play** tests the saved course. Enter skips the remaining
 intro including the blend, or jumps to the final outro pose. Movement
 begins on the next gameplay tick. Restart bypasses the intro.
 
-In JSON the optional field is `intro_blend_seconds`. Omit it for a cut.
-Headless replays report the final view under `camera` (`eye`, `yaw_rad`,
-`pitch_rad`), separately from the collision controller’s `feet`.
+In JSON use `intro_blend_seconds` for a blend and optionally set
+`intro_blend_control` to [x, y, z]. Omit both for an immediate cut.
+Headless replays report the final view and the launch-time path check
+under `camera` (`eye`, `yaw_rad`, `pitch_rad`, `blend_blocked`), separately
+from the collision controller’s `feet`.
 
 A saved project can supply a `play-course.json` beside its scene manifest. The
 file defines a title, goal center and radius, a spawn eye and aim point, and

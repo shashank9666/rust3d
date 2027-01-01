@@ -8,6 +8,7 @@ pub(super) fn draw(ui: &mut egui::Ui, setup: &mut MissionSetup) {
         draft.intro.clone(),
         draft.outro.clone(),
         draft.intro_blend_seconds,
+        draft.intro_blend_control,
     );
     ui.small("Use the perspective view from when you opened Mission Setup, or edit coordinates in metres. Each shot eases toward its end while facing a fixed point.");
     let spawn = (draft.spawn_eye, draft.spawn_look_at);
@@ -32,12 +33,32 @@ pub(super) fn draw(ui: &mut egui::Ui, setup: &mut MissionSetup) {
             }
         });
         if draft.intro_blend_seconds.is_some() {
-            ui.small("Adds time after the final shot. Keep the path to spawn clear. Enter skips straight to control.");
+            let mut curve = draft.intro_blend_control.is_some();
+            let response = ui.checkbox(&mut curve, "Curve path to player");
+            note_test_control(ui, "curve-intro", &response);
+            if response.changed() {
+                draft.intro_blend_control =
+                    curve.then(|| draft.intro.last().unwrap().eye_to.lerp(spawn.0, 0.5) + Vec3::Y);
+            }
+            if let Some(point) = &mut draft.intro_blend_control {
+                xyz_field(ui, "Curve control", point);
+                ui.small("The camera bends toward this point. It need not pass through it.");
+            }
+            ui.small(
+                "Adds time after the last shot. Blocked paths cut instead. Enter skips to control.",
+            );
         }
+    }
+    if draft.intro_blend_seconds.is_none() {
+        draft.intro_blend_control = None;
     }
     ui.separator();
     track(ui, false, &mut draft.outro, setup.viewport, spawn);
-    if before.0 != draft.intro || before.1 != draft.outro || before.2 != draft.intro_blend_seconds {
+    if before.0 != draft.intro
+        || before.1 != draft.outro
+        || before.2 != draft.intro_blend_seconds
+        || before.3 != draft.intro_blend_control
+    {
         setup.error = None;
     }
 }
@@ -158,6 +179,7 @@ fn cutscene_panel_native_capture() -> Result<()> {
         seconds: 2.5,
     }];
     setup.draft.intro_blend_seconds = Some(0.75);
+    setup.draft.intro_blend_control = Some(Vec3::new(0.5, 2.7, 3.5));
     setup.draft.outro = vec![Shot {
         eye_from: Vec3::new(0., 1.6, 1.),
         eye_to: Vec3::new(-3., 3., 5.),

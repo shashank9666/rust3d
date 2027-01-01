@@ -165,7 +165,8 @@ impl Editor {
             .filter(|gain| *gain > 0.).map(crate::audio::steps::StepPlayer::new);
         self.transport.pause();
         self.dialogue_preview.stop();
-        self.play_test = Some(PlayTest { show_logic: false, class_seconds: 0., session, old_view_mode: self.gpu.active_view_mode(), fov: config.fov_deg, course: course.map(Run::new), success_actor, camera_sway, footsteps,
+        let course = course.map(|course| Run::for_player(course, &session));
+        self.play_test = Some(PlayTest { show_logic: false, class_seconds: 0., session, old_view_mode: self.gpu.active_view_mode(), fov: config.fov_deg, course, success_actor, camera_sway, footsteps,
             paused: false, captured: false, keys: PlayKeys::default() });
         if !self.project.world.classes.is_empty() {
             self.prepare_asset_modes(false);
@@ -251,6 +252,8 @@ impl Editor {
                             }
                         }
                         ui.strong(match run.phase {
+                            Phase::Intro if !standalone && run.blend_blocked =>
+                                "Intro · Camera path blocked, using a cut · Enter to skip",
                             Phase::Intro => "Intro · Enter to skip",
                             Phase::Playing => run.objective(),
                             Phase::Outro | Phase::Complete => &run.course.success,
@@ -463,7 +466,7 @@ fn play_test_capture_pause_and_focus_restore_authoring_safely() -> anyhow::Resul
         goal: Vec3::new(0., 0., -20.), goal_radius: 0.7,
         challenge: Some(Challenge { seconds: 14., steps: vec![step(0.), step(-10.)],
             failed: "Time ran out".into(), exit_prompt: "Exit".into(), focus_height: None, noise: None, success_motion: None }),
-        movement: None, footstep_gain: None, intro_blend_seconds: None, intro: vec![], outro: vec![],
+        movement: None, footstep_gain: None, intro_blend_seconds: None, intro_blend_control: None, intro: vec![], outro: vec![],
     };
     std::fs::write(project.root.join(Course::FILE), serde_json::to_vec_pretty(&course)?)?;
     let mut app = Editor::from_project(Viewport::new(&state), project)?;
@@ -610,7 +613,7 @@ fn relay_course_plays_intro_jumps_barrier_and_reaches_outro() -> anyhow::Result<
         movement: None,
         footstep_gain: None,
         goal_radius: 0.75,
-        intro_blend_seconds: None, intro: vec![
+        intro_blend_seconds: None, intro_blend_control: None, intro: vec![
             shot(Vec3::new(8.,5.,7.), Vec3::new(5.,3.8,4.), Vec3::new(0.,1.,-7.), 1.4),
             shot(Vec3::new(-2.5,1.8,4.), Vec3::new(-0.7,1.55,2.8), Vec3::new(0.,1.6,-8.), 0.85),
         ],

@@ -334,3 +334,23 @@ full input-capture testing across transitions remain open.
     cargo test --locked intro_handoff
     cargo test --locked --test headless_cli cli_handoff
     cargo test --locked --bin rust3d -- --ignored --test-threads=1 mission_setup_saves_reopens_and_enters_play_test standalone_intro_blends_and_allows_skip game_graph_ui_wires_and_runs_key_exit
+
+### CH-09 · Camera clearance during a handoff (partial)
+
+The launch path now checks an 8 cm sphere against the resolved Play
+Test geometry. Straight handoffs use one sweep. Optional curved handoffs
+test up to 32 segments once and display that same piecewise path. A hit
+holds the last shot and returns control on schedule with a cut. Neither
+the capsule nor the saved camera keys are moved.
+
+    cargo test --locked --test headless_cli cli_checks_camera_clearance
+
+The 60 Hz CLI regression checked both a box and the existing Stage
+triangle mesh. With a visible obstacle the straight blend held at
+z = −3 m instead of reaching the obstacle at tick 30. With the obstacle
+hidden the same handoff reached z = 0 m. An overhead control at y = 3.6 m
+cleared the obstruction with a midpoint at y = 2.6 m. Raising the obstacle
+into that arc blocked it. A slab 45 mm above the central ray also blocked
+the straight move. Both paths returned to the same player eye at tick 45.
+This does not sweep individual authored shots, animated objects, or the
+full camera near plane. Windows and human play testing are still open.

@@ -138,6 +138,9 @@ pub(crate) struct Course {
     /// Additional time after the last intro shot. Absent preserves legacy cuts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intro_blend_seconds: Option<f32>,
+    /// Optional world-space quadratic control point for the handoff only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intro_blend_control: Option<Vec3>,
     #[serde(default)]
     pub outro: Vec<Shot>,
 }
@@ -187,6 +190,8 @@ impl Course {
             shots.len() <= 8 && shots.iter().all(Shot::valid)), "Play course has invalid camera shots");
         ensure!(self.intro_blend_seconds.is_none_or(|s| !self.intro.is_empty() && (0.1..=5.).contains(&s)),
             "Blending to the player needs an intro shot and a duration of 0.1–5 seconds");
+        ensure!(self.intro_blend_control.is_none_or(|p| self.intro_blend_seconds.is_some() && valid_point(p)),
+            "A curved camera path needs a valid control point and an enabled intro blend");
         ensure!(self.challenge.as_ref().is_none_or(|c| c.valid() && self.goal_radius <= 3.),
             "Timed missions need valid text, 2–16 steps, a valid countdown, and an exit radius of at most 3 m");
         if let Some(graph) = &self.logic {
@@ -233,6 +238,7 @@ pub(crate) struct Run {
     pub course: Course,
     pub phase: Phase,
     pub logic: logic::State,
+    pub(crate) blend_blocked: bool,
     // Accumulate at full precision so frame-aligned handoffs do not slip a tick.
     time: f64,
     completed_steps: usize,
@@ -244,10 +250,46 @@ pub(crate) struct Run {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase { Intro, Playing, Outro, Complete, Failed }
 
+// The renderer follows the exact chords checked at load time. Evaluating
+// an unswept curve between those points could clip an inside corner.
+const HANDOFF_SEGMENTS: usize = 32;
+
+fn handoff_point(from: Vec3, control: Vec3, to: Vec3, index: usize) -> Vec3 {
+    let t = index as f32 / HANDOFF_SEGMENTS as f32;
+    from.lerp(control, t).lerp(control.lerp(to, t), t)
+}
+
+fn handoff_eye(from: Vec3, control: Option<Vec3>, to: Vec3, t: f32) -> Vec3 {
+    let Some(control) = control else { return from.lerp(to, t); };
+    let step = t * HANDOFF_SEGMENTS as f32;
+    let i = (step as usize).min(HANDOFF_SEGMENTS - 1);
+    handoff_point(from, control, to, i).lerp(
+        handoff_point(from, control, to, i + 1), step - i as f32)
+}
+
 impl Run {
+    pub(crate) fn for_player(course: Course, player: &crate::gameplay::PlaySession) -> Self {
+        let mut run = Self::new(course);
+        if run.course.intro_blend_seconds.is_some() {
+            if let Some(last) = run.course.intro.last() {
+                let from = last.sample(last.seconds).eye();
+                let to = player.camera().eye();
+                run.blend_blocked = match run.course.intro_blend_control {
+                    None => !player.camera_segment_clear(from, to),
+                    Some(control) => (0..HANDOFF_SEGMENTS).any(|i| {
+                        !player.camera_segment_clear(
+                            handoff_point(from, control, to, i),
+                            handoff_point(from, control, to, i + 1))
+                    }),
+                };
+            }
+        }
+        run
+    }
+
     pub(crate) fn new(course: Course) -> Self {
         let phase = if course.intro.is_empty() { Phase::Playing } else { Phase::Intro };
-        Self { course, phase, logic: Default::default(), time: 0., completed_steps: 0, time_left: None, noise_level: 0., heard: false }
+        Self { course, phase, blend_blocked: false, logic: Default::default(), time: 0., completed_steps: 0, time_left: None, noise_level: 0., heard: false }
     }
 
     pub(crate) fn update_shot(&mut self, dt: f32, skip: bool) {
@@ -370,6 +412,9 @@ impl Run {
             if self.time >= start {
                 let Some(last) = self.course.intro.last() else { return player; };
                 let from = last.sample(last.seconds);
+                // Hold the last safe endpoint until the scheduled cut;
+                // never move the player or unlock input early to hide a wall.
+                if self.blend_blocked { return from; }
                 let t = ((self.time - start) as f32 / seconds).clamp(0., 1.);
                 let w = t * t * (3. - 2. * t);
                 let yaw_delta = player.yaw - from.yaw;
@@ -378,7 +423,7 @@ impl Run {
                     pitch: from.pitch + (player.pitch - from.pitch) * w,
                     roll: 0., distance: 1., target: Vec3::ZERO,
                 };
-                camera.target = from.eye().lerp(player.eye(), w) - camera.eye();
+                camera.target = handoff_eye(from.eye(), self.course.intro_blend_control, player.eye(), w) - camera.eye();
                 return camera;
             }
         }
@@ -426,7 +471,7 @@ mod tests {
             logic: None,
             title: "Night Shift".into(), objective: "Open exit".into(), success: "Escaped".into(),
             spawn_eye: Vec3::new(0., 1.6, 3.), spawn_look_at: Vec3::new(0., 1.6, 0.),
-            goal: Vec3::new(0., 0., -10.), goal_radius: 0.8, movement: None, footstep_gain: None, intro_blend_seconds: None, intro: vec![], outro: vec![],
+            goal: Vec3::new(0., 0., -10.), goal_radius: 0.8, movement: None, footstep_gain: None, intro_blend_seconds: None, intro_blend_control: None, intro: vec![], outro: vec![],
             challenge: Some(Challenge {
                 seconds: 3., steps: vec![step(1.), step(-5.)], focus_height: None, exit_prompt: "Open door".into(),
                 failed: "Out of time".into(),
@@ -676,7 +721,7 @@ mod tests {
             logic: None,
             title: "Relay".into(), objective: "Reach relay".into(), success: "Online".into(),
             spawn_eye: Vec3::Y, spawn_look_at: Vec3::ZERO, goal: Vec3::ZERO, goal_radius: 1., challenge: None, movement: None, footstep_gain: None,
-            intro_blend_seconds: None, intro: vec![shot.clone(), next.clone()], outro: vec![shot],
+            intro_blend_seconds: None, intro_blend_control: None, intro: vec![shot.clone(), next.clone()], outro: vec![shot],
         });
         let start = run.shot_camera().unwrap().eye();
         run.update_play(Vec3::ZERO, false, false, 0., |_| true);

@@ -275,6 +275,23 @@ impl PlaySession {
 
     pub(crate) fn feet(&self) -> Vec3 { self.position }
 
+    /// Sweep the camera centre with a small safety margin, not the full
+    /// player capsule. Check once on entry, after play meshes are installed.
+    pub(crate) fn camera_segment_clear(&self, start: Vec3, end: Vec3) -> bool {
+        use rapier3d::parry::query::ShapeCastOptions;
+        if !start.is_finite() || !end.is_finite() { return false; }
+        let delta = end - start;
+        let pose = Isometry::translation(start.x, start.y, start.z);
+        let probe = Ball::new(0.08);
+        if delta.length_squared() < 1e-12 {
+            return self.queries.intersection_with_shape(&self.bodies, &self.colliders,
+                &pose, &probe, QueryFilter::default()).is_none();
+        }
+        self.queries.cast_shape(&self.bodies, &self.colliders, &pose,
+            &Vector::new(delta.x, delta.y, delta.z), &probe,
+            ShapeCastOptions::with_max_time_of_impact(1.), QueryFilter::default()).is_none()
+    }
+
     /// Query the same static collision world as movement, from the stable
     /// (unbobbed) player eye. The authored target must be in free space.
     pub(crate) fn can_focus(&self, target: Vec3) -> bool {

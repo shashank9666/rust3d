@@ -205,3 +205,60 @@ fn cli_handoff_keeps_input_locked_until_play_or_skip() {
     assert_eq!(end["feet"], skip["feet"]);
     assert!(sample(48, false)["feet"][2].as_f64().unwrap() < 3.);
 }
+
+#[test]
+fn cli_checks_camera_clearance_and_timing_for_curved_and_blocked_handoffs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut course = mission();
+    course["intro"] =
+        json!([{"eye_from":[0,1.6,-3],"eye_to":[0,1.6,-3],"look_at":[0,1.6,-5],"seconds":0.25}]);
+    course["intro_blend_seconds"] = json!(0.5);
+    let sample = |visible: bool,
+                  triangles: bool,
+                  height: f32,
+                  control: Option<f32>,
+                  ticks: &str| {
+        let scene = json!({
+            "version":1,
+            "assets":[{"name":"Stage","file":"starter-stage-v1","builtin":"stage"}],
+            "actors":[{"name":"Obstacle","asset":0,"position":[0,height,-0.7],"rotation":[0,0,0],
+                "scale":0.06,"visible":visible,"physics":{"enabled":false,"play_mesh":triangles}}]
+        });
+        let mut draft = course.clone();
+        if let Some(y) = control {
+            draft["intro_blend_control"] = json!([0, y, 0]);
+        }
+        fs::write(root.join("scene.re5.json"), scene.to_string()).unwrap();
+        fs::write(root.join("play-course.json"), draft.to_string()).unwrap();
+        report(run(&["--headless", "--ticks", ticks], root), 0)
+    };
+    for triangles in [false, true] {
+        let blocked = sample(true, triangles, 1.65, None, "30");
+        assert_eq!(blocked["camera"]["blend_blocked"], true, "{blocked}");
+        assert_eq!(blocked["camera"]["eye"][2], -3.);
+        assert_eq!(blocked["phase"], "intro");
+        // The centre ray misses this slab; the 8 cm clearance still catches it.
+        assert_eq!(
+            sample(true, triangles, 1.735, None, "30")["camera"]["blend_blocked"],
+            true
+        );
+        let clear = sample(false, triangles, 1.65, None, "30");
+        assert_eq!(clear["camera"]["blend_blocked"], false);
+        assert!(clear["camera"]["eye"][2].as_f64().unwrap().abs() < 0.001);
+        let arc = sample(true, triangles, 1.65, Some(3.6), "30");
+        assert_eq!(arc["camera"]["blend_blocked"], false);
+        assert!((arc["camera"]["eye"][1].as_f64().unwrap() - 2.6).abs() < 0.001);
+        assert_eq!(arc["feet"], blocked["feet"]);
+        // A clear straight line does not imply that the arc is clear.
+        assert_eq!(
+            sample(true, triangles, 2.64, Some(3.6), "30")["camera"]["blend_blocked"],
+            true
+        );
+        let cut = sample(true, triangles, 1.65, None, "45");
+        let smooth = sample(true, triangles, 1.65, Some(3.6), "45");
+        assert_eq!(cut["phase"], "playing");
+        assert_eq!(cut["transitions"], smooth["transitions"]);
+        assert_eq!(cut["camera"]["eye"], smooth["camera"]["eye"]);
+    }
+}

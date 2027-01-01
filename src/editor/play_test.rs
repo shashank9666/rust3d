@@ -175,12 +175,24 @@ impl Editor {
                 return None;
             }
             let settings = actor.physics.filter(|s| !s.enabled && actor.visible && actor.scene.is_none())?;
+            if settings.play_mesh { return None; }
             let (bounds_min, bounds_max) = Viewport::local_bounds(self.meshes.get(actor.asset)?)?;
             Some(crate::physics::Body {
                 transform: actor.transform(), bounds_min, bounds_max, settings,
             })
         });
         let mut session = crate::gameplay::PlaySession::new(view, collision, landscape);
+        let meshes = self.project.actors.iter().filter_map(|actor| {
+            if !actor.visible || actor.scene.is_some()
+                || !actor.physics.is_some_and(|s| !s.enabled && s.play_mesh) { return None; }
+            let asset = self.project.assets.get(actor.asset)?;
+            if asset.builtin == Some(crate::project::Builtin::Landscape) { return None; }
+            Some((actor.name.as_str(), &asset.mesh, actor.transform()))
+        });
+        if let Err(error) = session.add_static_meshes(meshes) {
+            self.status = (false, format!("Play Test: {error:#}"));
+            return;
+        }
         let movement = course.as_ref().and_then(|c| c.movement);
         if let Some(pace) = movement { session.set_pace(pace.walk_mps, pace.sprint_mps); }
         let camera_sway = movement.is_some();
@@ -808,6 +820,54 @@ fn play_test_walks_curbs_but_not_jump_barriers() -> anyhow::Result<()> {
             app.stop_play_test(&ctx);
             assert_eq!(app.project.actors[id].position, project.actors[id].position);
         }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "native GPU + external CMS iSpy muon-barrel.glb; see game development guide"]
+fn play_test_open_barrel_preserves_passage_and_blocks_side_walls() -> anyhow::Result<()> {
+    use crate::physics::{ColliderShape, PhysicsSettings};
+    let path = std::env::var_os("RUST3D_BARREL_GLB").expect("set RUST3D_BARREL_GLB");
+    let state = super::tests::offscreen_gpu()?;
+    let tmp = tempfile::tempdir()?;
+    let mut project = Project::open(tmp.path())?;
+    let asset = project.import(std::path::Path::new(&path))?;
+    let index = project.place(asset)?;
+    let ctx = egui::Context::default();
+    for use_mesh in [false, true] {
+        let actor = &mut project.actors[index];
+        actor.scale = 1.;
+        actor.scale_axes = Vec3::ONE;
+        actor.position = Vec3::new(0., 0.85, -9.);
+        actor.physics = Some(PhysicsSettings {
+            collider: ColliderShape::Box, play_mesh: use_mesh, ..Default::default()
+        });
+        project.save()?;
+        let mut app = Editor::from_project(Viewport::new(&state), Project::open_existing(&project.root)?)?;
+        app.camera = OrbitCamera {
+            target: Vec3::new(0., 1.6, -1.), yaw: 0., pitch: 0., roll: 0., distance: 1.,
+        };
+        app.start_play_test();
+        let play = &mut app.play_test.as_mut().expect("Play Test failed").session;
+        assert_eq!(play.can_focus(Vec3::new(0., 1.6, -18.)), use_mesh);
+        for _ in 0..120 { play.tick(1./60., 0., 1., glam::Vec2::ZERO, false, false); }
+        let mid = play.feet();
+        eprintln!("mesh={use_mesh}, forward feet={mid:?}");
+        if use_mesh {
+            assert!(mid.z < -8. && mid.z > -10.);
+            for _ in 0..180 { play.tick(1./60., 1., 0., glam::Vec2::ZERO, false, true); }
+            let side = play.feet();
+            eprintln!("side feet={side:?}");
+            assert!((2.0..7.8).contains(&side.x));
+            play.reset();
+            for _ in 0..40 { play.tick(0.1, 0., 1., glam::Vec2::ZERO, false, false); }
+            assert!(play.feet().z < -16.);
+        } else {
+            assert!((1.9..2.3).contains(&-mid.z));
+        }
+        app.stop_play_test(&ctx);
     }
     Ok(())
 }

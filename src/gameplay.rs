@@ -115,6 +115,32 @@ fn landscape_collider(terrain: &crate::landscape::Terrain, world: Mat4) -> Optio
     Some(ColliderBuilder::new(SharedShape::new(shape)).position(pose).build())
 }
 
+const PLAY_TRIANGLES: usize = 250_000;
+
+pub(crate) fn can_walk_mesh(mesh: &crate::mesh::Mesh) -> bool {
+    let count = mesh.vertices.len();
+    !mesh.reference_grid && mesh.rig.is_none() && count % 3 == 0
+        && (3..=PLAY_TRIANGLES * 3).contains(&count)
+}
+
+fn static_triangles(mesh: &crate::mesh::Mesh, world: Mat4) -> anyhow::Result<Collider> {
+    anyhow::ensure!(can_walk_mesh(mesh), "expected an unskinned mesh up to {PLAY_TRIANGLES} triangles");
+    let mut vertices = Vec::with_capacity(mesh.vertices.len());
+    let mut indices = Vec::with_capacity(mesh.vertices.len() / 3);
+    for face in mesh.vertices.chunks_exact(3) {
+        let [a, b, c] = [0, 1, 2].map(|k| world.transform_point3(Vec3::from_array(face[k].position)));
+        anyhow::ensure!([a,b,c].iter().all(|p| p.is_finite() && p.abs().max_element() <= 1e6),
+            "invalid collision coordinates");
+        if (b - a).cross(c - a).length_squared() <= 1e-16 { continue; }
+        let start = vertices.len() as u32;
+        vertices.extend([a, b, c].map(|p| Point::new(p.x, p.y, p.z)));
+        indices.push([start, start + 1, start + 2]);
+    }
+    anyhow::ensure!(!indices.is_empty(), "no valid collision triangles");
+    Ok(ColliderBuilder::trimesh_with_flags(vertices, indices,
+        rapier3d::parry::shape::TriMeshFlags::MERGE_DUPLICATE_VERTICES).build())
+}
+
 pub(crate) struct PlaySession {
     spawn: crate::viewport::OrbitCamera,
     spawn_feet: Vec3,
@@ -190,6 +216,24 @@ impl PlaySession {
         };
         session.reset();
         session
+    }
+
+    // One spatial-index update at level start. Errors discard the new session
+    // instead of silently filling a doorway with a box or removing a wall.
+    pub(crate) fn add_static_meshes<'a>(&mut self, meshes: impl IntoIterator<
+        Item = (&'a str, &'a crate::mesh::Mesh, Mat4)>,
+    ) -> anyhow::Result<()> {
+        use anyhow::Context;
+        let mut left = PLAY_TRIANGLES;
+        for (name, mesh, world) in meshes {
+            let count = mesh.vertices.len() / 3;
+            anyhow::ensure!(count <= left, "{name}: Play Test exceeds {PLAY_TRIANGLES} mesh triangles; use a simpler collider");
+            left -= count;
+            let collider = static_triangles(mesh, world).with_context(|| format!("Collider for {name}"))?;
+            self.colliders.insert(collider);
+        }
+        if left != PLAY_TRIANGLES { self.queries.update(&self.colliders); }
+        Ok(())
     }
 
     pub(crate) fn reset(&mut self) {
@@ -438,6 +482,29 @@ mod tests {
                 collider: crate::physics::ColliderShape::Box, ..Default::default()
             },
         }
+    }
+
+    #[test]
+    fn static_triangle_uses_world_transform_for_walk_and_focus() {
+        use crate::mesh::{Mesh, Vertex};
+        let mut mesh = Mesh::default();
+        // A single transformed triangle, not a closed volume.
+        for position in [[-1., -1., 0.], [1., -1., 0.], [0., 2., 0.]] {
+            mesh.vertices.push(Vertex { position, normal: [0., 0., 1.], color: [1.; 3] });
+        }
+        let pose = Mat4::from_scale_rotation_translation(
+            Vec3::new(-3., 2., 1.), glam::Quat::IDENTITY, Vec3::new(0., 1., -2.));
+        let mut player = session(vec![]);
+        let behind = Vec3::new(0., EYE_HEIGHT, -4.);
+        assert!(player.can_focus(behind));
+        player.add_static_meshes([("wall", &mesh, pose)]).unwrap();
+        assert!(!player.can_focus(behind));
+        for _ in 0..20 { player.tick(0.1, 0., 1., glam::Vec2::ZERO, false, true); }
+        assert!((-1.75..-1.65).contains(&player.feet().z));
+        assert!(static_triangles(&mesh, Mat4::ZERO).is_err());
+        assert!(static_triangles(&mesh, Mat4::from_translation(Vec3::NAN)).is_err());
+        mesh.vertices.pop();
+        assert!(!can_walk_mesh(&mesh));
     }
 
     #[test]

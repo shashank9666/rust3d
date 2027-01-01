@@ -5,7 +5,8 @@
 - **WASD / arrow keys:** walk. Hold **Shift** while moving forward to sprint. **Click the viewport:** capture the mouse for first-person look. **Right-drag** remains available without capture. **Space:** jump. Movement accelerates and brakes instead of snapping to full speed, and a jump pressed just before landing is queued briefly.
 - **Escape:** pause and release the mouse. **Resume** (or Escape again) returns to play without re-capturing; click the viewport to capture again. **Restart** returns to the start. **Stop Play Test** returns to the editor.
 - Losing window focus pauses automatically. Returning focus does not resume. If you held a movement key while leaving the window, release it and press it again after resuming. Timed objectives and cutscenes do not advance during the pause.
-- Assign **Details → Physics → Static Collider** to the meshes you need to bump into. The controller uses the authored box, sphere, or capsule proxy, not the visible triangles. An upright, visible Landscape uses its sculpted heights and holes as collision. The Y=0 floor is used only when there is no supported Landscape, so valleys below zero and holes have no invisible floor. Falling far below the terrain respawns the player. Dynamic rigid bodies and moving platforms are not yet supported.
+- Assign **Details → Physics → Static Collider** to the meshes you need to bump into. By default the controller uses the authored box, sphere, or capsule proxy. An upright, visible Landscape uses its sculpted heights and holes as collision. The Y=0 floor is used only when there is no supported Landscape, so valleys below zero and holes have no invisible floor. Falling far below the terrain respawns the player. Dynamic rigid bodies and moving platforms are not yet supported.
+- **Open passages:** on a static, unskinned mesh, turn on **Use mesh in Play Test** to walk through doorways or hollow machinery. This replaces the solid proxy for player movement and interaction sight lines only. Each visible instance counts toward a combined 250,000 triangle limit. Play Test refuses invalid or over-budget meshes rather than silently changing collision. Transparent pixels are not openings. The actor's regular collider still applies to cinematic physics. This does not add character bone physics.
 - **Curbs and stairs:** place a static Box collider on each level tread. For predictable walking, use 15 cm risers with 40 cm deep treads and clear headroom. Walk into the steps normally, without jumping. The controller follows the edge over several physics ticks. It does not infer a flight of stairs from a single box around an entire staircase. Taller barriers still require a jump. This moves the first-person collision capsule, not a visible character's foot bones.
 - The view uses authored static actor transforms rather than playing the Sequencer. Play Test keeps its camera, input, and collisions in memory, so it cannot move authored actors or write timeline keys. Starting it pauses animation playback and stopping preserves the playhead.
 
@@ -180,3 +181,18 @@ Focus loss, cutscenes, restart, and exit cancel pending effects. Native audio
 output currently uses the Windows default sound device, without changing its
 volume or requiring an external player. Linux still runs the same simulation
 and can render the test PCM to a file; it does not play these effects live.
+
+### Static mesh regression
+
+Use the external [iSpy WebGL CMS muon barrel](https://github.com/cms-outreach/ispy-webgl/blob/42b7d687344877f25213ec7650fc58148e87af2e/geometry/gltf/muon-barrel.glb)
+(iSpy WebGL authors, MIT). Point `RUST3D_BARREL_GLB` to the downloaded
+GLB and run:
+
+    cargo test --locked play_test_open_barrel -- --ignored --nocapture
+
+The test saves and reopens both collider choices, checks line of sight,
+walks into the hollow detector and turns into its wall, then resets and
+walks all the way through at a 10 Hz input rate. The collider uses all
+49,656 source triangles before degenerate filtering, not a custom shape
+for this model. The floor is the level's default Y=0 floor. This exercises
+the first-person capsule, not ragdolls, moving meshes or skinned characters.

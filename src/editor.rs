@@ -1980,6 +1980,19 @@ impl Editor {
                     ColliderShape::Sphere => "Sphere",
                     ColliderShape::Capsule => "Capsule",
                 };
+                if !body.enabled {
+                    let available = self.project.assets.get(actor.asset).is_some_and(|a|
+                        a.builtin != Some(crate::project::Builtin::Landscape)
+                        && crate::gameplay::can_walk_mesh(&a.mesh));
+                    ui.add_enabled(available || body.play_mesh, egui::Checkbox::new(
+                        &mut body.play_mesh, "Use mesh in Play Test",
+                    )).on_hover_text("Walk through actual openings. Static triangles only; transparency is not a hole. Cinematic physics still uses the collider below.");
+                    if body.play_mesh {
+                        ui.weak("Player uses triangles. Collider below is for cinematic physics.");
+                    } else if !available {
+                        ui.weak("Needs a static, unskinned mesh up to 250,000 triangles.");
+                    }
+                }
                 let prior = body.collider;
                 egui::ComboBox::from_label("Collider")
                     .selected_text(label(body.collider))

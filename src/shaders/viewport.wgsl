@@ -98,12 +98,39 @@ struct Projected {
     @location(15) @interpolate(perspective, centroid) room_world: vec3<f32>,
 };
 
+// Keep forward-Z for the existing depth consumers. Two separately rounded
+// dot products for Z and W lose the small separation at large translations.
+// Evaluate Z = W + (W - far) * near / (far - near) from the same W instead.
+fn stable_clip(clip: vec4<f32>, interval: vec2<f32>) -> vec4<f32> {
+    let n = interval.x;
+    let f = interval.y;
+    if n <= 0.0 || f <= n { return clip; }
+    let w = clip.w;
+    var z = w + (w - f) * (n / (f - n));
+    if w < 2.0 * n { z = (w - n) * (f / (f - n)); }
+    return vec4<f32>(clip.xy, z, w);
+}
+
+fn project_camera(world: vec4<f32>) -> vec4<f32> {
+    let clip = camera.view_projection * world;
+    if camera.view_settings.x > 0.5 { return clip; }
+    return stable_clip(clip, scene.lake_frame.zw);
+}
+
+// Live shadow cameras use only binding 0. Only perspective contact depth
+// receives the camera interval in the spare parameters of that binding.
+fn project_occluder(model: mat4x4<f32>, position: vec3<f32>) -> vec4<f32> {
+    let p = vec4<f32>(position, 1.0);
+    if camera.eye.z <= 0.0 { return camera.view_projection * model * p; }
+    return stable_clip(camera.view_projection * (model * p), camera.eye.zw);
+}
+
 fn project(in: Inputs, vertex: u32, actor_id: u32) -> Projected {
     var out: Projected;
     let world =
         mat4x4<f32>(in.model_x, in.model_y, in.model_z, in.model_w) *
         vec4<f32>(in.position, 1.0);
-    out.position = camera.view_projection * world;
+    out.position = project_camera(world);
     out.room_world = world.xyz;
     out.world = world.xyz; out.local = in.position; out.surface = in.selection.y;
     // Cofactors transform normals correctly under rotation and non-uniform scale.
@@ -144,7 +171,7 @@ fn vs_textured(in: Inputs, @location(8) base: vec2<f32>, @location(9) mr: vec2<f
 @vertex
 fn live_depth(in: Inputs) -> @builtin(position) vec4<f32> {
     let model = mat4x4<f32>(in.model_x, in.model_y, in.model_z, in.model_w);
-    return camera.view_projection * model * vec4<f32>(in.position, 1.0);
+    return project_occluder(model, in.position);
 }
 
 struct DepthMask {
@@ -155,7 +182,7 @@ struct DepthMask {
 @vertex
 fn live_depth_textured(in: Inputs, @location(8) uv: vec2<f32>) -> DepthMask {
     let model = mat4x4<f32>(in.model_x, in.model_y, in.model_z, in.model_w);
-    return DepthMask(camera.view_projection * model * vec4<f32>(in.position, 1.0), uv);
+    return DepthMask(project_occluder(model, in.position), uv);
 }
 
 @fragment
@@ -170,14 +197,14 @@ fn live_mask(in: DepthMask) {
 fn selection_vs(in: Inputs) -> @builtin(position) vec4<f32> {
     let model = mat4x4<f32>(in.model_x, in.model_y, in.model_z, in.model_w);
     let world = model * vec4<f32>(in.position, 1.0);
-    return camera.view_projection * world;
+    return project_camera(world);
 }
 
 @vertex
 fn selection_vs_textured(in: Inputs, @location(8) uv: vec2<f32>) -> DepthMask {
     let model = mat4x4<f32>(in.model_x, in.model_y, in.model_z, in.model_w);
     let world = model * vec4<f32>(in.position, 1.0);
-    return DepthMask(camera.view_projection * world, uv);
+    return DepthMask(project_camera(world), uv);
 }
 
 // Replay beauty coverage at equal depth, with the original alpha test.
@@ -202,13 +229,13 @@ struct TaaDeformed {
 fn taa_deformed_vs(in:Inputs,@location(13) previous_local:vec3f,@builtin(instance_index) row:u32)->TaaDeformed {
     let model=mat4x4f(in.model_x,in.model_y,in.model_z,in.model_w);
     let world=model*vec4f(in.position,1.);
-    return TaaDeformed(camera.view_projection*world,previous_local,vec2f(0.),row);
+    return TaaDeformed(project_camera(world),previous_local,vec2f(0.),row);
 }
 @vertex
 fn taa_deformed_textured_vs(in:Inputs,@location(8) uv:vec2f,@location(13) previous_local:vec3f,@builtin(instance_index) row:u32)->TaaDeformed {
     let model=mat4x4f(in.model_x,in.model_y,in.model_z,in.model_w);
     let world=model*vec4f(in.position,1.);
-    return TaaDeformed(camera.view_projection*world,previous_local,uv,row);
+    return TaaDeformed(project_camera(world),previous_local,uv,row);
 }
 @fragment
 fn taa_deformed_plain(in:TaaDeformed)->@location(0) vec4f {
@@ -258,7 +285,7 @@ fn sample_light(light: PreviewLight, world: vec3<f32>) -> LightSample {
     let ratio_squared = distance_squared / (range * range);
     var attenuation: f32;
     if light.shadow_optics.z > 0.5 {
-        // Point/spot 1/r² outside a 5 cm core. Squaring the quartic window
+        // Point/spot 1/rÂ² outside a 5 cm core. Squaring the quartic window
         // gives zero intensity and zero slope at the finite influence radius.
         let window = max(1.0 - ratio_squared * ratio_squared, 0.0);
         attenuation = window * window / max(distance_squared, 0.05 * 0.05);
@@ -709,7 +736,7 @@ fn glint_distribution(n: vec3f, h: vec3f, nh: f32, a2: f32, centre: f32) -> f32 
     let v = glint_variance;
     if glint_mask == 0u || v < 1e-9 || a2 >= 8. * v || nh < 0.9 { return centre; }
     // Same 4x sample order as msaa_base. Linearized geometric variation
-    // around the shaded normal. Use sin² via cross to resolve narrow peaks.
+    // around the shaded normal. Use sinÂ² via cross to resolve narrow peaks.
     let a = (glint_dx + 3. * glint_dy) * 0.125;
     let b = (3. * glint_dx - glint_dy) * 0.125;
     let c = cross(n, h);
@@ -961,7 +988,7 @@ fn room_diffuse(world: vec3<f32>, n: vec3<f32>, plane_n: vec3<f32>) -> vec4<f32>
         var open_links = 0.;
         let use_visibility = room_lights.probes[i].low.w > 2.5;
         if use_visibility {
-            // Mode 3: original 8³ cache. Mode 4: 16×8×16 bake, same eight taps.
+            // Mode 3: original 8Â³ cache. Mode 4: 16Ã—8Ã—16 bake, same eight taps.
             let fine = room_lights.probes[i].low.w > 3.5;
             let dims = select(vec3<u32>(8u), vec3<u32>(16u,8u,16u), fine);
             let pos = clamp(vec3<f32>(dims) * (world - low) / width - 0.5,
@@ -1403,7 +1430,7 @@ fn spotlight_cone_interval(
     if hi <= lo { return empty; }
 
     let cos2 = cosine * cosine;
-    // offset is perpendicular to ray, so there is no cross term in |p|².
+    // offset is perpendicular to ray, so there is no cross term in |p|Â².
     let a = axial_ray * axial_ray - cos2;
     let b = axial_origin * axial_ray;
     let c = axial_origin * axial_origin - dot(offset, offset) * cos2;
@@ -1827,7 +1854,7 @@ fn shade_textured(in: Projected, facing: bool, rgba: vec4f) -> vec4<f32> {
     let rough_dry = clamp(material.params.y * mr.g, 0.07, 1.0);
     let rough = mix(rough_dry, min(rough_dry, 0.18), wet * 0.72);
     if has_authored_lighting(in.world) {
-        // Filter in GGX alpha-squared space (alpha = perceptual roughness²).
+        // Filter in GGX alpha-squared space (alpha = perceptual roughnessÂ²).
         let rough = select(rough, sqrt(sqrt(min(1.0, rough * rough * rough * rough + surface.w))), surface.w > 0.0);
         let displacement = camera.eye.xyz - in.world;
         let view_dir = displacement * inverseSqrt(max(dot(displacement, displacement), 1e-8));
@@ -2310,7 +2337,7 @@ fn grid_fs(in: SkyVarying) -> GridPixel {
     let perspective_fade = (1.0 - smoothstep(distance * 5.0, distance * 46.0, t))
         * smoothstep(0.002, 0.027, abs(along));
     let fade = select(perspective_fade, 1.0, orthographic);
-    let world_clip = camera.view_projection * vec4<f32>(world, 1.0);
+    let world_clip = project_camera(vec4<f32>(world, 1.0));
     let depth = world_clip.z / max(world_clip.w, 0.000001);
     let opacity = max(max(coverage, axis), origin_marker * 0.8) * fade;
     if t <= 0.0 || depth <= 0.0 || depth >= 1.0 || opacity < 0.001 {
@@ -2391,12 +2418,16 @@ fn cloud_density(world: vec3<f32>, h: f32, wind: vec2<f32>, threshold: f32,
 }
 
 fn sky_radiance(d: vec3<f32>) -> vec3<f32> {
-    if hdri.controls.w > 1.5 {
-        return hdri.controls.z * textureSampleLevel(hdri_cube, hdri_sampler, hdri_direction(d), 0.).rgb;
+    // A panorama replaces the clear sky, not an explicitly authored cloud layer.
+    let panorama = hdri.controls.w > 1.5;
+    var air: vec3<f32>;
+    if panorama {
+        air = hdri.controls.z * textureSampleLevel(hdri_cube, hdri_sampler, hdri_direction(d), 0.).rgb;
+    } else {
+        air = sky_air(d);
     }
-    let air = sky_air(d);
     let authored = scene.cloud_motion.w > 0.5;
-    if !authored && scene.atmosphere.w > 0. { return air; }
+    if !authored && (panorama || scene.atmosphere.w > 0.) { return air; }
     let cfg = select(vec4<f32>(0.56, 0.9, 110., 55.), scene.clouds, authored);
     if cfg.x <= 0. || cfg.y <= 0. || cfg.w <= 0. { return air; }
     let eye = camera.eye.xyz;
@@ -2437,11 +2468,16 @@ fn sky_radiance(d: vec3<f32>) -> vec3<f32> {
     let sunward = pow(max(dot(d,toward_sun),0.), 4.);
     let bottom = mix(vec3<f32>(0.36,0.22,0.34), vec3<f32>(0.49,0.57,0.69), day);
     let top = mix(vec3<f32>(1.03,0.50,0.32), vec3<f32>(1.09,1.05,0.98), day);
-    let direct = sky_sun_energy();
+    var direct = sky_sun_energy();
     let authored_sun = scene.sun.w > 0.5;
     let twilight = smoothstep(-0.17, 0.04, toward_sun.y);
-    let sky_fill = mix(vec3<f32>(0.061,0.095,0.17), vec3<f32>(0.19,0.23,0.32), twilight)
+    var sky_fill = mix(vec3<f32>(0.061,0.095,0.17), vec3<f32>(0.19,0.23,0.32), twilight)
         + vec3<f32>(0.27,0.29,0.30) * day;
+    if panorama {
+        // Match the probe's hemispherical diffuse light before marching.
+        sky_fill = hdri.controls.z * environment_sh(vec3<f32>(0.,1.,0.), hdri.diffuse_sh);
+        if !authored_sun { direct = vec3<f32>(0.); }
+    }
     // Bounded forward lobe: water droplets brighten most near the light.
     let phase_cos = clamp(dot(d, toward_sun), -1., 1.);
     let forward_lobe = 0.72 / pow(1.30 - 1.10 * phase_cos, 1.5);
@@ -2466,7 +2502,7 @@ fn sky_radiance(d: vec3<f32>) -> vec3<f32> {
         // Low/Medium keep the cheaper height-only lighting. Default/High/Epic
         // use one density tap; Cinematic resolves the light path with three.
         var direct_visibility = 1.;
-        if (fx_tier == 0u || fx_tier >= 3u) && toward_sun.y > -0.08 {
+        if (!panorama || authored_sun) && (fx_tier == 0u || fx_tier >= 3u) && toward_sun.y > -0.08 {
             let light_span = cloud_sphere_span(world, toward_sun, base_radius + cfg.w);
             let light_core = cloud_sphere_span(world, toward_sun, base_radius);
             var distance = clamp(light_span.y, 0., cfg.w);
@@ -2492,7 +2528,7 @@ fn sky_radiance(d: vec3<f32>) -> vec3<f32> {
         let lit_cloud = sky_fill * (0.57 + 0.26*shade)
             + direct * (0.11 + 0.63*shade + 0.17*sunward) * direct_visibility * phase_gain;
         let flash_light = vec3<f32>(0.72, 0.82, 1.05) * scene.aerial.w * (0.38 + 0.34 * shade);
-        let cloud_light = mix(select(legacy_cloud,lit_cloud,authored_sun) + flash_light,air,distance_haze);
+        let cloud_light = mix(select(legacy_cloud,lit_cloud,authored_sun || panorama) + flash_light,air,distance_haze);
         light += cloud_light*scatter*transmittance;
         transmittance *= 1.-scatter;
         if transmittance < 0.018 { break; }

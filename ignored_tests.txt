@@ -117,6 +117,7 @@ viewport::tests::authored_light_ggx_matches_linear_hdr_reference: test
 viewport::tests::authored_sun_color_and_intensity_change_cloud_lighting: test
 viewport::tests::baked_depth_darkens_only_the_matching_directional_light: test
 viewport::tests::bloom_small_emitter_resolution_and_phase_stability: test
+viewport::tests::city_depth_preserves_millimetre_layers_away_from_origin: test
 viewport::tests::clearcoat_wraps_the_base_and_renders_actual_car_paint: test
 viewport::tests::cloud_wind_and_flat_terrain_horizon_match_sky: test
 viewport::tests::curved_cloud_shell_has_no_horizontal_gap: test

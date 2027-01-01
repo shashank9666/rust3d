@@ -88,6 +88,28 @@ fn hdri_native_yaw_strength_and_original_clear() -> Result<()> {
     let c=read_center(&render_linear(&mut view,&cam,size,&[])?,size);
     assert!(c.abs_diff_eq(b*0.5,0.005),"gain should be linear, found {c:?} vs {b:?}");
     eprintln!("HDRI center linear at 0Â°, 90Â°, then 0.5Ã—: {a:?}, {b:?}, {c:?}");
+    // Exercise the same actor + capture path used by the movie renderer.
+    let clear = render_linear(&mut view, &cam, size, &[])?;
+    let cloud = SceneActor::VolumetricCloud(crate::project::CloudSettings {
+        coverage: 0.85,
+        opacity: 1.2,
+        ..Default::default()
+    });
+    view.set_scene_effects([(&cloud, Mat4::IDENTITY)]);
+    let cloudy = render_linear(&mut view, &cam, size, &[])?;
+    let changed = |a: &[u8], b: &[u8]| {
+        a.chunks_exact(8).zip(b.chunks_exact(8)).filter(|(x, y)| x != y).count()
+    };
+    assert!(changed(&clear, &cloudy) > 64, "HDRI hid the cloud layer");
+    let lower = 48 * 64 * 8;
+    assert_eq!(changed(&clear[lower..], &cloudy[lower..]), 0, "clouds behind ground");
+    view.cloud_time = 4.;
+    let moved = render_linear(&mut view, &cam, size, &[])?;
+    assert!(changed(&cloudy, &moved) > 64, "wind did not move clouds");
+    view.apply_editor_show_flags(true, false, true, 0, 0);
+    assert_eq!(changed(&clear, &render_linear(&mut view, &cam, size, &[])?), 0);
+    view.cloud_time = 0.;
+    view.set_scene_effects(std::iter::empty());
     view.set_environment(None);
     assert_eq!(initial,render_linear(&mut view,&cam,size,&[])?);
     Ok(())

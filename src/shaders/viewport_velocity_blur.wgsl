@@ -81,14 +81,27 @@ struct RigidProjected {
     @location(2) @interpolate(flat) id: u32,
 };
 
+// Depth-equal replay must match viewport.wgsl, including rounding.
+fn stable_clip(clip: vec4<f32>, interval: vec2<f32>) -> vec4<f32> {
+    let n = interval.x;
+    let f = interval.y;
+    if n <= 0.0 || f <= n { return clip; }
+    let w = clip.w;
+    var z = w + (w - f) * (n / (f - n));
+    if w < 2.0 * n { z = (w - n) * (f / (f - n)); }
+    return vec4<f32>(clip.xy, z, w);
+}
+
 @vertex
 fn rigid(in: RigidInput, @builtin(instance_index) id: u32) -> RigidProjected {
     let p = vec4<f32>(in.position, 1.0);
     let current = mat4x4<f32>(in.current_x, in.current_y, in.current_z, in.current_w);
     let opened = mat4x4<f32>(in.open_x, in.open_y, in.open_z, in.open_w);
     let closed = mat4x4<f32>(in.close_x, in.close_y, in.close_z, in.close_w);
+    var clip = view.current * (current * p);
+    if view.depth.z < 0.5 { clip = stable_clip(clip, view.depth.xy); }
     return RigidProjected(
-        view.current * (current * p),
+        clip,
         view.shutter_open * (opened * p),
         view.shutter_close * (closed * p),
         id + 1u

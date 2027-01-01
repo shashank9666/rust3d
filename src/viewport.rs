@@ -3330,6 +3330,7 @@ impl LiveDepthShadow {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         projection: Option<(usize, Mat4)>,
+        camera_depth: Option<[f32; 2]>,
         instance_buffer: &wgpu::Buffer,
         instances: &[Instance<'_>],
     ) {
@@ -3344,6 +3345,11 @@ impl LiveDepthShadow {
         let rebuild = self.previous != Some(matrix) || !self.casters.iter().copied().eq(keys());
         uniforms[..4].copy_from_slice(&matrix.to_cols_array_2d());
         uniforms[4][0] = (slot + 1) as f32;
+        // Live depth shares the Camera layout. Only contacts project from
+        // the viewer; leave spot and sunlight projection untouched.
+        if let Some(interval) = camera_depth {
+            uniforms[4][2..4].copy_from_slice(&interval);
+        }
         queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&uniforms));
         if !rebuild {
             return;
@@ -5506,6 +5512,7 @@ impl Viewport {
             queue,
             &mut encoder,
             (contact_enabled || ao).then_some((0, view_projection)),
+            (!ortho).then_some([basis.near, basis.far]),
             &self.instance_buffer,
             instances,
         );
@@ -5513,6 +5520,7 @@ impl Viewport {
             queue,
             &mut encoder,
             spot_projection,
+            None,
             &self.instance_buffer,
             instances,
         );
@@ -5520,6 +5528,7 @@ impl Viewport {
             queue,
             &mut encoder,
             live_projection,
+            None,
             &self.instance_buffer,
             instances,
         );
@@ -6267,6 +6276,46 @@ mod grade_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "native GPU: city-scale forward depth, both draw orders and camera paths"]
+    fn city_depth_preserves_millimetre_layers_away_from_origin() -> anyhow::Result<()> {
+        let state = gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+        let panel = |color| Mesh {
+            vertices: [[-6., -6., 0.], [6., -6., 0.], [6., 6., 0.],
+                       [-6., -6., 0.], [6., 6., 0.], [-6., 6., 0.]]
+                .map(|position| Vertex { position, normal: [0., 0., 1.], color }).to_vec(),
+            ..Default::default()
+        };
+        for movie in [false, true] {
+            let mut view = if movie { Viewport::new_capture(&state) } else { Viewport::new(&state) };
+            view.show_grid = false;
+            view.unlit = true;
+            view.temporal_aa = false;
+            view.near_clip = Some(0.045);
+            view.far_clip = Some(1250.);
+            let front = view.upload(&panel([0., 0.9, 0.]));
+            let back = view.upload(&panel([0.9, 0., 0.]));
+            for z in [0., 1000., -1800.] {
+                let camera = OrbitCamera { target: Vec3::Z * z, distance: 10.,
+                    yaw: 0.15, pitch: 0.07, roll: 0. };
+                let mut layers = [(&front, z + 0.003), (&back, z)].map(|(mesh, offset)| Instance {
+                    mesh, transform: Mat4::from_translation(Vec3::Z * offset), selected: false,
+                });
+                for _ in 0..2 {
+                    view.render([64, 64], &camera, &layers);
+                    let mut rgba = Vec::new();
+                    view.read_rgba([64, 64], &mut None, &mut rgba)?;
+                    for row in rgba.chunks_exact(64 * 4).skip(16).take(32) {
+                        assert!(row[64..192].chunks_exact(4).all(|p| p[1] > p[0]),
+                            "rear panel visible at z={z}, movie={movie}");
+                    }
+                    layers.reverse();
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn sampler_cache_key_preserves_every_supported_filter_and_wrap() {
@@ -8015,7 +8064,7 @@ mod tests {
         let state = gpu_fixture();
         let shader = include_str!("shaders/viewport.wgsl");
         let without_self_shadow = shader.replace(
-            "if (fx_tier == 0u || fx_tier >= 3u) && toward_sun.y > -0.08 {",
+            "if (!panorama || authored_sun) && (fx_tier == 0u || fx_tier >= 3u) && toward_sun.y > -0.08 {",
             "if false {",
         );
         assert_ne!(shader, without_self_shadow, "missing cloud light-ray test switch");

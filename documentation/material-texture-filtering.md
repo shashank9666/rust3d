@@ -56,11 +56,46 @@ sorting guide](https://dev.epicgames.com/documentation/en-us/unreal-engine/using
 A clear transmitting section submits four draws instead of two. Face culling
 keeps the opposite side out of each draw. Extra vertex work still applies,
 including to flat panes. Pipelines are compiled on first use per target type
-and shared with seeded captures. Clear panes need no extra scene copy or depth target. Ordinary alpha blending still uses one draw per section.
+and shared with seeded captures. Clear, zero-thickness panes need no extra scene copy or depth target. Ordinary alpha blending still uses one draw per section.
 
 Fresnel at a fixed index of 1.5 and the metal and clearcoat weights reduce
 transmission; surface highlights and emission do not fade with the diffuse
 layer. Fully metallic pixels transmit no light.
+
+### Thickness and refraction
+
+In **Material Editor → Advanced PBR**, enable **Thin Transmission** on a
+lit dielectric (metallic 0), then adjust **Glass Thickness**. Zero keeps
+the original thin pane. For a solid object, start near its measured depth
+in metres. Inspect a patterned background through a curved or angled face.
+Use Lit with High or Epic materials. Apply, then save the project. The
+value is a material override, not an edit to the source asset.
+
+Rust3D imports and re-exports the scalar thickness, attenuation color and
+optional attenuation distance from [KHR_materials_volume](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_volume).
+The thickness slider edits the scalar. Texture-driven thickness is not
+supported; invalid or mapped volumes warn and fall back to thin glass.
+Infinite attenuation distance (omitted in glTF) leaves the color unchanged
+by absorption. A finite distance uses per-channel Beer–Lambert attenuation,
+separate from the base tint. Transmission maps still use the red channel.
+
+This approximates a single entry interface with Snell refraction at fixed
+IOR 1.5, using interpolated geometry normals, scalar travel in imported
+mesh units, and actor scale. Authored node transforms are baked into
+geometry; per-node thickness rescaling is not recovered. Uniform actor
+scale is exact; rotated nonuniform scale is approximate. On curved
+surfaces, the path is capped by a local sphere chord estimated from
+position and normal derivatives. This prevents small rounded details from
+using a path longer than their apparent diameter. It is an approximation
+for cylinders, seams, distorted normals and irregular volumes. The projected
+offset is limited to the smaller of 48 pixels or 8% of the shorter gate
+dimension. The existing opaque snapshot supplies four bilinear taps
+for clear glass or the rough filter below. Samples outside the gate or
+in front of the pane are rejected; if none remain, the view falls back
+to the original pixel. A normal-facing flat pane may not visibly shift.
+As with rough transmission, cheaper tiers, custom scene shaders and
+transparent-background output skip this screen-space step.
+See [Epic’s refraction workflow](https://dev.epicgames.com/documentation/en-us/unreal-engine/using-refraction-in-unreal-engine).
 
 ### Rough transmission
 
@@ -90,8 +125,8 @@ textures per shader stage. This is not a performance claim.
 
 Only opaque scene color, including sky, is filtered. Transparent layers
 behind a pane are not blurred; overlapping panes share a single backdrop,
-not independent light paths. This is a thin-sheet approximation. There
-is no bending of rays, thickness/volume absorption, caustics or colored cast
+not independent light paths. The thickness approximation does not trace
+exit faces, offscreen objects, internal reflections, caustics or colored cast
 shadows. Like other blended primitives, the entire section is excluded
 from opaque depth, shadow and bounce geometry, including opaque portions.
 Faces with the same winding are not individually sorted. Concave shapes,

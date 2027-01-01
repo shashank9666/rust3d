@@ -115,6 +115,7 @@ struct Glb {
     any_unlit: bool,
     any_clearcoat: bool,
     any_transmission: bool,
+    any_volume: bool,
     any_emissive_strength: bool,
 }
 
@@ -264,6 +265,17 @@ impl Glb {
         let peak = mat.emissive.into_iter().fold(1_f32, f32::max);
         if !mat.unlit && (mat.thin_transmission() > 0. || mat.transmission_texture.is_some()) {
             self.any_transmission = true;
+            if mat.volume.thickness > 0. {
+                self.any_volume = true;
+                let mut volume = json!({
+                    "thicknessFactor": mat.volume.thickness,
+                    "attenuationColor": mat.volume.color,
+                });
+                if let Some(distance) = mat.volume.distance {
+                    volume["attenuationDistance"] = json!(distance);
+                }
+                material["extensions"]["KHR_materials_volume"] = volume;
+            }
             material["extensions"]["KHR_materials_transmission"] =
                 json!({"transmissionFactor": mat.transmission});
             if let Some(map) = &mat.transmission_texture {
@@ -400,6 +412,7 @@ impl Glb {
         let extensions_used = [
             self.any_unlit.then_some("KHR_materials_unlit"),
             self.any_transmission.then_some("KHR_materials_transmission"),
+            self.any_volume.then_some("KHR_materials_volume"),
             self.any_clearcoat.then_some("KHR_materials_clearcoat"),
             self.any_emissive_strength.then_some("KHR_materials_emissive_strength"),
         ].into_iter().flatten().collect::<Vec<_>>();
@@ -437,6 +450,9 @@ mod tests {
         mesh.materials[0].emissive = [4., 16., 8.];
         mesh.materials[0].clearcoat = [0.5, 0.2];
         mesh.materials[0].transmission = 0.82;
+        mesh.materials[0].volume = crate::mesh::GlassVolume {
+            thickness: 0.23, color: [1., 0.7, 0.1], distance: Some(0.6),
+        };
         let target = temp.path().join("bright.glb");
         write(&target, &mesh)?;
         let bytes = std::fs::read(&target)?;
@@ -450,6 +466,8 @@ mod tests {
         assert_eq!(result.materials[0].clearcoat, mesh.materials[0].clearcoat);
         assert!(parsed.extensions_used().any(|s| s == "KHR_materials_transmission"));
         assert_eq!(result.materials[0].transmission, 0.82);
+        assert!(parsed.extensions_used().any(|s| s == "KHR_materials_volume"));
+        assert_eq!(result.materials[0].volume, mesh.materials[0].volume);
         assert_eq!(result.materials[0].alpha_blend, mesh.materials[0].alpha_blend);
         Ok(())
     }

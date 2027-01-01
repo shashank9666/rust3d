@@ -529,6 +529,81 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    #[ignore = "native wgpu: refraction, Beer-Lambert and opaque foreground"]
+    fn volume_refracts_a_known_edge_without_pulling_foreground() -> Result<()> {
+        let state = crate::editor::tests::offscreen_gpu()?;
+        let mut v = Viewport::new_capture(&state);
+        v.show_grid = false;
+        v.temporal_aa = false;
+        v.screen_ambient_occlusion = false;
+        v.projection = Projection::CameraOrthographic { height_m: 2. };
+        let camera = OrbitCamera { target: Vec3::ZERO, distance: 4., yaw: 0., pitch: 0., roll: 0. };
+        let size = [192, 128];
+        let mut base = crate::import::load(&Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/import/material-panels.glb"))?.materials.remove(0);
+        base.base_color_texture = None;
+        base.normal_texture = None;
+        base.metal_rough_texture = None;
+        base.occlusion_texture = None;
+        base.emissive_texture = None;
+        base.emissive = [0.; 3];
+        base.metallic = 0.;
+        base.roughness = 0.05;
+        base.alpha_cutoff = None;
+        base.alpha_blend = false;
+        base.clearcoat = [0.; 2];
+        base.base_color = [1.; 4];
+        base.unlit = true;
+        let capture = |view: &mut Viewport, depth: f32, tint: bool, blocker: bool| -> Result<Vec<Vec3>> {
+            let mut pane = base.clone();
+            pane.unlit = false;
+            pane.transmission = 1.;
+            pane.volume.thickness = depth;
+            if tint {
+                pane.volume.color = [0.25, 1., 1.];
+                pane.volume.distance = Some(0.8);
+            }
+            let mut mesh = Mesh { materials: vec![base.clone(), pane], ..Mesh::default() };
+            let mut quad = |left: f32, right: f32, z: f32, color, material| {
+                mesh.primitives.push(Primitive { first: mesh.vertices.len() as u32, count: 6, material });
+                for [x,y] in [[left,-1.], [right,-1.], [right,1.], [left,-1.], [right,1.], [left,1.]] {
+                    let normal = if material == 1 { [0.6,0.,0.8] } else { [0.,0.,1.] };
+                    mesh.vertices.push(Vertex { position: [x,y,z], normal, color });
+                    mesh.uvs.push(TexCoords::default());
+                }
+            };
+            quad(-1.5, 0., -1., [1.,0.,0.], 0);
+            quad(0., 1.5, -1., [0.,0.,1.], 0);
+            if blocker { quad(-0.1, -0.01, 0.5, [0.,1.,0.], 0); }
+            quad(-1., 1., 0., [1.; 3], 1);
+            let gpu = view.upload(&mesh);
+            let preview = frame(view, &camera, &gpu, Mat4::IDENTITY, size, false)?;
+            let measured = linear(view, size, 1)?;
+            let movie = frame(view, &camera, &gpu, Mat4::IDENTITY, size, true)?;
+            assert!(preview == movie);
+            Ok(measured)
+        };
+        for msaa in [false,true] {
+            v.msaa4 = msaa;
+            let thin = capture(&mut v, 0., false, false)?;
+            let bent = capture(&mut v, 0.4, false, false)?;
+            let dyed = capture(&mut v, 0.4, true, false)?;
+            let covered = capture(&mut v, 0.4, false, true)?;
+            let row = 64 * 192;
+            let boundary = |image: &[Vec3]| (75..116).find(|&x| image[row+x].z > image[row+x].x).unwrap();
+            let shift = boundary(&bent) - boundary(&thin);
+            let ratio = dyed[row+77].x / bent[row+77].x;
+            eprintln!("MSAA {msaa}: edge moved {shift} px, red transmittance {ratio}, occluded sample {:?}", covered[row+99]);
+            // sin(theta_i) = 0.6, eta = 1/1.5, projected travel = 5.89 px.
+            assert!((5..=7).contains(&shift));
+            assert!((ratio - 0.5).abs() < 0.02);
+            assert!(covered[row+99].z > 0.8 && covered[row+99].y < 0.05);
+            assert_eq!(thin[row+14], bent[row+14]);
+        }
+        Ok(())
+    }
+
     fn linear(view: &Viewport, size: [u32; 2], scale: usize) -> Result<Vec<Vec3>> {
         let mut bytes = vec![];
         view.read_linear_rgba(size, &mut None, &mut bytes)?;

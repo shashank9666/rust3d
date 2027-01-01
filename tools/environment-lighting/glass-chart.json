@@ -1,0 +1,67 @@
+{
+  "width": 576,
+  "height": 360,
+  "fps": 24,
+  "near_clip": 0.01,
+  "far_clip": 10,
+  "frames": [
+    {
+      "eye": [
+        -0.32,
+        0.22,
+        1.75
+      ],
+      "target": [
+        0,
+        0.025,
+        0
+      ],
+      "up": [
+        0,
+        1,
+        0
+      ],
+      "fov_y_deg": 36
+    },
+    {
+      "eye": [
+        0.32,
+        0.22,
+        1.75
+      ],
+      "target": [
+        0,
+        0.025,
+        0
+      ],
+      "up": [
+        0,
+        1,
+        0
+      ],
+      "fov_y_deg": 36
+    }
+  ],
+  "world_strength": 0.38,
+  "light": {
+    "position": [
+      -0.3,
+      0.56,
+      1.25
+    ],
+    "target": [
+      0,
+      0.04,
+      0
+    ],
+    "color": [
+      1,
+      0.9,
+      0.78
+    ],
+    "cone_deg": 50,
+    "spot_inner_cone_deg": 30,
+    "radius_m": 0.035,
+    "watts": 32
+  }
+}

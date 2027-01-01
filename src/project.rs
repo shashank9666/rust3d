@@ -2595,6 +2595,8 @@ impl Project {
         retain_override!(emissive);
         retain_override!(occlusion_strength);
         retain_override!(clearcoat);
+        retain_override!(transmission);
+        retain_override!(glass_thickness);
         ensure!(edits.valid(), "invalid material values");
         edits.apply(material);
         self.material_overrides

@@ -194,6 +194,8 @@ pub(super) fn scene_pipeline_targets(
             module: shader,
             entry_point: Some(if sky || grid {
                 "sky_vs"
+            } else if matches!(fragment, "glass_frost" | "msaa_glass_frost" | "taa_glass_frost") {
+                "vs_glass_background"
             } else if textured {
                 "vs_textured"
             } else {

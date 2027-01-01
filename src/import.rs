@@ -270,6 +270,7 @@ fn glb(bytes: &[u8], out: &mut Mesh) -> Result<()> {
                 | "VRMC_node_constraint"
                 | "KHR_materials_unlit"
                 | TRANSMISSION
+                | VOLUME
                 | UV_TRANSFORM
         )
     });
@@ -786,6 +787,36 @@ impl ImageCache {
     }
 }
 
+const VOLUME: &str = "KHR_materials_volume";
+
+fn scalar_volume(value: Option<&serde_json::Value>, name: &str, warnings: &mut Vec<String>) -> crate::mesh::GlassVolume {
+    let Some(value) = value else { return Default::default() };
+    let parse = || {
+        let fields = value.as_object()?;
+        if fields.contains_key("thicknessTexture") { return None; }
+        let thickness = match fields.get("thicknessFactor") {
+            Some(t) => t.as_f64()? as f32,
+            None => 0.,
+        };
+        let color: [f32; 3] = match fields.get("attenuationColor") {
+            Some(rgb) => serde_json::from_value(rgb.clone()).ok()?,
+            None => [1.; 3],
+        };
+        let distance = match fields.get("attenuationDistance") {
+            Some(d) => Some(d.as_f64()? as f32),
+            None => None,
+        };
+        (thickness.is_finite() && thickness >= 0.
+            && color.iter().all(|v| (0. ..=1.).contains(v))
+            && distance.is_none_or(|d| d.is_finite() && d > 0.))
+            .then_some(crate::mesh::GlassVolume { thickness, color, distance })
+    };
+    parse().unwrap_or_else(|| {
+        warnings.push(format!("Material {name}: invalid or texture-driven {VOLUME}; using thin transmission."));
+        Default::default()
+    })
+}
+
 const TRANSMISSION: &str = "KHR_materials_transmission";
 
 fn scalar_transmission(value: Option<&serde_json::Value>, name: &str, warnings: &mut Vec<String>) -> f32 {
@@ -933,6 +964,7 @@ fn read_material(
         }
         map
     });
+    let volume = scalar_volume(material.extension_value(VOLUME), &name, warnings);
     let clearcoat = scalar_clearcoat(material.extension_value(CLEARCOAT), &name, material.unlit(), warnings);
     Material {
         name,
@@ -941,6 +973,7 @@ fn read_material(
         roughness: pbr.roughness_factor(),
         clearcoat,
         transmission,
+        volume,
         transmission_texture,
         base_color_texture,
         metal_rough_texture,
@@ -1293,6 +1326,27 @@ mod tests {
         assert!(mesh.warnings.is_empty(), "{:?}", mesh.warnings);
         assert!(mesh.materials.iter().any(|m| m.base_color_texture.is_some()));
         Ok(())
+    }
+
+    #[test]
+    fn glass_volume_absorption_and_unsupported_fallbacks() {
+        use serde_json::json;
+        let mut warnings = vec![];
+        let clear = scalar_volume(None, "old", &mut warnings);
+        assert_eq!(clear.shader_params(), [0.; 4]);
+        let volume = scalar_volume(Some(&json!({"thicknessFactor":0.15,"attenuationDistance":0.3,
+            "attenuationColor":[0.25,1.0,0.0]})), "glass", &mut warnings);
+        let data = volume.shader_params();
+        assert!(((-data[0]*data[3]).exp() - 0.5).abs() < 1e-6);
+        assert_eq!(data[1], 0.);
+        assert!(data[2].is_finite());
+        assert_eq!(data[3], 0.15);
+        assert!(warnings.is_empty());
+        for value in [json!({"thicknessTexture":{"index":1}}), json!({"thicknessFactor":-0.5}),
+                      json!({"attenuationDistance":0}), json!({"attenuationColor":[2,1,0]})] {
+            assert_eq!(scalar_volume(Some(&value), "bad", &mut warnings), clear);
+        }
+        assert_eq!(warnings.len(), 4);
     }
 
     #[test]

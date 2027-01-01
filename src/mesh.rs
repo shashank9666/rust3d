@@ -68,13 +68,40 @@ pub struct TextureMap {
     pub mip_linear: Option<bool>,
 }
 
+/// Scalar glTF volume; an absent attenuation distance means no absorption.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlassVolume {
+    pub thickness: f32,
+    pub color: [f32; 3],
+    pub distance: Option<f32>,
+}
+
+impl Default for GlassVolume {
+    fn default() -> Self {
+        Self { thickness: 0., color: [1.; 3], distance: None }
+    }
+}
+
+impl GlassVolume {
+    pub fn shader_params(self) -> [f32; 4] {
+        let mut data = [0., 0., 0., self.thickness];
+        if let Some(distance) = self.distance {
+            for (dst, color) in data[..3].iter_mut().zip(self.color) {
+                *dst = -color.max(1e-8).ln() / distance.max(1e-8);
+            }
+        }
+        data
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Material {
     pub name: String,
     pub base_color: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,
-    pub transmission: f32, // thin dielectric; independent of coverage
+    pub transmission: f32, // dielectric; independent of coverage
+    pub volume: GlassVolume,
     pub clearcoat: [f32; 2], // factor, perceptual roughness
     pub base_color_texture: Option<TextureMap>,
     pub metal_rough_texture: Option<TextureMap>,
@@ -137,6 +164,8 @@ pub(crate) struct MaterialParams {
     pub clearcoat: Option<[f32; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transmission: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glass_thickness: Option<f32>,
 }
 
 pub(crate) fn identity_tiling() -> [f32; 2] {
@@ -164,6 +193,7 @@ impl MaterialParams {
             occlusion_strength: Some(material.occlusion_strength),
             clearcoat: Some(material.clearcoat),
             transmission: Some(material.transmission),
+            glass_thickness: Some(material.volume.thickness),
         }
     }
 
@@ -177,6 +207,7 @@ impl MaterialParams {
             && !matches!(self.alpha, Some(MaterialAlpha::Masked(v)) if !(0. ..=1.).contains(&v))
             && self.emissive.is_none_or(|rgb| rgb.into_iter().all(|v| (0. ..=MAX_MATERIAL_EMISSION).contains(&v)))
             && self.occlusion_strength.is_none_or(|v| (0. ..=1.).contains(&v))
+            && self.glass_thickness.is_none_or(|v| v.is_finite() && v >= 0.)
             && self.transmission.is_none_or(|v| (0. ..=1.).contains(&v))
             && self.clearcoat.is_none_or(|coat| coat.into_iter().all(|v| (0. ..=1.).contains(&v)))
     }
@@ -198,6 +229,7 @@ impl MaterialParams {
         if let Some(emissive) = self.emissive { material.emissive = emissive; }
         if let Some(strength) = self.occlusion_strength { material.occlusion_strength = strength; }
         if let Some(t) = self.transmission { material.transmission = t; }
+        if let Some(t) = self.glass_thickness { material.volume.thickness = t; }
         if let Some(coat) = self.clearcoat { material.clearcoat = coat; }
     }
 }

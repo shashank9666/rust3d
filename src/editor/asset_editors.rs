@@ -720,7 +720,17 @@ fn material_inspector(ui: &mut egui::Ui, material: &Material, source: Option<[f3
             }
             if let Some(t) = &mut draft.value.transmission {
                 ui.add(egui::Slider::new(t, 0. ..=1.).text("Thin Transmission"))
-                    .on_hover_text("Base color tints light passing through the surface. The red transmission channel scales this amount independently of alpha coverage. Raise Roughness to soften the opaque background in High or Epic Lit view. No ray bending.");
+                    .on_hover_text("Base color tints light passing through the surface. The red transmission channel scales this amount independently of alpha coverage. Raise Roughness to soften the opaque background in High or Epic Lit view.");
+            }
+            if let Some(depth) = &mut draft.value.glass_thickness {
+                let enabled = draft.value.transmission.unwrap_or(0.) > 0. && !draft.value.unlit;
+                let r = ui.add_enabled(enabled,
+                    egui::Slider::new(depth, 0. ..=10.).logarithmic(true)
+                        .smallest_positive(0.001).text("Glass Thickness").suffix(" m")
+                        .clamping(egui::SliderClamping::Edits))
+                    .on_disabled_hover_text("Enable transmission on a lit material first.")
+                    .on_hover_text("Zero keeps a thin pane. Positive values bend the opaque background in High or Epic Lit view (fixed IOR 1.5).");
+                test_rect(ui, "test-glass-thickness", &r);
             }
             if let Some([factor, roughness]) = &mut draft.value.clearcoat {
                 ui.add(egui::Slider::new(factor, 0. ..=1.).text("Clearcoat"));
@@ -899,6 +909,7 @@ mod tests {
         let mut mesh = crate::import::load(&path)?;
         let rgb = [1500., 750., 375.];
         mesh.materials[0].emissive = rgb;
+        mesh.materials[0].transmission = 0.8;
         let source = temp.path().join("fixture.glb");
         crate::model_export::write(&source, &mesh)?;
         let asset = project.import(&source)?;
@@ -920,10 +931,13 @@ mod tests {
                 });
             });
         };
-        for name in ["test-advanced-pbr", "test-source-hdr"] {
+        for name in ["test-advanced-pbr", "test-source-hdr", "test-glass-thickness"] {
             frame(&mut state, vec![]);
             frame(&mut state, vec![]);
-            let pos = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(name))).expect(name).center();
+            let rect = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(name))).expect(name);
+            let pos = if name == "test-glass-thickness" {
+                Pos2::new(rect.left() + 45., rect.center().y)
+            } else { rect.center() };
             for pressed in [true, false] {
                 frame(&mut state, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
                     pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
@@ -933,6 +947,7 @@ mod tests {
         frame(&mut state, vec![]);
         let value = state.draft.as_ref().unwrap().value;
         assert_eq!(value.emissive, Some(rgb));
+        assert!(value.glass_thickness.is_some_and(|v| v > 0.));
         assert_eq!(material.emissive, [64., 32., 16.]);
         let mut invalid = value;
         invalid.emissive = Some([2049., 0., 0.]);
@@ -944,9 +959,11 @@ mod tests {
         assert_eq!(mesh.materials[0].emissive, rgb);
         let exported = temp.path().join("exported.glb");
         crate::model_export::write(&exported, mesh)?;
-        let parsed = gltf::Gltf::from_slice(&std::fs::read(exported)?)?;
+        let parsed = gltf::Gltf::from_slice(&std::fs::read(&exported)?)?;
         let slot = parsed.materials().next().unwrap();
         assert_eq!(slot.emissive_strength(), Some(1500.));
+        let reloaded = crate::import::load(&exported)?;
+        assert_eq!(Some(reloaded.materials[0].volume.thickness), value.glass_thickness);
         assert_eq!(slot.emissive_factor(), [1., 0.5, 0.25]);
         Ok(())
     }
@@ -1013,7 +1030,12 @@ mod tests {
         draft.emissive = Some([1.5, 0.5, 0.25]);
         draft.occlusion_strength = Some(0.45);
         draft.clearcoat = Some([0.6, 0.25]);
-        assert!(legacy.transmission.is_none());
+        assert!(legacy.transmission.is_none() && legacy.glass_thickness.is_none());
+        draft.glass_thickness = Some(-1.);
+        assert!(!draft.valid());
+        draft.glass_thickness = Some(f32::INFINITY);
+        assert!(!draft.valid());
+        draft.glass_thickness = Some(0.015);
         draft.transmission = Some(f32::NAN);
         assert!(!draft.valid());
         draft.transmission = Some(0.73);

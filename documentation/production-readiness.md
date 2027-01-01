@@ -2804,3 +2804,55 @@ for pair in ABeautifulGame:chess sponza:sponza; do
     cargo test --locked native_classroom_motion_capture -- --ignored --nocapture
 done
 ```
+
+### AS-01 / RN-12 · Scalar glass thickness and refraction (partial)
+
+The earlier thin pass could tint or soften the background but did not
+displace it. The shared lit viewport/capture pass now uses scalar volume
+thickness, Snell refraction at fixed IOR 1.5 and Beer–Lambert absorption.
+See [material controls and limits](material-texture-filtering.md#thickness-and-refraction).
+A first version used only the material scalar. In ABeautifulGame that is
+0.22 on a pawn sphere about 0.022 across. It produced an implausible
+swirl, so the final shader caps travel at a curvature-estimated chord.
+This bound is heuristic for non-spherical surfaces. Neither underlying
+model nor its authored values were edited for that test.
+
+Software Vulkan (Mesa llvmpipe): in a 192×128 orthographic test a 0.4 m
+glass path with normal (0.6, 0, 0.8) should move an edge by 5.89 pixels.
+Both single sampling and 4× MSAA moved it 6 pixels. Red transmittance
+was 0.5 with attenuation color (0.25, 1, 1) at 0.8 m. A nearer green strip
+did not contaminate the blue background. The tests also cover zero
+thickness, mirrored shells, old manifests, invalid inputs, Material Editor
+slider interaction, project save/reopen and static GLB export/reload.
+
+The comparison renders use identical lights, mesh, textures, camera and
+post-processing, with zero thickness as the control. Counts below are
+pixels that changed by more than two encoded values in any RGB channel,
+not a quality score. The glass-enabled viewport and single-sample movie
+readbacks matched byte for byte. No P1000, Windows, real-time throughput
+or offscreen ray-tracing claim.
+
+| Scene | Size | Changed pixels per view |
+| --- | --- | --- |
+| ABeautifulGame, white and dark pawn | 896×560 | 69,090 / 44,674 |
+| TransmissionTest with added scalar thickness | 576×360 | 9,836 / 9,436 |
+| Same chart, small horizontal sweep | 384×240 | 5,203 / 5,211 / 5,233 / 5,192 / 5,110 / 5,085 / 5,027 |
+
+The chart is Adobe’s CC0 [TransmissionTest](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/TransmissionTest)
+with a 0.06 m scalar volume on transmitting materials only. For its extra
+seven-position check, use 384×240 with eye x from −0.096 through +0.096
+at increments of 0.032 and the same y, z, target and FOV. This checks
+submission parity while moving, not the absence of shimmer. The chess
+source is the unmodified AS-05 GLB. Neither asset is included.
+
+```sh
+cargo test --locked -- --ignored --nocapture volume_refracts_a_known_edge_without_pulling_foreground glass_shell_matches_separate_layers
+python tools/environment-lighting/glass_chart.py "$ASSETS/TransmissionTest.glb" "$ASSETS/Chart.glb"
+for pair in ABeautifulGame:chess Chart:chart; do
+  scene=${pair#*:}
+  RUST3D_GLASS_PATH_AUDIT=1 RUST3D_CLASSROOM_GLB="$ASSETS/${pair%:*}.glb" \
+    RUST3D_CLASSROOM_MATCH="tools/environment-lighting/glass-$scene.json" \
+    RUST3D_CLASSROOM_OUT="$OUT/$scene" \
+    cargo test --locked native_classroom_motion_capture -- --ignored --nocapture
+done
+```

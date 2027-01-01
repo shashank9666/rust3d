@@ -546,11 +546,12 @@ struct MaterialData {
     flags: [f32; 4],  // alpha cutoff (negative when off), unlit, alpha blend, AO strength
     emissive: [f32; 4],
     clearcoat: [f32; 4],
+    volume: [f32; 4], // RGB absorption per metre, scalar thickness
 }
 
 impl MaterialData {
     fn needs_frost(&self) -> bool {
-        self.clearcoat[2] > 0. && self.params[1] > 0.12 && self.flags[1] < 0.5
+        self.clearcoat[2] > 0. && (self.params[1] > 0.12 || self.volume[3] > 0.) && self.flags[1] < 0.5
     }
 }
 
@@ -816,6 +817,7 @@ impl MaterialResources {
                 },
             ],
             emissive: Vec3::from_array(mat.emissive).extend(f32::from(u8::from(has_mask))).to_array(),
+            volume: mat.volume.shader_params(),
             clearcoat: [mat.clearcoat[0], mat.clearcoat[1], factor, f32::from(u8::from(mat.alpha_blend))],
         };
         MaterialBinding {
@@ -9468,7 +9470,7 @@ mod tests {
         view.temporal_aa = false;
         let opaque = Material {
             name: "opaque".into(), base_color: [0.85, 0.2, 0.1, 1.], metallic: 0.,
-            roughness: 1., clearcoat: [0.; 2], transmission: 0., transmission_texture: None, base_color_texture: None,
+            roughness: 1., clearcoat: [0.; 2], transmission: 0., transmission_texture: None, volume: Default::default(), base_color_texture: None,
             metal_rough_texture: None, normal_texture: None, normal_scale: 1., uv_tiling: [1.; 2],
             alpha_cutoff: None, alpha_blend: false, emissive: [0.; 3], emissive_texture: None,
             occlusion_strength: 0., occlusion_texture: None, unlit: true,
@@ -9706,7 +9708,7 @@ mod tests {
         glass_data.uvs=vec![TexCoords::default();6];
         glass_data.primitives=vec![crate::mesh::Primitive{first:0,count:6,material:0}];
         glass_data.materials=vec![crate::mesh::Material{name:"translucent test".into(),base_color:[0.9,0.,0.,0.9],
-            metallic:0.,roughness:0.5,clearcoat:[0.;2], transmission: 0., transmission_texture: None,base_color_texture:None,metal_rough_texture:None,
+            metallic:0.,roughness:0.5,clearcoat:[0.;2], transmission: 0., transmission_texture: None, volume: Default::default(),base_color_texture:None,metal_rough_texture:None,
             normal_texture:None,normal_scale:1.,uv_tiling:[1.;2],alpha_cutoff:None,alpha_blend:true,
             emissive:[0.;3],emissive_texture:None,occlusion_strength:0.,occlusion_texture:None,unlit:true}];
         let glass=view.upload(&glass_data);
@@ -9981,7 +9983,7 @@ mod tests {
         receiver.uvs=vec![TexCoords::default();6];
         receiver.primitives=vec![Primitive{first:0,count:6,material:0}];
         let mat=Material{name:"SSGI response".into(),base_color:[0.35,0.35,0.35,1.],metallic:0.,roughness:1.,
-            clearcoat:[0.;2], transmission: 0., transmission_texture: None,base_color_texture:None,metal_rough_texture:None,normal_texture:None,normal_scale:1.,
+            clearcoat:[0.;2], transmission: 0., transmission_texture: None, volume: Default::default(),base_color_texture:None,metal_rough_texture:None,normal_texture:None,normal_scale:1.,
             uv_tiling:[1.;2],alpha_cutoff:None,alpha_blend:false,emissive:[0.;3],emissive_texture:None,
             occlusion_strength:0.,occlusion_texture:None,unlit:false};
         let map=|rgba:[u8;4]|TextureMap{image:std::sync::Arc::new(ImportedImage{name:"SSGI texel".into(),width:1,height:1,rgba:rgba.to_vec()}),
@@ -10351,7 +10353,7 @@ mod tests {
         floor.uvs=vec![TexCoords::default();6];
         floor.primitives=vec![crate::mesh::Primitive{first:0,count:6,material:0}];
         floor.materials=vec![crate::mesh::Material{name:"rough SSR fixture".into(),base_color:[1.;4],metallic:0.,roughness:0.07,
-            clearcoat:[0.;2], transmission: 0., transmission_texture: None,base_color_texture:None,metal_rough_texture:None,normal_texture:None,normal_scale:1.,
+            clearcoat:[0.;2], transmission: 0., transmission_texture: None, volume: Default::default(),base_color_texture:None,metal_rough_texture:None,normal_texture:None,normal_scale:1.,
             uv_tiling:[1.;2],alpha_cutoff:None,alpha_blend:false,emissive:[0.;3],emissive_texture:None,
             occlusion_strength:0.,occlusion_texture:None,unlit:false}];
         let mirror=view.upload(&floor);
@@ -10562,7 +10564,7 @@ mod tests {
         let mut floor_data=quad([[-5.,0.,-5.],[-5.,0.,5.],[5.,0.,5.],[5.,0.,-5.]], [0.,1.,0.], [0.;3]);
         floor_data.uvs=vec![TexCoords::default();6];
         floor_data.materials=vec![crate::mesh::Material {name:"glossy dielectric".into(),base_color:[1.;4],metallic:0.,roughness:0.07,
-            clearcoat:[0.;2], transmission: 0., transmission_texture: None,base_color_texture:None,metal_rough_texture:None,normal_texture:None,normal_scale:1.,
+            clearcoat:[0.;2], transmission: 0., transmission_texture: None, volume: Default::default(),base_color_texture:None,metal_rough_texture:None,normal_texture:None,normal_scale:1.,
             uv_tiling:[1.;2],alpha_cutoff:None,alpha_blend:false,emissive:[0.;3],emissive_texture:None,
             occlusion_strength:0.,occlusion_texture:None,unlit:false}];
         floor_data.primitives=vec![crate::mesh::Primitive{first:0,count:6,material:0}];

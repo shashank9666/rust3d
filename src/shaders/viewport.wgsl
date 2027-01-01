@@ -50,6 +50,7 @@ struct BakedShadow { world_to_atlas: mat4x4<f32>, params: vec4<f32> };
 
 struct Material {
     base: vec4<f32>, params: vec4<f32>, flags: vec4<f32>, emissive: vec4<f32>, clearcoat: vec4<f32>,
+    volume: vec4<f32>,
 };
 @group(1) @binding(0) var<uniform> material: Material;
 @group(1) @binding(1) var base_map: texture_2d<f32>;

@@ -319,6 +319,54 @@ fn native_classroom_motion_capture() -> Result<()> {
     let instances = [Instance { mesh: &mesh, transform: Mat4::IDENTITY, selected: false }];
     let size = [setup.width, setup.height];
     let mut staging = None;
+    if std::env::var_os("RUST3D_GLASS_PATH_AUDIT").is_some() {
+        // Share geometry and original texture uploads. Only change the scalar
+        // optical path in the control; even rough panes retain their old filter.
+        viewport.set_scene_effects([(&spot, pose), (&sky, Mat4::IDENTITY)]);
+        viewport.apply_editor_show_flags(false, false, false, 0, 5);
+        viewport.display_grade.filmic = true;
+        let mut thin = mesh.clone();
+        let textured = thin.textured.as_mut().context("Missing material buffers")?;
+        let mut groups = textured.materials.to_vec();
+        let mut count = 0;
+        for (slot, binding) in textured.bindings.iter().enumerate() {
+            let mut factors = binding.params;
+            if factors.volume[3] <= 0. || factors.clearcoat[2] <= 0. { continue; }
+            eprintln!("Volume {}: {:?}", model.materials[slot].name, factors.volume);
+            factors.volume = [0.; 4];
+            groups[slot] = viewport.materials.material_group(&state.device, binding, factors);
+            std::sync::Arc::make_mut(&mut textured.rough_glass)[slot] = factors.needs_frost();
+            count += 1;
+        }
+        ensure!(count > 0, "Expected a scalar volume in the source GLB");
+        textured.materials = groups.into();
+        for (i, camera) in frames.iter().enumerate() {
+            viewport.fov_deg = setup.frames[i].fov_y_deg;
+            let mut reference = Vec::new();
+            for (label, surface) in [("thin", &thin), ("glass", &mesh)] {
+                let scene = [Instance { mesh: surface, transform: Mat4::IDENTITY, selected: false }];
+                viewport.last_view = None;
+                viewport.render(size, camera, &scene);
+                let mut rgba = Vec::new();
+                viewport.read_rgba(size, &mut staging, &mut rgba)?;
+                image::save_buffer(output.join(format!("{label}-{i}.png")), &rgba,
+                    size[0], size[1], image::ColorType::Rgba8)?;
+                if label == "thin" {
+                    reference = rgba;
+                    continue;
+                }
+                let changed = rgba.chunks_exact(4).zip(reference.chunks_exact(4))
+                    .filter(|(a,b)| (0..3).any(|c| a[c].abs_diff(b[c]) > 2)).count();
+                eprintln!("Glass view {i}: {changed} RGB pixels over two code values");
+                ensure!(changed > 0, "Glass did not change the visible image");
+                viewport.render_movie_sample(size, camera, &scene, None);
+                let mut movie = Vec::new();
+                viewport.read_rgba(size, &mut staging, &mut movie)?;
+                ensure!(rgba == movie, "Preview/movie mismatch at {i}");
+            }
+        }
+        return Ok(());
+    }
     if std::env::var_os("RUST3D_SPOT_MESH_AUDIT").is_some() {
         ensure!(probes.is_none(), "Use an unbaked scene for dynamic spotlight visibility");
         viewport.set_scene_effects([(&spot, pose), (&sky, Mat4::IDENTITY)]);
@@ -962,7 +1010,7 @@ fn native_classroom_motion_capture() -> Result<()> {
         plane.uvs=vec![TexCoords::default();6];
         plane.primitives=vec![crate::mesh::Primitive{first:0,count:6,material:0}];
         plane.materials=vec![crate::mesh::Material{name:"SSR motion witness".into(),base_color:[1.;4],metallic:0.,roughness:0.07,
-            clearcoat:[0.;2], transmission: 0., transmission_texture: None,base_color_texture:None,metal_rough_texture:None,normal_texture:None,normal_scale:1.,uv_tiling:[1.;2],
+            clearcoat:[0.;2], transmission: 0., transmission_texture: None, volume: Default::default(),base_color_texture:None,metal_rough_texture:None,normal_texture:None,normal_scale:1.,uv_tiling:[1.;2],
             alpha_cutoff:None,alpha_blend:false,emissive:[0.;3],emissive_texture:None,occlusion_strength:0.,occlusion_texture:None,unlit:false}];
         let receiver=viewport.upload(&plane);
         let mut stripes=crate::mesh::Mesh::default();

@@ -135,3 +135,63 @@ fn track(
         }
     });
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "native GPU; RUST3D_CUTSCENE_PANEL saves the real editor panel"]
+fn cutscene_panel_native_capture() -> Result<()> {
+    let gpu = crate::editor::tests::offscreen_gpu()?;
+    let tmp = tempfile::tempdir()?;
+    let project = Project::create(tmp.path(), "Camera handoff")?;
+    project.save()?;
+    let mut app = Editor::from_project(Viewport::new(&gpu), project)?;
+    app.chrome.performance.override_percent = Some(25);
+    app.chrome.performance.shadow_tier = 0;
+    app.open_mission_setup();
+    let setup = app.mission_setup.as_mut().unwrap();
+    setup.show_shots = true;
+    setup.draft = starting_course(None);
+    setup.draft.intro = vec![Shot {
+        eye_from: Vec3::new(4., 3., 7.),
+        eye_to: Vec3::new(1., 1.8, 4.),
+        look_at: Vec3::new(0., 1.6, -3.),
+        seconds: 2.5,
+    }];
+    setup.draft.intro_blend_seconds = Some(0.75);
+    setup.draft.outro = vec![Shot {
+        eye_from: Vec3::new(0., 1.6, 1.),
+        eye_to: Vec3::new(-3., 3., 5.),
+        look_at: Vec3::new(0., 1.6, -1.),
+        seconds: 2.,
+    }];
+    setup.draft.validate()?;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let size = [768, 824];
+    let mut textures = egui::TexturesDelta::default();
+    let mut shapes = vec![];
+    for _ in 0..5 {
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(size[0] as f32, size[1] as f32),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx),
+        );
+        textures.append(output.textures_delta);
+        shapes = output.shapes;
+    }
+    for id in ["add-intro", "add-outro", "blend-intro", "save-and-play"] {
+        let bounds = ctx
+            .data(|data| data.get_temp::<Rect>(egui::Id::new(("mission-setup", id))))
+            .unwrap();
+        assert!(ctx.screen_rect().contains_rect(bounds));
+    }
+    if let Some(path) = std::env::var_os("RUST3D_CUTSCENE_PANEL") {
+        crate::editor::tests::snapshot(&gpu, &ctx, shapes, textures, size, path)?;
+    }
+    Ok(())
+}

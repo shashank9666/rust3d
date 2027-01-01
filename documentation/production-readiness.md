@@ -2887,3 +2887,37 @@ pawn, mean encoded RGB rose from (19.76, 30.51, 23.85) to
 (28.25, 38.93, 31.92) with identical exposure, geometry and light.
 These are display values, not linear radiometric measurements. No
 channels reached 254 in that disk. Windows hardware remains untested.
+
+### RN-05 follow-up · Narrow highlights between 4× sample positions
+
+- [x] Compare the new distribution estimate against the previous 4×
+  shader, keeping geometric curvature filtering on for both.
+- [ ] Profile this branch on the P1000 and check glints on moving
+  reflective environments. This only addresses direct highlights.
+
+Use the same Khronos glTF fixtures as above, with both scene files and
+their dependencies under RUST3D_GLASS_FIXTURES. Run:
+
+    cargo test --locked narrow_highlights_in_motion -- --ignored --nocapture
+
+Cloud Vulkan (llvmpipe), 288×192, six camera positions per row. The
+reference is 1152×768 1× Rust3D averaged in linear RGB over 4×4 pixels,
+not a path tracer. Motion RMS measures the error in consecutive frame
+differences. Both measures cover the entire frame. TAA, SSAO and rough
+transmission filtering were disabled to isolate direct highlights.
+
+| Scene | RGB RMS, old → new | Motion RMS, old → new |
+| --- | ---: | ---: |
+| TransmissionTest, outdoor | 0.170357 → 0.164500 | 0.161179 → 0.157946 |
+| TransmissionTest, studio | 0.036836 → 0.032304 | 0.033978 → 0.032800 |
+| FlightHelmet, outdoor | 0.050564 → 0.050566 | 0.051618 → 0.051619 |
+
+All 18 new viewport captures matched their movie samples byte for byte.
+Mean linear RGB shifted by less than 0.01% in each case. The helmet
+changed slightly for the worse (under 0.004% in both metrics). The
+studio peak also rose from 33.19 to 34.81 against a 30.69 reference.
+Lower average error does not mean every bright pixel is more accurate.
+The check requires at least 1% improvement in both errors on each glass
+setup, no more than 1% regression on the helmet, and under 1% mean drift.
+The separate glass_mask_motion_against_spatial_reference check retained
+rough transmission filtering and passed in both lighting setups.

@@ -653,16 +653,29 @@ mod tests {
     #[test]
     #[ignore = "native 4x MSAA; requires RUST3D_GLASS_FIXTURES"]
     fn direct_highlights_in_motion() -> Result<()> {
-        check_highlights(false)
+        check_highlights(HighlightBaseline::NoCurvature)
     }
 
     #[test]
     #[ignore = "native 4x MSAA; requires RUST3D_GLASS_FIXTURES"]
     fn multisample_highlights_in_motion() -> Result<()> {
-        check_highlights(true)
+        check_highlights(HighlightBaseline::Centre)
     }
 
-    fn check_highlights(isolate_msaa: bool) -> Result<()> {
+    #[test]
+    #[ignore = "native 4x MSAA; requires RUST3D_GLASS_FIXTURES"]
+    fn narrow_highlights_in_motion() -> Result<()> {
+        check_highlights(HighlightBaseline::FourSites)
+    }
+
+    #[derive(Clone, Copy)]
+    enum HighlightBaseline {
+        NoCurvature,
+        Centre,
+        FourSites,
+    }
+
+    fn check_highlights(baseline: HighlightBaseline) -> Result<()> {
         use image::ImageEncoder;
         let root = std::env::var_os("RUST3D_GLASS_FIXTURES").context("missing fixtures")?;
         let state =
@@ -670,12 +683,15 @@ mod tests {
         let source = include_str!("shaders/viewport.wgsl");
         // A 1× reference never uses the multi-sample path. Keep curvature
         // filtering active on the baseline and reference when isolating it.
-        let old = if isolate_msaa {
-            source.replace("const SAMPLE_GLINTS = true;", "const SAMPLE_GLINTS = false;")
-        } else {
-            source.replace("const CURVATURE_AA = true;", "const CURVATURE_AA = false;")
+        let (tag, switch) = match baseline {
+            HighlightBaseline::NoCurvature => ("glint", "CURVATURE_AA"),
+            HighlightBaseline::Centre => ("msaa", "SAMPLE_GLINTS"),
+            HighlightBaseline::FourSites => ("narrow", "RESOLVE_NARROW_GLINTS"),
         };
-        let tag = if isolate_msaa { "msaa" } else { "glint" };
+        let old = source.replace(
+            &format!("const {switch} = true;"),
+            &format!("const {switch} = false;"),
+        );
         assert_ne!(old, source);
         let mut before = Viewport::capture_with_shader(&state, &old);
         let mut after = Viewport::new_capture(&state);
@@ -758,7 +774,13 @@ mod tests {
             assert!(rgb.iter().chain(&delta).all(|x| x.is_finite()));
             // Do not pass by simply suppressing illumination. Only demand
             // a large win on the known under-sampled polished surfaces.
-            if !helmet {
+            if matches!(baseline, HighlightBaseline::FourSites) {
+                assert!((energy[1] / energy[0] - 1.).abs() < 0.01);
+                // Real textured metal is a non-regression control. The
+                // polished glass chart should show an actual improvement.
+                let limit = if helmet { 1.01 } else { 0.99 };
+                assert!(rgb[1] <= limit * rgb[0] && delta[1] <= limit * delta[0]);
+            } else if !helmet {
                 assert!(rgb[1] < 0.9 * rgb[0] && delta[1] < 0.9 * delta[0]);
                 assert!((energy[1] / energy[2] - 1.).abs() < 0.05);
             }

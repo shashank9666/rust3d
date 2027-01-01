@@ -754,6 +754,7 @@ fn light_visibility(i: u32, world: vec3<f32>, normal: vec3<f32>, cosine: f32, re
 // Only the 4x textured entry sets these. Fragment-private storage keeps
 // the single-sample and terrain paths on their original distribution.
 const SAMPLE_GLINTS = true;
+const RESOLVE_NARROW_GLINTS = true;
 var<private> glint_mask: u32;
 var<private> glint_dx: vec3f;
 var<private> glint_dy: vec3f;
@@ -782,7 +783,33 @@ fn glint_distribution(n: vec3f, h: vec3f, nh: f32, a2: f32, centre: f32) -> f32 
     let blend = smoothstep(0.9, 0.98, nh) * (1. - smoothstep(4., 8., a2 / v));
     // Retain half the full-pixel estimate: the rotated grid alone can
     // miss a narrow peak between samples. Fade before the derivative cap.
-    return mix(centre, mean, 0.5 * blend * (1. - smoothstep(0.01, 0.02, v)));
+    let fade = blend * (1. - smoothstep(0.01, 0.02, v));
+    let coarse = mix(centre, mean, 0.5 * fade);
+    // A full-coverage narrow highlight can travel between the four
+    // rotated MSAA sites. Integrate only the GGX distribution, using the
+    // same linearized slopes. Do not sample outside a cutout or silhouette.
+    if !RESOLVE_NARROW_GLINTS || glint_mask != 15u || a2 >= 4. * v || dot(c,c) >= 32. * v {
+        return coarse;
+    }
+    // At one quarter the pixel width, residual slope variance is v/16.
+    let local_a2 = max(a2 - (15./16.) * v, 0.07 * 0.07 * 0.07 * 0.07);
+    let sx = cross(glint_dx, h) * 0.125;
+    let sy = cross(glint_dy, h) * 0.125;
+    var sums = vec4f(0.);
+    for (var i = -3; i <= 3; i += 2) {
+        let offset = c + f32(i) * sy;
+        let p = offset - 3. * sx;
+        let q = offset - sx;
+        let r = offset + sx;
+        let t = offset + 3. * sx;
+        let sin2 = min(vec4f(1.), vec4f(dot(p,p), dot(q,q), dot(r,r), dot(t,t)));
+        let d = sin2 * (1. - local_a2) + local_a2;
+        sums += vec4f(local_a2) / (d * d);
+    }
+    let fine = dot(sums, vec4f(1./16.));
+    let strength = fade * (1. - smoothstep(2., 4., a2 / v))
+        * (1. - smoothstep(16., 32., dot(c,c) / v));
+    return mix(coarse, fine, strength);
 }
 
 // Single-scatter GGX with height-correlated Smith visibility. Visibility

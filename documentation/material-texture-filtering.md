@@ -189,8 +189,19 @@ mask must both accept a sample for it to contribute.
 This is not full per-sample shading. Only the GGX normal distribution
 term is split. It estimates subpixel normal offsets from the existing
 geometric derivatives and keeps a quarter of the full-pixel angular
-variance per tap. The four-tap mean and the full-pixel estimate have
-equal weight near narrow peaks. The centre alone is used for flat
+variance per tap. The four-tap mean and full-pixel estimate start
+with equal weight near narrow peaks.
+
+When all four raster and material sites are covered, a sharp glint can
+still fall between them. Near the peak, the shader blends toward a 4×4
+midpoint estimate of the distribution using the same normal derivatives.
+Each cell is a quarter of the pixel width, so it keeps 1/16 of the slope
+variance, subject to the existing roughness floor. This is not 16× MSAA.
+Partially covered fragments keep the original four-site estimate. Full
+coverage here means four accepted sites, not proof that the surface fills
+the whole pixel.
+
+The centre alone is used for flat
 surfaces, broad lobes and extreme derivatives. No additional passes,
 texture fetches, light loops, shadow lookups or render targets. Extra
 shader arithmetic and branch divergence can cost GPU time. Test on the

@@ -207,3 +207,22 @@ texture fetches, light loops, shadow lookups or render targets. Extra
 shader arithmetic and branch divergence can cost GPU time. Test on the
 target hardware. Reflected environments, normal-map detail and
 occlusion within a triangle are not integrated per sample.
+
+### View direction within a pixel
+
+The small highlight on a curved surface moves with both the normal and
+the camera ray. The 4× textured pass differentiates the normalized view
+ray before the material can discard a fragment. Each active narrow lobe
+projects those derivatives onto the tangent plane of the half-vector
+`h = normalize(view + light)`. With locally constant light direction,
+`dh = (dview - h * dot(h, dview)) / length(view + light)`. The shader
+bounds the denominator from below at 0.25 near opposing directions.
+
+Both the four covered sites and the finer full-coverage grid use the
+same first-order change, `d(n × h) = dn × h + n × dh`. Keeping the
+ray fixed on one grid but not the other can introduce a brightness
+jump when a highlight crosses a triangle edge. No highlight clamp,
+exposure adjustment or extra texture reads are needed. The new math
+costs two ray derivatives per textured MSAA fragment and extra vector
+arithmetic on qualifying highlights. It does not integrate the light's
+direction change near a local emitter or solve reflected HDRI detail.

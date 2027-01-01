@@ -668,11 +668,18 @@ mod tests {
         check_highlights(HighlightBaseline::FourSites)
     }
 
+    #[test]
+    #[ignore = "native 4x MSAA; requires RUST3D_GLASS_FIXTURES"]
+    fn view_footprint_in_motion() -> Result<()> {
+        check_highlights(HighlightBaseline::FixedView)
+    }
+
     #[derive(Clone, Copy)]
     enum HighlightBaseline {
         NoCurvature,
         Centre,
         FourSites,
+        FixedView,
     }
 
     fn check_highlights(baseline: HighlightBaseline) -> Result<()> {
@@ -686,6 +693,7 @@ mod tests {
         let (tag, switch) = match baseline {
             HighlightBaseline::NoCurvature => ("glint", "CURVATURE_AA"),
             HighlightBaseline::Centre => ("msaa", "SAMPLE_GLINTS"),
+            HighlightBaseline::FixedView => ("view", "VIEW_GLINT_FOOTPRINT"),
             HighlightBaseline::FourSites => ("narrow", "RESOLVE_NARROW_GLINTS"),
         };
         let old = source.replace(
@@ -774,8 +782,15 @@ mod tests {
             assert!(rgb.iter().chain(&delta).all(|x| x.is_finite()));
             // Do not pass by simply suppressing illumination. Only demand
             // a large win on the known under-sampled polished surfaces.
-            if matches!(baseline, HighlightBaseline::FourSites) {
+            if matches!(baseline, HighlightBaseline::FourSites | HighlightBaseline::FixedView) {
                 assert!((energy[1] / energy[0] - 1.).abs() < 0.01);
+                if !helmet && matches!(baseline, HighlightBaseline::FixedView) {
+                    // Check the brightest channel before tone mapping. RMS
+                    // alone can hide a small, severely overbright glint.
+                    let old_error = (peaks[0] - peaks[2]).abs();
+                    let new_error = (peaks[1] - peaks[2]).abs();
+                    assert!(new_error <= (0.5 * old_error).max(0.01 * peaks[2]));
+                }
                 // Real textured metal is a non-regression control. The
                 // polished glass chart should show an actual improvement.
                 let limit = if helmet { 1.01 } else { 0.99 };

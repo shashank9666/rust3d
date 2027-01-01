@@ -2921,3 +2921,38 @@ The check requires at least 1% improvement in both errors on each glass
 setup, no more than 1% regression on the helmet, and under 1% mean drift.
 The separate glass_mask_motion_against_spatial_reference check retained
 rough transmission filtering and passed in both lighting setups.
+
+### RN-05 follow-up · Camera ray footprint on moving glints
+
+- [x] Differentiate the camera ray across both direct-highlight grids
+  and check peak intensity **before** tone mapping.
+- [ ] Check textured helmet reflections, close-range local lights, and
+  hardware cost on the P1000. This is not an environment-filter fix.
+
+Reproduce with the same RUST3D_GLASS_FIXTURES directory as above:
+
+    cargo test --locked view_footprint_in_motion -- --ignored --nocapture
+
+Software Vulkan, same six views per setup, same 288×192 output and
+1152×768 linear reference as the preceding test. The baseline holds the
+view direction constant within a pixel (ed96eea). The peak is the
+brightest linear RGB channel across all six frames, not a percentage of
+clipped pixels. The reference is a supersampled Rust3D image, not an
+independent renderer or a photograph.
+
+| Setup | RGB RMS, old → new | Motion RMS, old → new | Peak, old → new (reference) |
+| --- | ---: | ---: | ---: |
+| Glass, outdoor | 0.164500 → 0.153683 | 0.157946 → 0.150521 | 126.375 → 117.188 (117.127) |
+| Glass, studio | 0.032304 → 0.026458 | 0.032800 → 0.031367 | 34.813 → 30.672 (30.686) |
+| FlightHelmet, outdoor | 0.050566 → 0.050587 | 0.051619 → 0.051621 | 8.328 → 8.328 (7.726) |
+
+Updating only the 4×4 grid worsened studio motion RMS by 5.0% despite
+better still frames. Applying the same derivative at partially covered
+pixels and on the coarse grid instead reduced studio motion RMS by 4.4%
+and outdoor glass motion RMS by 4.7%. Mean RGB shifted by less than
+0.016% in each setup. All 18 new previews matched movie samples exactly.
+The helmet's motion error increased 0.004% and peak remained 7.8% high.
+
+The glass regression test requires the previous frame and motion error
+limits plus a halving of peak error or agreement within 1% of reference.
+See [view-direction filtering](material-texture-filtering.md#view-direction-within-a-pixel).

@@ -755,23 +755,35 @@ fn light_visibility(i: u32, world: vec3<f32>, normal: vec3<f32>, cosine: f32, re
 // the single-sample and terrain paths on their original distribution.
 const SAMPLE_GLINTS = true;
 const RESOLVE_NARROW_GLINTS = true;
+const VIEW_GLINT_FOOTPRINT = true;
+var<private> glint_view_dx: vec3f;
+var<private> glint_view_dy: vec3f;
 var<private> glint_mask: u32;
 var<private> glint_dx: vec3f;
 var<private> glint_dy: vec3f;
 var<private> glint_variance: f32;
 
-fn glint_distribution(n: vec3f, h: vec3f, nh: f32, a2: f32, centre: f32) -> f32 {
+fn glint_distribution(n: vec3f, h: vec3f, view: vec3f, nh: f32, a2: f32, centre: f32) -> f32 {
     // Keep broad lobes and flat surfaces cheap. Split only D, not the
     // lighting loop, shadow lookup, texture sampling or visibility term.
     let v = glint_variance;
     if glint_mask == 0u || v < 1e-9 || a2 >= 8. * v || nh < 0.9 { return centre; }
     // Same 4x sample order as msaa_base. Linearized geometric variation
     // around the shaded normal. Use sinÂ² via cross to resolve narrow peaks.
-    let a = (glint_dx + 3. * glint_dy) * 0.125;
-    let b = (3. * glint_dx - glint_dy) * 0.125;
+    var sx = cross(glint_dx, h) * 0.125;
+    var sy = cross(glint_dy, h) * 0.125;
+    if VIEW_GLINT_FOOTPRINT {
+        // h = normalize(view + light). Treat light as locally constant.
+        // d(n x h) = dn x h + n x dh. Bound nearly opposing directions.
+        let scale = 0.125 / max(2. * dot(view, h), 0.25);
+        let dhx = glint_view_dx - h * dot(h, glint_view_dx);
+        let dhy = glint_view_dy - h * dot(h, glint_view_dy);
+        sx += cross(n, dhx) * scale;
+        sy += cross(n, dhy) * scale;
+    }
     let c = cross(n, h);
-    let u = cross(a, h);
-    let w = cross(b, h);
+    let u = sx + 3. * sy;
+    let w = 3. * sx - sy;
     let s = clamp(vec4f(dot(c-u,c-u), dot(c+w,c+w), dot(c-w,c-w), dot(c+u,c+u)),
                   vec4f(0.), vec4f(1.));
     // The centre estimate already includes the full pixel's variance.
@@ -793,8 +805,6 @@ fn glint_distribution(n: vec3f, h: vec3f, nh: f32, a2: f32, centre: f32) -> f32 
     }
     // At one quarter the pixel width, residual slope variance is v/16.
     let local_a2 = max(a2 - (15./16.) * v, 0.07 * 0.07 * 0.07 * 0.07);
-    let sx = cross(glint_dx, h) * 0.125;
-    let sy = cross(glint_dy, h) * 0.125;
     var sums = vec4f(0.);
     for (var i = -3; i <= 3; i += 2) {
         let offset = c + f32(i) * sy;
@@ -823,7 +833,7 @@ fn direct_brdf(base: vec3<f32>, f0: vec3<f32>, metal: f32, rough: f32,
     let vh = clamp(dot(v, h), 0.0, 1.0);
     let a2 = rough * rough * rough * rough;
     let spread = max(1.0 - nh * nh, 0.0) + nh * nh * a2;
-    let d_pi = glint_distribution(n, h, nh, a2, a2 / (spread * spread));
+    let d_pi = glint_distribution(n, h, v, nh, a2, a2 / (spread * spread));
     let gv = nl * sqrt(nv * nv * (1.0 - a2) + a2);
     let gl = nv * sqrt(nl * nl * (1.0 - a2) + a2);
     let visibility = 0.5 / max(gv + gl, 1e-6);
@@ -853,7 +863,7 @@ fn coat_brdf_pi(geom: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rough: f32) -> f32 
     let r = max(rough, 0.07);
     let a2 = r * r * r * r;
     let spread = max(1.0 - nh * nh, 0.0) + nh * nh * a2;
-    let d_pi = glint_distribution(geom, h, nh, a2, a2 / (spread * spread));
+    let d_pi = glint_distribution(geom, h, v, nh, a2, a2 / (spread * spread));
     let gv = nl * sqrt(nv * nv * (1.0 - a2) + a2);
     let gl = nv * sqrt(nl * nl * (1.0 - a2) + a2);
     return d_pi * 0.5 / max(gv + gl, 1e-6);
@@ -1971,7 +1981,7 @@ fn shade_textured(in: Projected, facing: bool, rgba: vec4f) -> vec4<f32> {
     let den = nh * nh * (a2 - 1.0) + 1.0;
     var distribution = a2 / (3.14159 * den * den);
     if glint_mask != 0u {
-        distribution = glint_distribution(n, h, nh, a2, a2 / (den * den)) / 3.14159;
+        distribution = glint_distribution(n, h, v, nh, a2, a2 / (den * den)) / 3.14159;
     }
     let k = (filtered + 1.0) * (filtered + 1.0) * 0.125;
     let vis = (nl / (nl * (1.0 - k) + k)) * (nv / (nv * (1.0 - k) + k));
@@ -2656,6 +2666,12 @@ fn msaa_glass_filter(in: Projected) -> MaskedBeauty {
 @fragment
 fn msaa_textured(in: Projected, @builtin(front_facing) facing: bool,
                  @builtin(sample_mask) raster: u32) -> MaskedBeauty {
+    if SAMPLE_GLINTS && VIEW_GLINT_FOOTPRINT {
+        let eye = camera.eye.xyz - in.world;
+        let ray = eye * inverseSqrt(max(dot(eye, eye), 1e-8));
+        glint_view_dx = dpdx(ray);
+        glint_view_dy = dpdy(ray);
+    }
     let base = msaa_base(in.uv_base);
     if SAMPLE_GLINTS { glint_mask = raster & base.coverage & 15u; }
     return MaskedBeauty(shade_textured(in, facing, base.color), base.coverage);

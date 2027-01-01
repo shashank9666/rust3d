@@ -1587,3 +1587,88 @@ fn native_lens_registration_in_motion() -> Result<()> {
     ensure!(worst == 0, "wrong source texels or modified bars: {worst}");
     Ok(())
 }
+
+#[test]
+#[ignore = "native GPU; RUST3D_LENS_SCENES points to pinned sponza.glb and playset.glb"]
+fn native_small_defocus_ramp() -> Result<()> {
+    let root =
+        PathBuf::from(std::env::var_os("RUST3D_LENS_SCENES").context("set RUST3D_LENS_SCENES")?);
+    let state = tests::gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+    eprintln!("Defocus ramp: {:?}", state.adapter.get_info());
+    let mut v = Viewport::new_capture(&state);
+    v.show_grid = false;
+    v.temporal_aa = false;
+    v.msaa4 = true;
+    v.screen_ambient_occlusion = false;
+    let size = [192, 108];
+    let sky = crate::project::SceneActorKind::SkyLight.settings();
+    v.set_scene_effects([(&sky, Mat4::IDENTITY)]);
+    let mut worst = 0_f64;
+    for (name, path, focus) in [
+        ("sponza", "sponza-direct", 0.60),
+        ("playset", "spot-bounce-playset", 0.25),
+    ] {
+        let setup: Match = serde_json::from_slice(&fs::read(format!(
+            "tools/environment-lighting/{path}.json"
+        ))?)?;
+        let model = crate::import::load(&root.join(format!("{name}.glb")))?;
+        let mesh = v.upload(&model);
+        let draw = [Instance {
+            mesh: &mesh,
+            transform: Mat4::IDENTITY,
+            selected: false,
+        }];
+        v.near_clip = Some(setup.near_clip);
+        v.far_clip = Some(setup.far_clip);
+        let a = sample_camera(&setup.frames[0])?;
+        let b = sample_camera(&setup.frames[1])?;
+        v.fov_deg = setup.frames[0].fov_y_deg;
+        for mode in ["edge", "fxaa", "shutter"] {
+            v.display_grade = DisplayGrade {
+                edge_aa: mode == "edge",
+                fxaa: mode == "fxaa",
+                sharpen: if mode == "shutter" { 0. } else { 0.4 },
+                ..DisplayGrade::default()
+            };
+            let mut capture = |radius: f32| -> Result<Vec<u8>> {
+                v.focus_blur = (radius > 0.).then_some(FocusBlur {
+                    focal_distance: focus,
+                    normalized_radius: radius / size[1] as f32,
+                });
+                if mode == "shutter" {
+                    // Repeat the same camera motion inside every exposure:
+                    // only the lens setting should change between outputs.
+                    v.render_movie_sample(size, &a, &draw, Some((0, 2)));
+                    v.render_movie_sample(size, &b, &draw, Some((1, 2)));
+                } else {
+                    v.render(size, &a, &draw);
+                }
+                let mut rgb = vec![];
+                v.read_rgba(size, &mut None, &mut rgb)?;
+                Ok(rgb)
+            };
+            let delta = |x: &[u8], y: &[u8]| -> u64 {
+                x.chunks_exact(4)
+                    .zip(y.chunks_exact(4))
+                    .flat_map(|(p, q)| (0..3).map(move |c| u64::from(p[c].abs_diff(q[c]))))
+                    .sum()
+            };
+            let sharp = capture(0.)?;
+            let mut prev = capture(0.50)?;
+            ensure!(prev == sharp, "{name}/{mode}: subthreshold image changed");
+            let mut peak = 0;
+            for step in 1..=20 {
+                let next = capture(0.50 + step as f32 * 0.05)?;
+                peak = peak.max(delta(&next, &prev));
+                prev = next;
+            }
+            let total = delta(&prev, &sharp);
+            ensure!(total > 5000, "{name}/{mode}: insufficient blur signal");
+            let ratio = peak as f64 / total as f64;
+            eprintln!("{name}/{mode}: peak={peak} endpoint={total} fraction={ratio:.4}");
+            worst = worst.max(ratio);
+        }
+    }
+    ensure!(worst < 0.15, "abrupt small-defocus step: {worst}");
+    Ok(())
+}

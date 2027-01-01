@@ -3433,3 +3433,43 @@ stretch; raw linear EXR is deliberately outside this display effect.
 No hardware performance or Windows result. Reference: Epic's
 [camera calibration overview](https://dev.epicgames.com/documentation/unreal-engine/camera-lens-calibration-overview)
 and [cinematic depth of field](https://dev.epicgames.com/documentation/unreal-engine/cinematic-depth-of-field-in-unreal-engine).
+
+### RN-12 · Smooth the onset of depth of field (partial)
+
+At eb7fef5 a 0.75 px blur radius suddenly enabled the disc gather and
+disabled local preview AA and sharpening. In SDR preview and movie samples
+the existing depth-rejected disc now fades in from 0.5 to 1.5 px, holding
+its sample positions at the 1.5 px footprint during the fade. Preview
+detail filters fade out using the widest radius in their neighborhood.
+No additional render target or taps per gather; pixels in the transition
+may now run both filters. This is a sampling approximation, not a change
+to the camera lens equation or a physical bokeh reference. See Epic's
+[Cinematic Depth of Field](https://dev.epicgames.com/documentation/en-us/unreal-engine/cinematic-depth-of-field-in-unreal-engine)
+for the underlying camera workflow.
+
+Use the same [two pinned GLBs](../tools/environment-lighting/README.md)
+and camera presets as the lens registration test. For the baseline apply
+only the new test to eb7fef5.
+
+    RUST3D_LENS_SCENES=/path/to/glbs cargo test --locked --bin rust3d native_small_defocus_ramp -- --ignored --nocapture
+
+Cloud Vulkan (Mesa 25.0.7 llvmpipe), 192×108, 4× MSAA, sky light, no TAA
+or screen AO. Fixed focus: Sponza 0.60 m, Playset 0.25 m. Sweep lens factor
+× image height from 0.50 to 1.50 px in 20 equal steps; actual radius varies
+with depth. Preview uses camera 0 with sharpen 0.4 and one spatial filter.
+Movie repeats the same two camera poses inside each shutter without
+sharpen or spatial AA. Only blur strength changes between exposures.
+
+Largest adjacent sum of absolute 8-bit RGB differences divided by the
+sharp-to-endpoint difference for that run (smaller means less change
+concentrated in a single step; limit 15%). The first frame must match
+disabled DoF exactly, and the endpoint must produce measurable blur.
+
+| Scene | Edge AA, before → after | FXAA, before → after | Movie, before → after |
+| --- | ---: | ---: | ---: |
+| Sponza | 31.62% → 7.57% | 50.14% → 10.22% | 25.76% → 7.21% |
+| Playset | 33.69% → 6.38% | 50.48% → 11.03% | 41.39% → 6.68% |
+
+Endpoint differences retained 92.6–98.2% of baseline. This isolates the onset
+of defocus, not large-radius tap stepping, temporal AA, individual pixel
+outliers or gameplay frame time. No Windows/P1000 measurement yet.

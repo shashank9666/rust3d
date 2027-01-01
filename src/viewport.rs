@@ -1156,6 +1156,14 @@ fn distorted_pixel(pixel: vec2<i32>) -> vec2<i32> {
     return clamp(pixel + shift, gate_min, gate_max);
 }
 
+// Below half a pixel there is no resolvable blur. Grow the contribution
+// of one fixed small disc rather than rounding individual rays on/off as
+// focus crosses a pixel. At the far end we rejoin the original gather.
+const SMALL_DISC: f32 = 1.5;
+fn defocus_coverage(radius: f32) -> f32 {
+    return smoothstep(0.5, SMALL_DISC, radius);
+}
+
 fn scene_with_focus(pixel: vec2<i32>) -> vec3<f32> {
     var color = max(textureLoad(scene, pixel, 0).rgb, vec3<f32>(0.0));
     let ca = display.flare.z;
@@ -1176,7 +1184,8 @@ fn scene_with_focus(pixel: vec2<i32>) -> vec3<f32> {
     let z = linear_depth(textureLoad(scene_depth, pixel, 0));
     let focus = display.lens.z;
     let radius = circle_radius(pixel);
-    if radius < 0.75 { return color; }
+    if radius <= 0.5 { return color; }
+    let disc = max(radius, SMALL_DISC);
     var color_sum = color * 2.0;
     var weight_sum = 2.0;
     let rays = array<vec2<f32>, 12>(
@@ -1185,14 +1194,14 @@ fn scene_with_focus(pixel: vec2<i32>) -> vec3<f32> {
         vec2<f32>(-0.54, 0.66), vec2<f32>(-0.8, 0.29), vec2<f32>(-0.72, -0.57),
         vec2<f32>(-0.23, -0.88), vec2<f32>(0.62, -0.55), vec2<f32>(0.91, -0.24));
     for (var i = 0u; i < 12u; i += 1u) {
-        let q = clamp(pixel + vec2<i32>(round(rays[i] * radius)), gate_min, gate_max);
+        let q = clamp(pixel + vec2<i32>(round(rays[i] * disc)), gate_min, gate_max);
         let sample_z = linear_depth(textureLoad(scene_depth, q, 0));
         // Reject much nearer surfaces when gathering far-field bokeh.
         let weight = select(0.0, 1.0, z <= focus || sample_z >= z * 0.80);
         color_sum += textureLoad(scene, q, 0).rgb * weight;
         weight_sum += weight;
     }
-    return color_sum / weight_sum;
+    return mix(color, color_sum / weight_sum, defocus_coverage(radius));
 }
 
 fn bloom_band(uv: vec2<f32>, diameter: f32) -> vec3<f32> {
@@ -1286,14 +1295,16 @@ fn edge_luma(rgb: vec3<f32>) -> f32 {
 
 // Avoid injecting sharp source samples into pixels already blurred by the lens.
 // Sharp areas still receive AA even with the camera's DoF switch enabled.
-fn sharp_neighborhood(pixel: vec2<i32>, step: i32) -> bool {
-    if display.lens.w <= 0.0 { return true; }
+fn detail_visibility(pixel: vec2<i32>, step: i32) -> f32 {
+    if display.lens.w <= 0.0 { return 1.; }
+    var widest = 0.;
     for (var y = -1; y <= 1; y += 1) {
         for (var x = -1; x <= 1; x += 1) {
-            if circle_radius(pixel + vec2<i32>(x,y) * step) >= 0.75 { return false; }
+            widest = max(widest, circle_radius(pixel + vec2<i32>(x,y) * step));
+            if widest >= SMALL_DISC { return 0.; }
         }
     }
-    return true;
+    return 1. - defocus_coverage(widest);
 }
 
 fn aa_sample(pos: vec2<f32>) -> vec3<f32> {
@@ -1309,7 +1320,9 @@ fn aa_sample(pos: vec2<f32>) -> vec3<f32> {
 fn directional_spatial_aa(pixel: vec2<i32>, source: vec3<f32>) -> vec3<f32> {
     let lo = vec2<i32>(display.gate.xy) + 3;
     let hi = vec2<i32>(display.gate.xy + display.gate.zw) - 4;
-    if any(pixel < lo) || any(pixel > hi) || !sharp_neighborhood(pixel, 2) { return source; }
+    if any(pixel < lo) || any(pixel > hi) { return source; }
+    let visibility = detail_visibility(pixel, 2);
+    if visibility <= 0. { return source; }
     let nw = edge_luma(textureLoad(scene,pixel+vec2<i32>(-1,-1),0).rgb);
     let ne = edge_luma(textureLoad(scene,pixel+vec2<i32>(1,-1),0).rgb);
     let sw = edge_luma(textureLoad(scene,pixel+vec2<i32>(-1,1),0).rgb);
@@ -1324,7 +1337,7 @@ fn directional_spatial_aa(pixel: vec2<i32>, source: vec3<f32>) -> vec3<f32> {
     let short = (aa_sample(base+direction*0.45)+aa_sample(base-direction*0.45))*0.5;
     let long = short*0.65+(aa_sample(base+direction*1.5)+aa_sample(base-direction*1.5))*0.175;
     let luma = edge_luma(long);
-    return select(long,short,luma<low || luma>high);
+    return mix(source, select(long,short,luma<low || luma>high), visibility);
 }
 
 fn spatial_edge(pixel: vec2<i32>, source: vec3<f32>) -> vec3<f32> {
@@ -1332,7 +1345,9 @@ fn spatial_edge(pixel: vec2<i32>, source: vec3<f32>) -> vec3<f32> {
     if display.finish.w > 1.5 { return directional_spatial_aa(pixel, source); }
     let lo = vec2<i32>(display.gate.xy) + 1;
     let hi = vec2<i32>(display.gate.xy + display.gate.zw) - 2;
-    if any(pixel < lo) || any(pixel > hi) || !sharp_neighborhood(pixel, 1) { return source; }
+    if any(pixel < lo) || any(pixel > hi) { return source; }
+    let visibility = detail_visibility(pixel, 1);
+    if visibility <= 0. { return source; }
     let dx = vec2<i32>(1, 0);
     let dy = vec2<i32>(0, 1);
     let north = textureLoad(scene, pixel - dy, 0).rgb;
@@ -1356,7 +1371,7 @@ fn spatial_edge(pixel: vec2<i32>, source: vec3<f32>) -> vec3<f32> {
     let x = select(west, east, abs(e - c) > abs(w - c));
     let y = select(north, south, abs(s - c) > abs(n - c));
     let opposite = (x * abs(gx) + y * abs(gy)) / max(abs(gx) + abs(gy), 0.00001);
-    let amount = 0.30 * smoothstep(0.15, 0.68, slope);
+    let amount = 0.30 * smoothstep(0.15, 0.68, slope) * visibility;
     return mix(source, max(opposite, vec3<f32>(0.0)), amount);
 }
 
@@ -2419,8 +2434,11 @@ fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     if !inspect {
         var focused = scene_with_focus(src);
         if display.flare.w > 0. {
-            if inside_gate(src-vec2i(1)) && inside_gate(src+vec2i(1)) && sharp_neighborhood(src,1) {
-                focused = sharpen_detail(src, focused, false);
+            if inside_gate(src-vec2i(1)) && inside_gate(src+vec2i(1)) {
+                let visibility = detail_visibility(src, 1);
+                if visibility > 0. {
+                    focused = mix(focused, sharpen_detail(src, focused, false), visibility);
+                }
             }
         }
         lit = ssgi(src, spatial_edge(src, focused));

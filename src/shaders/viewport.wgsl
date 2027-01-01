@@ -1681,24 +1681,45 @@ fn spotlight_fog(ray: vec3<f32>, distance: f32) -> vec3<f32> {
     return max(sum, vec3<f32>(0.0)) * (gain * 0.07957747);
 }
 
-fn fog_depths(world:vec3<f32>, view_dir:vec3<f32>, d:f32) -> vec2<f32> {
+// OrbitCamera::ray_for uses a separate origin for each orthographic pixel.
+// The direction stays parallel even when the camera is close to a surface.
+fn surface_view(world: vec3f) -> vec3f {
+    if camera.view_settings.x > 0.5 { return -camera.ray_forward.xyz; }
+    let delta = camera.eye.xyz - world;
+    return delta * inverseSqrt(max(dot(delta, delta), 1e-8));
+}
+
+// Camera-to-surface direction and distance along that pixel's ray.
+fn surface_fog_ray(world: vec3f) -> vec4f {
+    let delta = world - camera.eye.xyz;
+    if camera.view_settings.x > 0.5 {
+        let forward = camera.ray_forward.xyz;
+        return vec4f(forward, max(dot(delta, forward), 0.));
+    }
+    let d = max(length(delta), 0.0001);
+    return vec4f(delta / d, d);
+}
+
+fn fog_depths(world: vec3f, ray: vec4f) -> vec2f {
+    let view_dir = ray.xyz;
+    let d = ray.w;
     let aerial_strength = scene.atmosphere.w * scene.aerial.x;
     if scene.fog.w <= 0.0 && aerial_strength <= 0.0 {return vec2<f32>(0.);}
-    let height_depth=d*scene.fog.w*height_fog_mean_density(camera.eye.y-scene.control.z,world.y-scene.control.z,scene.control.w);
+    let origin_y = select(camera.eye.y, world.y - d * view_dir.y, camera.view_settings.x > 0.5);
+    let height_depth=d*scene.fog.w*height_fog_mean_density(origin_y-scene.control.z,world.y-scene.control.z,scene.control.w);
     let horizon_band=exp(-abs(view_dir.y)*6.);
     let aerial_depth=max(d-scene.aerial.y,0.)*mix(0.0017,0.0041,horizon_band)*aerial_strength;
     return vec2<f32>(height_depth,aerial_depth);
 }
 
 fn authored_fog(color: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
-    let ray=world-camera.eye.xyz;
-    let d=max(length(ray),0.0001);
-    let view_dir=ray/d;
-    let depths=fog_depths(world,view_dir,d);
+    let ray = surface_fog_ray(world);
+    let view_dir = ray.xyz;
+    let depths = fog_depths(world, ray);
     let total_depth=depths.x+depths.y;
     if total_depth<=0. {return color;}
     let fog_color=mix(scene.fog.rgb,atmosphere_color(view_dir),depths.y/total_depth);
-    return mix(fog_color,color,exp(-total_depth))+spotlight_fog(view_dir,d);
+    return mix(fog_color,color,exp(-total_depth))+spotlight_fog(view_dir,ray.w);
 }
 
 fn viewport_mode() -> u32 { return u32(scene.display.x); }
@@ -1755,8 +1776,7 @@ fn diagnostic(in: Projected, mode: u32, base: vec3<f32>, n: vec3<f32>, metallic:
 }
 
 fn environment_reflection(in: Projected, n: vec3<f32>) -> vec4<f32> {
-    let ray = normalize(in.world-camera.eye.xyz);
-    let reflection = reflect(ray,n);
+    let reflection = reflect(-surface_view(in.world),n);
     let room = room_reflection(in.world,reflection,0.);
     if room.a >= 1. { return exposed(room.rgb); }
     if hdri_active() { return exposed(hdri_radiance(reflection,0.)); }
@@ -1787,8 +1807,7 @@ fn transmission_at(in: Projected) -> f32 {
 fn glass_through(in: Projected, metal: f32, transmission: f32) -> f32 {
     if transmission <= 0. { return 0.; }
     let n = in.normal / max(length(in.normal), 1e-6);
-    let delta = camera.eye.xyz - in.world;
-    let view = delta * inverseSqrt(max(dot(delta, delta), 1e-8));
+    let view = surface_view(in.world);
     let f = coat_weight(n, view, 1.);
     return transmission * (1. - metal) * (1. - f) * (1. - f * material.clearcoat.x);
 }
@@ -2008,8 +2027,7 @@ fn shade_textured(in: Projected, facing: bool, rgba: vec4f) -> vec4<f32> {
     let authored = has_authored_lighting(in.world);
     let rough = base_roughness(rough_dry, wet, surface.w, authored);
     if authored {
-        let displacement = camera.eye.xyz - in.world;
-        let view_dir = displacement * inverseSqrt(max(dot(displacement, displacement), 1e-8));
+        let view_dir = surface_view(in.world);
         let reflectance_color = clamp(base, vec3<f32>(0.0), vec3<f32>(1.0));
         let reflection = reflect(-view_dir, n);
         let f0 = mix(vec3<f32>(0.04), reflectance_color, metal);
@@ -2041,7 +2059,7 @@ fn shade_textured(in: Projected, facing: bool, rgba: vec4f) -> vec4<f32> {
         }
         return surface_output(in, shaded, rgba.a, through);
     }
-    let v = normalize(camera.eye.xyz - in.world);
+    let v = surface_view(in.world);
     let l = normalize(vec3<f32>(0.50, 0.90, 0.65));
     let h = normalize(v + l);
     let nl = max(dot(n, l), 0.0);
@@ -2189,8 +2207,7 @@ fn mesh_impl(in: Projected, facing: bool) -> vec4<f32> {
         let base = vec3<f32>(swatch.x);
         if mode >= 6u { return diagnostic(in,mode,base,n,0.,swatch.y,1.,1.,false); }
         if has_authored_lighting(in.world) {
-            let delta = camera.eye.xyz - in.world;
-            let view = delta * inverseSqrt(max(dot(delta, delta), 1e-8));
+            let view = surface_view(in.world);
             let wet = ground_wetness(in.world, n);
             let snow = seasonal_snow(in, n);
             let wet_base = seasonal_land_albedo(in, base, snow) * mix(1.0, 0.72, wet * (1.0 - snow));
@@ -2293,15 +2310,14 @@ fn ssr_surface_impl(in: Projected, facing: bool) -> SsrSurface {
     // Match the base (not coat) directional environment component of the
     // beauty pass. Preserve direct highlights, diffuse, emission and the
     // broad multiple-scattering lobe. Both textures are in RGB, not luminance.
-    let delta=camera.eye.xyz-in.world;
-    let view=delta*inverseSqrt(max(dot(delta,delta),1e-8));
+    let view = surface_view(in.world);
     let nv=clamp(dot(n,view),0.,1.);
     var response=f0+(1.-f0)*pow(1.-nv,5.);
     var fallback=vec3<f32>(0.);
     var attenuation=1.;
     if viewport_mode()==0u {
         attenuation=ao*(1.-coat_weight(gn,view,material.clearcoat.x))*(1.-in.selection*0.20);
-        let depths=fog_depths(in.world,-view,max(length(delta),0.0001));
+        let depths = fog_depths(in.world, surface_fog_ray(in.world));
         attenuation*=exp(-depths.x-depths.y);
         if has_authored_lighting(in.world) {
             let reflection=reflect(-view,n);
@@ -2329,9 +2345,7 @@ fn ssr_surface_textured(in: Projected, @builtin(front_facing) facing: bool) -> S
 // metals and transparent overlays. Keep their depth/coverage for occlusion.
 fn gi_fog_transmission(in: Projected) -> f32 {
     if viewport_mode()!=0u {return 1.;}
-    let delta=camera.eye.xyz-in.world;
-    let dist=max(length(delta),0.0001);
-    let depths=fog_depths(in.world,-delta/dist,dist);
+    let depths = fog_depths(in.world, surface_fog_ray(in.world));
     return exp(-depths.x-depths.y);
 }
 fn gi_diffuse_plain(in: Projected,facing:bool) -> vec4<f32> {
@@ -2367,8 +2381,7 @@ fn gi_diffuse_textured(in:Projected,facing:bool) -> vec4<f32> {
     if viewport_mode()==0u {
         let wet=select(0.,ground_wetness(in.world,gn),material.flags.x<0.);
         base=seasonal_leaf_albedo(base,material.flags.x>=0.,gn.y)*mix(1.,0.72,wet);
-        let delta=camera.eye.xyz-in.world;
-        let view=delta*inverseSqrt(max(dot(delta,delta),1e-8));
+        let view = surface_view(in.world);
         attenuation*=(1.-coat_weight(gn,view,material.clearcoat.x))*gi_fog_transmission(in);
     }
     let metal=clamp(material.params.x*mr.b,0.,1.);
@@ -2740,8 +2753,7 @@ fn msaa_glass_filter(in: Projected) -> MaskedBeauty {
 fn msaa_textured(in: Projected, @builtin(front_facing) facing: bool,
                  @builtin(sample_mask) raster: u32) -> MaskedBeauty {
     if SAMPLE_GLINTS && VIEW_GLINT_FOOTPRINT {
-        let eye = camera.eye.xyz - in.world;
-        let ray = eye * inverseSqrt(max(dot(eye, eye), 1e-8));
+        let ray = surface_view(in.world);
         glint_view_dx = dpdx(ray);
         glint_view_dy = dpdy(ray);
     }

@@ -3109,3 +3109,40 @@ The bottle peak remained 19.672 vs 18.936. No scene-dependent settings.
 With RUST3D_GLASS_FIXTURES and RUST3D_GLINT_BOTTLE as above:
 
     cargo test --locked textured_footprints_in_motion -- --ignored --nocapture
+
+### RN-05 / RN-11 · Camera distance must not steer orthographic reflections
+
+- [x] Match parallel camera rays in surface lighting, the Reflections view,
+  transmission, MSAA highlight derivatives and the SSR/GI material passes.
+  Height and aerial fog now use the distance along each pixel's ray and
+  height fog starts at that ray's image-plane origin.
+- [ ] Check moving outdoor glass on Windows/P1000. This test does not
+  validate cloud parallax, volumetric spotlight scattering in orthographic
+  views, or off-screen reflection accuracy.
+
+[Orthographic camera workflow reference](https://dev.epicgames.com/documentation/en-us/unreal-engine/orthographic-camera-in-unreal-engine).
+Rust3D already used parallel rays for picking and SSR tracing, but the
+surface shader aimed each pixel at the central eye. Pulling back without
+changing the orthographic framing therefore moved highlights.
+
+Cloud Vulkan (Mesa llvmpipe), 128×80, material-panels.glb with mapped paint
+and coated glass. Distance 1 → 8 m, fixed 2 m image height, no fog, no TAA
+or screen AO. Changed pixels (at least 3/255 in one RGB channel), old
+shader at 58f4ba8 → corrected:
+
+| Lighting | Lit 1× | Lit 4× MSAA | Reflections 1× |
+| --- | ---: | ---: | ---: |
+| Studio | 1,953 → 0 | 1,939 → 0 | 5,158 → 0 |
+| Outdoor | 0 → 0 | 0 → 0 | 5,158 → 0 |
+
+All six dolly pairs had zero peak linear RGB difference after the fix;
+outdoor Lit previously had a small 0.00107 peak below the display threshold.
+Six preview/movie pairs matched. The perspective control still responded
+to distance at matched panel size (1,953 and 6,200 changed pixels).
+In a separate diagonal 8-pixel pan with height fog, comparing the same
+4,784 locations after alignment, studio drift fell from 2,430 pixels to
+zero and outdoor drift from 2,348 to zero. Fog may still change on a
+dolly as the path length changes. This is a projection invariant, not a
+photorealism score.
+
+    cargo test --locked parallel_rays_keep_orthographic_materials_stable -- --ignored --nocapture

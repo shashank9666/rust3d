@@ -637,6 +637,115 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    #[ignore = "native GPU: projection, glass, reflections and fog in studio and sunlight"]
+    fn parallel_rays_keep_orthographic_materials_stable() -> Result<()> {
+        use crate::project::{FogSettings, SceneActor};
+        let state =
+            crate::editor::tests::offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;
+        eprintln!("Parallel ray adapter: {:?}", state.adapter.get_info());
+        let mut view = Viewport::new_capture(&state);
+        view.show_grid = false;
+        view.temporal_aa = false;
+        view.screen_ambient_occlusion = false;
+        let mut data = crate::import::load(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/material-panels.glb"),
+        )?;
+        // Retain the mapped paint on the left. Exercise both glass passes on the right.
+        data.materials[1].transmission = 0.75;
+        data.materials[1].clearcoat = [0.5, 0.24];
+        let mesh = view.upload(&data);
+        let near = OrbitCamera {
+            target: Vec3::ZERO,
+            distance: 1.0,
+            yaw: 0.,
+            pitch: 0.,
+            roll: 0.,
+        };
+        let far = OrbitCamera {
+            distance: 8.,
+            ..near
+        };
+        let size = [128, 80];
+        let ortho = Projection::CameraOrthographic { height_m: 2. };
+        let mut failures = vec![];
+        for outdoor in [false, true] {
+            view.outdoor = outdoor;
+            view.set_scene_effects([]);
+            view.projection = ortho;
+            for (mode, msaa) in [
+                (ViewMode::Lit, false),
+                (ViewMode::Lit, true),
+                (ViewMode::Reflections, false),
+            ] {
+                view.msaa4 = msaa;
+                view.view_mode = mode;
+                let preview = frame(&mut view, &near, &mesh, Mat4::IDENTITY, size, false)?;
+                let a = linear(&view, size, 1)?;
+                let movie = frame(&mut view, &near, &mesh, Mat4::IDENTITY, size, true)?;
+                assert!(preview == movie, "preview and movie disagree in {mode:?}");
+                let distant = frame(&mut view, &far, &mesh, Mat4::IDENTITY, size, false)?;
+                let b = linear(&view, size, 1)?;
+                let drift = a
+                    .iter()
+                    .zip(&b)
+                    .map(|(p, q)| (*p - *q).abs().max_element())
+                    .fold(0f32, f32::max);
+                let pixels = changed(&preview, &distant);
+                eprintln!("outdoor={outdoor} {mode:?} msaa={msaa} dolly: {pixels} changed, peak linear delta={drift}");
+                assert!(a.iter().all(|p| p.is_finite()) && b.iter().all(|p| p.is_finite()));
+                assert!(a.iter().any(|p| p.max_element() > 0.01));
+                if pixels != 0 || drift > 0.002 {
+                    failures.push((outdoor, mode, msaa, pixels));
+                }
+            }
+            view.view_mode = ViewMode::Lit;
+            view.msaa4 = false;
+            // Match the projected size of these flat panels. Perspective rays
+            // still converge, so the highlights must change even without scaling.
+            view.projection = Projection::Perspective;
+            view.fov_deg = 90.;
+            let a = frame(&mut view, &near, &mesh, Mat4::IDENTITY, size, false)?;
+            view.fov_deg = 2. * (1. / far.distance).atan().to_degrees();
+            let b = frame(&mut view, &far, &mesh, Mat4::IDENTITY, size, false)?;
+            let count = changed(&a, &b);
+            eprintln!("outdoor={outdoor} perspective: {count} changed");
+            assert!(count > 100, "perspective highlights must still respond");
+
+            // Eight pixels right and up at 40 pixels/metre. Compare the same
+            // world points, not the same screen pixels. Fog should vary with
+            // height and depth but not with distance from the centre of frame.
+            view.projection = ortho;
+            let fog = SceneActor::HeightFog(FogSettings {
+                density: 0.12,
+                color: [0.2, 0.7, 0.8],
+                falloff: 0.8,
+                spotlight_scattering: 0.,
+            });
+            view.set_scene_effects([(&fog, Mat4::IDENTITY)]);
+            let pan = OrbitCamera {
+                target: Vec3::new(0.2, 0.2, 0.),
+                ..near
+            };
+            let a = frame(&mut view, &near, &mesh, Mat4::IDENTITY, size, false)?;
+            let b = frame(&mut view, &pan, &mesh, Mat4::IDENTITY, size, false)?;
+            let mut pixels = 0;
+            for y in 17..63 {
+                for x in 12..116 {
+                    let i = (y * 128 + x) * 4;
+                    let j = ((y + 8) * 128 + x - 8) * 4;
+                    pixels += changed(&a[i..i + 4], &b[j..j + 4]);
+                }
+            }
+            eprintln!("outdoor={outdoor} fog pan: {pixels} changed");
+            if pixels > 4 {
+                failures.push((outdoor, ViewMode::Lit, false, pixels));
+            }
+        }
+        assert!(failures.is_empty(), "orthographic drift: {failures:?}");
+        Ok(())
+    }
+
     fn linear(view: &Viewport, size: [u32; 2], scale: usize) -> Result<Vec<Vec3>> {
         let mut bytes = vec![];
         view.read_linear_rgba(size, &mut None, &mut bytes)?;

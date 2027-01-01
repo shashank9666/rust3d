@@ -354,3 +354,33 @@ into that arc blocked it. A slab 45 mm above the central ray also blocked
 the straight move. Both paths returned to the same player eye at tick 45.
 This does not sweep individual authored shots, animated objects, or the
 full camera near plane. Windows and human play testing are still open.
+
+### CH-09 · Shot lenses and zoom (partial)
+
+Intro and outro shots can override the gameplay lens. Angle endpoints,
+camera timing and the optional player blend now use one view sampler.
+A blocked path holds the end angle with the pose; skipping to control
+restores the player angle immediately. **Match size** calculates an
+end angle once, not a live target constraint. This covers field of view,
+not focus pulls, aperture, character animation blending or lens distortion.
+See [Mission Setup](play-test.md#optional-course-and-cutscenes).
+
+The unit check projected an off-centre point through 61 samples of a
+straight dolly (8 m → 3 m) with less than 0.00001 vertical NDC drift.
+A saved 60° project replay at 60 Hz, 90° → 30° over half a second then a
+half-second handoff, measured 30° at tick 30, 40.21° at tick 45 and 60°
+at tick 60. The native UI test toggles the override, clicks Match size,
+saves, reopens and starts Play Test. The standalone test checks Enter
+during the transition. The separate frame check uses stationary cuts
+and no manual scene or post-processing changes.
+
+    cargo test --locked dolly_zoom
+    cargo test --locked --test headless_cli cli_samples_optical_zoom
+    RUST3D_LENS_SCENES=/path/to/glbs RUST3D_LENS_OUT=/existing/output cargo test --locked --bin rust3d standalone_lens_frames_change_and_recover_on_cut -- --ignored --nocapture
+
+Use the [two pinned GLBs](../tools/environment-lighting/README.md)
+as `sponza.glb` and `playset.glb`. The output directory is optional.
+Cloud Vulkan (Mesa llvmpipe), 640×352: a cut from 45° to 23° changed
+189,471 pixels in Sponza and 45° to 15° changed 198,498 in Playset.
+Returning to 45° restored the original frame byte-for-byte in both cases.
+These are framing checks, not image quality or hardware performance scores.

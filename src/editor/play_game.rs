@@ -119,7 +119,7 @@ fn standalone_intro_blends_and_allows_skip() -> Result<()> {
         "title":"Handoff","objective":"Find exit","success":"Escaped",
         "spawn_eye":[0,1.6,3],"spawn_look_at":[0,1.6,0],
         "goal":[0,0,-8],"goal_radius":0.5,
-        "intro":[{"eye_from":[3,1.6,3],"eye_to":[3,1.6,3],"look_at":[3,1.6,0],"seconds":0.1}],
+        "intro":[{"eye_from":[3,1.6,3],"eye_to":[3,1.6,3],"look_at":[3,1.6,0],"seconds":0.1,"fov_deg":[64,25]}],
         "intro_blend_seconds":0.4
     }"#)?;
     let gpu = crate::editor::tests::offscreen_gpu()?;
@@ -141,6 +141,10 @@ fn standalone_intro_blends_and_allows_skip() -> Result<()> {
         let x = run.view_camera(run.course.spawn()).eye().x;
         if (0.2..2.8).contains(&x) {
             assert_eq!(run.phase, Phase::Intro);
+            let fov = game.editor.gpu.fov_deg;
+            let scale = |deg: f32| (deg.to_radians() * 0.5).tan().recip();
+            let expected = scale(45.) + (scale(25.) - scale(45.)) * x / 3.;
+            assert!((scale(fov) - expected).abs() < 1e-4, "unexpected lens at {x}: {fov}");
             saw_blend = true;
             break;
         }
@@ -152,5 +156,69 @@ fn standalone_intro_blends_and_allows_skip() -> Result<()> {
     let run = game.editor.graph_test_run();
     assert_eq!(run.phase, Phase::Playing);
     assert_eq!(run.view_camera(run.course.spawn()), run.course.spawn());
+    assert_eq!(game.editor.gpu.fov_deg, 45.);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "native GPU; RUST3D_LENS_SCENES points to sponza.glb and playset.glb"]
+fn standalone_lens_frames_change_and_recover_on_cut() -> Result<()> {
+    use eframe::egui::{self, Pos2, Rect, Vec2};
+    use serde_json::json;
+    let scenes = std::path::PathBuf::from(std::env::var_os("RUST3D_LENS_SCENES").context("Missing GLBs")?);
+    let gpu = crate::editor::tests::offscreen_gpu()?;
+    eprintln!("Shot lens adapter: {:?}", gpu.adapter.get_info());
+    for (name, eye, target, tight) in [
+        ("sponza", [-6.8, 5.8, 0.4], [2., 4.2, 0.], 23.),
+        ("playset", [-0.006, 1.12, 2.2], [0., 0.032, 0.], 15.),
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let mut project = Project::create(tmp.path(), "Lens test")?;
+        let asset = project.import(&scenes.join(format!("{name}.glb")))?;
+        project.place(asset)?;
+        project.save()?;
+        let root = project.root.clone();
+        drop(project);
+        let wide = json!({"eye_from":eye,"eye_to":eye,"look_at":target,"seconds":0.25});
+        let mut close = wide.clone();
+        close["fov_deg"] = json!([tight,tight]);
+        let course = json!({
+            "title":"Lens", "objective":"Exit", "success":"Done",
+            "spawn_eye":[0,1.6,30],"spawn_look_at":[0,1.6,0],
+            "goal":[0,0,20],"goal_radius":0.5, "intro":[wide,close,wide]
+        });
+        std::fs::write(root.join("play-course.json"), serde_json::to_vec(&course)?)?;
+        let mut game = StandaloneGame::open(&gpu, &root)?;
+        game.editor.chrome.performance.override_percent = Some(100);
+        game.editor.chrome.performance.shadow_tier = 0;
+        game.editor.chrome.performance.msaa4 = true;
+        let ctx = egui::Context::default();
+        super::theme(&ctx);
+        let mut shots = Vec::new();
+        for frame in 0..14 {
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640., 432.))),
+                time: Some(f64::from(frame) * 0.05), predicted_dt: 0.05, ..Default::default()
+            }, |ctx| game.editor.draw_play_session(ctx, true));
+            if !matches!(frame, 2 | 7 | 12) { continue; }
+            let view = &mut game.editor.gpu;
+            assert_eq!(view.fov_deg, if frame == 7 { tight as f32 } else { 45. });
+            let size = view.drawable_extent();
+            let mut rgba = Vec::new();
+            view.read_rgba(size, &mut None, &mut rgba)?;
+            if let Some(out) = std::env::var_os("RUST3D_LENS_OUT") {
+                let file = Path::new(&out).join(format!("{name}-{frame}.png"));
+                image::save_buffer(file, &rgba, size[0], size[1], image::ColorType::Rgba8)?;
+            }
+            shots.push((size, rgba));
+        }
+        assert!(shots[0] == shots[2], "Did not restore inherited framing in {name}");
+        assert_eq!(shots[0].0, shots[1].0);
+        let pixels = shots[0].1.chunks_exact(4).zip(shots[1].1.chunks_exact(4))
+            .filter(|(a,b)| a[..3] != b[..3]).count();
+        eprintln!("{name} {:?}: {pixels} pixels changed; restored frame identical", shots[0].0);
+        assert!(pixels > shots[0].1.len() / 400, "{name}: lens had no visible effect");
+    }
     Ok(())
 }

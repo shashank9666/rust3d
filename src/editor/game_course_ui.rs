@@ -21,6 +21,7 @@ pub(super) struct MissionSetup {
     draft: Course,
     inactive_challenge: Option<Challenge>,
     viewport: Option<(Vec3, Vec3)>,
+    viewport_fov: f32,
     selected: Option<(String, Vec3)>,
     error: Option<String>,
 }
@@ -99,7 +100,7 @@ impl Editor {
             };
             let draft = original.clone().unwrap_or_else(|| starting_course(viewport));
             Ok(MissionSetup { root, original, draft, graph: Default::default(), show_shots: false, confirm_cancel: false, inactive_challenge: None,
-                viewport, selected, error: None })
+                viewport, viewport_fov: config.fov_deg.clamp(5., 170.), selected, error: None })
         })();
         match result {
             Ok(setup) => {
@@ -480,6 +481,18 @@ mod tests {
         }
         action(&mut app, "cutscenes-tab");
         action(&mut app, "add-intro");
+        let setup = app.mission_setup.as_ref().unwrap();
+        let captured = setup.viewport_fov;
+        assert_eq!(setup.draft.intro[0].fov_deg, Some([captured; 2]));
+        action(&mut app, "lens-intro");
+        assert_eq!(app.mission_setup.as_ref().unwrap().draft.intro[0].fov_deg, None);
+        action(&mut app, "lens-intro");
+        let shot = &mut app.mission_setup.as_mut().unwrap().draft.intro[0];
+        shot.fov_deg = Some([28.; 2]);
+        shot.eye_to = view.0.lerp(view.1, 0.5);
+        let end = shot.matching_end_fov().unwrap();
+        action(&mut app, "match-lens");
+        assert_eq!(app.mission_setup.as_ref().unwrap().draft.intro[0].fov_deg, Some([28., end]));
         action(&mut app, "blend-intro");
         action(&mut app, "curve-intro");
         action(&mut app, "add-outro");
@@ -489,6 +502,8 @@ mod tests {
         let saved = Course::load(&root)?.unwrap();
         assert_eq!(saved.title, "Real save click");
         assert_eq!(saved.intro[0].eye_from, view.0);
+        assert_eq!(saved.intro[0].fov_deg, Some([28., end]));
+        assert_eq!(saved.outro[0].fov_deg, Some([captured; 2]));
         assert_eq!(saved.outro[0].look_at, view.1);
         assert_eq!(saved.intro_blend_seconds, Some(0.75));
         assert!(saved.intro_blend_control.is_some());
@@ -504,6 +519,7 @@ mod tests {
         let reopened = Course::load(&root)?.unwrap();
         assert_eq!(reopened.success, "Reopened and edited");
         assert_eq!(reopened.intro, saved.intro);
+        assert!((27.99..=32.).contains(&app.gpu.fov_deg), "intro FOV {}", app.gpu.fov_deg);
         assert_eq!(reopened.intro_blend_control, saved.intro_blend_control);
         assert_eq!(reopened.outro, saved.outro);
         assert_eq!(reopened.intro_blend_seconds, saved.intro_blend_seconds);

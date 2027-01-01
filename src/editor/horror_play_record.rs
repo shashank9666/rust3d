@@ -52,11 +52,11 @@ fn horror_sprint_is_heard_then_quiet_retry_escapes() -> anyhow::Result<()> {
                 failure: "Something heard you running.".into(),
             }),
         }),
-        intro_blend_seconds: None, intro_blend_control: None, intro: vec![Shot {
+        intro_blend_seconds: None, intro_blend_control: None, intro: vec![Shot { fov_deg: None,
             eye_from: Vec3::new(-0.8, 1.83, 4.2), eye_to: Vec3::new(0., 1.6, 3.5),
             look_at: Vec3::new(0., 1.5, -7.), seconds: 0.85,
         }],
-        outro: vec![Shot {
+        outro: vec![Shot { fov_deg: None,
             eye_from: Vec3::new(0., 1.6, -9.6), eye_to: Vec3::new(0., 1.65, -10.1),
             look_at: Vec3::new(0., 1.42, -12.9), seconds: 1.15,
         }],

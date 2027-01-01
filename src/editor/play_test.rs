@@ -328,7 +328,8 @@ impl Editor {
             if play.captured { ctx.set_cursor_icon(egui::CursorIcon::None); }
 
             let player = play.session.camera();
-            let view = play.course.as_ref().map_or(player, |run| run.view_camera(player));
+            let (view, fov) = play.course.as_ref().map_or((player, play.fov),
+                |run| run.view_frame(player, play.fov));
             let grade = self.display_grade();
             let exposure = self.viewport_exposure_ev();
             let room = self.active_room_lighting();
@@ -336,7 +337,7 @@ impl Editor {
             let env = self.active_environment_probe();
             let performance = self.chrome.performance;
             self.gpu.projection = Projection::Perspective;
-            self.gpu.fov_deg = play.fov;
+            self.gpu.fov_deg = fov;
             self.gpu.near_clip = None;
             self.gpu.far_clip = None;
             self.gpu.sensor_aspect = None;
@@ -600,7 +601,7 @@ fn relay_course_plays_intro_jumps_barrier_and_reaches_outro() -> anyhow::Result<
     let level_root = root.join("Relay 07");
     std::fs::create_dir_all(&level_root)?;
     let project = play_course_fixture::stage_relay_level(&level_root)?;
-    let shot = |eye_from, eye_to, look_at, seconds| Shot { eye_from, eye_to, look_at, seconds };
+    let shot = |eye_from, eye_to, look_at, seconds| Shot { eye_from, eye_to, look_at, seconds, fov_deg: None };
     let course = Course {
         logic: None,
         title: "RELAY 07".into(),

@@ -16,6 +16,24 @@ pub(crate) struct Shot {
     pub eye_to: Vec3,
     pub look_at: Vec3,
     pub seconds: f32,
+    /// Vertical degrees, start and end. Old shots use the player's lens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fov_deg: Option<[f32; 2]>,
+}
+
+/// Ease optical magnification (focal length for a fixed sensor), not degrees.
+/// Keep exact endpoints for holds, cuts and the first frame under player control.
+fn lens_at([start, end]: [f32; 2], weight: f32) -> f32 {
+    if start == end || weight <= 0. { return start; }
+    if weight >= 1. { return end; }
+    let scale = |deg: f32| (deg.to_radians() * 0.5).tan().recip();
+    let zoom = scale(start) * (1. - weight) + scale(end) * weight;
+    (2. * zoom.recip().atan()).to_degrees().clamp(5., 170.)
+}
+
+fn ease(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    t * t * (3. - 2. * t)
 }
 
 impl Shot {
@@ -26,14 +44,29 @@ impl Shot {
             ((self.look_at - self.eye_from).dot(path) / path.length_squared()).clamp(0., 1.)
         } else { 0. };
         (0.1..=15.).contains(&self.seconds)
+            && self.fov_deg.is_none_or(|pair| pair.iter().all(|v| (5. ..=170.).contains(v)))
             && [self.eye_from, self.eye_to, self.look_at].into_iter().all(valid_point)
             && (self.eye_from + path * along).distance(self.look_at) > 0.1
     }
 
-    fn sample(&self, seconds: f32) -> OrbitCamera {
-        let t = (seconds / self.seconds).clamp(0., 1.);
-        let eye = self.eye_from.lerp(self.eye_to, t * t * (3. - 2. * t));
-        look_at(eye, self.look_at)
+    /// Match image scale at the aim plane. For a straight dolly the
+    /// interpolated focal scale and subject distance share the same easing.
+    pub(crate) fn matching_end_fov(&self) -> Option<f32> {
+        let [start, _] = self.fov_deg?;
+        if !self.valid() { return None; }
+        let from = self.eye_from.distance(self.look_at);
+        let to = self.eye_to.distance(self.look_at);
+        if (from - to).abs() < 1e-5 { return None; }
+        let half_angle = (0.5 * start.to_radians()).tan() * from / to;
+        let end = (2. * half_angle.atan()).to_degrees();
+        (5. ..=170.).contains(&end).then_some(end)
+    }
+
+    fn sample(&self, seconds: f32, player_fov: f32) -> (OrbitCamera, f32) {
+        let w = ease(seconds / self.seconds);
+        let eye = self.eye_from.lerp(self.eye_to, w);
+        let fov = self.fov_deg.map_or(player_fov, |pair| lens_at(pair, w));
+        (look_at(eye, self.look_at), fov)
     }
 }
 
@@ -272,7 +305,7 @@ impl Run {
         let mut run = Self::new(course);
         if run.course.intro_blend_seconds.is_some() {
             if let Some(last) = run.course.intro.last() {
-                let from = last.sample(last.seconds).eye();
+                let from = look_at(last.eye_to, last.look_at).eye();
                 let to = player.camera().eye();
                 run.blend_blocked = match run.course.intro_blend_control {
                     None => !player.camera_segment_clear(from, to),
@@ -404,19 +437,23 @@ impl Run {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn view_camera(&self, player: OrbitCamera) -> OrbitCamera {
+        self.view_frame(player, 45.).0
+    }
+
     /// Only the view interpolates. The capsule stays at its resolved spawn;
     /// the controller may have lifted the feet or clamped the authored pitch.
-    pub(crate) fn view_camera(&self, player: OrbitCamera) -> OrbitCamera {
+    pub(crate) fn view_frame(&self, player: OrbitCamera, player_fov: f32) -> (OrbitCamera, f32) {
         if let (Phase::Intro, Some(seconds)) = (self.phase, self.course.intro_blend_seconds) {
             let start = self.course.intro.iter().map(|s| f64::from(s.seconds)).sum::<f64>();
             if self.time >= start {
-                let Some(last) = self.course.intro.last() else { return player; };
-                let from = last.sample(last.seconds);
+                let Some(last) = self.course.intro.last() else { return (player, player_fov); };
+                let (from, from_fov) = last.sample(last.seconds, player_fov);
                 // Hold the last safe endpoint until the scheduled cut;
                 // never move the player or unlock input early to hide a wall.
-                if self.blend_blocked { return from; }
-                let t = ((self.time - start) as f32 / seconds).clamp(0., 1.);
-                let w = t * t * (3. - 2. * t);
+                if self.blend_blocked { return (from, from_fov); }
+                let w = ease((self.time - start) as f32 / seconds);
                 let yaw_delta = player.yaw - from.yaw;
                 let mut camera = OrbitCamera {
                     yaw: from.yaw + yaw_delta.sin().atan2(yaw_delta.cos()) * w,
@@ -424,27 +461,26 @@ impl Run {
                     roll: 0., distance: 1., target: Vec3::ZERO,
                 };
                 camera.target = handoff_eye(from.eye(), self.course.intro_blend_control, player.eye(), w) - camera.eye();
-                return camera;
+                return (camera, lens_at([from_fov, player_fov], w));
             }
         }
-        self.shot_camera().unwrap_or(player)
-    }
-
-    fn shot_camera(&self) -> Option<OrbitCamera> {
         let shots = match self.phase {
             Phase::Intro => &self.course.intro,
             Phase::Outro | Phase::Complete => &self.course.outro,
-            Phase::Playing | Phase::Failed => return None,
+            Phase::Playing | Phase::Failed => return (player, player_fov),
         };
-        if self.phase == Phase::Complete {
-            return shots.last().map(|shot| shot.sample(shot.seconds));
+        if self.phase != Phase::Complete {
+            let mut time = self.time;
+            for shot in shots {
+                // Match the completion tolerance so a decimal boundary
+                // cannot hold the previous shot for one extra tick.
+                if time + 1e-6 < f64::from(shot.seconds) {
+                    return shot.sample(time.max(0.) as f32, player_fov);
+                }
+                time -= f64::from(shot.seconds);
+            }
         }
-        let mut time = self.time as f32;
-        for shot in shots {
-            if time < shot.seconds { return Some(shot.sample(time)); }
-            time -= shot.seconds;
-        }
-        shots.last().map(|shot| shot.sample(shot.seconds))
+        shots.last().map_or((player, player_fov), |s| s.sample(s.seconds, player_fov))
     }
 
     pub(crate) fn restart(&mut self) {
@@ -617,7 +653,7 @@ mod tests {
         let mut draft = challenge_course();
         draft.movement = Some(Movement { walk_mps: 1.65, sprint_mps: 4. });
         draft.footstep_gain = Some(0.7);
-        let shot = Shot { eye_from: Vec3::new(2., 3., 4.), eye_to: Vec3::new(1., 2., 3.),
+        let shot = Shot { fov_deg: None, eye_from: Vec3::new(2., 3., 4.), eye_to: Vec3::new(1., 2., 3.),
             look_at: Vec3::ZERO, seconds: 1. };
         draft.intro.push(shot.clone());
         draft.outro.push(shot);
@@ -664,6 +700,71 @@ mod tests {
     }
 
     #[test]
+    fn dolly_zoom_matches_aim_plane_scale_throughout_a_straight_move() {
+        let mut shot = Shot { eye_from: Vec3::Z * 8., eye_to: Vec3::Z * 3.,
+            look_at: Vec3::ZERO, seconds: 1., fov_deg: Some([42.; 2]) };
+        let end = shot.matching_end_fov().unwrap();
+        assert!(end > 42.);
+        shot.fov_deg = Some([42., end]);
+        let point = Vec3::Y * 0.5;
+        let projected = |t| {
+            let (camera, fov) = shot.sample(t, 45.);
+            camera.matrix_with_fov(16. / 9., fov).project_point3(point).y
+        };
+        let start = projected(0.);
+        for i in 1..=60 {
+            assert!((projected(i as f32 / 60.) - start).abs() < 1e-5);
+        }
+        shot.eye_to = shot.eye_from;
+        assert!(shot.matching_end_fov().is_none());
+        shot.eye_to = Vec3::Z * 0.15;
+        assert!(shot.matching_end_fov().is_none(), "would require a lens wider than 170 degrees");
+    }
+
+    #[test]
+    fn lens_follows_shot_cuts_holds_outro_and_resets_on_restart() -> Result<()> {
+        let mut course = challenge_course();
+        let legacy: Shot = serde_json::from_str(r#"{"eye_from":[0,1,4],"eye_to":[0,1,2],
+            "look_at":[0,1,0],"seconds":0.3}"#)?;
+        assert!(serde_json::to_value(&legacy)?.get("fov_deg").is_none());
+        let player = course.spawn();
+        let zoom = Shot { fov_deg: Some([90., 30.]), ..legacy.clone() };
+        course.intro = vec![legacy, zoom.clone()];
+        course.outro = vec![zoom];
+        for bad in [4.9, 170.1, f32::NAN, f32::INFINITY] {
+            course.intro[1].fov_deg = Some([bad, 30.]);
+            assert!(course.validate().is_err());
+            course.intro[1].fov_deg = Some([90., bad]);
+            assert!(course.validate().is_err());
+        }
+        course.intro[1].fov_deg = Some([90., 30.]);
+        course.validate()?;
+        let mut run = Run::new(course);
+        assert_eq!(run.view_frame(player, 57.).1, 57.);
+        run.time = 0.3;
+        assert_eq!(run.view_frame(player, 57.).1, 90.);
+        let mut last = 90.;
+        for i in 1..=18 {
+            run.time = 0.3 + f64::from(i) / 60.;
+            let (camera, fov) = run.view_frame(player, 57.);
+            let zoom = (fov.to_radians() * 0.5).tan().recip();
+            let travel = (4. - camera.eye().z) * 0.5;
+            assert!((zoom - (1. + travel * (1. + 3_f32.sqrt()))).abs() < 1e-5);
+            assert!(fov < last && fov >= 30.);
+            last = fov;
+        }
+        run.update_shot(0., false);
+        assert_eq!(run.view_frame(player, 57.), (player, 57.));
+        run.finish();
+        assert_eq!(run.view_frame(player, 57.).1, 90.);
+        run.update_shot(0., true);
+        assert_eq!(run.view_frame(player, 57.).1, 30.);
+        run.restart();
+        assert_eq!(run.view_frame(player, 57.), (player, 57.));
+        Ok(())
+    }
+
+    #[test]
     fn intro_handoff_uses_resolved_eye_shortest_yaw_and_explicit_skip() -> Result<()> {
         let mut course = challenge_course();
         assert!(!serde_json::to_value(&course)?.as_object().unwrap().contains_key("intro_blend_seconds"));
@@ -671,7 +772,7 @@ mod tests {
         assert!(course.validate().is_err());
         let eye = Vec3::new(4., 3., -4.);
         let aim = eye + Vec3::new(-0.02, 0., 1.);
-        course.intro.push(Shot { eye_from: eye + Vec3::X, eye_to: eye, look_at: aim, seconds: 0.2 });
+        course.intro.push(Shot { fov_deg: None, eye_from: eye + Vec3::X, eye_to: eye, look_at: aim, seconds: 0.2 });
         course.spawn_eye = Vec3::new(0., 0.2, -4.);
         course.spawn_look_at = course.spawn_eye + Vec3::new(0.02, 0., 1.);
         for bad in [-1., 0., 0.09, 5.1, f32::NAN] {
@@ -713,7 +814,7 @@ mod tests {
 
     #[test]
     fn course_timing_blocks_goal_before_play_and_cuts_without_blending() {
-        let shot = Shot { eye_from: Vec3::new(5., 3., 4.), eye_to: Vec3::new(3., 2., 1.),
+        let shot = Shot { fov_deg: None, eye_from: Vec3::new(5., 3., 4.), eye_to: Vec3::new(3., 2., 1.),
             look_at: Vec3::ZERO, seconds: 0.2 };
         let mut next = shot.clone();
         next.eye_from += Vec3::Z * 4.;
@@ -723,13 +824,13 @@ mod tests {
             spawn_eye: Vec3::Y, spawn_look_at: Vec3::ZERO, goal: Vec3::ZERO, goal_radius: 1., challenge: None, movement: None, footstep_gain: None,
             intro_blend_seconds: None, intro_blend_control: None, intro: vec![shot.clone(), next.clone()], outro: vec![shot],
         });
-        let start = run.shot_camera().unwrap().eye();
+        let start = run.view_camera(run.course.spawn()).eye();
         run.update_play(Vec3::ZERO, false, false, 0., |_| true);
         assert_eq!(run.phase, Phase::Intro);
         run.update_shot(0.1, false);
-        assert!(run.shot_camera().unwrap().eye().distance(start) > 0.1);
+        assert!(run.view_camera(run.course.spawn()).eye().distance(start) > 0.1);
         run.update_shot(0.1, false);
-        assert!(run.shot_camera().unwrap().eye().distance(next.eye_from) < 0.001);
+        assert!(run.view_camera(run.course.spawn()).eye().distance(next.eye_from) < 0.001);
         run.update_shot(0., true);
         assert_eq!(run.phase, Phase::Playing);
         run.update_play(Vec3::ZERO, false, false, 0., |_| true);

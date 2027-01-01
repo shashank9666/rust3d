@@ -12,7 +12,14 @@ pub(super) fn draw(ui: &mut egui::Ui, setup: &mut MissionSetup) {
     );
     ui.small("Use the perspective view from when you opened Mission Setup, or edit coordinates in metres. Each shot eases toward its end while facing a fixed point.");
     let spawn = (draft.spawn_eye, draft.spawn_look_at);
-    track(ui, true, &mut draft.intro, setup.viewport, spawn);
+    track(
+        ui,
+        true,
+        &mut draft.intro,
+        setup.viewport,
+        setup.viewport_fov,
+        spawn,
+    );
     if draft.intro.is_empty() {
         draft.intro_blend_seconds = None;
     } else {
@@ -45,7 +52,7 @@ pub(super) fn draw(ui: &mut egui::Ui, setup: &mut MissionSetup) {
                 ui.small("The camera bends toward this point. It need not pass through it.");
             }
             ui.small(
-                "Adds time after the last shot. Blocked paths cut instead. Enter skips to control.",
+                "Blends position, aim and lens. Blocked paths cut instead. Enter skips to control.",
             );
         }
     }
@@ -53,7 +60,14 @@ pub(super) fn draw(ui: &mut egui::Ui, setup: &mut MissionSetup) {
         draft.intro_blend_control = None;
     }
     ui.separator();
-    track(ui, false, &mut draft.outro, setup.viewport, spawn);
+    track(
+        ui,
+        false,
+        &mut draft.outro,
+        setup.viewport,
+        setup.viewport_fov,
+        spawn,
+    );
     if before.0 != draft.intro
         || before.1 != draft.outro
         || before.2 != draft.intro_blend_seconds
@@ -68,6 +82,7 @@ fn track(
     intro: bool,
     shots: &mut Vec<Shot>,
     view: Option<(Vec3, Vec3)>,
+    captured_fov: f32,
     spawn: (Vec3, Vec3),
 ) {
     let name = if intro { "Intro" } else { "Outro" };
@@ -86,6 +101,7 @@ fn track(
                     eye_from: eye,
                     eye_to: eye,
                     look_at,
+                    fov_deg: Some([captured_fov; 2]),
                     seconds: 2.,
                 });
             }
@@ -97,6 +113,7 @@ fn track(
                     eye_from: spawn.0,
                     eye_to: spawn.0,
                     look_at: spawn.1,
+                    fov_deg: None,
                     seconds: 2.,
                 });
             }
@@ -128,12 +145,46 @@ fn track(
                     if let Some((eye, aim)) = view {
                         if ui
                             .button("End at view")
-                            .on_hover_text("Use the captured eye and aim for this shot.")
+                            .on_hover_text("Copy eye and aim. If a shot lens is enabled, also copy the end FOV.")
                             .clicked()
                         {
                             shot.eye_to = eye;
                             shot.look_at = aim;
+                            if let Some(pair) = &mut shot.fov_deg {
+                                pair[1] = captured_fov;
+                            }
                         }
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let mut enabled = shot.fov_deg.is_some();
+                    let lens = ui.checkbox(&mut enabled, "Shot lens")
+                        .on_hover_text("Vertical field of view. A smaller angle zooms in. Equal angles hold the lens steady.");
+                    if intro && index == 0 {
+                        note_test_control(ui, "lens-intro", &lens);
+                    }
+                    if lens.changed() {
+                        shot.fov_deg = enabled.then_some([captured_fov; 2]);
+                    }
+                    if let Some([start, end]) = &mut shot.fov_deg {
+                        for (label, value) in [("Start FOV", start), ("End FOV", end)] {
+                            ui.label(label);
+                            ui.add(egui::DragValue::new(value).speed(0.2).range(5.0..=170.0).suffix("°"));
+                        }
+                        let matched = shot.matching_end_fov();
+                        let button = ui.add_enabled(matched.is_some(), egui::Button::new("Match size"))
+                            .on_hover_text("Set End FOV to keep the aim plane the same size at both ends. Move directly toward or away from it for a dolly zoom.")
+                            .on_disabled_hover_text("Change distance to the aim point and keep the required lens within 5°–170°.");
+                        if intro && index == 0 {
+                            note_test_control(ui, "match-lens", &button);
+                        }
+                        if button.clicked() {
+                            if let (Some(pair), Some(value)) = (&mut shot.fov_deg, matched) {
+                                pair[1] = value;
+                            }
+                        }
+                    } else {
+                        ui.weak("Uses player FOV");
                     }
                 });
                 xyz_field(ui, "From", &mut shot.eye_from);
@@ -177,6 +228,7 @@ fn cutscene_panel_native_capture() -> Result<()> {
         eye_to: Vec3::new(1., 1.8, 4.),
         look_at: Vec3::new(0., 1.6, -3.),
         seconds: 2.5,
+        fov_deg: Some([70., 32.]),
     }];
     setup.draft.intro_blend_seconds = Some(0.75);
     setup.draft.intro_blend_control = Some(Vec3::new(0.5, 2.7, 3.5));
@@ -185,6 +237,7 @@ fn cutscene_panel_native_capture() -> Result<()> {
         eye_to: Vec3::new(-3., 3., 5.),
         look_at: Vec3::new(0., 1.6, -1.),
         seconds: 2.,
+        fov_deg: None,
     }];
     setup.draft.validate()?;
     let ctx = egui::Context::default();

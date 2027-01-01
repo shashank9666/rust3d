@@ -156,16 +156,31 @@ items](game-development-readiness.md).
 
 Open **File → Mission Setup → Cutscenes** on a saved Main level.
 Set up the viewport before opening the dialog. **+ From view** copies
-that perspective eye and viewing direction into a stationary shot;
+the perspective eye, viewing direction and vertical FOV into a stationary shot;
 **+ From spawn** uses the draft spawn and aim instead. Change **From**,
 **To**, **Look at** and the duration to make a moving shot. **End at view**
 copies the captured eye and aim, leaving the start intact. Keep the aim
 point more than 10 cm from the whole path. Reorder or remove shots with
 the row buttons. Each track allows up to eight shots, 0.1–15 seconds each.
 
+**Shot lens** sets the vertical field of view for one intro or outro shot.
+Use the same **Start FOV** and **End FOV** for a fixed lens. For example,
+70° → 32° starts wide and pushes in without moving the camera. The lens
+eases in magnification, not degrees, with the same timing as the camera.
+For a dolly zoom, move directly toward or away from **Look at**, choose
+**Start FOV**, then click **Match size** to calculate the end angle. This
+matches scale at the aim plane throughout a straight axial move; on
+other paths it matches the endpoints only. Click again after changing
+the path or start angle. The button is disabled for unchanged distance
+or a required angle outside the supported range.
+**End at view** also takes the captured end angle when Shot lens is on.
+Turn Shot lens off to inherit the player lens, as older shots and new
+**+ From spawn** shots do. A shot does not change project settings.
+In JSON, set the shot's optional `"fov_deg": [70, 32]` (5°–170° per angle).
+
 For a smoother start, turn on **Blend to player** after adding an intro.
 This adds 0.1–5 seconds after its last shot (initially 0.75). Only the
-camera moves, easing to the actual first-person eye and aim, including
+camera changes, easing to the first-person eye, aim and lens, including
 ground and pitch corrections. Turn on **Curve path to player** to steer
 the move around scenery. Adjust **Curve control** in world metres: the
 camera bends toward this point, not through it. For example, placing
@@ -173,13 +188,13 @@ the control 2 m above the midpoint raises the midpoint by 1 m.
 
 At launch Rust3D sweeps an 8 cm sphere along the handoff path against
 the static Play Test collision world, including terrain and opted-in mesh
-colliders. A blocked blend holds the last intro pose and cuts at the
+colliders. A blocked blend holds the final pose and lens and cuts at the
 scheduled time instead of flying through the obstruction. Play Test
 flags the blocked path during the intro. Move the control point and
 try **Save & Play** again. A straight path needs one check, a curved path
 uses 32 segments. This only checks the final handoff, not the authored
 shots, the full camera frustum, moving actors or meshes without collision.
-It does not animate the character, change lenses or import Sequencer tracks. Leave the option off to keep a
+It does not animate the character, adjust focus or import Sequencer tracks. Leave the option off to keep a
 hard cut. **Save & Play** tests the saved course. Enter skips the remaining
 intro including the blend, or jumps to the final outro pose. Movement
 begins on the next gameplay tick. Restart bypasses the intro.
@@ -187,8 +202,11 @@ begins on the next gameplay tick. Restart bypasses the intro.
 In JSON use `intro_blend_seconds` for a blend and optionally set
 `intro_blend_control` to [x, y, z]. Omit both for an immediate cut.
 Headless replays report the final view and the launch-time path check
-under `camera` (`eye`, `yaw_rad`, `pitch_rad`, `blend_blocked`), separately
-from the collision controller’s `feet`.
+under `camera` (`eye`, `yaw_rad`, `pitch_rad`, `fov_deg`, `blend_blocked`), separately
+from the collision controller’s `feet`. The CLI uses the saved Project Settings
+FOV or 45° without a settings file. An invalid settings file fails the replay.
+Play Test returns to the lens active when starting play, which can differ
+from the project default if you temporarily changed the viewport.
 
 A saved project can supply a `play-course.json` beside its scene manifest. The
 file defines a title, goal center and radius, a spawn eye and aim point, and

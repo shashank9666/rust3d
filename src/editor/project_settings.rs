@@ -362,16 +362,23 @@ pub(super) struct ProjectSettingsUi {
     msaa4_supported: bool,
     message: String,
 }
+fn read_defaults(root: &Path) -> Result<Option<Defaults>> {
+    match File::open(root.join(FILE)) {
+        Ok(file) => Defaults::read(file).context("Project Settings").map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).context("Open Project Settings"),
+    }
+}
+
+pub(crate) fn project_player_fov(root: &Path) -> Result<f32> {
+    Ok(read_defaults(root)?.unwrap_or_default().fov)
+}
+
 impl Editor {
     pub(super) fn load_project_settings(&mut self) -> Result<()> {
-        match File::open(self.project.root.join(FILE)) {
-            Ok(file) => {
-                let values = Defaults::read(file).context("Project Settings")?;
-                self.project_settings.saved = values.clone();
-                self.apply_project_defaults(values);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).context("Open Project Settings"),
+        if let Some(values) = read_defaults(&self.project.root)? {
+            self.project_settings.saved = values.clone();
+            self.apply_project_defaults(values);
         }
         Ok(())
     }

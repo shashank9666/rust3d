@@ -24,11 +24,11 @@ fn outdoor_course_walk_sprint_brake_and_check_asset_collision() -> anyhow::Resul
         title: "SUNRIDGE OUTPOST".into(), objective: "Reach the trail marker".into(), success: "Route complete".into(),
         spawn_eye: Vec3::new(0.,1.6,4.), spawn_look_at: Vec3::new(0.,1.1,-10.),
         goal: Vec3::new(0.,0.,-10.), goal_radius: 1.5, challenge: None, movement: None, footstep_gain: None,
-        intro_blend_seconds: None, intro_blend_control: None, intro: vec![Shot {
+        intro_blend_seconds: None, intro_blend_control: None, intro: vec![Shot { fov_deg: None,
             eye_from: Vec3::new(5.5,3.5,5.), eye_to: Vec3::new(2.,2.4,4.),
             look_at: Vec3::new(0.,0.8,-6.), seconds: 1.5,
         }],
-        outro: vec![Shot {
+        outro: vec![Shot { fov_deg: None,
             eye_from: Vec3::new(4.,2.4,-7.), eye_to: Vec3::new(2.8,2.9,-10.),
             look_at: Vec3::new(0.,0.8,-11.5), seconds: 1.3,
         }],

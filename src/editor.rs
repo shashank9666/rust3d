@@ -33,6 +33,7 @@ mod play_test;
 mod play_game;
 pub(crate) use play_game::StandaloneGame;
 mod project_settings;
+pub(crate) use project_settings::project_player_fov;
 mod property_matrix;
 mod sequencer;
 mod shot_edit;

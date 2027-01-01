@@ -98,6 +98,7 @@ fn phase(run: Option<&Run>) -> &'static str {
 fn simulate(path: &Path, replay: Replay) -> Result<Value> {
     let project = Project::open_existing(path)?;
     let course = Course::load(&project.root)?;
+    let player_fov = crate::editor::project_player_fov(&project.root)?;
     let mut bounds = std::collections::HashMap::new();
     let (mut player, _) =
         PlaySession::from_project(&project, Default::default(), course.as_ref(), |i| {
@@ -158,9 +159,11 @@ fn simulate(path: &Path, replay: Replay) -> Result<Value> {
         .map(|e| json!({"node":e.id,"seconds":e.at,"branch":e.branch,"score":e.score}))
         .collect();
     let player_view = player.camera();
-    let camera = run.map_or(player_view, |r| r.view_camera(player_view));
+    let (camera, fov) = run.map_or((player_view, player_fov), |r| {
+        r.view_frame(player_view, player_fov)
+    });
     Ok(json!({
-        "camera":{"blend_blocked":run.is_some_and(|r|r.blend_blocked),"eye":camera.eye(),"yaw_rad":camera.yaw,"pitch_rad":camera.pitch},
+        "camera":{"fov_deg":fov,"blend_blocked":run.is_some_and(|r|r.blend_blocked),"eye":camera.eye(),"yaw_rad":camera.yaw,"pitch_rad":camera.pitch},
         "ok":ok, "mode":"headless", "hz":HZ, "ticks":ticks, "actors":project.actors.len(),
         "phase":result, "expected":replay.expect, "feet":player.feet(),
         "objective":run.map(Run::objective), "failure":run.filter(|r| r.phase == Phase::Failed).and_then(Run::failure_text),

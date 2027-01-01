@@ -212,7 +212,7 @@ fn cli_checks_camera_clearance_and_timing_for_curved_and_blocked_handoffs() {
     let root = tmp.path();
     let mut course = mission();
     course["intro"] =
-        json!([{"eye_from":[0,1.6,-3],"eye_to":[0,1.6,-3],"look_at":[0,1.6,-5],"seconds":0.25}]);
+        json!([{"eye_from":[0,1.6,-3],"eye_to":[0,1.6,-3],"look_at":[0,1.6,-5],"seconds":0.25,"fov_deg":[70,25]}]);
     course["intro_blend_seconds"] = json!(0.5);
     let sample = |visible: bool,
                   triangles: bool,
@@ -238,6 +238,7 @@ fn cli_checks_camera_clearance_and_timing_for_curved_and_blocked_handoffs() {
         assert_eq!(blocked["camera"]["blend_blocked"], true, "{blocked}");
         assert_eq!(blocked["camera"]["eye"][2], -3.);
         assert_eq!(blocked["phase"], "intro");
+        assert_eq!(blocked["camera"]["fov_deg"], 25.);
         // The centre ray misses this slab; the 8 cm clearance still catches it.
         assert_eq!(
             sample(true, triangles, 1.735, None, "30")["camera"]["blend_blocked"],
@@ -250,6 +251,8 @@ fn cli_checks_camera_clearance_and_timing_for_curved_and_blocked_handoffs() {
         assert_eq!(arc["camera"]["blend_blocked"], false);
         assert!((arc["camera"]["eye"][1].as_f64().unwrap() - 2.6).abs() < 0.001);
         assert_eq!(arc["feet"], blocked["feet"]);
+        assert_eq!(arc["camera"]["fov_deg"], clear["camera"]["fov_deg"]);
+        assert!((25.0..45.0).contains(&arc["camera"]["fov_deg"].as_f64().unwrap()));
         // A clear straight line does not imply that the arc is clear.
         assert_eq!(
             sample(true, triangles, 2.64, Some(3.6), "30")["camera"]["blend_blocked"],
@@ -258,7 +261,37 @@ fn cli_checks_camera_clearance_and_timing_for_curved_and_blocked_handoffs() {
         let cut = sample(true, triangles, 1.65, None, "45");
         let smooth = sample(true, triangles, 1.65, Some(3.6), "45");
         assert_eq!(cut["phase"], "playing");
+        assert_eq!(cut["camera"]["fov_deg"], 45.);
+        assert_eq!(smooth["camera"]["fov_deg"], 45.);
         assert_eq!(cut["transitions"], smooth["transitions"]);
         assert_eq!(cut["camera"]["eye"], smooth["camera"]["eye"]);
     }
+}
+
+#[test]
+fn cli_samples_optical_zoom_then_blends_back_to_project_lens() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    scene(root);
+    let mut game = mission();
+    game["intro"] = json!([{
+        "eye_from":[4,1.6,3],"eye_to":[2,1.6,3],"look_at":[0,1.6,0],
+        "seconds":0.5,"fov_deg":[90,30]
+    }]);
+    game["intro_blend_seconds"] = json!(0.5);
+    fs::write(root.join("play-course.json"), game.to_string()).unwrap();
+    let settings = json!({
+        "realtime":true,"temporal_aa":false,"occlusion":false,"fov":60,
+        "exposure":0,"filmic":true,"aces_sdr":true,"contrast":1,"saturation":1
+    });
+    fs::write(root.join("project-settings.re5.json"), settings.to_string()).unwrap();
+    let lens = |ticks| {
+        let r = report(run(&["--headless", "--ticks", ticks], root), 0);
+        r["camera"]["fov_deg"].as_f64().unwrap()
+    };
+    let scale = |deg: f64| (deg.to_radians() * 0.5).tan().recip();
+    assert!((scale(lens("15")) - (scale(90.) + scale(30.)) / 2.).abs() < 1e-5);
+    assert!((lens("30") - 30.).abs() < 1e-4);
+    assert!((scale(lens("45")) - (scale(30.) + scale(60.)) / 2.).abs() < 1e-5);
+    assert_eq!(lens("60"), 60.);
 }

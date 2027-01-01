@@ -46,15 +46,21 @@ See [Epic's texture mask guide](https://dev.epicgames.com/documentation/en-us/un
 Reference for compositing: [Epic's material blend modes](https://dev.epicgames.com/documentation/en-us/unreal-engine/material-blend-modes-in-unreal-engine).
 
 The renderer sorts transparent sections back to front. Inside each lit
-transmitting section it draws back faces first, then front faces. Each
-side filters the existing HDR background before adding its own highlights.
+transmitting section it draws back faces first, then front faces. A thin
+pane filters the existing HDR background on each side. A continuous
+volume with nonzero thickness applies the base tint only on entry, not
+again at the far wall. Both surfaces retain highlights and Fresnel losses.
 This keeps reflections from the far wall behind the near wall of a convex
 shell. Negative actor scale reverses the culling order automatically.
 Use consistent outward-facing winding. See also [Epic's transparency
 sorting guide](https://dev.epicgames.com/documentation/en-us/unreal-engine/using-transparency-in-unreal-engine-materials).
 
-A clear transmitting section submits four draws instead of two. Face culling
-keeps the opposite side out of each draw. Extra vertex work still applies,
+The standard surface and tint steps submit three draws for continuous
+volumes or four for thin panes, masked coverage, alpha blending,
+texture-controlled transmission and custom scene shaders. Those cases
+keep independent layer tints because the nearer face may not cover the
+same pixels. These counts exclude the background filter described below.
+Face culling keeps the opposite side out of each draw. Extra vertex work still applies,
 including to flat panes. Pipelines are compiled on first use per target type
 and shared with seeded captures. Clear, zero-thickness panes need no extra scene copy or depth target. Ordinary alpha blending still uses one draw per section.
 

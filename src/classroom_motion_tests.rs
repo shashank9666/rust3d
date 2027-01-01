@@ -329,11 +329,12 @@ fn native_classroom_motion_capture() -> Result<()> {
         let textured = thin.textured.as_mut().context("Missing material buffers")?;
         let mut groups = textured.materials.to_vec();
         let mut count = 0;
-        for (slot, binding) in textured.bindings.iter().enumerate() {
+        for (slot, binding) in std::sync::Arc::make_mut(&mut textured.bindings).iter_mut().enumerate() {
             let mut factors = binding.params;
             if factors.volume[3] <= 0. || factors.clearcoat[2] <= 0. { continue; }
             eprintln!("Volume {}: {:?}", model.materials[slot].name, factors.volume);
             factors.volume = [0.; 4];
+            binding.params = factors;
             groups[slot] = viewport.materials.material_group(&state.device, binding, factors);
             std::sync::Arc::make_mut(&mut textured.rough_glass)[slot] = factors.needs_frost();
             count += 1;

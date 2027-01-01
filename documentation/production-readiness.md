@@ -2856,3 +2856,34 @@ for pair in ABeautifulGame:chess Chart:chart; do
     cargo test --locked native_classroom_motion_capture -- --ignored --nocapture
 done
 ```
+
+### RN-08 follow-up · One base tint per continuous glass path
+
+A closed scalar volume tinted the backdrop on both walls. For a single
+uniform 30% red base tint this made the background about 9% as bright
+as behind clear glass. In the native fixture, linear red relative to
+an otherwise identical clear shell rose from 0.089825 to 0.299682.
+Two zero-thickness sheets still measured 0.089825. Mirroring the actor
+and switching 4× MSAA on or off gave the same ratios. The 6-pixel
+displacement, half-strength red absorption and foreground rejection
+checks above also passed. Run the two native tests from the scalar
+thickness section to reproduce.
+
+Continuous volumes omit the rear tint draw but keep both surface draws,
+including Fresnel, specular and emissive terms. The front filter remains
+in physical entry order when actor winding is reversed. Alpha-blended,
+cutout and texture-masked transmission keep independent filters, as do
+thin sheets and custom shaders. Unlike a full path tracer, this assumes
+the viewer is outside a closed shell and has no exit refraction.
+
+The same chess and Adobe chart camera presets were rendered again on
+software Vulkan. At both angles in both scenes, the zero-thickness control
+was unchanged byte for byte; the volume preview matched the single-sample
+movie capture. The chart registered 12,607 and 12,297 pixels different
+from the thin control (>2 encoded RGB codes in any channel).
+Chess registered 73,055 and 55,023. Against the previous refracted build
+(0ac956e), in a radius-80-pixel disk centred at (448, 255) on the green
+pawn, mean encoded RGB rose from (19.76, 30.51, 23.85) to
+(28.25, 38.93, 31.92) with identical exposure, geometry and light.
+These are display values, not linear radiometric measurements. No
+channels reached 254 in that disk. Windows hardware remains untested.

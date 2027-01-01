@@ -555,11 +555,14 @@ mod tests {
         base.clearcoat = [0.; 2];
         base.base_color = [1.; 4];
         base.unlit = true;
-        let capture = |view: &mut Viewport, depth: f32, tint: bool, blocker: bool| -> Result<Vec<Vec3>> {
+        let capture = |view: &mut Viewport, depth: f32, tint: bool, blocker: bool, shell: Option<(f32, bool)>| -> Result<Vec<Vec3>> {
             let mut pane = base.clone();
             pane.unlit = false;
             pane.transmission = 1.;
             pane.volume.thickness = depth;
+            if let Some((red, _)) = shell {
+                pane.base_color[0] = red;
+            }
             if tint {
                 pane.volume.color = [0.25, 1., 1.];
                 pane.volume.distance = Some(0.8);
@@ -577,19 +580,36 @@ mod tests {
             quad(0., 1.5, -1., [0.,0.,1.], 0);
             if blocker { quad(-0.1, -0.01, 0.5, [0.,1.,0.], 0); }
             quad(-1., 1., 0., [1.; 3], 1);
+            // Add a second wall to the same section, opposite winding.
+            if shell.is_some() {
+                let mut back = mesh.vertices[mesh.vertices.len()-6..].to_vec();
+                for face in back.chunks_exact_mut(3) {
+                    face.swap(1,2);
+                    for vertex in face {
+                        vertex.position[2] = -0.4;
+                        vertex.normal = [0.,0.,-1.];
+                    }
+                }
+                mesh.vertices.extend(back);
+                mesh.uvs.resize(mesh.vertices.len(), TexCoords::default());
+                mesh.primitives.last_mut().unwrap().count += 6;
+            }
             let gpu = view.upload(&mesh);
-            let preview = frame(view, &camera, &gpu, Mat4::IDENTITY, size, false)?;
+            let transform = if shell.is_some_and(|(_, mirrored)| mirrored) {
+                Mat4::from_scale(Vec3::new(-1., 1., 1.))
+            } else { Mat4::IDENTITY };
+            let preview = frame(view, &camera, &gpu, transform, size, false)?;
             let measured = linear(view, size, 1)?;
-            let movie = frame(view, &camera, &gpu, Mat4::IDENTITY, size, true)?;
+            let movie = frame(view, &camera, &gpu, transform, size, true)?;
             assert!(preview == movie);
             Ok(measured)
         };
         for msaa in [false,true] {
             v.msaa4 = msaa;
-            let thin = capture(&mut v, 0., false, false)?;
-            let bent = capture(&mut v, 0.4, false, false)?;
-            let dyed = capture(&mut v, 0.4, true, false)?;
-            let covered = capture(&mut v, 0.4, false, true)?;
+            let thin = capture(&mut v, 0., false, false, None)?;
+            let bent = capture(&mut v, 0.4, false, false, None)?;
+            let dyed = capture(&mut v, 0.4, true, false, None)?;
+            let covered = capture(&mut v, 0.4, false, true, None)?;
             let row = 64 * 192;
             let boundary = |image: &[Vec3]| (75..116).find(|&x| image[row+x].z > image[row+x].x).unwrap();
             let shift = boundary(&bent) - boundary(&thin);
@@ -600,6 +620,19 @@ mod tests {
             assert!((ratio - 0.5).abs() < 0.02);
             assert!(covered[row+99].z > 0.8 && covered[row+99].y < 0.05);
             assert_eq!(thin[row+14], bent[row+14]);
+            for mirrored in [false, true] {
+                let sample = row + if mirrored { 114 } else { 77 };
+                let mut ratio = |depth: f32| -> Result<f32> {
+                    let white = capture(&mut v, depth, false, false, Some((1., mirrored)))?;
+                    let colored = capture(&mut v, depth, false, false, Some((0.3, mirrored)))?;
+                    Ok(colored[sample].x / white[sample].x)
+                };
+                let sheet_pair = ratio(0.)?;
+                let volume = ratio(0.4)?;
+                eprintln!("Shell MSAA {msaa} mirror {mirrored}: two sheets {sheet_pair}, volume {volume}");
+                assert!((sheet_pair - 0.09).abs() < 0.004, "zero thickness must retain thin layers");
+                assert!((volume - 0.3).abs() < 0.004, "closed volume tint applied twice");
+            }
         }
         Ok(())
     }

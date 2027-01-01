@@ -550,6 +550,14 @@ struct MaterialData {
 }
 
 impl MaterialData {
+    // One continuous scalar volume is a single optical path. Do not
+    // assume the rear face is covered by the front for masked materials,
+    // alpha blending or patterned transmission.
+    fn continuous_volume(&self) -> bool {
+        self.volume[3] > 0. && self.clearcoat[2] > 0. && self.flags[1] < 0.5
+            && self.flags[0] < 0. && self.clearcoat[3] < 0.5 && self.emissive[3] < 0.5
+    }
+
     fn needs_frost(&self) -> bool {
         self.clearcoat[2] > 0. && (self.params[1] > 0.12 || self.volume[3] > 0.) && self.flags[1] < 0.5
     }
@@ -557,6 +565,7 @@ impl MaterialData {
 
 // Keep handles, not a second set of texture pixels. A class changes
 // scalar factors by replacing only the affected uniform/bind group.
+#[derive(Clone)]
 struct MaterialBinding {
     params: MaterialData,
     maps: [(wgpu::TextureView, wgpu::Sampler); 6],
@@ -5857,9 +5866,15 @@ impl Viewport {
                             );
                             // Negative scale reverses raster winding, not physical depth.
                             let mirrored = item.transform.determinant() < 0.;
+                            // Last layer is the physical entry wall even for
+                            // mirrored actors. Keep both surface highlights,
+                            // but only tint the transmitted path on entry.
+                            let tint_once = mesh.bindings[prim.material].params.continuous_volume()
+                                && self.custom_scene_shader.is_none();
                             for i in 0..layers.len() {
                                 let layer = &layers[if mirrored { layers.len() - 1 - i } else { i }];
-                                for pipeline in [&layer.filter, &layer.surface] {
+                                let filter = (!tint_once || i + 1 == layers.len()).then_some(&layer.filter);
+                                for pipeline in filter.into_iter().chain([&layer.surface]) {
                                     pass.set_pipeline(pipeline);
                                     pass.draw(prim.first..prim.first + prim.count, id..id + 1);
                                     work.mesh_draw(prim.count);

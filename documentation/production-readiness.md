@@ -3362,3 +3362,33 @@ At 128×128 and 10 mm radius, a 3 mm gap darkened 444 perspective and
 preview/movie agreement. A flat receiver, a 15 mm gap and zero radius
 remained unchanged. The separate PNG queue regression also passed at
 one and two shutter samples.
+
+### RN-04 · Scale short contact rays independently of AO (partial)
+
+Spot and directional contact lengths under 25 cm now scale the normal
+offset, receiver plane bias, gap and thickness tolerances together.
+Ground taps and the neighbor confirmation share the same thresholds.
+No additional depth reads, taps or buffers. Fixed thresholds previously
+missed small details and could accept unrelated layers in other scenes.
+
+[Scale check](../tools/environment-lighting/README.md#short-direct-contact-shadows-rn-04)
+on Mesa llvmpipe Vulkan, 320×180, 4× MSAA, two poses per GLB. Scale geometry,
+camera, clip distances and directional contact reach together by 1/25.
+Values sum the positive display-code darkening vs contacts off. The last
+column sums the absolute per-channel differences in that signal between
+the full and new miniature views, divided by the full-size signal.
+
+| Pose | 25 cm full | 1 cm prior | 1 cm new | Relative difference |
+|---|---:|---:|---:|---:|
+| Playset 0 | 55,587 | 5,672 | 55,827 | 0.44% |
+| Playset 1 | 59,909 | 6,205 | 59,807 | 0.46% |
+| Sponza 0 | 170,853 | 280,792 | 170,533 | 0.56% |
+| Sponza 1 | 168,392 | 308,336 | 168,159 | 0.40% |
+
+All 12 contacts-off and original-scale controls matched the 6a28577
+shader byte for byte. With a separate 4.92 mm spotlight blocker at three
+camera positions, 10 mm reach darkened the center red channel from 232
+to 104; 2 mm reach did not. Blue fill stayed unchanged. All three 256×256
+preview and single-sample movie pairs matched exactly. This is a check of
+scale behavior, not offline accuracy. Screen-edge losses, full moving
+sequences, thin silhouettes and P1000 performance remain open.

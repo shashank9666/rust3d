@@ -1354,16 +1354,31 @@ fn macro_ambient_contacts() -> Result<()> {
 #[test]
 #[ignore = "native GPU and external GLB + match JSON; see environment-lighting"]
 fn native_ambient_scale_capture() -> Result<()> {
+    lighting_scale_capture(false)
+}
+
+#[test]
+#[ignore = "native GPU and external GLB + match JSON; see environment-lighting"]
+fn native_contact_scale_capture() -> Result<()> {
+    lighting_scale_capture(true)
+}
+
+fn lighting_scale_capture(contact: bool) -> Result<()> {
+    let (label, shrink, baseline_var) = if contact {
+        ("Contact", 25., "RUST3D_CONTACT_BASELINE_SHADER")
+    } else {
+        ("AO", 42., "RUST3D_AO_BASELINE_SHADER")
+    };
     let path = std::env::var_os("RUST3D_CLASSROOM_MATCH").context("set RUST3D_CLASSROOM_MATCH")?;
     let setup: Match = serde_json::from_slice(&fs::read(path)?)?;
     ensure!(setup.frames.len() >= 2, "two poses required");
     let glb = std::env::var_os("RUST3D_CLASSROOM_GLB").context("set RUST3D_CLASSROOM_GLB")?;
     let model = crate::import::load(&PathBuf::from(glb))?;
     let state = tests::gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
-    eprintln!("AO scale adapter: {:?}", state.adapter.get_info());
+    eprintln!("{label} scale adapter: {:?}", state.adapter.get_info());
     let sky = crate::project::SceneActorKind::SkyLight.settings();
     let mut view = Viewport::new_capture(&state);
-    let mut baseline = std::env::var_os("RUST3D_AO_BASELINE_SHADER")
+    let mut baseline = std::env::var_os(baseline_var)
         .map(fs::read_to_string)
         .transpose()?
         .map(|s| Viewport::capture_with_shader(&state, &s));
@@ -1376,7 +1391,7 @@ fn native_ambient_scale_capture() -> Result<()> {
         let mesh = v.upload(&model);
         let mut result = vec![];
         for frame in &setup.frames[..2] {
-            for factor in [1., 1. / 42.] {
+            for factor in [1., 1. / shrink] {
                 v.fov_deg = frame.fov_y_deg;
                 v.near_clip = Some(setup.near_clip * factor);
                 v.far_clip = Some(setup.far_clip * factor);
@@ -1390,7 +1405,19 @@ fn native_ambient_scale_capture() -> Result<()> {
                     selected: false,
                 }];
                 for enabled in [false, true] {
-                    v.screen_ambient_occlusion = enabled;
+                    v.screen_ambient_occlusion = !contact && enabled;
+                    if contact {
+                        let SceneActor::DirectionalLight(mut settings) =
+                            crate::project::SceneActorKind::DirectionalLight.settings()
+                        else { unreachable!() };
+                        settings.live_shadows = Some(false);
+                        settings.contact_shadow_length = enabled.then_some(0.25 * factor);
+                        settings.intensity = 1.5;
+                        let key = SceneActor::DirectionalLight(settings);
+                        let toward = Vec3::new(-0.6, 0.8, 0.35).normalize();
+                        let pose = Mat4::from_quat(glam::Quat::from_rotation_arc(Vec3::Z, toward));
+                        v.set_scene_effects([(&sky, Mat4::IDENTITY), (&key, pose)]);
+                    }
                     v.render(size, &camera, &instances);
                     let mut pixels = vec![];
                     v.read_rgba(size, &mut None, &mut pixels)?;
@@ -1418,13 +1445,13 @@ fn native_ambient_scale_capture() -> Result<()> {
             .map(|(a, b)| u64::from(a.abs_diff(*b)))
             .sum::<u64>();
         eprintln!(
-            "AO pose {pose}: full {} miniature {} absolute difference {error}",
+            "{label} pose {pose}: full {} miniature {} absolute difference {error}",
             sum(&full),
             sum(&small)
         );
         if let Some(old) = &prior {
             let previous = &old[4 * pose..4 * pose + 4];
-            ensure!(previous[..3] == group[..3], "off or default AO changed");
+            ensure!(previous[..3] == group[..3], "off or reference-radius {label} changed");
             eprintln!(
                 "prior miniature {}",
                 sum(&signal(&previous[2], &previous[3]))

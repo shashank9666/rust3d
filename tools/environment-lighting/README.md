@@ -812,3 +812,20 @@ reference. It does not measure contact shadows from individual lights.
 
 The asset-free test checks 3 mm and 15 mm separations at 10 mm radius,
 a flat receiver, zero radius and movie/preview agreement.
+
+### Short direct contact shadows (RN-04)
+
+Use the same two GLBs and camera presets as the AO scale check. To run
+an A/B, export the older shader to a temporary file from commit 6a28577
+and set RUST3D_CONTACT_BASELINE_SHADER to that path.
+
+    cargo test --locked --bin rust3d native_contact_scale_capture -- --ignored --nocapture
+    cargo test --locked --bin rust3d variable_penumbra_and_screen_contact_shadow_pixels -- --ignored --nocapture
+
+The first check replaces AO with directional contact rays and a sky
+fill, without shadow maps. The miniature is 1/25 scale, including
+camera placement and clip planes. Contact reaches are 0.25 m and
+0.01 m. Compare the display darkening at both scales, not the raw
+beauty images. With the earlier shader supplied, both lengths set to
+zero and the full-size 0.25 m control must match bit for bit. The
+second check isolates short spotlight rays and a separate fill light.

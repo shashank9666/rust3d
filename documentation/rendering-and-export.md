@@ -225,6 +225,13 @@ remain separate and may use cheaper settings. The proof shows the color
 image before encoding, not MP4 compression, selectable subtitles, or sound.
 It does not display scene-linear EXR or diagnostic AOVs.
 
+**Contact Shadow Length (m)** on directional and spot lights controls
+short camera-depth rays. For small details try 0.01 m (1 cm). Below
+0.25 m the start offset and blocker tolerances now shrink with reach;
+zero disables these rays. This is distinct from ambient occlusion:
+it darkens the selected light only and cannot see hidden geometry.
+Keep ordinary cast shadows for coverage beyond the camera view.
+
 **Ambient Occlusion (Render)** enables the same camera-depth effect as the
 viewport. It darkens diffuse indirect light around visible contacts; it does
 not replace soft cast shadows, contact shadows or bounced lighting. Set **AO

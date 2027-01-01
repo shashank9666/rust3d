@@ -665,10 +665,17 @@ fn contact_visibility(world: vec3<f32>, normal: vec3<f32>, light: PreviewLight) 
     let near = scene.lake_frame.z;
     let far = scene.lake_frame.w;
     let size = vec2<f32>(textureDimensions(contact_depth_map));
-    let start = world + normal * 0.008;
+    // A fixed 12 mm rejection plane misses tiny blockers on short
+    // rays. Keep the prior tolerances for normal and long reaches; shrink
+    // the start, hit window and neighbor test together on close-ups.
+    let contact_scale = min(distance * 4.0, 1.0);
+    let start = world + normal * (0.008 * contact_scale);
+    let min_gap = 0.003 * contact_scale;
+    let min_height = 0.012 * contact_scale;
     let toward = select(normalize(light.position_kind.xyz - world),
                         -light.direction_range.xyz, light.position_kind.w == 1.0);
     let travel = select(min(distance, length(light.position_kind.xyz - world)), distance, light.position_kind.w == 1.0);
+    let max_gap = max(0.045 * contact_scale, travel * 0.12);
     for (var step = 1; step <= 12; step++) {
         // Quadratic spacing keeps the same sample budget and reach while
         // resolving the first centimetres around feet and small props.
@@ -686,11 +693,11 @@ fn contact_visibility(world: vec3<f32>, normal: vec3<f32>, light: PreviewLight) 
         if stored >= 1.0 { continue; }
         let view_z = select(depth_in_metres(stored, near, far), mix(near, far, stored), ortho);
         let gap = dot(sample_world - eye, forward) - view_z;
-        if gap <= 0.003 || gap > max(0.045, travel * 0.12) { continue; }
+        if gap <= min_gap || gap > max_gap { continue; }
         let q = ((vec2<f32>(pixel) + 0.5) / size - 0.5) * vec2<f32>(2.0, -2.0) - ndc_shift;
         let sample_surface = eye + forward * view_z + (camera.ray_x.xyz * q.x + camera.ray_y.xyz * q.y)
                              * select(view_z, 1.0, ortho);
-        if dot(sample_surface - world, normal) > 0.012 {
+        if dot(sample_surface - world, normal) > min_height {
             let edge = smoothstep(0.90, 1.0, max(abs(ndc.x), abs(ndc.y)));
             if !grounding {
                 return 1.0 - 0.85 * (1.0 - edge) * (1.0 - smoothstep(0.7, 1.0, along));
@@ -708,11 +715,11 @@ fn contact_visibility(world: vec3<f32>, normal: vec3<f32>, light: PreviewLight) 
                 if depth >= 1.0 { continue; }
                 let z = select(depth_in_metres(depth, near, far), mix(near, far, depth), ortho);
                 let neighbour_gap = dot(sample_world - eye, forward) - z;
-                if neighbour_gap <= 0.003 || neighbour_gap > max(0.045, travel * 0.12) { continue; }
+                if neighbour_gap <= min_gap || neighbour_gap > max_gap { continue; }
                 let ray = ((vec2<f32>(p) + 0.5) / size - 0.5) * vec2<f32>(2.0, -2.0) - ndc_shift;
                 let point = eye + forward * z + (camera.ray_x.xyz * ray.x + camera.ray_y.xyz * ray.y)
                             * select(z, 1.0, ortho);
-                supported += select(0.0, 1.0, dot(point - world, normal) > 0.012);
+                supported += select(0.0, 1.0, dot(point - world, normal) > min_height);
             }
             let coverage = smoothstep(0.2, 0.9, supported * 0.2);
             if coverage <= 0.0 { continue; }

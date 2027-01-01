@@ -12481,6 +12481,43 @@ mod tests {
         assert_eq!(grounded[centre + 2], no_contact[centre + 2], "contact must not dim fill");
         let short = sample(LightSettings { contact_shadow_length: Some(0.10), ..no_maps }, Some(&detail), position)?;
         assert_eq!(short[centre], no_contact[centre], "blocker beyond contact reach");
+        // Replay the same layout at 1/65 scale. A 4.92 mm detail must
+        // cast into the 10 mm ray, but not into a 2 mm one.
+        let scale = 1. / 65.;
+        let world = Mat4::from_scale(Vec3::splat(scale));
+        let size = [EDGE as u32; 2];
+        viewport.temporal_aa = false;
+        viewport.near_clip = Some(0.001);
+        viewport.far_clip = Some(1.);
+        let mut close_up = |offset, length, include_detail, movie| -> anyhow::Result<Vec<u8>> {
+            let spot = SceneActor::SpotLight(LightSettings {
+                contact_shadow_length: Some(length), ..no_maps
+            });
+            viewport.set_scene_effects([(&fill, Mat4::IDENTITY),
+                (&spot, Mat4::from_translation(pose.w_axis.truncate() * scale))]);
+            let mut actors = vec![Instance { mesh: &ground, transform: world, selected: false }];
+            if include_detail {
+                actors.push(Instance { mesh: &detail, transform: world * Mat4::from_translation(position), selected: false });
+            }
+            let cam = OrbitCamera { target: (camera.target + Vec3::X * offset) * scale,
+                distance: camera.distance * scale, ..camera };
+            if movie { viewport.render_movie_sample(size, &cam, &actors, None); }
+            else { viewport.render(size, &cam, &actors); }
+            let mut pixels = Vec::new();
+            viewport.read_rgba(size, &mut staging, &mut pixels)?;
+            Ok(pixels)
+        };
+        assert!(close_up(0., 0., false, false)? == close_up(0., 0.01, false, false)?);
+        for x in [-0.01, 0., 0.01] {
+            let off = close_up(x, 0., true, false)?;
+            let tiny = close_up(x, 0.002, true, false)?;
+            let on = close_up(x, 0.01, true, false)?;
+            assert_eq!(off[centre], tiny[centre]);
+            assert_eq!(off[centre + 2], on[centre + 2]);
+            eprintln!("Macro spotlight at {x}: {} to {}", off[centre], on[centre]);
+            assert!(off[centre].saturating_sub(on[centre]) > 20);
+            assert!(on == close_up(x, 0.01, true, true)?);
+        }
         let saved = serde_json::to_string(&LightSettings { contact_shadow_length: Some(0.65), ..with_source })?;
         let restored: LightSettings = serde_json::from_str(&saved)?;
         assert_eq!(restored.contact_shadow_length, Some(0.65));

@@ -2514,6 +2514,79 @@ has no mesh-emission bounce. Visible backgrounds differ too. The brighter
 legacy spotlight obscured some of that discrepancy. These are confounders,
 not isolated causal estimates. Noisy reference shadows also affect scores.
 
-- [ ] Isolate Playset's emissive transport and environment with a shared
-  backdrop and emission-off control. Check HDR headroom throughout import,
-  material editing, probe bakes and export before raising any cap.
+### HDR emissive materials: source recovery, not dynamic GI
+
+- [x] Preserve the legacy 64 peak on GLB import. Material Details → Advanced
+  PBR → Use Source HDR restores brighter authored emission on request, up
+  to 2048 with a common RGB multiplier. The UI test clicks the control,
+  checks the draft is isolated, applies it through the project API, saves,
+  reopens and verifies the exported GLB factor and strength. A separate
+  panel test checks proportional static-bake emission at 64 and 1500.
+- [ ] Measure bounced light on nearby surfaces with and without rebuilt
+  static probes. Unbaked emissive surfaces do **not** provide dynamic
+  bounce. Restoring the emitter alone cannot establish global illumination
+  parity, and old static room lighting needs a rebake.
+
+Two 480×270 views per scene on cloud Mesa 25.0.7 llvmpipe Vulkan,
+4× MSAA. Compare Playset against Blender 4.3.2 Cycles CPU, 64 fixed
+samples, no denoise. Composite native premultiplied RGB over the same
+neutral 0.11 backdrop as Cycles. No tone map, exposure fit or clipping.
+RGB MAE is the mean absolute linear error, **not** a perceptual score.
+
+| Playset view | Emitter core pixels | Median emission delta: default / restored / Cycles | Whole-frame MAE: default / restored / both off | Other opaque pixels MAE: restored / both off |
+| --- | ---: | ---: | ---: | ---: |
+| 0 | 1,272 | 63.97 / 1499.91 / 1500.41 | 16.9706 / 2.5271 / 0.00426 | 7.6631 / 0.01274 |
+| 1 | 1,245 | 63.97 / 1499.91 / 1500.43 | 16.5960 / 2.4824 / 0.00412 | 7.4795 / 0.01236 |
+
+Subtract the corresponding off plate before taking the emitter median.
+Core means all native restored-minus-off channels exceed 1400. Whole-frame
+MAE falls about 85% across both views, driven by these very bright pixels.
+Other opaque pixels exclude the native emitting silhouette plus a two-pixel
+margin (35,517 and 35,428 pixels retained). Their error remains large with
+emission active: the reference lights surrounding objects, while the native
+unbaked path does not. This diagnostic also includes differences in material
+response, reflection, sampling and shadowing. It does not isolate diffuse GI.
+Both Sponza views were byte-identical in default, restored and off modes.
+No Windows, hardware GPU, playback or FPS claim.
+
+Reproduce from the repo root in a clean shell with Vulkan, Blender 4.3.2,
+NumPy and a fresh external directory containing only the [pinned Playset
+and Sponza GLBs](../tools/environment-lighting/README.md#fixed-exposure-source-power-comparison).
+No imported light actors, no room bake. Use the source-power spot in
+both engines. The native audit selects the retained material factors
+directly; editor interaction is tested separately.
+
+```bash
+set -e
+export WORK=/absolute/work
+python - <<'PYCONFIG'
+from pathlib import Path
+from hashlib import sha256
+import json, os, sys
+sys.path.insert(0, 'tools/environment-lighting')
+from run_source_power import HASHES, HERE
+root = Path(os.environ['WORK'])
+for scene, preset in [('playset', 'spot-bounce-playset'), ('sponza', 'screen-space-sponza')]:
+    assert sha256((root / (scene + '.glb')).read_bytes()).hexdigest() == HASHES[scene]
+    cfg = json.loads((HERE / (preset + '.json')).read_text())
+    cfg.update(width=480, height=270, compare_screen_space=False, compare_spot_bounce=False)
+    cfg['light']['source_power'] = True
+    (root / (scene + '.json')).write_text(json.dumps(cfg))
+PYCONFIG
+cargo test --locked -- --test-threads=4
+for scene in playset sponza; do
+  for mode in default source off; do
+    RUST3D_CLASSROOM_GLB="$WORK/$scene.glb" RUST3D_CLASSROOM_MATCH="$WORK/$scene.json" \
+    RUST3D_CLASSROOM_OUT="$WORK/$scene-$mode" RUST3D_EMISSION_AUDIT="$mode" \
+      cargo test --locked native_classroom_motion_capture -- --ignored --nocapture --test-threads=1
+  done
+done
+for off in 0 1; do
+  CYCLES_LINEAR=1 CYCLES_THREADS=3 CYCLES_RAW_REFERENCE=1 CYCLES_SPP=64 \
+  CYCLES_EMISSION_OFF="$off" CYCLES_ASSET="$WORK/playset.glb" \
+  CYCLES_MATCH="$WORK/playset.json" CYCLES_OUTPUT="$WORK/cycles-$off" \
+    blender -t 3 -b --factory-startup --disable-autoexec --python-exit-code 3 \
+      -P tools/classroom-comparison/render_cycles.py
+done
+python tools/environment-lighting/compare_hdr.py "$WORK"
+```

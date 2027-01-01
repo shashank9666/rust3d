@@ -515,6 +515,7 @@ mod tests {
         Mesh {
             name: "Corner".into(),
             reference_grid: false,
+            source_hdr: Default::default(),
             rig: None,
             vertices: positions
                 .map(|position| Vertex {

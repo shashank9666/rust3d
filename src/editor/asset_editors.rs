@@ -425,7 +425,8 @@ impl Editor {
                             .max_height(total_height)
                             .show(ui, |ui| {
                                 if let Some(slot) = slot {
-                                    material_inspector(ui, &asset.mesh.materials[slot], &mut state);
+                                    material_inspector(ui, &asset.mesh.materials[slot],
+                                        asset.mesh.source_hdr.get(&slot).copied(), &mut state);
                                 } else {
                                     mesh_inspector(ui, index, asset, &mut state, &mut next);
                                 }
@@ -640,7 +641,7 @@ fn mesh_inspector(
     }
 }
 
-fn material_inspector(ui: &mut egui::Ui, material: &Material, state: &mut AssetEditors) {
+fn material_inspector(ui: &mut egui::Ui, material: &Material, source: Option<[f32; 3]>, state: &mut AssetEditors) {
     ui.strong("Material Details");
     ui.separator();
     ui.label(&material.name);
@@ -673,7 +674,7 @@ fn material_inspector(ui: &mut egui::Ui, material: &Material, state: &mut AssetE
                 }
             });
         });
-        ui.collapsing("Advanced PBR", |ui| {
+        let advanced = ui.collapsing("Advanced PBR", |ui| {
             let label = |mode| match mode {
                 MaterialAlpha::Opaque => "Opaque",
                 MaterialAlpha::Masked(_) => "Masked",
@@ -697,8 +698,18 @@ fn material_inspector(ui: &mut egui::Ui, material: &Material, state: &mut AssetE
             if let Some(emissive) = &mut draft.value.emissive {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Emissive RGB (linear)");
-                    for component in emissive {
-                        ui.add(egui::DragValue::new(component).range(0. ..=64.).speed(0.01));
+                    for component in emissive.iter_mut() {
+                        let speed = (*component as f64 * 0.005).max(0.01);
+                        ui.add(egui::DragValue::new(component)
+                            .range(0. ..=crate::mesh::MAX_MATERIAL_EMISSION).speed(speed));
+                    }
+                    if let Some(rgb) = source {
+                        let peak = rgb.into_iter().fold(0_f32, f32::max);
+                        let restore = ui.add_enabled(*emissive != rgb,
+                            egui::Button::new(format!("Use Source HDR ({peak:.1})")))
+                            .on_hover_text("Restore GLB emission up to 2048, preserving hue. Apply and rebake static room lighting to update bounce.");
+                        test_rect(ui, "test-source-hdr", &restore);
+                        if restore.clicked() { *emissive = rgb; }
                     }
                 });
             }
@@ -716,6 +727,7 @@ fn material_inspector(ui: &mut egui::Ui, material: &Material, state: &mut AssetE
                 ui.add(egui::Slider::new(roughness, 0. ..=1.).text("Clearcoat Roughness"));
             }
         });
+        test_rect(ui, "test-advanced-pbr", &advanced.header_response);
         let r = ui.checkbox(&mut draft.value.unlit, "Unlit Shading");
         test_rect(ui, "test-material-unlit", &r);
         if before != draft.value {
@@ -878,6 +890,66 @@ fn test_rect(_ui: &egui::Ui, _id: impl std::hash::Hash, _r: &egui::Response) {
 mod tests {
     use super::*;
     use crate::editor::tests::{offscreen_gpu, snapshot};
+
+    #[test]
+    fn source_hdr_is_opt_in_survives_save_and_exports_at_full_strength() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut project = Project::create(temp.path(), "HDR source")?;
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/import/material-panels.glb");
+        let mut mesh = crate::import::load(&path)?;
+        let rgb = [1500., 750., 375.];
+        mesh.materials[0].emissive = rgb;
+        let source = temp.path().join("fixture.glb");
+        crate::model_export::write(&source, &mesh)?;
+        let asset = project.import(&source)?;
+        let mesh = &project.assets[asset].mesh;
+        let material = &mesh.materials[0];
+        assert_eq!(material.emissive, [64., 32., 16.]);
+        assert_eq!(mesh.source_hdr.get(&0), Some(&rgb));
+        let ctx = egui::Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut state = AssetEditors::default();
+        state.new_target(Target::Material(asset, 0), &project);
+        let frame = |state: &mut AssetEditors, events| {
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(720., 900.))),
+                events, ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    material_inspector(ui, material, mesh.source_hdr.get(&0).copied(), state);
+                });
+            });
+        };
+        for name in ["test-advanced-pbr", "test-source-hdr"] {
+            frame(&mut state, vec![]);
+            frame(&mut state, vec![]);
+            let pos = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(name))).expect(name).center();
+            for pressed in [true, false] {
+                frame(&mut state, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        }
+        frame(&mut state, vec![]);
+        let value = state.draft.as_ref().unwrap().value;
+        assert_eq!(value.emissive, Some(rgb));
+        assert_eq!(material.emissive, [64., 32., 16.]);
+        let mut invalid = value;
+        invalid.emissive = Some([2049., 0., 0.]);
+        assert!(!invalid.valid());
+        project.edit_material(asset, 0, value)?;
+        project.save()?;
+        let reopened = Project::open_existing(&project.root)?;
+        let mesh = &reopened.assets[asset].mesh;
+        assert_eq!(mesh.materials[0].emissive, rgb);
+        let exported = temp.path().join("exported.glb");
+        crate::model_export::write(&exported, mesh)?;
+        let parsed = gltf::Gltf::from_slice(&std::fs::read(exported)?)?;
+        let slot = parsed.materials().next().unwrap();
+        assert_eq!(slot.emissive_strength(), Some(1500.));
+        assert_eq!(slot.emissive_factor(), [1., 0.5, 0.25]);
+        Ok(())
+    }
 
     #[test]
     fn preview_uses_each_imported_material_uv_role() {

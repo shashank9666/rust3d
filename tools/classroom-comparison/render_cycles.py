@@ -13,6 +13,16 @@ if raw_reference:
     for ob in list(bpy.data.objects):
         if ob.type == 'LIGHT':
             bpy.data.objects.remove(ob, do_unlink=True)
+    if os.getenv('CYCLES_EMISSION_OFF') == '1':
+        for mat in bpy.data.materials:
+            if not mat.use_nodes:
+                continue
+            for node in mat.node_tree.nodes:
+                if node.type == 'BSDF_PRINCIPLED':
+                    strength = node.inputs['Emission Strength']
+                    if strength.is_linked:
+                        raise ValueError('Expected scalar emissive strength')
+                    strength.default_value = 0.
 s=bpy.context.scene
 s.render.engine='CYCLES'
 s.cycles.device='CPU'

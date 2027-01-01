@@ -158,6 +158,17 @@ mod tests {
     }
 
     #[test]
+    fn restored_source_strength_scales_baked_emission_without_changing_hue() {
+        let mut m = emitter();
+        m.emissive = [64., 32., 16.];
+        let old = integrate(panel(0.03, 1., Some(&m)).to_vec(), true);
+        m.emissive = [1500., 750., 375.];
+        let new = integrate(panel(0.03, 1., Some(&m)).to_vec(), true);
+        assert!(old.min_element() > 0. && new.is_finite());
+        assert!(new.abs_diff_eq(old * (1500. / 64.), 0.0001));
+    }
+
+    #[test]
     fn broad_emitter_is_not_counted_twice() {
         let m = emitter();
         let got = integrate(panel(1., 1., Some(&m)).to_vec(), true);

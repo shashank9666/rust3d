@@ -145,7 +145,20 @@ fn native_classroom_motion_capture() -> Result<()> {
     fs::create_dir_all(&output)?;
     let state = tests::gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
     eprintln!("Classroom motion adapter: {:?}", state.adapter.get_info());
-    let model = crate::import::load(&glb)?;
+    let mut model = crate::import::load(&glb)?;
+    let emission = std::env::var("RUST3D_EMISSION_AUDIT").ok();
+    match emission.as_deref() {
+        Some("source") => {
+            for (&slot, &rgb) in &model.source_hdr {
+                model.materials[slot].emissive = rgb;
+            }
+        }
+        Some("off") => {
+            for material in &mut model.materials { material.emissive = [0.; 3]; }
+        }
+        Some("default") | None => {}
+        Some(_) => anyhow::bail!("Expected source, default or off"),
+    }
     let bounds = model.bounds().context("Shared GLB must have rendered vertices")?;
     eprintln!("Shared Classroom mesh: {} triangles, {} materials, bounds {:?}",
         model.vertices.len() / 3, model.materials.len(), bounds);
@@ -241,6 +254,25 @@ fn native_classroom_motion_capture() -> Result<()> {
                     output.join(format!("{index:04}-{name}.rgba16f")))?)?;
             }
         }
+        return Ok(());
+    }
+    if emission.is_some() {
+        ensure!(setup.room_bake.is_none(), "Isolate direct emission without probes");
+        let mesh = viewport.upload(&model);
+        let instances = [Instance { mesh: &mesh, transform: Mat4::IDENTITY, selected: false }];
+        viewport.set_scene_effects([(&spot, pose), (&sky, Mat4::IDENTITY)]);
+        viewport.apply_editor_show_flags(false, false, false, 0, 5);
+        viewport.linear_capture = true;
+        viewport.transparent_capture = true;
+        let mut staging = None;
+        let size = [setup.width, setup.height];
+        for (index, (frame, camera)) in setup.frames.iter().zip(&frames).enumerate() {
+            viewport.fov_deg = frame.fov_y_deg;
+            viewport.render_movie_sample(size, camera, &instances, None);
+            viewport.read_linear_rgba(size, &mut staging,
+                fs::File::create(output.join(format!("{index:04}.rgba16f")))?)?;
+        }
+        eprintln!("Captured {emission:?}, {} HDR sources", model.source_hdr.len());
         return Ok(());
     }
     let mut legacy_transport = None;

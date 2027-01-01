@@ -12,6 +12,55 @@
 
 This is the gameplay foundation shared by the editor preview and Windows player. Spawn actors, general game scripting, gamepads, and runtime animation are future work.
 
+## Headless Play Test
+
+Run a saved Main level from a terminal or CI runner without opening a window,
+starting audio or requesting a GPU. Use the Rust3D binary, not the packaged
+Play.exe launcher. Project paths can be directories or their scene.re5.json.
+
+```text
+rust3d --headless "My Game"
+rust3d --headless --ticks 300 "My Game"
+rust3d --headless --replay route.json "My Game"
+```
+
+With no replay, the player stands still for 60 ticks by default. Each tick
+represents 1/60 second, not wall-clock time. A project with play-course.json
+uses its spawn, movement, mission and optional Game Logic. Without a course,
+the result is free_play at the default camera, not the last editor view.
+This mode uses Play Test's CPU movement, static collision, landscape,
+interaction and mission code. It does not play the Sequencer, validate
+graphics or run a multiplayer server. Use [--mrq for offline frames or
+--bake-room for room lighting](rendering-and-export.md) separately.
+
+Example route.json for a course with an intro and an exit straight ahead:
+
+```json
+{
+  "steps": [
+    { "ticks": 1, "skip": true },
+    { "ticks": 120, "forward": 1 }
+  ],
+  "expect": "complete"
+}
+```
+
+A step holds forward/right (−1 to 1), sprint (boolean) and look (relative
+mouse [x,y] per tick, ±4096) for its positive tick count. Jump, interact and
+skip are one-shot buttons on the first tick only. Use lowercase field names.
+Unspecified controls are neutral. During intro/outro shots only skip applies.
+A terminal win or loss stops the run early. Replay limit: 256 KiB, 108,000
+ticks total (30 simulated minutes). Do not combine --ticks and --replay.
+
+Read the single JSON result on stdout. It includes feet in metres, elapsed
+ticks, phase transitions, objective, failure, score and the last 64 graph
+events. Node indices are zero-based within the loaded graph, not persistent
+identifiers. Optional expect accepts free_play, intro, playing, outro,
+complete or failed. Exit 0 means the requested phase was met, or no failure
+occurred when expect was absent. Use expect: "complete" to reject unfinished
+runs. Exit 1 signals a load/replay error, unexpected loss or phase mismatch.
+Invalid command combinations print usage on stderr and exit 2.
+
 ## Game Logic: a playable first graph
 
 On a saved **Main** level, choose **Game Logic** next to Play Test or

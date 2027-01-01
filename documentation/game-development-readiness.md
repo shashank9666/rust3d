@@ -285,3 +285,28 @@ This is capsule traversal, not animated shoe placement (CH-02 remains
 open), arbitrary triangle stairs, a broad slope sweep or dynamic
 platform support. Skin clearance, approach direction and uneven terrain
 can change the effective rise. No Windows or P1000 result yet.
+
+### PS-06 · CPU-only Play Test and bounded replay
+
+[Headless CLI guide](play-test.md#headless-play-test). Reference for
+unattended operation: [Epic's command-line arguments](https://dev.epicgames.com/documentation/en-us/unreal-engine/unreal-engine-command-line-arguments-reference).
+Rust3D uses its own fixed-rate input format, not an Unreal-compatible CLI.
+
+- [x] Run a saved Main level, trigger Game Logic, inspect score, phase and
+  recent node execution, and fail a job on a mismatched expected phase.
+- [ ] Stable cross-edit entity IDs and a full project reference audit remain
+  open. Node indices refer only to the loaded graph. PS-06 remains partial.
+
+Linux cloud, no display, Vulkan ICD pointed at a nonexistent file:
+`cargo test --locked --test headless_cli` passed four binary-level tests.
+On the 120-tick walking route, both box and triangle obstacles prevented
+completion. Hiding the obstacle yielded a win on tick 39. A graph interaction
+scored 12 and won on tick 4. Separate checks: the lake fixture twice produced
+identical JSON across 120 ticks; an authored 0.5 s timeout fired on tick 30
+and returned status 1 unless failure was the expected result.
+
+The 479 standard unit tests passed. Four software Vulkan checks also passed
+for shared Play Test input, indoor/outdoor curbs, Game Logic UI and standalone
+pause/quit. Not Windows packaging, a hardware performance test or a server.
+
+    cargo test --locked --bin rust3d -- --ignored play_test_walks_curbs_but_not_jump_barriers play_test_capture_pause_and_focus_restore_authoring_safely standalone_pause_quit_closes_instead_of_opening_editor game_graph_ui_wires_and_runs_key_exit

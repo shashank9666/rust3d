@@ -151,52 +151,16 @@ impl Editor {
                 return;
             }
         };
-        let mut success_actor = None;
-        if course.as_ref().is_some_and(|c| c.logic.is_some()) && self.project.level != crate::project::Level::Main {
-            self.status = (false, "Game Logic belongs to the Main level. Open Main to play it.".into());
-            return;
-        }
-        if let Some(target) = course.as_ref().and_then(|c| c.challenge.as_ref())
-            .and_then(|c| c.success_motion.as_ref()) {
-            let mut matches = self.project.actors.iter().enumerate().filter(|(_, a)|
-                a.visible && a.scene.is_none() && a.name == target.actor);
-            success_actor = matches.next().map(|(index, _)| index);
-            if success_actor.is_none() || matches.next().is_some() {
-                self.status = (false, format!("Play Test: success motion needs one visible mesh named {}", target.actor));
+        let (session, success_actor) = match crate::gameplay::PlaySession::from_project(
+            &self.project, view, course.as_ref(), |asset| Viewport::local_bounds(self.meshes.get(asset)?),
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                self.status = (false, format!("Play Test: {error:#}"));
                 return;
             }
-        }
-        let view = course.as_ref().map_or(view, Course::spawn);
-        let landscape = self.project.physics_landscape().map(|(index, _, terrain)| {
-            (terrain, self.project.actors[index].transform())
-        });
-        let collision = self.project.actors.iter().filter_map(|actor| {
-            if self.project.assets.get(actor.asset)?.builtin == Some(crate::project::Builtin::Landscape) {
-                return None;
-            }
-            let settings = actor.physics.filter(|s| !s.enabled && actor.visible && actor.scene.is_none())?;
-            if settings.play_mesh { return None; }
-            let (bounds_min, bounds_max) = Viewport::local_bounds(self.meshes.get(actor.asset)?)?;
-            Some(crate::physics::Body {
-                transform: actor.transform(), bounds_min, bounds_max, settings,
-            })
-        });
-        let mut session = crate::gameplay::PlaySession::new(view, collision, landscape);
-        let meshes = self.project.actors.iter().filter_map(|actor| {
-            if !actor.visible || actor.scene.is_some()
-                || !actor.physics.is_some_and(|s| !s.enabled && s.play_mesh) { return None; }
-            let asset = self.project.assets.get(actor.asset)?;
-            if asset.builtin == Some(crate::project::Builtin::Landscape) { return None; }
-            Some((actor.name.as_str(), &asset.mesh, actor.transform()))
-        });
-        if let Err(error) = session.add_static_meshes(meshes) {
-            self.status = (false, format!("Play Test: {error:#}"));
-            return;
-        }
-        let movement = course.as_ref().and_then(|c| c.movement);
-        if let Some(pace) = movement { session.set_pace(pace.walk_mps, pace.sprint_mps); }
-        let camera_sway = movement.is_some();
-        session.set_camera_sway(camera_sway);
+        };
+        let camera_sway = course.as_ref().is_some_and(|c| c.movement.is_some());
         let footsteps = course.as_ref().and_then(|c| c.footstep_gain)
             .filter(|gain| *gain > 0.).map(crate::audio::steps::StepPlayer::new);
         self.transport.pause();
@@ -340,9 +304,7 @@ impl Editor {
                         play.session.tick(i.stable_dt, x, z, glam::Vec2::new(delta.x, delta.y), jump, sprint);
                         let interact = enabled && play.keys.allowed(Key::E) && pressed(i, Key::E);
                         if let Some(run) = &mut play.course {
-                            let running = sprint && play.session.ground_speed() > run.running_threshold();
-                            run.update_play(play.session.feet(), interact, running, i.stable_dt,
-                                |target| play.session.can_focus(target));
+                            play.session.advance_course(run, i.stable_dt, sprint, interact);
                         }
                         let contact = play.session.take_step_contact();
                         if let Some(audio) = &mut play.footsteps {

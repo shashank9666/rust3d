@@ -24,6 +24,8 @@ mod mouth;
 mod particles;
 mod physics;
 mod gameplay;
+mod play_world;
+mod headless;
 mod game_course;
 mod actor_classes;
 mod play_package;
@@ -49,9 +51,26 @@ fn main() -> eframe::Result {
     let mut bake_room = false;
     let mut play_package = false;
     let mut timing = false;
+    let mut headless = false;
+    let mut replay = None;
+    let mut ticks = None;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
-        if arg == "--startup-timing" {
+        if arg == "--headless" {
+            headless = true;
+        } else if arg == "--ticks" {
+            let Some(value) = args.next().and_then(|s| s.to_str()?.parse::<u32>().ok()).filter(|_| ticks.is_none()) else {
+                eprintln!("Expected one unsigned integer after --ticks.");
+                std::process::exit(2);
+            };
+            ticks = Some(value);
+        } else if arg == "--replay" {
+            let Some(value) = args.next().filter(|_| replay.is_none()) else {
+                eprintln!("Expected one input file after --replay.");
+                std::process::exit(2);
+            };
+            replay = Some(std::path::PathBuf::from(value));
+        } else if arg == "--startup-timing" {
             timing = true;
         } else if arg == "--resume-frames" {
             resume_frames = true;
@@ -66,7 +85,7 @@ fn main() -> eframe::Result {
             };
             mrq_queue = Some(std::path::PathBuf::from(q));
         } else if arg == "--help" || arg == "-h" {
-            println!("Usage: rust3d [--startup-timing] [PROJECT_DIRECTORY_OR_SCENE_FILE]\n       rust3d --mrq <queue.mrq.json> [--resume-frames] [PROJECT_DIRECTORY_OR_SCENE_FILE]\n       rust3d --bake-room PROJECT_DIRECTORY_OR_SCENE_FILE\n       rust3d --play-package PROJECT_DIRECTORY_OR_SCENE_FILE");
+            println!("Usage: rust3d [--startup-timing] [PROJECT_DIRECTORY_OR_SCENE_FILE]\n       rust3d --mrq <queue.mrq.json> [--resume-frames] [PROJECT_DIRECTORY_OR_SCENE_FILE]\n       rust3d --bake-room PROJECT_DIRECTORY_OR_SCENE_FILE\n       rust3d --play-package PROJECT_DIRECTORY_OR_SCENE_FILE\n       rust3d --headless [--ticks N | --replay INPUT.json] PROJECT_DIRECTORY_OR_SCENE_FILE");
             return Ok(());
         } else if path.is_none() {
             path = Some(std::path::PathBuf::from(arg));
@@ -78,6 +97,18 @@ fn main() -> eframe::Result {
     let current_exe = std::env::current_exe().ok();
     let is_installed_game = current_exe.as_ref().and_then(|exe| exe.file_name())
         .is_some_and(|name| name.eq_ignore_ascii_case("Play.exe"));
+    if headless || ticks.is_some() || replay.is_some() {
+        if !headless || play_package || is_installed_game || bake_room || mrq_queue.is_some()
+            || resume_frames || timing || path.is_none() || (ticks.is_some() && replay.is_some())
+        {
+            eprintln!("Usage: rust3d --headless [--ticks N | --replay INPUT.json] PROJECT_DIRECTORY_OR_SCENE_FILE");
+            std::process::exit(2);
+        }
+        if !headless::run(path.as_deref().unwrap(), replay.as_deref(), ticks) {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if play_package || is_installed_game {
         if resume_frames || mrq_queue.is_some() || bake_room || (!play_package && path.is_some()) {
             return Err(eframe::Error::AppCreation("A packaged game cannot run editor or render queue commands".into()));

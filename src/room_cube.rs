@@ -3,6 +3,9 @@
 use glam::{Vec2, Vec3};
 use std::f32::consts::{PI, TAU};
 
+pub(super) const DIFFUSE_KERNEL: [f32; 9] =
+    [1., 2. / 3., 2. / 3., 2. / 3., 0.25, 0.25, 0.25, 0.25, 0.25];
+
 pub(crate) fn sh_basis(d: Vec3) -> [f32; 9] {
     [
         0.2820948,
@@ -151,6 +154,24 @@ impl Cube {
         (Self { edge, values }, distances)
     }
 
+    // One traversal per ray. Only HDR emitter bakes need a second RGB
+    // stream: reflections keep full radiance, diffuse uses weighted emission.
+    pub(super) fn capture_split(
+        edge: u32, lookup: impl Fn(Vec3) -> (Vec3, f32, Vec3) + Sync,
+    ) -> (Self, Vec<u16>, Self) {
+        let samples = room_samples(edge, room_workers(), lookup);
+        let (mut rgb, mut depth, mut diffuse) = (
+            Vec::with_capacity(samples.len()), Vec::with_capacity(samples.len()),
+            Vec::with_capacity(samples.len()),
+        );
+        for (color, d, weighted) in samples {
+            rgb.push(color.clamp(Vec3::ZERO, Vec3::splat(65504.)));
+            depth.push(to_f16(d));
+            diffuse.push(weighted.clamp(Vec3::ZERO, Vec3::splat(65504.)));
+        }
+        (Self { edge, values: rgb }, depth, Self { edge, values: diffuse })
+    }
+
     fn sample(&self, dir: Vec3) -> Vec3 {
         let (face, uv) = from_direction(dir);
         let pixel = uv * self.edge as f32 - 0.5;
@@ -188,17 +209,7 @@ impl Cube {
         let mut sum = 0.;
         for ((d, weight), &radiance) in grid(self.edge).zip(&self.values) {
             sum += weight;
-            for ((coefficient, basis), convolution) in coeff.iter_mut().zip(sh_basis(d)).zip([
-                1.,
-                2. / 3.,
-                2. / 3.,
-                2. / 3.,
-                0.25,
-                0.25,
-                0.25,
-                0.25,
-                0.25,
-            ]) {
+            for ((coefficient, basis), convolution) in coeff.iter_mut().zip(sh_basis(d)).zip(DIFFUSE_KERNEL) {
                 *coefficient += radiance * (basis * weight * convolution);
             }
         }

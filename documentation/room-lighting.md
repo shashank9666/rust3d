@@ -227,3 +227,24 @@ intensity is W/(4π²). A narrower spot masks more light, it does not
 redistribute the same flux into a smaller cone. This is not a conversion
 from lumens, measured IES data, or a guarantee of matching another renderer's
 falloff, near-source model or indirect light.
+
+## Small bright mesh lights
+
+For a light strip, sign or luminous panel, use a visible **Static** mesh
+inside a Room Lighting volume. Set the material's emission, then choose
+**Build > Bake Room Lighting**. Rebuild older bakes with bright emitters
+before comparing shots. The camera does not need to see the panel for a
+matte surface inside the same volume to receive the baked light.
+
+When the brightest authored emission channel exceeds 1, the baker aims
+extra samples at these surfaces as well as sampling the normal cube grid.
+Only the diffuse estimate changes. This helps when a small emitter falls
+between grid directions, or fills much less than a cell but hits its centre.
+The sampler checks the nearest surface and respects alpha cutouts and room
+boundaries. Extra CPU work is bounded to 256 primary visibility samples per
+probe position across all eligible emitters, not per light or per frame.
+
+This is **static** lighting. Changing emission, moving a blocker or turning
+a light off still requires a rebake. Tiny bright patches in otherwise dark
+textures, many small emitters competing for samples, and sharp glossy
+reflections can still lose detail. No extra runtime textures or passes.

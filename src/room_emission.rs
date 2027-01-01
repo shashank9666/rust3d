@@ -97,6 +97,101 @@ impl Emitters {
     }
 }
 
+// At the probe itself the uniform cube grid can miss a small bright panel
+// completely, or hit it once with much too large a footprint. Pair that grid
+// with a fixed per-probe (not per-texel) set of emitter-area samples.
+const PRIMARY_TARGETS: usize = 256;
+
+impl Emitters {
+    pub(super) fn active(&self) -> bool {
+        !self.cdf.is_empty()
+    }
+
+    // Solid angle per sample, not the PDF. dOmega = abs(n.L) dA / r².
+    // A cube cell's Jacobian is max(abs(direction))^3. Use the power
+    // heuristic so the denser estimator dominates. Both weights are
+    // evaluated for the same path, never for all light at that pixel.
+    fn primary_weights(&self, face: Face<'_>, ray: Vec3, distance2: f32, edge: u32) -> (f32, f32) {
+        if distance2 <= 0. || !distance2.is_finite() {
+            return (1., 0.);
+        }
+        let area = self.total / (PRIMARY_TARGETS as f64 * power(face));
+        let light = area * f64::from(face.normal().dot(ray).abs()) / f64::from(distance2);
+        let cell = 4. * f64::from(ray.abs().max_element()).powi(3) / f64::from(edge * edge);
+        let denom = light * light + cell * cell;
+        (
+            (light * light / denom) as f32,
+            (light * cell * cell / denom) as f32,
+        )
+    }
+
+    pub(super) fn grid_emission(
+        &self,
+        bvh: &Bvh<'_>,
+        index: usize,
+        ray: Vec3,
+        distance2: f32,
+        edge: u32,
+        glow: Vec3,
+    ) -> Vec3 {
+        if glow == Vec3::ZERO || self.cdf.binary_search_by_key(&index, |e| e.1).is_err() {
+            return glow;
+        }
+        glow * self
+            .primary_weights(bvh.faces[index], ray, distance2, edge)
+            .0
+    }
+
+    pub(super) fn add_primary(
+        &self,
+        bvh: &Bvh<'_>,
+        bounds: Bounds,
+        origin: Vec3,
+        edge: u32,
+        sh: &mut [[f32; 4]; 9],
+    ) {
+        if !self.active() {
+            return;
+        }
+        use super::super::cube::{sh_basis, DIFFUSE_KERNEL};
+        let mut sum = [Vec3::ZERO; 9];
+        for i in 0..PRIMARY_TARGETS {
+            let k = i as f64 + 0.5;
+            let pick = k * self.total / PRIMARY_TARGETS as f64;
+            let slot = self.cdf.partition_point(|entry| entry.0 <= pick);
+            let index = self.cdf[slot].1;
+            let face = bvh.faces[index];
+            let [a, b, c] = face.p;
+            let u = (k * 0.7548776662466927).fract().sqrt() as f32;
+            let v = (k * 0.5698402909980532).fract() as f32;
+            let delta = (a - origin) + (b - a) * (u * (1. - v)) + (c - a) * (u * v);
+            let ray = delta.normalize_or_zero();
+            if ray == Vec3::ZERO {
+                continue;
+            }
+            // Respect the same room exit, occlusion, coverage and UV sampling
+            // as cube rays. A nearer light is not a sample of this emitter.
+            let Some((p, _, _, glow, hit)) = surface_hit(bvh, bounds, origin, ray) else {
+                continue;
+            };
+            if hit != index || glow == Vec3::ZERO {
+                continue;
+            }
+            let weight = self
+                .primary_weights(face, ray, p.distance_squared(origin), edge)
+                .1;
+            for (coefficient, basis) in sum.iter_mut().zip(sh_basis(ray)) {
+                *coefficient += glow * (basis * weight);
+            }
+        }
+        for ((dst, extra), kernel) in sh.iter_mut().zip(sum).zip(DIFFUSE_KERNEL) {
+            for (c, value) in dst[..3].iter_mut().zip((extra * kernel).to_array()) {
+                *c += value;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

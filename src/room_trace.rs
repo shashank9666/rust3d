@@ -1023,36 +1023,67 @@ fn bake_impl(
             let reflection_depth = depth_rooms.get(i).copied().unwrap_or(false);
             let depth_edge = if hires_rooms.get(i).copied().unwrap_or(false) { HIGH_EDGE } else { EDGE };
             let distance_scale = bounds.half.length() + 0.01;
-            let emitters = if matches!(local, LocalRule::Guided) {
+            // When comparing secondary ray patterns, hold the primary
+            // diffuse estimate fixed across all of them. Only the no-gather
+            // test control uses the original cube grid for both channels.
+            let emitters = if local.count() > 0 {
                 Emitters::new(&bvh, bounds)
             } else { Emitters::default() };
+            let unguided = Emitters::default();
+            let secondary = if matches!(local, LocalRule::Guided) { &emitters } else { &unguided };
             let evaluate = |origin, ray, edge| {
-                let Some((p, n, color, glow, _)) = surface_hit(&bvh, bounds, origin, ray) else {
-                    return (escaped_sky(&bvh, origin, ray, sky), 1.);
+                let Some((p, n, color, glow, index)) = surface_hit(&bvh, bounds, origin, ray) else {
+                    let air = escaped_sky(&bvh, origin, ray, sky);
+                    return (air, 1., air);
                 };
                 // Keep miss=1 distinct after binary16 rounding; normalize so
                 // very large rooms cannot overflow the existing cube payload.
                 let depth = (p.distance(origin) / distance_scale).clamp(0.000001, 0.999);
+                let diffuse_glow = emitters.grid_emission(
+                    &bvh, index, ray, p.distance_squared(origin), edge, glow,
+                );
                 if color == Vec3::ZERO {
-                    return (glow, depth);
+                    return (glow, depth, diffuse_glow);
                 }
                 let irradiance = direct(&bvh, lights, p, n);
                 let sample = probe_sample(ray, edge);
-                let indirect = secondary_gather(&bvh, bounds, lights, p, n, local, sky, extended, sky_rule, sample, &emitters);
-                (glow + color * (irradiance + indirect), depth)
+                let indirect = secondary_gather(&bvh, bounds, lights, p, n, local, sky, extended, sky_rule, sample, secondary);
+                let reflected = color * (irradiance + indirect);
+                (glow + reflected, depth, diffuse_glow + reflected)
             };
-            let (cap, distances) = if reflection_depth {
-                Cube::capture_with_distance(depth_edge, |ray| evaluate(bounds.centre, ray, depth_edge))
+            let project = |cube: &Cube, origin, edge| {
+                let mut sh = cube.diffuse();
+                emitters.add_primary(&bvh, bounds, origin, edge, &mut sh);
+                sh
+            };
+            let capture_diffuse = |edge, origin| {
+                let cube = Cube::capture_room(edge, |ray| evaluate(origin, ray, edge).2);
+                project(&cube, origin, edge)
+            };
+            // High detail refines the reflection only. Keep primary-light
+            // quadrature on the same 32px diffuse grid at both resolutions.
+            let (cap, distances, sh) = if reflection_depth && depth_edge != EDGE {
+                let (cap, depths) = Cube::capture_with_distance(depth_edge, |ray| {
+                    let (rgb, depth, _) = evaluate(bounds.centre, ray, depth_edge);
+                    (rgb, depth)
+                });
+                (cap, depths, capture_diffuse(EDGE, bounds.centre))
+            } else if emitters.active() {
+                let (cap, depths, weighted) =
+                    Cube::capture_split(EDGE, |ray| evaluate(bounds.centre, ray, EDGE));
+                (cap, depths, project(&weighted, bounds.centre, EDGE))
             } else {
-                (Cube::capture_room(EDGE, |ray| evaluate(bounds.centre, ray, EDGE).0), Vec::new())
+                let (cap, depths) = if reflection_depth {
+                    Cube::capture_with_distance(EDGE, |ray| {
+                        let (rgb, depth, _) = evaluate(bounds.centre, ray, EDGE);
+                        (rgb, depth)
+                    })
+                } else {
+                    (Cube::capture_room(EDGE, |ray| evaluate(bounds.centre, ray, EDGE).0), Vec::new())
+                };
+                let sh = cap.diffuse();
+                (cap, depths, sh)
             };
-            let capture = |edge, origin| Cube::capture_room(edge, |ray| evaluate(origin, ray, edge).0);
-            // Refining the glossy cube must not silently change the room
-            // irradiance sampling grid or its centre fallback. In hi-res
-            // mode gather the original 32px diffuse witness separately.
-            let sh = if reflection_depth && depth_edge != EDGE {
-                capture(EDGE, bounds.centre).diffuse()
-            } else { cap.diffuse() };
             let mut origins = [[0.; 4]; 8];
             let spatial = spatial_rooms.get(i).copied().unwrap_or(false).then(|| {
                 Box::new(std::array::from_fn(|corner| {
@@ -1084,7 +1115,7 @@ fn bake_impl(
                         audit.unchanged += 1;
                     }
                     origins[corner] = origin.extend(1.).to_array();
-                    capture(EDGE / 2, origin).diffuse()
+                    capture_diffuse(EDGE / 2, origin)
                 }))
             });
             let sample_origins = (spatial.is_some() && matches!(placement, Placement::GeometryAware(_)))

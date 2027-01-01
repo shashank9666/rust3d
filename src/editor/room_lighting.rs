@@ -255,7 +255,8 @@ impl Editor {
                 }
                 hash.integer(u64::from(m.uses_blending()) | u64::from(m.unlit) << 1);
                 if !m.uses_blending() && Vec3::from_array(m.emissive).max_element() > 1. {
-                    hash.integer(0x454d_4954_4d49_5331);
+                    // Primary diffuse samples now include emitter-area sampling.
+                    hash.integer(0x454d_4954_4d49_5332);
                 }
                 // Level-zero filtering changes the derived cache only for
                 // relevant linear samplers. Retain all-nearest cache keys.

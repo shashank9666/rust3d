@@ -3171,3 +3171,57 @@ with or without the beam. Preview matched offscreen capture. Perspective
 controls, editor grid and parallel material regressions passed too.
 
     cargo test --locked -- --ignored --nocapture orthographic_clouds_use_per_pixel_origins spotlight_fog_is_occluded_in_preview_and_capture
+
+### RN-02 / RN-05 · Mesh emission between room-probe directions
+
+- [x] Sample small HDR surfaces directly at the centre and all active
+  spatial diffuse probes. Keep specular mips and secondary transport
+  independent. Compare a fixed receiver as the camera tilts past the light.
+- [ ] Check animated emissive changes without a rebake, textured emitters
+  in a cluttered scene and performance on Windows. These are not Lumen
+  parity or full-scene accuracy results.
+
+[Reference behavior: emissive lighting](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-global-illumination-and-reflections-in-unreal-engine).
+The former baker aimed extra rays at emitters from secondary surfaces only.
+The primary cube could still miss a bright sign or charge an entire cell for
+a tiny hit. The new estimator combines the same cube and 256 stratified
+emitter samples by their angular densities. It weights only emission,
+not the reflected light at that hit. No new runtime buffer or pass. Older
+HDR-emitter caches require **Build > Bake Room Lighting**.
+
+Isolated square panel, emission (1024, 256, 32), 1 m above probe. Red
+constant spherical harmonic coefficient versus exact solid angle × 1024
+× 0.2820948. Offset is per axis in the plane. Not a pixel error metric.
+
+| Width (m) | Offset (m) | Before | After | Analytic |
+| ---: | ---: | ---: | ---: | ---: |
+| 0.02 | 0 | 0 | 0.115534 | 0.115534 |
+| 0.02 | 0.03125 | 1.124821 | 0.115196 | 0.115197 |
+| 0.02 | 0.60 | 0.506685 | 0.051216 | 0.051223 |
+| 0.20 | 0 | 17.789670 | 11.450564 | 11.440390 |
+| 2.00 | 0 | 605.003050 | 605.063660 | 604.997600 |
+
+Worst relative error across these five cases: 889% → 0.089%. The large
+panel regressed slightly (0.0009% → 0.011%). All five reflection mip
+chains stayed identical. A solid divider blocked the panel, and clipping
+one of two differently colored emitters removed that contribution. The
+local bounce audit now holds the primary estimator fixed across secondary
+sampling variants; do not compare new absolute values to historical runs
+without regenerating their controls.
+
+Cloud Vulkan (Mesa llvmpipe), 160×120. One 2 cm panel in a controlled
+lighting volume; sampled the same matte floor point while tilting until
+the panel was out of frame. Red display codes (0–255):
+
+| Lighting and panel offset | Unbaked, off-screen | Old grid, off-screen | New bake, five poses |
+| --- | ---: | ---: | --- |
+| Studio, 0 | 45 | 0 | 91, 91, 91, 91, 91 |
+| Outdoor, 0.03125 m | 170 | 255 | 162, 162, 162, 162, 162 |
+
+The unbaked control uses the engine's ambient fallback; it is not a
+ground truth. The analytically checked quantity is probe energy above.
+All ten preview frames matched their respective movie samples. No screen
+space GI or camera-specific gain was required.
+
+    cargo test --locked primary_mesh_emission_is_stable_between_probe_rays -- --nocapture
+    cargo test --locked offscreen_emission_survives_camera_tilt -- --ignored --nocapture

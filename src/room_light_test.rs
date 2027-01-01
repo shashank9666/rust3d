@@ -1012,3 +1012,220 @@ fn depth_corrected_room_probe_recovers_offscreen_reflection() -> Result<()> {
     assert!(high_mismatch < low_mismatch, "higher-resolution capture must improve analytic silhouette coverage");
     Ok(())
 }
+
+fn ceiling_emitter(half: f32, offset: f32) -> Result<Mesh> {
+    let mut card = pad(Vec3::ZERO, 0., 1.)?;
+    card.vertices = quad(
+        Vec3::new(offset, 1., offset),
+        Vec3::X * half,
+        Vec3::Z * half,
+        Vec3::ONE,
+    )
+    .collect();
+    card.materials[0].base_color = [0., 0., 0., 1.];
+    card.materials[0].emissive = [1024., 256., 32.];
+    Ok(card)
+}
+
+fn primary_input(mesh: &Mesh) -> MeshInput<'_> {
+    MeshInput {
+        mesh,
+        world: Mat4::IDENTITY,
+        tint: Vec3::ONE,
+    }
+}
+
+// Exact DC coefficient: the solid angle of a rectangle times the constant SH basis.
+fn rectangle_dc(origin: Vec3, offset: f32, half: f32) -> f32 {
+    let y = 1. - origin.y;
+    let at = |a: f32, b: f32| {
+        let x = offset - origin.x + a;
+        let z = offset - origin.z + b;
+        (x * z / (y * (x * x + y * y + z * z).sqrt())).atan()
+    };
+    1024. * 0.2820948 * (at(half, half) + at(-half, -half) - at(half, -half) - at(-half, half))
+}
+
+#[test]
+fn primary_mesh_emission_is_stable_between_probe_rays() -> Result<()> {
+    let bounds = Bounds {
+        centre: Vec3::ZERO,
+        half: Vec3::splat(1.6),
+    };
+    let mut worst = 0f32;
+    for (half, offset) in [
+        (0.01, 0.),
+        (0.01, 1. / 32.),
+        (0.01, 0.6),
+        (0.1, 0.),
+        (1., 0.),
+    ] {
+        let card = ceiling_emitter(half, offset)?;
+        let input = [primary_input(&card)];
+        let fixed = bake(&[bounds], &input, &[])?;
+        // No other geometry: the older centre-sampled gather is an exact
+        // control for the raw reflection mips and the former diffuse projection.
+        let old = trace::bake_without_secondary_rays(&[bounds], &input, &[])?;
+        assert!(old.probes[0].mips == fixed.probes[0].mips);
+        let rgb = fixed.probes[0].sh[0];
+        let exact = rectangle_dc(Vec3::ZERO, offset, half);
+        let err = (rgb[0] / exact - 1.).abs();
+        eprintln!(
+            "primary half={half} offset={offset}: old={} new={} analytic={exact} relative={err}",
+            old.probes[0].sh[0][0], rgb[0]
+        );
+        assert!((rgb[0] * 0.25 - rgb[1]).abs() < 0.0001);
+        worst = worst.max(err);
+    }
+    assert!(worst < 0.025, "worst relative DC error: {worst}");
+    let card = ceiling_emitter(0.01, 0.)?;
+    let set = bake_spatial(
+        &[bounds],
+        &[primary_input(&card)],
+        &[],
+        &[],
+        &[true],
+        &[],
+        &[true],
+        &[true],
+    )?;
+    let probe = &set.probes[0];
+    for (origin, sh) in probe
+        .sample_origins
+        .unwrap()
+        .iter()
+        .zip(probe.spatial.as_ref().unwrap().iter())
+    {
+        let exact = rectangle_dc(Vec3::new(origin[0], origin[1], origin[2]), 0., 0.01);
+        assert!(
+            (sh[0][0] / exact - 1.).abs() < 0.02,
+            "spatial {origin:?}: {} vs {exact}",
+            sh[0][0]
+        );
+    }
+    assert_eq!(
+        probe.sh,
+        bake(&[bounds], &[primary_input(&card)], &[])?.probes[0].sh
+    );
+    let barrier = Mesh {
+        vertices: quad(Vec3::Y * 0.5, Vec3::X, Vec3::Z, Vec3::ZERO).collect(),
+        ..Default::default()
+    };
+    let dark = bake(
+        &[bounds],
+        &[primary_input(&card), primary_input(&barrier)],
+        &[],
+    )?;
+    assert!(dark.probes[0].sh.iter().flatten().all(|&x| x == 0.));
+
+    // Two independent colors and different source powers must not borrow
+    // one another's energy, even when the larger source is alpha-clipped.
+    let mut red = ceiling_emitter(0.01, 0.)?;
+    red.materials[0].emissive = [1024., 0., 0.];
+    let mut green = ceiling_emitter(0.02, 0.25)?;
+    green.materials[0].emissive = [0., 512., 0.];
+    for clipped in [false, true] {
+        if clipped {
+            green.materials[0].alpha_cutoff = Some(0.5);
+            green.materials[0].base_color[3] = 0.;
+        }
+        let mixed = bake(&[bounds], &[primary_input(&red), primary_input(&green)], &[])?;
+        let [r, g, b, _] = mixed.probes[0].sh[0];
+        assert!((r / rectangle_dc(Vec3::ZERO, 0., 0.01) - 1.).abs() < 0.02);
+        if clipped {
+            assert_eq!(g, 0.);
+        } else {
+            assert!((g * 2. / rectangle_dc(Vec3::ZERO, 0.25, 0.02) - 1.).abs() < 0.02);
+        }
+        assert_eq!(b, 0.);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "native Vulkan: baked emitter visible and outside the image"]
+fn offscreen_emission_survives_camera_tilt() -> Result<()> {
+    let gpu = crate::editor::tests::offscreen_gpu()?;
+    eprintln!("Emitter adapter {:?}", gpu.adapter.get_info());
+    let mut v = Viewport::new_capture(&gpu);
+    v.show_grid = false;
+    v.temporal_aa = false;
+    v.msaa4 = false;
+    v.fov_deg = 35.;
+    let (settings, pose) = key();
+    let disabled = SceneActor::PointLight(LightSettings {
+        intensity: 0.,
+        ..settings
+    });
+    v.set_scene_effects([(&disabled, pose)]);
+    let floor = v.upload(&Mesh {
+        vertices: quad(Vec3::ZERO, Vec3::X, -Vec3::Z, Vec3::splat(0.75)).collect(),
+        ..Default::default()
+    });
+    let bounds = Bounds {
+        centre: Vec3::ZERO,
+        half: Vec3::splat(1.6),
+    };
+    let size = [160, 120];
+    for (outdoor, offset) in [(false, 0.), (true, 1. / 32.)] {
+        v.outdoor = outdoor;
+        let card = ceiling_emitter(0.01, offset)?;
+        let light = v.upload(&card);
+        let actors = [&floor, &light].map(|mesh| Instance {
+            mesh,
+            transform: Mat4::IDENTITY,
+            selected: false,
+        });
+        let input = [primary_input(&card)];
+        let set = Arc::new(bake(&[bounds], &input, &[])?);
+        let old = Arc::new(trace::bake_without_secondary_rays(&[bounds], &input, &[])?);
+        let mut red = Vec::new();
+        for i in 0..5 {
+            let target = Vec3::Y * (0.5 - i as f32 * 0.125);
+            let delta = Vec3::new(0., 0.75, 2.) - target;
+            let camera = OrbitCamera {
+                target,
+                distance: delta.length(),
+                pitch: (delta.y / delta.length()).asin(),
+                yaw: 0.,
+                roll: 0.,
+            };
+            let clip = camera.matrix_for(4. / 3., v.view_config());
+            let source = clip.project_point3(Vec3::new(offset, 1., offset));
+            if i == 0 {
+                assert!(source.y.abs() < 0.95);
+            }
+            if i == 4 {
+                assert!(source.y > 1.05);
+            }
+            let point = clip.project_point3(Vec3::ZERO);
+            assert!(point.y.abs() < 0.95);
+            let row = ((0.5 - point.y * 0.5) * 120.) as usize;
+            if i == 4 {
+                for (label, probes) in [("unbaked", None), ("old grid", Some(old.clone()))] {
+                    v.set_room_lighting(probes);
+                    v.render(size, &camera, &actors);
+                    let mut control = vec![];
+                    v.read_rgba(size, &mut None, &mut control)?;
+                    eprintln!("outdoor={outdoor} {label} offscreen red={}", control[(row*160 + 80)*4]);
+                }
+            }
+            v.set_room_lighting(Some(set.clone()));
+            v.render(size, &camera, &actors);
+            let mut pixels = vec![];
+            v.read_rgba(size, &mut None, &mut pixels)?;
+            red.push(pixels[(row * 160 + 80) * 4]);
+            v.render(size, &camera, &[]); // Prevent reusing the preview as the movie sample.
+            v.render_movie_sample(size, &camera, &actors, None);
+            let mut movie = vec![];
+            v.read_rgba(size, &mut None, &mut movie)?;
+            assert!(pixels == movie);
+        }
+        eprintln!("outdoor={outdoor} fixed floor point red: {red:?}");
+        assert!(
+            *red.iter().min().unwrap() > 50
+                && red.iter().max().unwrap() - red.iter().min().unwrap() <= 1
+        );
+    }
+    Ok(())
+}

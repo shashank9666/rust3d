@@ -529,24 +529,123 @@ mod tests {
         Ok(())
     }
 
+    fn linear(view: &Viewport, size: [u32; 2], scale: usize) -> Result<Vec<Vec3>> {
+        let mut bytes = vec![];
+        view.read_linear_rgba(size, &mut None, &mut bytes)?;
+        let width = size[0] as usize;
+        let mut out = vec![Vec3::ZERO; bytes.len() / (8 * scale * scale)];
+        for (i, pixel) in bytes.chunks_exact(8).enumerate() {
+            let ch = |k: usize| crate::exr::f16_to_f32(u16::from_le_bytes([pixel[k], pixel[k + 1]]));
+            let dst = i / width / scale * (width / scale) + (i % width) / scale;
+            out[dst] += Vec3::new(ch(0), ch(2), ch(4)) / (scale * scale) as f32;
+        }
+        Ok(out)
+    }
+
+    #[test]
+    #[ignore = "native 4x MSAA; requires RUST3D_GLASS_FIXTURES"]
+    fn direct_highlights_in_motion() -> Result<()> {
+        use image::ImageEncoder;
+        let root = std::env::var_os("RUST3D_GLASS_FIXTURES").context("missing fixtures")?;
+        let state =
+            crate::editor::tests::offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;
+        let source = include_str!("shaders/viewport.wgsl");
+        let old = source.replace("const CURVATURE_AA = true;", "const CURVATURE_AA = false;");
+        assert_ne!(old, source);
+        let mut before = Viewport::capture_with_shader(&state, &old);
+        let mut after = Viewport::new_capture(&state);
+        anyhow::ensure!(after.hardware_msaa_supported(), "4x MSAA required");
+        // Custom shader captures skip rough transmission. Match that choice
+        // on both sides to isolate the directional specular footprint.
+        after.glass = Arc::new(Programs {
+            no_frost: true,
+            ..Default::default()
+        });
+        let size = [288, 192];
+        let big = size.map(|n| 4 * n);
+        for (name, outdoor) in [
+            ("TransmissionTest", true),
+            ("TransmissionTest", false),
+            ("FlightHelmet", true),
+        ] {
+            let helmet = name == "FlightHelmet";
+            let mesh = crate::import::load(&Path::new(&root).join(format!("{name}.gltf")))?;
+            let model = after.upload(&mesh);
+            for v in [&mut before, &mut after] {
+                v.outdoor = outdoor;
+                v.temporal_aa = false;
+                v.screen_ambient_occlusion = false;
+                v.show_grid = false;
+            }
+            let mut previous: [Vec<Vec3>; 2] = [vec![], vec![]];
+            let mut spatial = [0f64; 2];
+            let mut motion = [0f64; 2];
+            let mut energy = [0f64; 3];
+            let mut peaks = [0f32; 3];
+            for i in 0..6 {
+                let camera = OrbitCamera {
+                    target: if helmet {
+                        Vec3::new(0., 0.562, 0.12)
+                    } else {
+                        Vec3::new(0.219, 0.235, 0.02)
+                    },
+                    distance: if helmet { 0.28 } else { 0.50 },
+                    yaw: (i as f32 - 3.) * 0.013,
+                    pitch: 0.,
+                    roll: 0.,
+                };
+                before.msaa4 = false;
+                frame(&mut before, &camera, &model, Mat4::IDENTITY, big, false)?;
+                let reference = linear(&before, big, 4)?;
+                for r in &reference {
+                    peaks[2] = peaks[2].max(r.max_element());
+                    energy[2] += f64::from(r.element_sum());
+                }
+                for (k, v) in [&mut before, &mut after].into_iter().enumerate() {
+                    v.msaa4 = true;
+                    let shot = frame(v, &camera, &model, Mat4::IDENTITY, size, false)?;
+                    let mut error = linear(v, size, 1)?;
+                    assert_eq!(error.len(), reference.len());
+                    for (e, r) in error.iter_mut().zip(&reference) {
+                        peaks[k] = peaks[k].max(e.max_element());
+                        energy[k] += f64::from(e.element_sum());
+                        *e -= *r;
+                        spatial[k] += f64::from(e.length_squared());
+                    }
+                    for (e, p) in error.iter().zip(&previous[k]) {
+                        motion[k] += f64::from((*e - *p).length_squared());
+                    }
+                    previous[k] = error;
+                    if k == 1 {
+                        assert!(shot == frame(v, &camera, &model, Mat4::IDENTITY, size, true)?);
+                    }
+                    if let Some(dir) = std::env::var_os("RUST3D_GLASS_OUT") {
+                        let path = Path::new(&dir).join(format!("glint-{name}-{outdoor}-{i}-{k}.png"));
+                        image::codecs::png::PngEncoder::new(std::fs::File::create_new(path)?)
+                            .write_image(&shot, size[0], size[1], image::ExtendedColorType::Rgba8)?;
+                    }
+                }
+            }
+            let n = f64::from(size[0] * size[1] * 3);
+            let rgb = spatial.map(|x| (x / (6. * n)).sqrt());
+            let delta = motion.map(|x| (x / (5. * n)).sqrt());
+            eprintln!("Glints {name} outdoor={outdoor}: RMS {rgb:?}, delta RMS {delta:?}, peaks {peaks:?}, mean {:?}", energy.map(|x| x / (6. * n)));
+            assert!(rgb.iter().chain(&delta).all(|x| x.is_finite()));
+            // Do not pass by simply suppressing illumination. Only demand
+            // a large win on the known under-sampled polished surfaces.
+            if !helmet {
+                assert!(rgb[1] < 0.9 * rgb[0] && delta[1] < 0.9 * delta[0]);
+                assert!((energy[1] / energy[2] - 1.).abs() < 0.05);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "native 4x MSAA; set RUST3D_GLASS_FIXTURES to Adobe TransmissionTest folder"]
     fn glass_mask_motion_against_spatial_reference() -> Result<()> {
         // Compare in scene-linear RGB. The error in consecutive differences
         // discounts legitimate changes caused by camera movement.
-        fn linear(view: &Viewport, size: [u32; 2], scale: usize) -> Result<Vec<Vec3>> {
-            let mut bytes = vec![];
-            view.read_linear_rgba(size, &mut None, &mut bytes)?;
-            let width = size[0] as usize;
-            let mut out = vec![Vec3::ZERO; bytes.len() / (8 * scale * scale)];
-            for (i, pixel) in bytes.chunks_exact(8).enumerate() {
-                let ch = |k: usize| crate::exr::f16_to_f32(u16::from_le_bytes([pixel[k], pixel[k+1]]));
-                let dst = i / width / scale * (width / scale) + (i % width) / scale;
-                out[dst] += Vec3::new(ch(0), ch(2), ch(4)) / (scale * scale) as f32;
-            }
-            Ok(out)
-        }
-
         let root = std::env::var_os("RUST3D_GLASS_FIXTURES").context("missing fixtures")?;
         let state = crate::editor::tests::offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;
         eprintln!("Glass mask: {:?}", state.adapter.get_info());

@@ -117,3 +117,21 @@ a standard rotated grid. Transparent blends without a cutoff, 1×, TAA,
 and the single-sample diagnostic views do not gain extra mask samples.
 See [Epic’s forward shading guide](https://dev.epicgames.com/documentation/en-us/unreal-engine/forward-shading-renderer-in-unreal-engine)
 for the masked-material use case. Rust3D uses an explicit coverage mask.
+
+### Highlights on curved surfaces
+
+In Lit view and movie renders, smooth mesh normals that vary within
+a pixel now broaden narrow direct-light highlights. This works at 1×
+as well as 4× MSAA. It is automatic: no change to stored roughness,
+imported maps, environment filtering, reflection probes or exposure.
+A subpixel highlight can look slightly wider and less intermittent.
+
+The textured shader estimates angular variance from the squared screen
+derivatives of the normalized mesh normal, summed and divided by 12
+(the variance of a unit-width box), capped at 0.02. It adds that estimate
+to GGX alpha squared for the direct base and clearcoat lobes only.
+The existing normal-map filter remains separate. No additional textures,
+history buffers, passes or per-light loops. This is an isotropic estimate:
+it can over-soften narrow ridges. It cannot fix a highlight breaking up
+across unrelated triangles with flat normals, or aliasing in reflections.
+See [Epic’s discussion of MSAA and specular aliasing](https://dev.epicgames.com/documentation/en-us/unreal-engine/forward-shading-renderer-in-unreal-engine).

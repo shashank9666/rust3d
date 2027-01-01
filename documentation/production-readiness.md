@@ -2292,3 +2292,43 @@ Windows and P1000 untested.
 Use the same two glTF fixtures and environment variables as above:
 
     cargo test --locked -- --ignored --nocapture --test-threads=2 glass_mask_motion_against transmission_ msaa_mask_tracks glass_shell_ rough_glass_ warm_movie_preserves_pixels_and_fresh_histories emissive_ao_and_sorted_translucency_reach_the_gpu
+
+### RN-05: direct highlights in motion | 2027-01-01
+
+- [x] Reduce direct specular aliasing on curved textured geometry. No
+  whole-image blur, exposure adjustment, or edits to the fixtures.
+  See [scope and cost](material-texture-filtering.md#highlights-on-curved-surfaces).
+- [ ] Isolate the remaining 4× vs 1× discrepancy at curved silhouettes.
+  Test moving reflections separately. Windows / P1000 performance pending.
+
+Linux llvmpipe Vulkan, Mesa 25.0.7. With the same glTF assets and
+RUST3D_GLASS_FIXTURES as above, use an empty optional RUST3D_GLASS_OUT:
+
+    cargo test --locked -- --ignored --nocapture --test-threads=2 direct_highlights_in_motion glass_mask_motion_against
+    cargo test --locked -- --ignored --nocapture --test-threads=2 clearcoat_wraps_the_base environment_multiscatter_white_furnace transmission_thin_pane_linear_energy rough_glass_import_motion_matches_movie warm_movie_preserves_pixels_and_fresh_histories
+
+The first check compares the direct-light filter off/on with a **fixed**
+unfiltered 1152×768 reference, averaged in linear RGB to 288×192. Six
+camera positions per case; no TAA, screen AO or frost on either side
+(custom shader controls bypass frost). Both candidates use 4× MSAA.
+Motion RMS is the error of consecutive frame differences, not the
+amount of motion. These are whole-frame linear errors, not perceptual
+scores, timing results or offline lighting ground truth.
+
+| Asset / lighting | RGB RMS before → after | Motion RMS before → after | Peak channel before → after / reference |
+| --- | --- | --- | --- |
+| TransmissionTest outdoors | 1.23776 → 0.25515 | 1.35518 → 0.26624 | 803 → 171.63 / 139.95 |
+| TransmissionTest studio | 0.30446 → 0.06208 | 0.38674 → 0.06317 | 152.50 → 40.34 / 31.85 |
+| FlightHelmet outdoors | 0.05372 → 0.05060 | 0.05954 → 0.05242 | 9.25 → 8.33 / 7.76 |
+
+Mean linear RGB over each sequence changed less than 0.3% relative to
+its baseline. Only 1.30%, 0.55% and 0.74% of SDR pixel-frames respectively
+changed by at least three levels in any channel. Large HDR improvements
+are localized. All 18 candidate frames matched the movie path in SDR.
+
+The separate standard masked-glass test keeps frosting on and uses the
+updated renderer for its high-resolution reference. Outdoors, whole-frame
+RMS still slightly favors 1× (0.21053 vs 0.21969), even as the blue
+interior motion MAE favors MSAA (0.00224 vs 0.00118). The gap isn't closed.
+463 standard tests and seven targeted native checks passed, including
+the furnace, clearcoat, warm movie and both rough-glass fixtures.

@@ -1726,6 +1726,24 @@ fn mesh_textured_impl(in: Projected, facing: bool) -> vec4<f32> {
     return shade_textured(in, facing, rgba);
 }
 
+// Direct-light GGX is evaluated only once per pixel even at 4x MSAA.
+// Estimate subpixel variation of the interpolated mesh normal, not the
+// material map (its missing variance is handled separately). The two
+// axes of a unit square each have variance 1/12. Bound grazing slivers.
+const CURVATURE_AA = true;
+fn curvature_variance(n: vec3f) -> f32 {
+    if !CURVATURE_AA { return 0.; }
+    let dx = dpdx(n);
+    let dy = dpdy(n);
+    return min(0.02, (dot(dx, dx) + dot(dy, dy)) / 12.);
+}
+
+fn direct_roughness(rough: f32, variance: f32) -> f32 {
+    if variance <= 1e-10 { return rough; }
+    let r = max(rough, 0.07);
+    return sqrt(sqrt(min(1., r*r*r*r + variance)));
+}
+
 fn shade_textured(in: Projected, facing: bool, rgba: vec4f) -> vec4<f32> {
     // Directional depth taps follow the actual triangle, never the normal map.
     let receiver_plane = cross(dpdx(in.world), dpdy(in.world));
@@ -1736,6 +1754,7 @@ fn shade_textured(in: Projected, facing: bool, rgba: vec4f) -> vec4<f32> {
     var mr = vec4<f32>(1.0);
     if quality < 1.5 || mode >= 6u { mr = textureSample(mr_map, mr_sampler, in.uv_mr); }
     let geometry_normal = in.normal / max(length(in.normal), 1e-6) * select(-1.0, 1.0, facing);
+    let curvature = curvature_variance(geometry_normal);
     var surface = vec4<f32>(geometry_normal, 0.0);
     if quality < 0.5 || mode == 3u || mode == 5u || mode == 11u { surface = mapped_normal(in, geometry_normal); }
     let n = surface.xyz;
@@ -1777,8 +1796,9 @@ fn shade_textured(in: Projected, facing: bool, rgba: vec4f) -> vec4<f32> {
         let f0 = mix(vec3<f32>(0.04), reflectance_color, metal);
         let analytic_sky=analytic_base_specular(reflection,rough,f0,dot(n,view_dir));
         let weight = coat_weight(geometry_normal, view_dir, material.clearcoat.x);
-        let direct = authored_direct_pbr(reflectance_color * (1. - transmission), f0, metal, rough, n, geometry_normal, view_dir, in.world, receiver_plane,
-            vec2<f32>(weight, material.clearcoat.y));
+        let direct = authored_direct_pbr(reflectance_color * (1. - transmission), f0, metal,
+            direct_roughness(rough, curvature), n, geometry_normal, view_dir, in.world, receiver_plane,
+            vec2<f32>(weight, direct_roughness(material.clearcoat.y, curvature)));
         var ambient_visibility = 1.0;
         let plane_n = contact_plane_normal(geometry_normal, receiver_plane);
         if material.flags.z <= 0.5 { ambient_visibility = screen_ambient_visibility(in.world, plane_n); }
@@ -1809,11 +1829,12 @@ fn shade_textured(in: Projected, facing: bool, rgba: vec4f) -> vec4<f32> {
     let nv = max(dot(n, v), 1e-4);
     let nh = max(dot(n, h), 0.0);
     let vh = max(dot(v, h), 0.0);
-    let a = rough * rough;
+    let filtered = direct_roughness(rough, curvature);
+    let a = filtered * filtered;
     let a2 = a * a;
     let den = nh * nh * (a2 - 1.0) + 1.0;
     let distribution = a2 / (3.14159 * den * den);
-    let k = (rough + 1.0) * (rough + 1.0) * 0.125;
+    let k = (filtered + 1.0) * (filtered + 1.0) * 0.125;
     let vis = (nl / (nl * (1.0 - k) + k)) * (nv / (nv * (1.0 - k) + k));
     let f0 = mix(vec3<f32>(0.04), base, metal);
     let fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - vh, 5.0);
@@ -1825,7 +1846,7 @@ fn shade_textured(in: Projected, facing: bool, rgba: vec4f) -> vec4<f32> {
     var shaded = (ambient + base * (1. - transmission * (1. - metal)) * storm_fill(n)) * ao * ambient_visibility + (diffuse + specular) * nl * 1.55 + glow;
     if material.clearcoat.x > 0.0 {
         let weight = coat_weight(geometry_normal, v, material.clearcoat.x);
-        let highlight = coat_brdf_pi(geometry_normal, v, l, material.clearcoat.y) *
+        let highlight = coat_brdf_pi(geometry_normal, v, l, direct_roughness(material.clearcoat.y, curvature)) *
             max(dot(geometry_normal, l), 0.0) * (1.55 / 3.14159);
         shaded = mix(shaded, vec3<f32>(highlight), weight);
     }

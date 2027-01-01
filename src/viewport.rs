@@ -7383,7 +7383,7 @@ mod tests {
         mesh.materials[0].metallic = 1.0;
         mesh.materials[0].roughness = 0.24;
         let template = crate::import::load(&asset).unwrap().materials[0].base_color_texture.clone().unwrap();
-        let render_normal = |v: &mut Viewport, mesh: &mut Mesh, varied: bool, scale: f32, angle: f32| {
+        let render_normal = |v: &mut Viewport, mesh: &mut Mesh, varied: bool, scale: f32, angle: Option<f32>| {
             let pixels = (0..512 * 512).flat_map(|i| {
                 if !varied { [128, 128, 255, 255] }
                 else { [if i % 2 == 0 { 51 } else { 204 }, 128, 230, 255] }
@@ -7398,16 +7398,31 @@ mod tests {
             });
             let gpu = v.upload(mesh);
             let actor = SceneActor::DirectionalLight(light);
-            v.set_scene_effects([(&actor, Mat4::from_rotation_y(angle.to_radians()))]);
-            v.render(size, &camera, &[Instance { mesh: &gpu, transform: Mat4::IDENTITY, selected: false }]);
+            let transform = if let Some(degrees) = angle {
+                v.set_scene_effects([(&actor, Mat4::from_rotation_y(degrees.to_radians()))]);
+                Mat4::IDENTITY
+            } else {
+                // With no placed lights, align the panel with the half-vector
+                // of the default key and the centre-pixel camera ray.
+                v.set_scene_effects([]);
+                let key = Vec3::new(0.50, 0.90, 0.65).normalize();
+                Mat4::from_quat(glam::Quat::from_rotation_arc(Vec3::Z, (Vec3::Z + key).normalize()))
+            };
+            v.render(size, &camera, &[Instance { mesh: &gpu, transform, selected: false }]);
             read(v)[0]
         };
-        let peak = [false, true].map(|varied| render_normal(&mut viewport, &mut mesh, varied, 1.0, 0.));
-        let shoulder = [false, true].map(|varied| render_normal(&mut viewport, &mut mesh, varied, 1.0, 42.));
-        let disabled = [false, true].map(|varied| render_normal(&mut viewport, &mut mesh, varied, 0.0, 0.));
+        let peak = [false, true].map(|varied| render_normal(&mut viewport, &mut mesh, varied, 1.0, Some(0.)));
+        let shoulder = [false, true].map(|varied| render_normal(&mut viewport, &mut mesh, varied, 1.0, Some(42.)));
+        let disabled = [false, true].map(|varied| render_normal(&mut viewport, &mut mesh, varied, 0.0, Some(0.)));
         eprintln!("Normal variance linear HDR red: peak {peak:?}, shoulder {shoulder:?}, disabled {disabled:?}");
         assert!(peak[1] < peak[0] * 0.5 && shoulder[1] > shoulder[0] * 2.0);
         assert_eq!(disabled[0], disabled[1]);
+
+        let default_peak = [false, true].map(|varied| render_normal(&mut viewport, &mut mesh, varied, 1., None));
+        let default_off = [false, true].map(|varied| render_normal(&mut viewport, &mut mesh, varied, 0., None));
+        eprintln!("Default light linear HDR red: peak {default_peak:?}, disabled {default_off:?}");
+        assert!(default_peak[0] > 1. && default_peak[1] < default_peak[0] * 0.5);
+        assert_eq!(default_off[0], default_off[1]);
     }
 
 
@@ -7448,6 +7463,7 @@ mod tests {
         let light_pose = Mat4::from_rotation_y(27.0f32.to_radians())
             * Mat4::from_rotation_x(-13.0f32.to_radians());
         let size = [384, 384];
+        let default_light = std::env::var_os("RUST3D_PBR_DEFAULT_LIGHT").is_some();
         let output = std::env::var_os("RUST3D_PBR_AB_OUTPUT").map(std::path::PathBuf::from);
         let mut captured = Vec::new();
         for (label, source) in [("before", control.as_str()), ("after", shader)] {
@@ -7462,7 +7478,11 @@ mod tests {
                 let camera = OrbitCamera { target: center,
                     distance: extent * if near { 2.1 } else { 5.5 },
                     yaw: 0.13 + i.min(7) as f32 * 0.006, pitch: 0.09, roll: 0. };
-                view.set_scene_effects([(&light, light_pose)]);
+                if default_light {
+                    view.set_scene_effects([]);
+                } else {
+                    view.set_scene_effects([(&light, light_pose)]);
+                }
                 view.render(size, &camera, &[Instance { mesh: &gpu, transform: Mat4::IDENTITY, selected: false }]);
                 let mut rgba = Vec::new();
                 view.read_rgba(size, &mut staging, &mut rgba)?;
@@ -7478,7 +7498,13 @@ mod tests {
             captured.push(frames);
         }
         let (before, after) = (&captured[0], &captured[1]);
-        let offsets: Vec<usize> = (167..217).flat_map(|y| (167..217).map(move |x| (y*384+x)*4)).collect();
+        // The default-light check covers arbitrary models, whose centre can
+        // be empty. Keep the original authored-light crop for its fixture.
+        let offsets: Vec<usize> = if default_light {
+            (0..384*384*4).step_by(4).collect()
+        } else {
+            (167..217).flat_map(|y| (167..217).map(move |x| (y*384+x)*4)).collect()
+        };
         let rms = |frames: &[Vec<u8>]| {
             let mut total = 0.0;
             let mut count = 0;
@@ -7499,9 +7525,11 @@ mod tests {
             }).sum::<f64>() / (offsets.len() * 3) as f64
         };
         let (old_rms, new_rms) = (rms(before), rms(after));
-        eprintln!("Eight-frame center temporal RMS: {old_rms:.4} -> {new_rms:.4}; encoded RGB center mean difference {:.4} mid, {:.4} close",
+        let region = if default_light { "default full frame" } else { "authored center" };
+        eprintln!("Eight-frame {region} temporal RMS: {old_rms:.5} -> {new_rms:.5}; encoded RGB mean difference {:.5} mid, {:.5} close",
             delta(3), delta(8));
-        ensure!(delta(3) > 0.01 && delta(8) > 0.01, "Imported material did not exercise filtering");
+        let min_change = if default_light { 0. } else { 0.01 };
+        ensure!(delta(3) > min_change && delta(8) > min_change, "Imported material did not exercise filtering");
         ensure!(new_rms <= old_rms * 1.01, "Temporal variation increased on the real material");
         Ok(())
     }
@@ -10585,6 +10613,26 @@ mod tests {
         let changes=flat.chunks_exact(4).zip(angled.chunks_exact(4)).filter(|(a,b)| a[0].abs_diff(b[0])>12).count();
         eprintln!("SSR mapped normal changes {changes} pixels");
         assert!(changes>200,"normal map did not redirect the ray");
+        // Two unresolved opposing normals average to an upright direction
+        // but their effective roughness (>0.4) excludes mirror-like SSR.
+        let mut ridges = floor_data.clone();
+        let texels = [51, 128, 230, 255, 204, 128, 230, 255].repeat(512);
+        ridges.materials[0].normal_texture = Some(crate::mesh::TextureMap {
+            min_linear: true, mag_linear: true, mip_linear: Some(true),
+            ..map("subpixel ridges", 1024, texels)
+        });
+        let ridged = view.upload(&ridges);
+        ridges.materials[0].normal_scale = 0.;
+        let smooth = view.upload(&ridges);
+        for samples in [1, 4] {
+            let off = read(&mut view, &ridged, 0., 0.4, samples)?;
+            let filtered = read(&mut view, &ridged, 1., 0.4, samples)?;
+            let bypass = read(&mut view, &smooth, 1., 0.4, samples)?;
+            let hits = |frame: &[u8]| frame.chunks_exact(4).zip(off.chunks_exact(4))
+                .filter(|(a, b)| a[0] > b[0].saturating_add(12)).count();
+            eprintln!("SSR at {samples} sample(s): zero scale {}, filtered {}", hits(&bypass), hits(&filtered));
+            assert!(hits(&bypass) > 200 && hits(&filtered) == 0);
+        }
         let mut metal_data=floor_data.clone();
         for vertex in &mut metal_data.vertices {vertex.color=[0.35;3];}
         let dielectric=view.upload(&metal_data);

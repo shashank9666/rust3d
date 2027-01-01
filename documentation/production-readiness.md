@@ -2623,3 +2623,66 @@ defaults, and a VSync toggle in a temporary profile. Native checks cover
 grayscale contrast, flat areas, LUT switching and two-view synchronization.
 Verify physical display pacing, narrow Windows layouts and animated detail
 on the target workstation before closing these checklist entries.
+
+### RN-05 / RN-11 · Glossy detail without placed lights
+
+In a scene without a light rig, the default key treated an averaged normal
+as a perfectly smooth surface. Small opposing slopes could therefore make
+a mirror-like highlight at a distance. The material shader now applies
+the existing normal-map variance after wetness in both lighting paths.
+The screen-space reflection (SSR) pass uses the same effective roughness
+before deciding whether a pixel can receive reflections. No new texture
+fetch, pass, project setting or change to the stored material. Mesh
+curvature filtering remains separate and the coat still uses its own
+normal. Workflow reference: [Epic’s forward renderer, Normal to Roughness](https://dev.epicgames.com/documentation/en-us/unreal-engine/forward-shading-renderer-in-unreal-engine).
+
+On the cloud CPU Vulkan adapter (Mesa 25.0.7 llvmpipe), the controlled
+65×65 metal panel's unresolved normal ridges returned **21.6875 → 1.5127**
+in the central linear HDR red channel. The flat panel stayed at 21.8906;
+zero normal strength stayed at 22.2344. The authored lamp retained its
+28.46875 / 1.09570 flat / ridged readings and passed 72 analytical cases.
+The 160×96 reflection test at a roughness cutoff of 0.4 found 1,005
+bright reflected pixels on the ridges before the fix and zero afterward.
+The four-sample shutter also gave zero; disabling the normal map restored
+1,001 / 1,057 pixels for one / four samples. These are controlled cases,
+not estimates for arbitrary scenes.
+
+I rejected an unbounded transfer of the authored-light filter to the
+fixed key: DamagedHelmet motion RMS increased from 2.20040 to 2.29395.
+The fallback now caps added GGX width at half the estimated lost
+normal variance after the dead zone and scale. This limits highlight
+broadening for small changes on near-flat surfaces.
+
+Full-frame RMS of encoded RGB temporal second differences over eight
+384×384 camera positions at −0.5 EV, default light, same source mesh,
+camera and textures. The comparison build disables the normal spread
+term only; the ninth closer pose is excluded from motion statistics.
+The measure includes real camera motion and is not a perceptual score.
+
+| GLB | Before | After |
+| --- | ---: | ---: |
+| DamagedHelmet | 2.20040 | 2.19867 |
+| WaterBottle | 0.57565 | 0.57565 |
+| PlaysetLightTest | 2.40435 | 2.40437 |
+
+The three real GLBs showed little overall change, including a slight
+increase on Playset. No broad motion-quality gain is established. A fourth
+fixture, ABeautifulGame (1,499,072 instanced triangles after expansion),
+failed the existing 1,000,000-triangle import guard before rendering; no
+geometry was trimmed or limit raised. RN-05 and RN-11 remain open for
+wider moving-scene and reflection checks. Windows/P1000 untested.
+
+Reproduce with the external [Khronos sample assets](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models).
+Use each asset's `glTF-Binary` version. The models are not part of Rust3D.
+
+- DamagedHelmet: theblueturtle_ (CC BY-NC 4.0), ctxwing (CC BY 4.0); SHA-256 `a1e3b04de97b11de564ce6e53b95f02954a297f0008183ac63a4f5974f6b32d8`.
+- PlaysetLightTest: Inter IKEA Systems B.V. (CC BY-NC-SA 4.0); SHA-256 `69bce5a89553139d0cb804213929009689178e977ec3839f7bf08d235d612371`.
+- WaterBottle: Microsoft, public domain (CC0), SHA-256 `b337e526fd6a162013c2984aeec163f5fbb4f717252724dfc3f3458bd51df94b`.
+
+```sh
+cargo test --locked -- --ignored --nocapture authored_light_ggx_matches_linear_hdr_reference screen_space_reflections_match_camera_projection
+for name in DamagedHelmet PlaysetLightTest WaterBottle; do
+  RUST3D_PBR_DEFAULT_LIGHT=1 RUST3D_PBR_ASSET="$ASSETS/$name.glb" \
+    cargo test --locked imported_material_normal_filter_ab -- --ignored --nocapture
+done
+```

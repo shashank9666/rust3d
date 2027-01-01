@@ -1811,6 +1811,20 @@ fn direct_roughness(rough: f32, variance: f32) -> f32 {
     return sqrt(sqrt(min(1., r*r*r*r + variance)));
 }
 
+// Filtering a normal map loses slope detail regardless of where the
+// light came from. Apply that variance once, after wetness, to both the
+// lit base layer and the SSR receiver. Geometry curvature is direct-only.
+fn base_roughness(dry: f32, wet: f32, normal_variance: f32, authored: bool) -> f32 {
+    let rough = mix(dry, min(dry, 0.18), wet * 0.72);
+    if normal_variance <= 0.0 { return rough; }
+    let alpha = rough * rough;
+    let broadened = sqrt(min(1.0, alpha * alpha + normal_variance));
+    // The editor's fixed key has no environment lobe. Bound the increase
+    // in GGX width by the lost variance per axis so a small rounding
+    // change in a near-flat mip cannot suddenly light the whole shoulder.
+    return sqrt(select(min(broadened, alpha + 2.0 * normal_variance), broadened, authored));
+}
+
 fn shade_textured(in: Projected, facing: bool, rgba: vec4f) -> vec4<f32> {
     // Directional depth taps follow the actual triangle, never the normal map.
     let receiver_plane = cross(dpdx(in.world), dpdy(in.world));
@@ -1852,10 +1866,9 @@ fn shade_textured(in: Projected, facing: bool, rgba: vec4f) -> vec4<f32> {
         return surface_output(in, base * (1. - transmission * (1. - metal)) * light + glow, rgba.a, through);
     }
     let rough_dry = clamp(material.params.y * mr.g, 0.07, 1.0);
-    let rough = mix(rough_dry, min(rough_dry, 0.18), wet * 0.72);
-    if has_authored_lighting(in.world) {
-        // Filter in GGX alpha-squared space (alpha = perceptual roughnessÂ²).
-        let rough = select(rough, sqrt(sqrt(min(1.0, rough * rough * rough * rough + surface.w))), surface.w > 0.0);
+    let authored = has_authored_lighting(in.world);
+    let rough = base_roughness(rough_dry, wet, surface.w, authored);
+    if authored {
         let displacement = camera.eye.xyz - in.world;
         let view_dir = displacement * inverseSqrt(max(dot(displacement, displacement), 1e-8));
         let reflectance_color = clamp(base, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -2126,10 +2139,7 @@ fn ssr_surface_impl(in: Projected, facing: bool) -> SsrSurface {
     let base = seasonal_leaf_albedo(rgba.rgb*in.color,material.flags.x >= 0.,gn.y)*mix(1.,0.72,wet);
     let metal=clamp(material.params.x*mr.b,0.,1.);
     let dry=clamp(material.params.y*mr.g,0.07,1.);
-    var rough=mix(dry,min(dry,0.18),wet*0.72);
-    if has_authored_lighting(in.world) {
-        rough=select(rough,sqrt(sqrt(min(1.,rough*rough*rough*rough+surface.w))),surface.w>0.);
-    }
+    let rough = base_roughness(dry, wet, surface.w, has_authored_lighting(in.world));
     // Skip expensive room/HDRI reconstruction on receivers already excluded
     // by the authored threshold. ray_y.w was previously unused.
     var ao=1.;

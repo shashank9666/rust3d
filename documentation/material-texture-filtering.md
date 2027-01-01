@@ -135,3 +135,23 @@ history buffers, passes or per-light loops. This is an isotropic estimate:
 it can over-soften narrow ridges. It cannot fix a highlight breaking up
 across unrelated triangles with flat normals, or aliasing in reflections.
 See [Epic’s discussion of MSAA and specular aliasing](https://dev.epicgames.com/documentation/en-us/unreal-engine/forward-shading-renderer-in-unreal-engine).
+
+### 4× MSAA on curved highlights
+
+Select **4× Hardware MSAA** for the viewport or separately for movie
+export. In Lit mode the textured pass now also estimates the narrow
+part of a direct highlight at covered sample positions, including on
+the clearcoat lobe. It uses the same rotated four-point grid as masked
+glass. The fragment's incoming raster coverage and the material's cutout
+mask must both accept a sample for it to contribute.
+
+This is not full per-sample shading. Only the GGX normal distribution
+term is split. It estimates subpixel normal offsets from the existing
+geometric derivatives and keeps a quarter of the full-pixel angular
+variance per tap. The four-tap mean and the full-pixel estimate have
+equal weight near narrow peaks. The centre alone is used for flat
+surfaces, broad lobes and extreme derivatives. No additional passes,
+texture fetches, light loops, shadow lookups or render targets. Extra
+shader arithmetic and branch divergence can cost GPU time. Test on the
+target hardware. Reflected environments, normal-map detail and
+occlusion within a triangle are not integrated per sample.

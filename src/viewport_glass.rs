@@ -545,12 +545,29 @@ mod tests {
     #[test]
     #[ignore = "native 4x MSAA; requires RUST3D_GLASS_FIXTURES"]
     fn direct_highlights_in_motion() -> Result<()> {
+        check_highlights(false)
+    }
+
+    #[test]
+    #[ignore = "native 4x MSAA; requires RUST3D_GLASS_FIXTURES"]
+    fn multisample_highlights_in_motion() -> Result<()> {
+        check_highlights(true)
+    }
+
+    fn check_highlights(isolate_msaa: bool) -> Result<()> {
         use image::ImageEncoder;
         let root = std::env::var_os("RUST3D_GLASS_FIXTURES").context("missing fixtures")?;
         let state =
             crate::editor::tests::offscreen_gpu_preferred(wgpu::PowerPreference::HighPerformance)?;
         let source = include_str!("shaders/viewport.wgsl");
-        let old = source.replace("const CURVATURE_AA = true;", "const CURVATURE_AA = false;");
+        // A 1× reference never uses the multi-sample path. Keep curvature
+        // filtering active on the baseline and reference when isolating it.
+        let old = if isolate_msaa {
+            source.replace("const SAMPLE_GLINTS = true;", "const SAMPLE_GLINTS = false;")
+        } else {
+            source.replace("const CURVATURE_AA = true;", "const CURVATURE_AA = false;")
+        };
+        let tag = if isolate_msaa { "msaa" } else { "glint" };
         assert_ne!(old, source);
         let mut before = Viewport::capture_with_shader(&state, &old);
         let mut after = Viewport::new_capture(&state);
@@ -620,7 +637,7 @@ mod tests {
                         assert!(shot == frame(v, &camera, &model, Mat4::IDENTITY, size, true)?);
                     }
                     if let Some(dir) = std::env::var_os("RUST3D_GLASS_OUT") {
-                        let path = Path::new(&dir).join(format!("glint-{name}-{outdoor}-{i}-{k}.png"));
+                        let path = Path::new(&dir).join(format!("{tag}-{name}-{outdoor}-{i}-{k}.png"));
                         image::codecs::png::PngEncoder::new(std::fs::File::create_new(path)?)
                             .write_image(&shot, size[0], size[1], image::ExtendedColorType::Rgba8)?;
                     }
@@ -629,7 +646,7 @@ mod tests {
             let n = f64::from(size[0] * size[1] * 3);
             let rgb = spatial.map(|x| (x / (6. * n)).sqrt());
             let delta = motion.map(|x| (x / (5. * n)).sqrt());
-            eprintln!("Glints {name} outdoor={outdoor}: RMS {rgb:?}, delta RMS {delta:?}, peaks {peaks:?}, mean {:?}", energy.map(|x| x / (6. * n)));
+            eprintln!("{tag} {name} outdoor={outdoor}: RMS {rgb:?}, delta RMS {delta:?}, peaks {peaks:?}, mean {:?}", energy.map(|x| x / (6. * n)));
             assert!(rgb.iter().chain(&delta).all(|x| x.is_finite()));
             // Do not pass by simply suppressing illumination. Only demand
             // a large win on the known under-sampled polished surfaces.
@@ -727,6 +744,9 @@ mod tests {
             let change = mask_delta.map(|x| x / (5. * count));
             eprintln!("Blue interior, [1x, MSAA4] MAE {mae:?}, delta MAE {change:?}");
             assert!(rgb.iter().chain(&delta).all(|x| x.is_finite()));
+            // Also guard the whole frame. Previously the interior passed
+            // while bright outdoor reflections were less stable at 4×.
+            assert!(rgb[1] < rgb[0] && delta[1] < delta[0]);
             assert!(mae[1] < mae[0] && change[1] < change[0]);
         }
         Ok(())

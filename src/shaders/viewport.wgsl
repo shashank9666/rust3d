@@ -695,6 +695,40 @@ fn light_visibility(i: u32, world: vec3<f32>, normal: vec3<f32>, cosine: f32, re
     return visibility;
 }
 
+// Only the 4x textured entry sets these. Fragment-private storage keeps
+// the single-sample and terrain paths on their original distribution.
+const SAMPLE_GLINTS = true;
+var<private> glint_mask: u32;
+var<private> glint_dx: vec3f;
+var<private> glint_dy: vec3f;
+var<private> glint_variance: f32;
+
+fn glint_distribution(n: vec3f, h: vec3f, nh: f32, a2: f32, centre: f32) -> f32 {
+    // Keep broad lobes and flat surfaces cheap. Split only D, not the
+    // lighting loop, shadow lookup, texture sampling or visibility term.
+    let v = glint_variance;
+    if glint_mask == 0u || v < 1e-9 || a2 >= 8. * v || nh < 0.9 { return centre; }
+    // Same 4x sample order as msaa_base. Linearized geometric variation
+    // around the shaded normal. Use sin² via cross to resolve narrow peaks.
+    let a = (glint_dx + 3. * glint_dy) * 0.125;
+    let b = (3. * glint_dx - glint_dy) * 0.125;
+    let c = cross(n, h);
+    let u = cross(a, h);
+    let w = cross(b, h);
+    let s = clamp(vec4f(dot(c-u,c-u), dot(c+w,c+w), dot(c-w,c-w), dot(c+u,c+u)),
+                  vec4f(0.), vec4f(1.));
+    // The centre estimate already includes the full pixel's variance.
+    // Each subcell has half its width and a quarter of that variance.
+    let sub = max(a2 - 0.75 * v, 0.07 * 0.07 * 0.07 * 0.07);
+    let den = s * (1. - sub) + sub;
+    let weights = select(vec4f(0.), vec4f(1.), (vec4u(glint_mask) & vec4u(1u,2u,4u,8u)) != vec4u(0u));
+    let mean = dot(weights, vec4f(sub) / (den * den)) / f32(countOneBits(glint_mask));
+    let blend = smoothstep(0.9, 0.98, nh) * (1. - smoothstep(4., 8., a2 / v));
+    // Retain half the full-pixel estimate: the rotated grid alone can
+    // miss a narrow peak between samples. Fade before the derivative cap.
+    return mix(centre, mean, 0.5 * blend * (1. - smoothstep(0.01, 0.02, v)));
+}
+
 // Single-scatter GGX with height-correlated Smith visibility. Visibility
 // already includes 1/(4 NoL NoV); do not divide the lobe by that again.
 fn direct_brdf(base: vec3<f32>, f0: vec3<f32>, metal: f32, rough: f32,
@@ -706,7 +740,7 @@ fn direct_brdf(base: vec3<f32>, f0: vec3<f32>, metal: f32, rough: f32,
     let vh = clamp(dot(v, h), 0.0, 1.0);
     let a2 = rough * rough * rough * rough;
     let spread = max(1.0 - nh * nh, 0.0) + nh * nh * a2;
-    let d_pi = a2 / (spread * spread);
+    let d_pi = glint_distribution(n, h, nh, a2, a2 / (spread * spread));
     let gv = nl * sqrt(nv * nv * (1.0 - a2) + a2);
     let gl = nv * sqrt(nl * nl * (1.0 - a2) + a2);
     let visibility = 0.5 / max(gv + gl, 1e-6);
@@ -736,7 +770,7 @@ fn coat_brdf_pi(geom: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rough: f32) -> f32 
     let r = max(rough, 0.07);
     let a2 = r * r * r * r;
     let spread = max(1.0 - nh * nh, 0.0) + nh * nh * a2;
-    let d_pi = a2 / (spread * spread);
+    let d_pi = glint_distribution(geom, h, nh, a2, a2 / (spread * spread));
     let gv = nl * sqrt(nv * nv * (1.0 - a2) + a2);
     let gl = nv * sqrt(nl * nl * (1.0 - a2) + a2);
     return d_pi * 0.5 / max(gv + gl, 1e-6);
@@ -1735,7 +1769,13 @@ fn curvature_variance(n: vec3f) -> f32 {
     if !CURVATURE_AA { return 0.; }
     let dx = dpdx(n);
     let dy = dpdy(n);
-    return min(0.02, (dot(dx, dx) + dot(dy, dy)) / 12.);
+    let variance = (dot(dx, dx) + dot(dy, dy)) / 12.;
+    if glint_mask != 0u && variance < 0.02 {
+        glint_dx = dx;
+        glint_dy = dy;
+        glint_variance = variance;
+    }
+    return min(0.02, variance);
 }
 
 fn direct_roughness(rough: f32, variance: f32) -> f32 {
@@ -1833,7 +1873,10 @@ fn shade_textured(in: Projected, facing: bool, rgba: vec4f) -> vec4<f32> {
     let a = filtered * filtered;
     let a2 = a * a;
     let den = nh * nh * (a2 - 1.0) + 1.0;
-    let distribution = a2 / (3.14159 * den * den);
+    var distribution = a2 / (3.14159 * den * den);
+    if glint_mask != 0u {
+        distribution = glint_distribution(n, h, nh, a2, a2 / (den * den)) / 3.14159;
+    }
     let k = (filtered + 1.0) * (filtered + 1.0) * 0.125;
     let vis = (nl / (nl * (1.0 - k) + k)) * (nv / (nv * (1.0 - k) + k));
     let f0 = mix(vec3<f32>(0.04), base, metal);
@@ -2509,8 +2552,10 @@ fn msaa_glass_filter(in: Projected) -> MaskedBeauty {
 }
 
 @fragment
-fn msaa_textured(in: Projected, @builtin(front_facing) facing: bool) -> MaskedBeauty {
+fn msaa_textured(in: Projected, @builtin(front_facing) facing: bool,
+                 @builtin(sample_mask) raster: u32) -> MaskedBeauty {
     let base = msaa_base(in.uv_base);
+    if SAMPLE_GLINTS { glint_mask = raster & base.coverage & 15u; }
     return MaskedBeauty(shade_textured(in, facing, base.color), base.coverage);
 }
 

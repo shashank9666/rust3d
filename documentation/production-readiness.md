@@ -2332,3 +2332,47 @@ RMS still slightly favors 1× (0.21053 vs 0.21969), even as the blue
 interior motion MAE favors MSAA (0.00224 vs 0.00118). The gap isn't closed.
 463 standard tests and seven targeted native checks passed, including
 the furnace, clearcoat, warm movie and both rough-glass fixtures.
+
+### RN-05: resolve the outdoor 4× highlight regression | 2027-01-01
+
+- [x] Weight narrow direct highlight samples by raster and material
+  coverage on curved textured surfaces. Guard both the full frame
+  and the interior cutout against 1×. No change to camera settings,
+  assets, exposure, probe filtering or the 1× sample count.
+- [ ] Check moving reflected detail and glossy normal maps in wider
+  environments. Validate P1000 frame times before drawing performance
+  conclusions. See [filter limits](material-texture-filtering.md#4-msaa-on-curved-highlights).
+
+Same models, camera path, software Vulkan backend, resolution and
+fixture variables as the direct-highlight test above. The added
+multisample_highlights_in_motion comparison keeps curvature filtering
+enabled for **both** 4× candidates and the fixed 1152×768 1× reference.
+It toggles only the new distribution estimate. No frost for this
+isolation test. Six views per case; lower linear RMS is better.
+
+| Asset / lighting | RGB RMS before → after | Motion RMS before → after |
+| --- | --- | --- |
+| TransmissionTest outdoors | 0.21969 → 0.17036 | 0.21122 → 0.16118 |
+| TransmissionTest studio | 0.06060 → 0.03684 | 0.06046 → 0.03398 |
+| FlightHelmet outdoors | 0.05041 → 0.05056 | 0.05219 → 0.05168 |
+
+A four-tap-only trial reduced outdoor error, but raised studio motion
+error to 0.07185. Keeping half the full-pixel estimate avoided that
+regression on this path. The helmet changed little: frame error rose
+0.29% and motion error fell 0.96%. Mean RGB changed by under 0.16%
+on each sequence. These are small test scenes, not a general quality
+score. The original curvature comparison still uses its own unfiltered
+reference and should not be mixed with this table.
+
+With ordinary frosting restored, whole-frame outdoor MSAA motion RMS
+is now 0.16118 vs 0.20894 at 1×; studio 0.03401 vs 0.07264. The new
+test checks the 4× case against the previous shader and the original
+masked-glass test also requires lower whole-frame RMS and motion RMS
+than 1×. For reproduction, use fresh optional output directories:
+
+    cargo test --locked -- --ignored --nocapture --test-threads=2 multisample_highlights_in_motion direct_highlights_in_motion glass_mask_motion_against
+    cargo test --locked -- --ignored --nocapture --test-threads=2 msaa_mask_tracks_subpixel_edge clearcoat_wraps_the_base transmission_thin_pane_linear_energy warm_movie_preserves_pixels_and_fresh_histories glass_shell_motion_is_independent_of_triangle_order
+
+Final check: 463 standard and eight targeted native tests passed.
+The 18 multisample candidate frames matched the movie path in SDR,
+and the 28 reversed-order glass checks retained zero changed pixels.

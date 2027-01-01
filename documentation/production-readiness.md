@@ -2135,7 +2135,7 @@ Run `cargo test --locked transmission_ -- --include-ignored --nocapture --test-t
 - [x] Support KHR_materials_transmission.transmissionTexture, independent UV
   transforms, linear red times scalar, separate alpha coverage, UV inspection,
   saved projects and static GLB round trips with mip sampler settings.
-- [ ] Check grazing-angle streaks and overlapping back/front faces in motion.
+- [x] Check grazing-angle streaks and overlapping back/front faces in motion (see ordered shells below).
   The outdoor red sphere shows short lines near its left silhouette. This
   pass keeps primitive sorting and straight-through rays; it does not prove
   per-triangle ordering, refraction or rough glass.
@@ -2161,3 +2161,41 @@ simulate the former fallback by removing the map and setting the factor to
 zero. At 480x320, the 4x close-up changed 36,189 pixels in studio light and
 34,939 outdoors (at least three levels in one SDR channel). This measures
 visibility, not reference accuracy. See [costs and limits](material-texture-filtering.md#thin-glass-in-the-material-editor).
+
+### Ordered glass shells | 2027-01-01
+
+- [x] Composite the far and near sides of a convex transmission section
+  separately. Check negative scales, MSAA, temporal shadow targets and
+  preview/movie parity. No asset or authored material changes.
+- [ ] Same-facing intersections, concave sections, rough transmission
+  and refraction are not solved by facing order.
+
+Linux llvmpipe, Mesa 25.0.7 software Vulkan. 460 standard tests passed, 290
+ignored. Six targeted native tests passed: both glass_shell_ tests, both
+transmission_ render tests, warm movie seed and sorted alpha/emission/AO.
+No Windows or P1000 timing. See [costs and limits](material-texture-filtering.md#thin-glass-in-the-material-editor).
+
+The prior renderer filtered all faces before shading any of them, then
+blended front and back in file order. For Adobe TransmissionTest, reverse
+triangle submission within each transmitting primitive without changing
+winding, UVs or scene settings. Count pixel positions that change by at
+least three SDR levels in any RGB channel across seven camera angles,
+480x320, comparing each angle only with its own reversed-order control:
+
+| Lighting | MSAA | Previous order | Back then front |
+| --- | --- | ---: | ---: |
+| Studio | Off | 171,075 | 0 |
+| Studio | 4x | 170,008 | 0 |
+| Outdoor | Off | 138,905 | 0 |
+| Outdoor | 4x | 138,514 | 0 |
+
+This is sensitivity to file order, not a temporal error score or a match
+to an offline renderer. The 28 camera samples matched the single-sample
+movie path byte-for-byte. The existing FlightHelmet and chart checks
+also passed all 20 comparisons. For the two-plane control, the merged
+primitive matched separately sorted layers exactly with both positive
+and mirrored X scales. Previously 2,092 (1x) or 2,126 (4x) pixel positions
+differed per view. The first temporal shadow frame matched plain HDR
+after display processing. Run `cargo test --locked glass_shell_ -- --ignored
+--nocapture --test-threads=1` with the same RUST3D_GLASS_FIXTURES folder
+and an empty optional RUST3D_GLASS_OUT directory.

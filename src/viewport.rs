@@ -1038,6 +1038,8 @@ pub(crate) struct FocusBlur {
 mod viewport_bloom;
 #[path = "viewport_msaa.rs"]
 mod viewport_msaa;
+#[path = "viewport_glass.rs"]
+mod viewport_glass;
 #[path = "viewport_spot_bounce.rs"]
 mod viewport_spot_bounce;
 #[path = "viewport_spot_bvh.rs"]
@@ -3389,7 +3391,7 @@ pub(crate) struct CapturePipelineSeed {
     unlit_meshes: wgpu::RenderPipeline,
     textured_meshes: wgpu::RenderPipeline,
     textured_unlit: wgpu::RenderPipeline,
-    glass_filter: wgpu::RenderPipeline,
+    glass: std::sync::Arc<viewport_glass::Programs>,
     blended_meshes: wgpu::RenderPipeline,
     blended_unlit: wgpu::RenderPipeline,
     sky: wgpu::RenderPipeline,
@@ -3486,7 +3488,7 @@ pub struct Viewport {
     unlit_meshes: wgpu::RenderPipeline,
     textured_meshes: wgpu::RenderPipeline,
     textured_unlit: wgpu::RenderPipeline,
-    glass_filter: wgpu::RenderPipeline,
+    glass: std::sync::Arc<viewport_glass::Programs>,
     blended_meshes: wgpu::RenderPipeline,
     blended_unlit: wgpu::RenderPipeline,
     materials: MaterialResources,
@@ -3625,7 +3627,7 @@ impl Viewport {
             unlit_meshes: self.unlit_meshes.clone(),
             textured_meshes: self.textured_meshes.clone(),
             textured_unlit: self.textured_unlit.clone(),
-            glass_filter: self.glass_filter.clone(),
+            glass: self.glass.clone(),
             blended_meshes: self.blended_meshes.clone(),
             blended_unlit: self.blended_unlit.clone(),
             sky: self.sky.clone(),
@@ -4191,10 +4193,7 @@ impl Viewport {
                 false,
                 true,
             )),
-            glass_filter: seed.map(|s| s.glass_filter.clone()).unwrap_or_else(|| pipeline(
-                "thin glass filter", wgpu::PrimitiveTopology::TriangleList,
-                "glass_filter", false, false, true,
-            )),
+            glass: seed.map(|s| s.glass.clone()).unwrap_or_default(),
             blended_meshes: seed.map(|s| s.blended_meshes.clone()).unwrap_or_else(|| pipeline(
                 "viewport translucent",
                 wgpu::PrimitiveTopology::TriangleList,
@@ -5643,20 +5642,29 @@ impl Viewport {
                         pass.set_vertex_buffer(0, item.mesh.vertices.slice(..));
                         pass.set_vertex_buffer(2, mesh.uv.slice(..));
                         pass.set_bind_group(1, material, &[]);
-                        // Tint only the background behind this sorted layer, before
-                        // adding its reflections. No scene copy or dual-source blending.
-                        if mode == ViewMode::Lit && !self.unlit && mesh.bindings[prim.material].params.clearcoat[2] > 0. {
-                            pass.set_pipeline(shadow_scene.map_or_else(
-                                || msaa_scene.map_or(&self.glass_filter, |s| &s.pipelines[8]),
-                                |s| &s.pipelines[4]));
-                            pass.draw(prim.first..prim.first + prim.count, id..id + 1);
-                            work.mesh_draw(prim.count);
-                            pass.set_pipeline(blend_pipeline);
-                        }
                         if surface_needed || reprojection {surface_draws.push(viewport_surface::Draw {mesh:item.mesh,material:Some(prim.material),
                             vertices:prim.first..prim.first+prim.count,instances:id..id+1,translucent:true});}
-                        pass.draw(prim.first..prim.first + prim.count, id..id + 1);
-                        work.mesh_draw(prim.count);
+                        if mode == ViewMode::Lit && !self.unlit && mesh.bindings[prim.material].params.clearcoat[2] > 0. {
+                            let layers = self.glass.layers(
+                                device, &self.lake_camera_layout, &self.materials.layout,
+                                self.custom_scene_shader.as_deref().unwrap_or(include_str!("shaders/viewport.wgsl")),
+                                msaa, shadow_scene.is_some(),
+                            );
+                            // Negative scale reverses raster winding, not physical depth.
+                            let mirrored = item.transform.determinant() < 0.;
+                            for i in 0..layers.len() {
+                                let layer = &layers[if mirrored { layers.len() - 1 - i } else { i }];
+                                for pipeline in [&layer.filter, &layer.surface] {
+                                    pass.set_pipeline(pipeline);
+                                    pass.draw(prim.first..prim.first + prim.count, id..id + 1);
+                                    work.mesh_draw(prim.count);
+                                }
+                            }
+                            pass.set_pipeline(blend_pipeline);
+                        } else {
+                            pass.draw(prim.first..prim.first + prim.count, id..id + 1);
+                            work.mesh_draw(prim.count);
+                        }
                     }
                 }
             }

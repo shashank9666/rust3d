@@ -540,7 +540,7 @@ impl Deformation {
 // coverage as the HDR color. No duplicate shadow-map evaluation is needed.
 pub(super) struct ShadowTrack {
     pub(super) current:wgpu::TextureView,
-    pub(super) pipelines:[wgpu::RenderPipeline;5],
+    pub(super) pipelines:[wgpu::RenderPipeline;4],
     frames:[wgpu::TextureView;2],
     resolve:wgpu::RenderPipeline,
     valid:bool,
@@ -564,9 +564,8 @@ impl ShadowTrack {
             ("taa_shadow_textured",true,false,true),
             ("taa_shadow_textured",false,false,true),
             ("taa_shadow_sky",false,true,false),
-            ("taa_glass_filter",false,false,true),
         ].map(|(fragment,writes,sky,tex)|viewport_msaa::scene_pipeline_targets(device,&scene,&plain,&textured,
-            "TAA shadow visibility beauty",wgpu::PrimitiveTopology::TriangleList,fragment,writes,sky,tex,1,true));
+            "TAA shadow visibility beauty",wgpu::PrimitiveTopology::TriangleList,fragment,writes,sky,tex,1,true,None));
         let shader=device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("TAA shadow history resolve"),
             source:wgpu::ShaderSource::Wgsl(SHADER.into())});
         let layout=layout("TAA shadow history",&[resolve_layout]);

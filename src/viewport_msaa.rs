@@ -38,7 +38,7 @@ impl Target {
 }
 
 pub(super) struct Scene {
-    pub(super) pipelines: [wgpu::RenderPipeline; 9],
+    pub(super) pipelines: [wgpu::RenderPipeline; 8],
     pub(super) depth_layout: wgpu::BindGroupLayout,
     depth_resolve: wgpu::RenderPipeline,
 }
@@ -62,7 +62,6 @@ impl Scene {
             ("mesh_textured_unlit", false, false, true),
             ("sky_fs", false, true, false),
             ("grid_fs", false, false, false),
-            ("glass_filter", false, false, true),
         ].map(|(frag, writes, sky, tex)| scene_pipeline(
             device, &shader, &plain, &textured, "4x MSAA viewport", wgpu::PrimitiveTopology::TriangleList,
             frag, writes, sky, tex, COUNT,
@@ -124,12 +123,13 @@ pub(super) fn scene_pipeline(
     label: &str, topology: wgpu::PrimitiveTopology, fragment: &str,
     writes_depth: bool, sky: bool, textured: bool, samples: u32,
 ) -> wgpu::RenderPipeline {
-    scene_pipeline_targets(device,shader,layout,textured_layout,label,topology,fragment,writes_depth,sky,textured,samples,false)
+    scene_pipeline_targets(device,shader,layout,textured_layout,label,topology,fragment,writes_depth,sky,textured,samples,false,None)
 }
 
 pub(super) fn scene_pipeline_targets(
     device:&wgpu::Device,shader:&wgpu::ShaderModule,layout:&wgpu::PipelineLayout,textured_layout:&wgpu::PipelineLayout,
     label:&str,topology:wgpu::PrimitiveTopology,fragment:&str,writes_depth:bool,sky:bool,textured:bool,samples:u32,signature:bool,
+    cull_mode: Option<wgpu::Face>,
 )->wgpu::RenderPipeline {
     let mut buffers = vec![
         wgpu::VertexBufferLayout {
@@ -195,6 +195,7 @@ pub(super) fn scene_pipeline_targets(
         },
         primitive: wgpu::PrimitiveState {
             topology,
+            cull_mode,
             ..Default::default()
         },
         depth_stencil: Some(wgpu::DepthStencilState {

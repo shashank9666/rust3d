@@ -148,6 +148,22 @@ fn export_subpixel_patterns_stay_centered_and_distinct() {
     assert_eq!(export_pixel_offset(0, 1), None);
 }
 
+/// Pixel rectangle used by both the viewport and exported camera data.
+pub(crate) fn film_gate(size: [u32; 2], sensor_aspect: Option<f32>) -> [f32; 4] {
+    let [width, height] = size.map(|n| n as f32);
+    let mut gate = [0., 0., width, height];
+    if let Some(aspect) = sensor_aspect.filter(|a| a.is_finite() && *a > 0.) {
+        if width > height * aspect {
+            let fit = (height * aspect).round().clamp(1., width);
+            gate = [((width - fit) * 0.5).floor(), 0., fit, height];
+        } else {
+            let fit = (width / aspect).round().clamp(1., height);
+            gate = [0., ((height - fit) * 0.5).floor(), width, fit];
+        }
+    }
+    gate
+}
+
 impl ViewBasis {
     fn view_projection(&self, aspect: f32, config: ViewConfig) -> Mat4 {
         let view = Mat4::look_to_rh(self.eye, -self.back, self.up);
@@ -5204,7 +5220,10 @@ impl Viewport {
             self.scene_effects.aerial[0] = 0.;
             self.scene_effects.fog_lighting[0] = 0.;
         }
-        self.scene_effects.display[0] = mode as u8 as f32;
+        // EXR data passes read the half-float target directly. Reserve a
+        // private shader selector for lossless Z, not the editor's false color.
+        let data_pass = movie_jitter && matches!(mode, ViewMode::SceneDepth | ViewMode::WorldNormal | ViewMode::ActorColors);
+        self.scene_effects.display[0] = if data_pass && mode == ViewMode::SceneDepth { 19. } else { mode as u8 as f32 };
         let ao = self.screen_ambient_occlusion && !self.unlit && mode == ViewMode::Lit
             && grade.ao_intensity > 0.;
         self.scene_effects.display[3] = (((self.scene_effects.display[3] as u32) & 127) | (u32::from(ao) << 7)) as f32;
@@ -5453,17 +5472,7 @@ impl Viewport {
                 data
             }))
             .collect();
-        let [width, height] = size.map(|n| n as f32);
-        let mut gate = [0., 0., width, height];
-        if let Some(aspect) = self.sensor_aspect.filter(|a| a.is_finite() && *a > 0.) {
-            if width > height * aspect {
-                let fit = (height * aspect).round().clamp(1., width);
-                gate = [((width - fit) * 0.5).floor(), 0., fit, height];
-            } else {
-                let fit = (width / aspect).round().clamp(1., height);
-                gate = [0., ((height - fit) * 0.5).floor(), width, fit];
-            }
-        }
+        let gate = film_gate(size, self.sensor_aspect);
         let aspect = gate[2] / gate[3];
         let basis = camera.basis(config);
         let ortho = config.projection.is_orthographic();
@@ -5643,7 +5652,7 @@ impl Viewport {
                     view: msaa_target.map_or(&self.target.hdr_view, |t| &t.color),
                     resolve_target: msaa_target.map(|_| &self.target.hdr_view),
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(if transparent_capture {
+                        load: wgpu::LoadOp::Clear(if transparent_capture || data_pass {
                             wgpu::Color::TRANSPARENT
                         } else if self.sensor_aspect.is_some() {
                             wgpu::Color::BLACK

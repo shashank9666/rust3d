@@ -1711,6 +1711,13 @@ fn diagnostic(in: Projected, mode: u32, base: vec3<f32>, n: vec3<f32>, metallic:
             let distance = max(dot(in.world-camera.eye.xyz,camera.ray_forward.xyz),0.);
             value = vec3<f32>(1.-clamp(log2(1.+distance)/log2(257.),0.,1.));
         }
+        case 19u: {
+            // Preserve linear camera-space Z as 11+11+10 bits. Each
+            // integer is exactly representable in the RGBA16F target.
+            let z = max(dot(in.world-camera.eye.xyz,camera.ray_forward.xyz),0.);
+            let bits = bitcast<u32>(z);
+            value = vec3<f32>(f32(bits & 2047u), f32((bits >> 11u) & 2047u), f32(bits >> 22u));
+        }
         case 14u: { value = vec3<f32>(alpha); }
         case 15u: { value = select(vec3<f32>(0.16,0.51,0.28),vec3<f32>(0.56,0.17,0.70),unlit_material); }
         case 16u: { value = select(vec3<f32>(0.035),n*0.5+0.5,is_terrain(in.surface)); }

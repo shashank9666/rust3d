@@ -23,6 +23,8 @@ use std::{
 mod encoder;
 #[path = "movie_spatial_aa.rs"]
 mod spatial_aa;
+#[path = "movie_aov.rs"]
+mod aov;
 #[path = "movie_captions.rs"]
 mod captions;
 #[path = "movie_checkpoint.rs"]
@@ -1312,18 +1314,15 @@ impl MovieScene {
         let shot = camera_index
             .and_then(|i| Some((i, self.actors.get(i)?.scene_at(subframe)?)));
         viewport.fov_deg = config.fov_deg;
-        // Keep vertical FOV, but fill portrait output instead of insetting a wide filmback.
-        viewport.sensor_aspect = if size[0] < size[1] {
-            None
-        } else {
-            shot.and_then(|(_, scene)| scene.cine_lens())
-                .and_then(crate::project::CineLens::gate_aspect)
-        };
+        viewport.sensor_aspect = aov::sensor(size, shot.as_ref().map(|(_, scene)| scene));
         viewport.projection = config.projection;
         viewport.near_clip = config.near_clip;
         viewport.far_clip = config.far_clip;
         viewport.show_grid = false;
-        viewport.unlit = self.unlit;
+        // The beauty shading choice must not override a diagnostic pass.
+        if viewport.view_mode == crate::viewport::ViewMode::Lit {
+            viewport.unlit = self.unlit;
+        }
         viewport.screen_ambient_occlusion = self.ambient_occlusion;
         viewport.set_environment(self.environment.as_ref());
         viewport.set_room_lighting(self.room_lighting.clone());
@@ -1386,33 +1385,25 @@ impl MovieScene {
         }
         // Capture damage for this shutter time before velocity sampling seeks the solver.
         self.dents.apply(viewport, &self.physics.borrow(), &self.meshes, &mut posed);
-        let instances: Vec<_> = self
-            .meshes
-            .iter()
-            .zip(&transforms)
-            .enumerate()
-            .filter_map(|(i, (mesh, &transform))| {
-                self.actors
-                    .get(i)
-                    .is_some_and(|a| a.spawn_visible(frame))
-                    .then_some(mesh.as_ref())
-                    .flatten()
-                    .map(|mesh| Instance {
-                        mesh: posed.get(&i).unwrap_or(mesh),
-                        transform,
-                        selected: false,
-                    })
-            })
-            .collect();
+        // Both buffers must have exactly the same rows even when some
+        // actors are outside their Sequencer spawn window.
+        let visible = || self.meshes.iter().enumerate().filter_map(|(i, mesh)| {
+            let mesh = mesh.as_ref()?;
+            self.actors.get(i)?.spawn_visible(frame).then_some((i, mesh))
+        });
+        let instances: Vec<_> = visible().map(|(i, mesh)| Instance {
+            mesh: posed.get(&i).unwrap_or(mesh),
+            transform: transforms[i],
+            selected: false,
+        }).collect();
         if let Some((open, close)) = velocity_window {
             let a = self.transforms_at(open);
             let b = self.transforms_at(close);
             let motion = crate::viewport::VelocityMotion {
                 open: self.view_at_camera(camera_index, self.sequence.dilated_frame(open), &a),
                 close: self.view_at_camera(camera_index, self.sequence.dilated_frame(close), &b),
-                rigid: self.meshes.iter().enumerate().filter_map(|(i, m)| {
-                    m.as_ref()?;
-                    Some(self.rigs[i].is_none().then_some((a[i], b[i])))
+                rigid: visible().map(|(i, _)| {
+                    self.rigs[i].is_none().then_some((a[i], b[i]))
                 }).collect(),
                 past_fraction: 0.5,
             };
@@ -2564,36 +2555,6 @@ fn srgb_to_linear(c: u8) -> f32 {
     }
 }
 
-fn resample_rgba_nearest(src: &[u8], src_size: [u32; 2], dst_size: [u32; 2]) -> Vec<u8> {
-    if src_size == dst_size {
-        return src.to_vec();
-    }
-    let [sw, sh] = src_size;
-    let [dw, dh] = dst_size;
-    let mut out = vec![0u8; (dw as usize) * (dh as usize) * 4];
-    for y in 0..dh {
-        let sy = ((y as u64 * sh as u64) / dh.max(1) as u64).min(sh.saturating_sub(1) as u64) as usize;
-        for x in 0..dw {
-            let sx = ((x as u64 * sw as u64) / dw.max(1) as u64).min(sw.saturating_sub(1) as u64) as usize;
-            let si = (sy * sw as usize + sx) * 4;
-            let di = (y as usize * dw as usize + x as usize) * 4;
-            out[di..di + 4].copy_from_slice(&src[si..si + 4]);
-        }
-    }
-    out
-}
-
-fn camera_basis_axes(cam: OrbitCamera, aspect: f32, cfg: ViewConfig) -> (glam::Vec3, glam::Vec3, glam::Vec3, glam::Vec3) {
-    let (eye, fwd) = cam.ray_for(aspect, glam::Vec2::ZERO, cfg);
-    let (_, rx) = cam.ray_for(aspect, glam::Vec2::X, cfg);
-    let (_, uy) = cam.ray_for(aspect, glam::Vec2::Y, cfg);
-    let sx = rx / rx.dot(fwd).abs().max(1e-6) - fwd;
-    let sy = uy / uy.dot(fwd).abs().max(1e-6) - fwd;
-    let x_axis = sx / sx.length_squared().max(1e-8);
-    let y_axis = sy / sy.length_squared().max(1e-8);
-    (eye, fwd, x_axis, y_axis)
-}
-
 fn render_exr_sequence(
     scene: &MovieScene,
     viewport: &mut Viewport,
@@ -2607,7 +2568,7 @@ fn render_exr_sequence(
     viewport.linear_capture = linear;
     viewport.transparent_capture = linear && opts.aov.beauty_mode == ExrBeauty::SceneLinearAlpha;
     let mut linear_staging = None;
-    let mut beauty_px = Vec::new();
+    // Linear beauty and diagnostics share a single RGBA16F readback allocation.
     let mut pass_px = Vec::new();
     let mut display = (!linear && opts.aov.beauty)
         .then(|| DisplayReadback::new(scene, opts, size)).transpose()?;
@@ -2619,14 +2580,13 @@ fn render_exr_sequence(
     } else {
         crate::exr::PixelType::Float
     };
-    let aspect = width as f32 / height.max(1) as f32;
 
     render_frames(scene, viewport, opts, progress, size, begin, |viewport, staging, frame| {
         let mut beauty = std::array::from_fn(|_| Vec::new());
         if linear {
-            beauty_px.clear();
-            viewport.read_linear_rgba(size, &mut linear_staging, &mut beauty_px)?;
-            beauty = spatial_aa::linear_exr_channels(size, opts.size, &beauty_px)?;
+            pass_px.clear();
+            viewport.read_linear_rgba(size, &mut linear_staging, &mut pass_px)?;
+            beauty = spatial_aa::linear_exr_channels(size, opts.size, &pass_px)?;
         } else if let Some(display) = &mut display {
             let image = display.read(viewport, staging, size, opts, progress)?;
 
@@ -2647,59 +2607,26 @@ fn render_exr_sequence(
             |s| (s.source, s.source_sample(s.subframe), s.camera),
         );
 
-        let mut ch_z = Vec::new();
-        if opts.aov.depth || opts.aov.motion_vectors {
-            viewport.set_view_mode(crate::viewport::ViewMode::SceneDepth);
+        let mut capture_pass = |mode, pass_px: &mut Vec<u8>| -> Result<()> {
+            viewport.set_view_mode(mode);
             pass_px.clear();
             scene.render_at_camera(viewport, size, source, sample_t, cam_idx, None)?;
-            viewport.read_rgba(size, staging, &mut pass_px)?;
-            let depth_rgba = resample_rgba_nearest(&pass_px, size, opts.size);
-            ch_z.resize(pixel_count, 0.0);
-            for i in 0..pixel_count {
-                let val = srgb_to_linear(depth_rgba[i * 4]);
-                ch_z[i] = (257.0_f32.powf((1.0 - val).clamp(0.0, 1.0)) - 1.0).max(0.0);
-            }
-        }
-
+            viewport.read_linear_rgba(size, &mut linear_staging, pass_px)
+        };
+        let mut ch_z = Vec::new();
         let mut ch_mvx = Vec::new();
         let mut ch_mvy = Vec::new();
+        let previous = aov::previous_sample(&scene.sequence, edit.as_ref(), opts.first, frame);
+        if opts.aov.depth || (opts.aov.motion_vectors && previous.is_some()) {
+            capture_pass(crate::viewport::ViewMode::SceneDepth, &mut pass_px)?;
+            ch_z = aov::samples(&pass_px, size, opts.size).map(aov::unpack_z).collect();
+        }
         if opts.aov.motion_vectors {
             ch_mvx.resize(pixel_count, 0.0);
             ch_mvy.resize(pixel_count, 0.0);
-            let cur_tf = scene.transforms_at(sample_t);
-            let (cur_cam, cur_cfg) = scene.view_at_camera(cam_idx, sample_t, &cur_tf);
-            let prev_t = (sample_t - 1.0).max(0.0);
-            let prev_cam_idx = if frame > opts.first {
-                edit.as_ref()
-                    .and_then(|map| map.at(frame.saturating_sub(1), scene.sequence.camera_cuts()).map(|s| (s.camera, s.source_sample(s.subframe))))
-                    .unwrap_or_else(|| (scene.sequence.cut_at(frame.saturating_sub(1)), prev_t))
-            } else {
-                (cam_idx, sample_t)
-            };
-            let prev_tf = scene.transforms_at(prev_cam_idx.1);
-            let (prev_cam, prev_cfg) = scene.view_at_camera(prev_cam_idx.0, prev_cam_idx.1, &prev_tf);
-            let (_, cur_fwd) = cur_cam.ray_for(aspect, glam::Vec2::ZERO, cur_cfg);
-            let (prev_eye, prev_fwd, prev_x, prev_y) = camera_basis_axes(prev_cam, aspect, prev_cfg);
-            for y in 0..height {
-                let ndc_y = 1.0 - 2.0 * ((y as f32 + 0.5) / height as f32);
-                for x in 0..width {
-                    let i = (y as usize) * (width as usize) + (x as usize);
-                    let dist = ch_z[i].clamp(0.01, 255.0);
-                    let ndc_x = 2.0 * ((x as f32 + 0.5) / width as f32) - 1.0;
-                    let (orig, dir) = cur_cam.ray_for(aspect, glam::vec2(ndc_x, ndc_y), cur_cfg);
-                    let t = dist / dir.dot(cur_fwd).abs().max(1e-5);
-                    let world = orig + dir * t;
-                    let rel = world - prev_eye;
-                    let pz = rel.dot(prev_fwd);
-                    if pz > 1e-4 {
-                        let p_ndc_x = rel.dot(prev_x) / pz;
-                        let p_ndc_y = rel.dot(prev_y) / pz;
-                        let prev_px_x = (p_ndc_x * 0.5 + 0.5) * width as f32;
-                        let prev_px_y = (0.5 - p_ndc_y * 0.5) * height as f32;
-                        ch_mvx[i] = prev_px_x - (x as f32 + 0.5);
-                        ch_mvy[i] = prev_px_y - (y as f32 + 0.5);
-                    }
-                }
+            if let Some(previous) = previous {
+                aov::motion(scene, cam_idx, previous, sample_t, size, opts.size,
+                    &ch_z, &mut ch_mvx, &mut ch_mvy);
             }
         }
 
@@ -2707,19 +2634,15 @@ fn render_exr_sequence(
         let mut ch_ny = Vec::new();
         let mut ch_nz = Vec::new();
         if opts.aov.normals {
-            viewport.set_view_mode(crate::viewport::ViewMode::WorldNormal);
-            pass_px.clear();
-            scene.render_at_camera(viewport, size, source, sample_t, cam_idx, None)?;
-            viewport.read_rgba(size, staging, &mut pass_px)?;
-            let norm_rgba = resample_rgba_nearest(&pass_px, size, opts.size);
-            ch_nx.resize(pixel_count, 0.0);
-            ch_ny.resize(pixel_count, 0.0);
-            ch_nz.resize(pixel_count, 0.0);
-            for i in 0..pixel_count {
-                let b = i * 4;
-                ch_nx[i] = srgb_to_linear(norm_rgba[b]) * 2.0 - 1.0;
-                ch_ny[i] = srgb_to_linear(norm_rgba[b + 1]) * 2.0 - 1.0;
-                ch_nz[i] = srgb_to_linear(norm_rgba[b + 2]) * 2.0 - 1.0;
+            capture_pass(crate::viewport::ViewMode::WorldNormal, &mut pass_px)?;
+            for plane in [&mut ch_nx, &mut ch_ny, &mut ch_nz] {
+                plane.reserve_exact(pixel_count);
+            }
+            for n in aov::samples(&pass_px, size, opts.size) {
+                let normal = if n == glam::Vec3::ZERO { n } else { (n * 2. - glam::Vec3::ONE).normalize_or_zero() };
+                ch_nx.push(normal.x);
+                ch_ny.push(normal.y);
+                ch_nz.push(normal.z);
             }
         }
 
@@ -2727,19 +2650,14 @@ fn render_exr_sequence(
         let mut ch_idg = Vec::new();
         let mut ch_idb = Vec::new();
         if opts.aov.object_id {
-            viewport.set_view_mode(crate::viewport::ViewMode::ActorColors);
-            pass_px.clear();
-            scene.render_at_camera(viewport, size, source, sample_t, cam_idx, None)?;
-            viewport.read_rgba(size, staging, &mut pass_px)?;
-            let id_rgba = resample_rgba_nearest(&pass_px, size, opts.size);
-            ch_idr.resize(pixel_count, 0.0);
-            ch_idg.resize(pixel_count, 0.0);
-            ch_idb.resize(pixel_count, 0.0);
-            for i in 0..pixel_count {
-                let b = i * 4;
-                ch_idr[i] = srgb_to_linear(id_rgba[b]);
-                ch_idg[i] = srgb_to_linear(id_rgba[b + 1]);
-                ch_idb[i] = srgb_to_linear(id_rgba[b + 2]);
+            capture_pass(crate::viewport::ViewMode::ActorColors, &mut pass_px)?;
+            for plane in [&mut ch_idr, &mut ch_idg, &mut ch_idb] {
+                plane.reserve_exact(pixel_count);
+            }
+            for id in aov::samples(&pass_px, size, opts.size) {
+                ch_idr.push(id.x);
+                ch_idg.push(id.y);
+                ch_idb.push(id.z);
             }
         }
 
@@ -3068,6 +2986,9 @@ mod movie_timing_test;
 #[cfg(test)]
 #[path = "movie_color_test.rs"]
 mod movie_color_test;
+#[cfg(test)]
+#[path = "movie_aov_test.rs"]
+mod movie_aov_test;
 
 #[cfg(test)]
 #[path = "shot_movie_test.rs"]

@@ -273,12 +273,31 @@ In **Movie Render Queue → Output → EXR (AOV) → EXR Beauty**, choose:
 
 Linear EXR supports Sampled shutter, 125% Render Scale, and 4× hardware MSAA.
 Fast motion vectors and display composites are rejected rather than silently
-substituted. Depth, normals, IDs and camera motion vectors are separate
-diagnostic channels with their existing meaning. Half and Float files
-currently come from the same half-float GPU capture. The beauty mode is saved
+substituted. Half and Float beauty channels come from the same half-float
+GPU capture. The beauty mode is saved
 in MRQ jobs (also editable per job), not in quality presets. PNG and MP4
 exports are opaque. H.264 MP4 uses SDR sRGB transfer, BT.709 primaries and
 YCbCr matrix, limited range and explicit metadata. This is not HDR video.
+
+### EXR data channels
+
+Data channels sample the reference frame, not a shutter average. They
+bypass grading and Unlit shading. At 125% render scale they select the
+same nearest texel at each output pixel center instead of averaging across
+surface boundaries. Background and filmback bars are zero (no hit).
+
+- **Depth (Z)** is FLOAT camera-forward distance in scene units, not
+  Euclidean ray length. It no longer decodes the 256-unit log preview.
+  Treat zero as an empty pixel before applying depth-based effects.
+- **Normals** are signed world-space unit vectors on valid surfaces.
+  **Object ID** is a diagnostic RGB color, not Cryptomatte or a permanent
+  actor identifier.
+- **Camera Motion Vectors** are offsets from this pixel to the previous
+  frame in output pixels (+X right, +Y down). The first requested frame
+  and incoming shots are zero, even for a repeated take. A resumed job
+  retains the original frame range. These channels do not track independent
+  actor motion or deformation. Fast motion blur on beauty uses a separate
+  camera and rigid-object pass.
 
 ## Troubleshooting
 

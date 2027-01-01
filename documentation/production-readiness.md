@@ -3043,3 +3043,34 @@ transient status. Projects with no settings file still open normally.
 The shared render path is tested using FFmpeg and ffprobe for file checks:
 
     cargo test --locked -- --ignored --test-threads=2 mixed_queue_keeps broken_saved_settings_stop film_curve_and_range_grades_change_rendered_pixels headless_saved_look exr_hdr_and_associated_alpha_and_sdr_mp4_match_contract
+
+### EXR depth and motion at cuts · 2027-01-01
+
+- [x] Reset camera vectors on the first requested frame, authored cuts
+  and edit boundaries, including adjacent copies of the same retimed shot.
+  Clip history to the requested start, not the checkpoint resume point.
+- [x] Use the render gate, dilated camera time, orthographic projection
+  and output-pixel scale when reprojecting EXR camera motion.
+- [x] Keep the rigid blur row list aligned with spawned movie instances.
+- [ ] Verify a moving production sequence on Windows/P1000. Independent
+  deformations are not represented by the camera-only EXR channel.
+
+Cloud Vulkan (llvmpipe): a 96×64 perspective-to-orthographic cut produced
+a 46.574 px peak false motion component on 4ff605c. The corrected cut
+is zero. A 0.125-unit orthographic pan over a 4-unit frame height now
+gives 2 px instead of a spurious 47.5 px peak; the 64×96 Unlit variant
+at 125% scale gives 3 px. A moving prop retained its Fast shutter blur
+with a hidden actor before it: no channel differed by more than 2/255
+versus removing that actor; disabling blur changed 1,680 channels above
+the same threshold. These are diagnostic fixtures, not a realism score.
+
+Workflow reference: [Epic render passes](https://dev.epicgames.com/documentation/en-us/unreal-engine/cinematic-render-passes-in-unreal-engine).
+Rust3D reports backward displacement in pixels, not normalized UVs.
+
+The Unlit cine camera fixture decoded a 300.25-unit surface at 300.25,
+normal (0, 0, 1), nonzero ActorColors and all-zero empty background. The
+data output uses pre-display half-float channels, not 8-bit preview colors.
+Z splits its f32 bits across three exact integer components before readback;
+this does not increase the precision of geometry or the hardware depth test.
+
+    cargo test --locked -- --ignored --nocapture --test-threads=2 movie_aov_test exr_multipass_export one_shading_motion_vectors movie_cut_reopens_without_bleed retimed_bloom_reaches_png_export orthographic_fbx_preview_and_movie mixed_queue_keeps

@@ -3270,3 +3270,59 @@ animated light updates or production city-scale validation yet.
     cargo test --locked textured_
     cargo test --locked every_mask_cell
     cargo test --locked offscreen_emission_survives_camera_tilt -- --ignored --nocapture
+
+### Screen-space bounce: orthographic reach and 4× MSAA edges
+
+In the shared display and SDR movie shader the world-distance fade used
+eye depth even when an orthographic camera had a fixed vertical span.
+The new scale is the distance that would give the same span in the
+45° orbit view. Perspective cameras still use the surface depth. The
+screen-space search disk is unchanged.
+
+MSAA resolves color across samples but selects the nearest depth. When
+a dark angled surface cuts across a bright wall this can transfer some
+of the wall color back onto the wall as false indirect light. Reuse
+the four depths from normal reconstruction to identify where the
+opposite neighbor departs from the source plane. Limit the source RGB
+to the lesser of the edge and the inward neighbor per channel. Validate
+diagonals against the plane at corners. This costs an extra color read
+at suspect edges and a depth check at corners, not a new render target.
+It cannot recover per-sample radiance, and can attenuate real one-pixel
+features, especially on highly curved surfaces.
+
+Controlled tests on software Vulkan (Mesa llvmpipe), 200×128, GI strength
+1, 40 px radius, TAA off. Measure positive red-channel display differences
+between GI on/off on a 45×80 receiver patch, not linear power or frame-wide
+image quality. With a red card in front of the receiver, an orthographic
+dolly through 1.1, 2, 4, 8 and 16 m used to lose all measured bounce at
+the closest position. At both 2.5 and 3.5 m vertical spans and 1×/4×,
+the patched bounce stayed nonzero with zero measured drift and exact
+preview/movie agreement across all 20 receiver patches.
+
+For eight lateral positions spaced 3 mm apart (4× MSAA), the black-card false bounce
+sum dropped from 193 to 0 in perspective and 255 to 0 in orthographic.
+A first attempt rejected every edge, losing too much of the red card's
+light. Keeping the same projection scale for each row:
+
+| Red card, sum over pan | 1× control | 4× reject edges | 4× inward limit |
+|---|---:|---:|---:|
+| Perspective | 20,768 | 17,775 | 20,343 |
+| Orthographic (3 m) | 14,379 | 12,122 | 14,316 |
+
+The 1× column is a check against excessive removal, not path-traced
+ground truth. All black-card patches agree between preview and movie.
+
+    cargo test --locked --bin rust3d -- --ignored --nocapture screen_space_gi_
+
+Scene regression: use the [lighting harness](../tools/environment-lighting/README.md)
+with the pinned Sponza and PlaysetLightTest assets. Use screen-space-sponza.json
+and spot-bounce-playset.json (set the latter to 480×270, compare_spot_bounce
+false, compare_screen_space and expect_ssr true). Two poses per scene,
+4× MSAA, TAA off, GI 0.25 with 12 px radius, preview and four-sample movie.
+Against 29bb237, all 16 GI-off and SSR-only SDR controls were byte
+identical. Of 129,600 pixels per GI frame, 21–35 on Playset and 18–58
+on Sponza changed by more than two codes in any RGB channel. Summed
+positive RGB GI-on minus GI-off contributions retained 98.9–99.2%
+and 90.6–91.0% respectively, compared with 78.0–80.4% and 69.8–71.7%
+for the rejected edge-discard variant. These scene deltas measure scope,
+not accuracy. No P1000 performance or off-screen GI claim.

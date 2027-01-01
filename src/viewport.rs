@@ -1462,7 +1462,14 @@ fn view_direction(p: vec3<f32>) -> vec3<f32> {
 
 // At depth boundaries choose the contiguous side rather than differentiating
 // across the silhouette or a sky/letterbox sample. Orient toward the camera.
-fn view_tangent(pixel: vec2<i32>, p: vec3<f32>, axis: vec2<i32>) -> vec3<f32> {
+struct ViewTangent {
+    contiguous: vec3<f32>,
+    opposite: vec3<f32>,
+    both_valid: bool,
+    step: i32,
+}
+
+fn view_tangent(pixel: vec2<i32>, p: vec3<f32>, axis: vec2<i32>) -> ViewTangent {
     var negative = vec3<f32>(0.);
     var positive = vec3<f32>(0.);
     var ne = 1e20;
@@ -1481,17 +1488,33 @@ fn view_tangent(pixel: vec2<i32>, p: vec3<f32>, axis: vec2<i32>) -> vec3<f32> {
             pe = abs(positive.z);
         }
     }
-    return select(positive, negative, ne < pe);
+    return ViewTangent(select(positive, negative, ne < pe),
+                       select(negative, positive, ne < pe), max(ne,pe) < 1e20,
+                       select(1,-1,ne < pe));
+}
+
+struct ViewPlane {
+    normal: vec3<f32>,
+    inward: vec2<i32>,
+}
+
+// Reuse normal recovery's four depths. If the opposite neighbor isn't on
+// this plane, point inward to the contiguous side for color validation.
+fn view_plane(pixel: vec2<i32>, p: vec3<f32>, tolerance: f32) -> ViewPlane {
+    let a = view_tangent(pixel, p, vec2<i32>(1,0));
+    let b = view_tangent(pixel, p, vec2<i32>(0,1));
+    let raw = cross(a.contiguous,b.contiguous);
+    let norm = length(raw);
+    if norm < 1e-12 { return ViewPlane(vec3<f32>(0.),vec2<i32>(0)); }
+    let n = raw / norm;
+    let inward = vec2<i32>(
+        select(a.step,0,a.both_valid && abs(dot(a.opposite,n)) <= tolerance),
+        select(b.step,0,b.both_valid && abs(dot(b.opposite,n)) <= tolerance));
+    return ViewPlane(select(-n, n, dot(n, view_direction(p)) >= 0.),inward);
 }
 
 fn view_normal(pixel: vec2<i32>, p: vec3<f32>) -> vec3<f32> {
-    let a = view_tangent(pixel, p, vec2<i32>(1,0));
-    let b = view_tangent(pixel, p, vec2<i32>(0,1));
-    let raw = cross(a,b);
-    let norm = length(raw);
-    if norm < 1e-12 { return vec3<f32>(0.); }
-    let n = raw / norm;
-    return select(-n, n, dot(n, view_direction(p)) >= 0.);
+    return view_plane(pixel,p,0.).normal;
 }
 
 // Negative distance means the ray is still in front of visible geometry.
@@ -1837,7 +1860,11 @@ fn ssgi(pixel: vec2<i32>, color: vec3<f32>) -> vec3<f32> {
     let normal = view_normal(pixel, center);
     if dot(normal,normal) < 0.5 { return color; }
     let radius = clamp(display.extra2.y, 1.0, 64.0);
-    let max_distance = max(abs(center.z) * 0.25, 0.25);
+    // A parallel projection has no distance-dependent magnification. Use
+    // the focus distance of a matching 45-degree orbit view, not eye depth.
+    let scale = select(abs(center.z), display.projection.y / tan(radians(22.5)),
+                       display.midtones.w > 0.5);
+    let max_distance = max(scale * 0.25, 0.25);
     let low = vec2<i32>(display.gate.xy);
     let high = vec2<i32>(display.gate.xy + display.gate.zw) - vec2<i32>(1);
     var bounce = vec3<f32>(0.0);
@@ -1859,12 +1886,21 @@ fn ssgi(pixel: vec2<i32>, color: vec3<f32>) -> vec3<f32> {
         let cosine = max(dot(direction, normal), 0.0);
         if cosine <= 0.0 { continue; }
         var weight = cosine / (1.0 + distance * distance);
+        var inward=vec2<i32>(0);
         if !legacy {
-            let source_normal=view_normal(sp,sample_position);
-            let outgoing=max(dot(-direction,source_normal),0.);
-            if outgoing<=0. || dot(source_normal,source_normal)<0.5 {continue;}
             let footprint=2.*display.projection.y*select(-sample_position.z,1.,display.midtones.w>0.5)/display.gate.w;
             if distance<max(0.002,footprint*1.5) {continue;}
+            let tolerance=max(0.002,footprint*0.5);
+            let source_plane=view_plane(sp,sample_position,tolerance);
+            let source_normal=source_plane.normal;
+            let outgoing=max(dot(-direction,source_normal),0.);
+            if outgoing<=0. || dot(source_normal,source_normal)<0.5 {continue;}
+            if display.extra.z>0.5 {
+                inward=source_plane.inward;
+                // At corners the diagonal was not part of the normal stencil.
+                if all(inward!=vec2<i32>(0)) &&
+                   ssr_plane_weight(sp+inward,sample_position,source_normal,tolerance)<=0. {continue;}
+            }
             let facing=max(dot(source_normal,view_direction(sample_position)),0.15);
             // Uniform screen-disk taps approximate projected differential
             // area; divide by camera foreshortening to estimate patch area.
@@ -1890,7 +1926,14 @@ fn ssgi(pixel: vec2<i32>, color: vec3<f32>) -> vec3<f32> {
             }
             if blocked {continue;}
         }
-        bounce += max(textureLoad(scene, sp, 0).rgb, vec3<f32>(0.0)) * weight;
+        // Resolved MSAA color mixes layers but depth keeps only the nearest.
+        // Bound the mixed color by the source interior instead of discarding
+        // all silhouette energy. Never amplify or copy brighter neighbors.
+        var radiance=textureLoad(scene,sp,0).rgb;
+        if any(inward!=vec2<i32>(0)) {
+            radiance=min(radiance,textureLoad(scene,sp+inward,0).rgb);
+        }
+        bounce += max(radiance,vec3<f32>(0.)) * weight;
         total += weight;
     }
     if total <= 0.0001 { return color; }
@@ -6373,6 +6416,10 @@ mod capture_seed_tests;
 #[cfg(test)]
 #[path = "viewport_skin_tests.rs"]
 mod skin_tests;
+
+#[cfg(test)]
+#[path = "viewport_gi_tests.rs"]
+mod gi_tests;
 
 #[cfg(test)]
 #[path = "viewport_grade_tests.rs"]

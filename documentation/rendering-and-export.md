@@ -506,6 +506,14 @@ from sparse or back-facing samples. It is intentionally a subtler addition
 to baked/direct lighting; it cannot calculate off-screen or multiple
 bounces, and it does not yet apply the receiving material's full diffuse BRDF.
 
+In an orthographic shot, keep the vertical span fixed to
+maintain the same GI reach while moving along the viewing axis. The
+pixel radius still controls the screen area searched. With 4× MSAA, the
+gather now checks source depth continuity to avoid treating background
+light as if it came from a dark object in front. Fine silhouettes may
+contribute less. These are live display and SDR movie corrections; no
+room rebake is required. Raw linear plates still exclude screen-space GI.
+
 ### Auto exposure in motion
 
 Raise **Auto Exposure Strength** in Rendering → Default Postprocessing,

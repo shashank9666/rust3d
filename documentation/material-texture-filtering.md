@@ -243,3 +243,26 @@ are unchanged. This adds derivative arithmetic but no texture reads or
 new render targets. It cannot recover variation that leaves nearly
 identical samples on adjacent pixels. High-resolution comparison is
 still needed for isolated glints.
+
+### Curved surfaces with minified normal and roughness maps
+
+On glossy curved materials, reducing a normal map to one direction and
+a roughness map to one width can miss a highlight even when the neighboring
+pixels agree. With Epic material quality and 4× MSAA, the direct base
+highlight can also use a 4×4 estimate. Each cell uses quarter-sized texture
+gradients, separate UVs for the two maps, and the local geometric slope.
+The shader combines the sixteen GGX distributions, not four RGB values.
+The correction is limited relative to the original distribution, not to
+a display white point. There is no clamp on the HDR pixel.
+
+This refinement requires all four coverage sites, a normal map and
+a minified footprint. Partial coverage uses the existing edge path.
+The effect fades out on rough surfaces, extreme curvature and wet
+overrides. It does not change indirect reflections, clearcoat, 1×,
+or saved material parameters.
+
+The geometry-only and slope filters above need no extra texture reads.
+This **additional** estimate can cost sixteen normal and sixteen roughness
+samples per qualifying fragment, shared by the lights, plus arithmetic
+inside the direct-light loop. It adds no render target. Measure GPU
+frame time on the target hardware before selecting a performance preset.

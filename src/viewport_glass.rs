@@ -680,6 +680,13 @@ mod tests {
         check_highlights(HighlightBaseline::NoMappedSlopes)
     }
 
+    #[test]
+    #[ignore = "native 4x MSAA; requires RUST3D_GLASS_FIXTURES and RUST3D_GLINT_BOTTLE"]
+    fn textured_footprints_in_motion() -> Result<()> {
+        anyhow::ensure!(std::env::var_os("RUST3D_GLINT_BOTTLE").is_some(), "missing WaterBottle");
+        check_highlights(HighlightBaseline::CentreMap)
+    }
+
     #[derive(Clone, Copy)]
     enum HighlightBaseline {
         NoCurvature,
@@ -687,6 +694,7 @@ mod tests {
         FourSites,
         FixedView,
         NoMappedSlopes,
+        CentreMap,
     }
 
     fn check_highlights(baseline: HighlightBaseline) -> Result<()> {
@@ -700,6 +708,7 @@ mod tests {
         let (tag, switch) = match baseline {
             HighlightBaseline::NoCurvature => ("glint", "CURVATURE_AA"),
             HighlightBaseline::Centre => ("msaa", "SAMPLE_GLINTS"),
+            HighlightBaseline::CentreMap => ("footprint", "TEXTURED_FOOTPRINT"),
             HighlightBaseline::NoMappedSlopes => ("mapped", "RESOLVED_NORMAL_SLOPES"),
             HighlightBaseline::FixedView => ("view", "VIEW_GLINT_FOOTPRINT"),
             HighlightBaseline::FourSites => ("narrow", "RESOLVE_NARROW_GLINTS"),
@@ -726,9 +735,10 @@ mod tests {
             ("FlightHelmet", true),
         ];
         let bottle = std::env::var_os("RUST3D_GLINT_BOTTLE");
-        if matches!(baseline, HighlightBaseline::NoMappedSlopes) && bottle.is_some() {
+        if matches!(baseline, HighlightBaseline::NoMappedSlopes | HighlightBaseline::CentreMap) && bottle.is_some() {
             cases.push(("WaterBottle", true));
         }
+        let mut failures = Vec::new();
         for (name, outdoor) in cases {
             let helmet = name == "FlightHelmet";
             let path = if name == "WaterBottle" {
@@ -749,6 +759,10 @@ mod tests {
             let mut motion = [0f64; 2];
             let mut energy = [0f64; 3];
             let mut peaks = [0f32; 3];
+            // At the baseline maximum compare all three paths at that exact
+            // location and time. Sequence maxima alone can move between frames.
+            let mut hotspot = [0f32; 3];
+            let mut hot_index = (0,0,0);
             for i in 0..6 {
                 let camera = OrbitCamera {
                     target: if name == "WaterBottle" {
@@ -775,6 +789,21 @@ mod tests {
                     let shot = frame(v, &camera, &model, Mat4::IDENTITY, size, false)?;
                     let mut error = linear(v, size, 1)?;
                     assert_eq!(error.len(), reference.len());
+                    if matches!(baseline, HighlightBaseline::CentreMap) {
+                        if k == 0 {
+                            for (index, pixel) in error.iter().enumerate() {
+                                for channel in 0..3 {
+                                    if pixel[channel] > hotspot[0] {
+                                        hotspot[0] = pixel[channel];
+                                        hotspot[2] = reference[index][channel];
+                                        hot_index = (i, index, channel);
+                                    }
+                                }
+                            }
+                        } else if hot_index.0 == i {
+                            hotspot[1] = error[hot_index.1][hot_index.2];
+                        }
+                    }
                     for (e, r) in error.iter_mut().zip(&reference) {
                         peaks[k] = peaks[k].max(e.max_element());
                         energy[k] += f64::from(e.element_sum());
@@ -802,7 +831,18 @@ mod tests {
             assert!(rgb.iter().chain(&delta).all(|x| x.is_finite()));
             // Do not pass by simply suppressing illumination. Only demand
             // a large win on the known under-sampled polished surfaces.
-            if matches!(baseline, HighlightBaseline::NoMappedSlopes) {
+            if matches!(baseline, HighlightBaseline::CentreMap) {
+                eprintln!("Baseline hotspot (frame, pixel, channel): {hot_index:?} -> {hotspot:?}");
+                assert!((energy[1] / energy[0] - 1.).abs() < 0.005);
+                let limit = if helmet { 0.995 } else { 1.01 };
+                if rgb[1] > limit * rgb[0] || delta[1] > limit * delta[0] {
+                    failures.push(name);
+                }
+                if helmet {
+                    assert!((hotspot[1] - hotspot[2]).abs() < (hotspot[0] - hotspot[2]).abs());
+                }
+                assert!((peaks[1] - peaks[2]).abs() <= (peaks[0] - peaks[2]).abs() + 0.01 * peaks[2]);
+            } else if matches!(baseline, HighlightBaseline::NoMappedSlopes) {
                 assert!((energy[1] / energy[0] - 1.).abs() < 0.01);
                 let limit = if helmet { 0.995 } else { 1.01 };
                 assert!(rgb[1] <= limit * rgb[0] && delta[1] <= limit * delta[0]);
@@ -825,6 +865,7 @@ mod tests {
                 assert!((energy[1] / energy[2] - 1.).abs() < 0.05);
             }
         }
+        anyhow::ensure!(failures.is_empty(), "Spatial or motion regression: {failures:?}");
         Ok(())
     }
 

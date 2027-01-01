@@ -822,6 +822,29 @@ fn glint_distribution(n: vec3f, h: vec3f, view: vec3f, nh: f32, a2: f32, centre:
     return mix(coarse, fine, strength);
 }
 
+// Optional full-coverage normal/roughness samples. These are prepared
+// once per shaded fragment, not per light. Untextured, coat and 1x
+// paths have no mapped footprint and never access these textures here.
+const TEXTURED_FOOTPRINT = true;
+var<private> mapped_lobes: array<vec4f, 16>;
+var<private> mapped_blend: f32;
+
+fn mapped_distribution(h: vec3f, nh: f32, original: f32) -> f32 {
+    if mapped_blend <= 0. || nh <= 0.8 { return original; }
+    var sum = 0.;
+    for (var i = 0u; i < 16u; i++) {
+        let q = mapped_lobes[i];
+        let cosine = clamp(dot(q.xyz, h), 0., 1.);
+        let d = (1. - cosine * cosine) + cosine * cosine * q.w;
+        sum += q.w / (d * d);
+    }
+    // A single glossy texel within the grid can create another
+    // firefly. Bound the correction relative to the filtered lobe;
+    // this is not a clamp on HDR radiance or on the original peak.
+    let estimate = clamp(sum * 0.0625, 0.5 * original, 1.5 * original);
+    return mix(original, estimate, mapped_blend * smoothstep(0.8, 0.95, nh));
+}
+
 // Single-scatter GGX with height-correlated Smith visibility. Visibility
 // already includes 1/(4 NoL NoV); do not divide the lobe by that again.
 fn direct_brdf(base: vec3<f32>, f0: vec3<f32>, metal: f32, rough: f32,
@@ -833,7 +856,8 @@ fn direct_brdf(base: vec3<f32>, f0: vec3<f32>, metal: f32, rough: f32,
     let vh = clamp(dot(v, h), 0.0, 1.0);
     let a2 = rough * rough * rough * rough;
     let spread = max(1.0 - nh * nh, 0.0) + nh * nh * a2;
-    let d_pi = glint_distribution(n, h, v, nh, a2, a2 / (spread * spread));
+    let filtered = glint_distribution(n, h, v, nh, a2, a2 / (spread * spread));
+    let d_pi = mapped_distribution(h, nh, filtered);
     let gv = nl * sqrt(nv * nv * (1.0 - a2) + a2);
     let gl = nv * sqrt(nl * nl * (1.0 - a2) + a2);
     let visibility = 0.5 / max(gv + gl, 1e-6);
@@ -1817,13 +1841,15 @@ fn mesh_textured_unlit(in: Projected) -> @location(0) vec4<f32> {
 const RESOLVED_NORMAL_SLOPES = true;
 var<private> mapped_slope_variance: f32;
 
-fn mapped_normal(in: Projected, n: vec3<f32>) -> vec4<f32> {
+fn mapped_normal(in: Projected, n: vec3<f32>, dry: f32) -> vec4<f32> {
     // Build the local tangent frame from world-space and UV derivatives, so
     // normal maps work on static files without authored tangents.
     let dx = dpdx(in.world);
     let dy = dpdy(in.world);
     let ux = dpdx(in.uv_normal);
     let uy = dpdy(in.uv_normal);
+    let mx = dpdx(in.uv_mr);
+    let my = dpdy(in.uv_mr);
     let tex = textureSample(normal_map, normal_sampler, in.uv_normal).xyz * 2.0 - 1.0;
     let value = vec3<f32>(tex.xy * material.params.z, tex.z);
     let tx = dpdx(value.xy);
@@ -1849,6 +1875,33 @@ fn mapped_normal(in: Projected, n: vec3<f32>) -> vec4<f32> {
     if RESOLVED_NORMAL_SLOPES && glint_mask != 0u {
         let slopes = (dot(tx, tx) + dot(ty, ty)) / 12.;
         mapped_slope_variance = max(0., min(slopes, 0.0025) - spread);
+    }
+    // Subdivide the footprint only on curved glossy surfaces. Keep
+    // cutout edges, wet overrides, broad lobes and the unlit path out.
+    // A 4x4 grid uses quarter-width texture gradients and a sixteenth of
+    // the geometric variance in each cell. UV sets may differ.
+    // Reserve the extra lookups for minified normals. Area avoids
+    // triggering on just the longest edge of a thin grazing footprint.
+    let dims = vec2f(textureDimensions(normal_map));
+    let area = abs(determinant) * dims.x * dims.y;
+    if TEXTURED_FOOTPRINT && glint_mask == 15u && dry < 0.60
+        && glint_variance > 0.001 && area > 16. && material.flags.y < 0.5 {
+        for (var i = 0u; i < 16u; i++) {
+            let p = (vec2f(f32(i & 3u), f32(i >> 2u)) - 1.5) * 0.25;
+            let q = textureSampleGrad(normal_map, normal_sampler,
+                in.uv_normal + ux*p.x + uy*p.y, ux*0.25, uy*0.25).xyz * 2. - 1.;
+            let mr = textureSampleGrad(mr_map, mr_sampler,
+                in.uv_mr + mx*p.x + my*p.y, mx*0.25, my*0.25);
+            let r = clamp(mr.g * material.params.y, 0.07, 1.);
+            let ns = t * (q.x * material.params.z) + b * (q.y * material.params.z)
+                   + n * q.z + glint_dx * p.x + glint_dy * p.y;
+            let qv = min(0.22, 0.25 * max(0., 1. - dot(q, q) - 0.016) * scale_sq);
+            let local = min(1., r*r*r*r + qv + 0.0625 * glint_variance);
+            mapped_lobes[i] = vec4f(ns * inverseSqrt(max(1e-10, dot(ns, ns))), local);
+        }
+        mapped_blend = 0.6 * (1. - smoothstep(0.45, 0.60, dry))
+                     * smoothstep(0.001, 0.003, glint_variance) * smoothstep(16., 32., area)
+                     * (1. - smoothstep(0.01, 0.02, glint_variance));
     }
     if dot(value, value) < 1e-10 { return vec4<f32>(n, spread); }
     return vec4<f32>(normalize(mat3x3<f32>(t, b, n) * value), spread);
@@ -1921,7 +1974,7 @@ fn shade_textured(in: Projected, facing: bool, rgba: vec4f) -> vec4<f32> {
     let geometry_normal = in.normal / max(length(in.normal), 1e-6) * select(-1.0, 1.0, facing);
     let curvature = curvature_variance(geometry_normal);
     var surface = vec4<f32>(geometry_normal, 0.0);
-    if quality < 0.5 || mode == 3u || mode == 5u || mode == 11u { surface = mapped_normal(in, geometry_normal); }
+    if quality < 0.5 || mode == 3u || mode == 5u || mode == 11u { surface = mapped_normal(in, geometry_normal, material.params.y * mr.g); }
     let n = surface.xyz;
     if mode != 14u && material.flags.x >= 0.0 && rgba.a < material.flags.x { discard; }
     let authored_base = rgba.rgb * in.color;
@@ -1949,6 +2002,8 @@ fn shade_textured(in: Projected, facing: bool, rgba: vec4f) -> vec4<f32> {
         if has_authored_lighting(in.world) { light = authored_light_on_plane(n, in.world, in.room_world, ao, receiver_plane); }
         return surface_output(in, base * (1. - transmission * (1. - metal)) * light + glow, rgba.a, through);
     }
+    // A wet surface changes the authored roughness after map evaluation.
+    mapped_blend *= 1. - smoothstep(0., 0.05, wet);
     let rough_dry = clamp(material.params.y * mr.g, 0.07, 1.0);
     let authored = has_authored_lighting(in.world);
     let rough = base_roughness(rough_dry, wet, surface.w, authored);
@@ -2211,7 +2266,7 @@ fn ssr_surface_impl(in: Projected, facing: bool) -> SsrSurface {
     if quality < 1.5 { mr = textureSample(mr_map,mr_sampler,in.uv_mr); }
     let gn = in.normal/max(length(in.normal),1e-6)*select(-1.,1.,facing);
     var surface = vec4<f32>(gn,0.);
-    if quality < 0.5 { surface = mapped_normal(in,gn); }
+    if quality < 0.5 { surface = mapped_normal(in, gn, 1.); }
     if material.flags.x >= 0. && rgba.a < material.flags.x { discard; }
     if material.flags.z > 0.5 {
         // Suppress opaque SSR beneath visible transparent overlays.

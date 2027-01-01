@@ -3074,3 +3074,38 @@ Z splits its f32 bits across three exact integer components before readback;
 this does not increase the precision of geometry or the hardware depth test.
 
     cargo test --locked -- --ignored --nocapture --test-threads=2 movie_aov_test exr_multipass_export one_shading_motion_vectors movie_cut_reopens_without_bleed retimed_bloom_reaches_png_export orthographic_fbx_preview_and_movie mixed_queue_keeps
+
+### RN-05 · Correlated normal and roughness samples in motion
+
+- [x] Reduce the error at the previous maximum AND overall frame and
+  motion RMS on the textured helmet. Compare the same channel at the same
+  pixel and time, in addition to measuring the sequence peak.
+- [ ] Recover the remaining WaterBottle motion loss without trading away
+  the helmet improvement. Check moving authored local lights, thin
+  silhouettes, P1000 frame time and shader cost before recommending a tier.
+
+Cloud Vulkan (llvmpipe), 4× MSAA compared with the same shader with
+TEXTURED_FOOTPRINT disabled (aa23bb0 behavior). Six views per setup,
+288×192, reference averaged from 1152×768 at 1×. Errors are linear RGB RMS
+and RMS of frame-to-frame differences against that reference. This is
+a sampling check against Rust3D itself, not a path-tracing accuracy test.
+All 24 viewport images matched their corresponding movie samples.
+
+| Setup | RGB RMS before → after | Motion RMS before → after |
+| --- | ---: | ---: |
+| FlightHelmet, outdoor | 0.04973772 → 0.04858500 | 0.05112214 → 0.04964138 |
+| WaterBottle, outdoor | 0.00973347 → 0.00972474 | 0.00355096 → 0.00357134 |
+| TransmissionTest, outdoor | 0.153683 → 0.153683 | 0.150521 → 0.150521 |
+| TransmissionTest, studio | 0.026458 → 0.026458 | 0.031367 → 0.031367 |
+
+Helmet red at (217, 71) on view six: 8.328 → 7.145 vs 6.440,
+62.7% less absolute error. Its sequence peak moved below the reference
+(8.328 → 7.180 vs 7.726). Mean helmet RGB shifted by −0.008%.
+A 2×2 estimate reduced temporal error but increased helmet frame RMS,
+so it was rejected. The selected 4×4 footprint reduced both on the helmet.
+Bottle motion error rose 0.57%, within the 1% holdout tolerance, not a win.
+The bottle peak remained 19.672 vs 18.936. No scene-dependent settings.
+
+With RUST3D_GLASS_FIXTURES and RUST3D_GLINT_BOTTLE as above:
+
+    cargo test --locked textured_footprints_in_motion -- --ignored --nocapture

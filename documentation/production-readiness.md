@@ -3326,3 +3326,39 @@ positive RGB GI-on minus GI-off contributions retained 98.9–99.2%
 and 90.6–91.0% respectively, compared with 78.0–80.4% and 69.8–71.7%
 for the rejected edge-discard variant. These scene deltas measure scope,
 not accuracy. No P1000 performance or off-screen GI claim.
+
+### RN-04 (partial): contact shading for miniature scenes
+
+The camera-depth AO shader used a 12 mm bias even for a 10 mm search
+radius. A surface inside that radius could never clear the bias. Below
+42 cm, the bias, falloff start and minimum distance now shrink together
+with the radius. The default and larger radii retain the old distances.
+A zero radius also disables the preview indicator and avoids requesting
+a depth pass just for AO. No extra samples, assets or textures are needed.
+
+[Native reproduction](../tools/environment-lighting/README.md#close-up-ambient-occlusion-rn-04)
+on cloud Mesa llvmpipe Vulkan, two views per external GLB at 320×180.
+Scaled all geometry, camera, clip distances and AO radius by 1/42.
+Values sum positive display-code differences between AO off and on.
+The last column is the sum of absolute per-channel changes in that
+signal divided by the full-size sum, not a photorealism score.
+
+| Scene / pose | Full, 42 cm | Old 1 cm | New 1 cm | Relative difference |
+|---|---:|---:|---:|---:|
+| Playset 0 | 32,435 | 0 | 32,410 | 0.24% |
+| Playset 1 | 32,552 | 0 | 32,543 | 0.19% |
+| Sponza 0 | 117,365 | 0 | 117,196 | 0.65% |
+| Sponza 1 | 119,468 | 0 | 119,405 | 0.69% |
+
+Both AO-off images and the full-size AO image per pose matched
+efd0c94's shader byte for byte. This isolates scale response, not
+agreement with a path tracer. Camera-depth resolution and clipping
+still limit small features. Directional and spotlight contact rays
+are independent, and this does not establish temporal stability or
+hardware performance.
+
+At 128×128 and 10 mm radius, a 3 mm gap darkened 444 perspective and
+436 orthographic pixels by over two red codes, with exact single-sample
+preview/movie agreement. A flat receiver, a 15 mm gap and zero radius
+remained unchanged. The separate PNG queue regression also passed at
+one and two shutter samples.

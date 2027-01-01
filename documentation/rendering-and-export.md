@@ -228,8 +228,13 @@ It does not display scene-linear EXR or diagnostic AOVs.
 **Ambient Occlusion (Render)** enables the same camera-depth effect as the
 viewport. It darkens diffuse indirect light around visible contacts; it does
 not replace soft cast shadows, contact shadows or bounced lighting. Set **AO
-Intensity** and **AO Radius** in the camera or a Post Process Volume. Zero
-intensity disables the effect. Use named presets or the MRQ job field
+Intensity** and **AO Radius** in the camera or a Post Process Volume.
+A zero radius or intensity disables the effect. For close-ups, set the
+radius in metres (0.01 for 1 cm). Below the default 0.42 m, the bias
+and distance fade now scale with the radius, so millimetre gaps can
+receive contact shading. Positive radii have a 0.1 mm numerical floor.
+The blocker still needs to be visible in the camera depth map.
+Use named presets or the MRQ job field
 `"ambient_occlusion": true` to reproduce it independently of the viewport Show
 menu. Older queues and presets remain off. The effect can contribute to the
 beauty render, not EXR data passes such as normals or object IDs.

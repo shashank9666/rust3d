@@ -783,3 +783,32 @@ These include differences in the visible background, finite light radius,
 spot feather, materials, GI, shadow algorithms and reference sampling noise.
 These are still-image diagnostics, not a temporal or hardware performance
 test. Old results using a fitted exposure are not comparable.
+
+## Close-up ambient occlusion (RN-04)
+
+Use the pinned Sponza and PlaysetLightTest GLBs above. From the repo
+root, run once with each pair of paths:
+
+| RUST3D_CLASSROOM_GLB | RUST3D_CLASSROOM_MATCH (under tools/environment-lighting/) |
+|---|---|
+| sponza.glb | screen-space-sponza.json |
+| playset.glb | spot-bounce-playset.json |
+
+    cargo test --locked --bin rust3d native_ambient_scale_capture -- --ignored --nocapture
+
+Optional: set RUST3D_AO_BASELINE_SHADER to a compatible earlier
+src/shaders/viewport.wgsl to check that both AO-off images and the
+default-radius image at each pose are identical. The test uses the
+first two camera poses and clip planes, a sky light instead of the
+preset spotlight, a 320×180 target, 4× MSAA on supported adapters,
+no TAA, and the default AO intensity. It scales the model, camera,
+clips and AO radius together by 1/42 while preserving framing.
+Compare the positive per-channel difference between off and on.
+The summed absolute change of that signal must stay below 10% of
+the full-size sum. This is a scale-invariance check, not an offline
+reference. It does not measure contact shadows from individual lights.
+
+    cargo test --locked --bin rust3d macro_ambient_contacts -- --ignored --nocapture
+
+The asset-free test checks 3 mm and 15 mm separations at 10 mm radius,
+a flat receiver, zero radius and movie/preview agreement.

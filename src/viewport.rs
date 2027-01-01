@@ -5174,13 +5174,18 @@ impl Viewport {
             && !self.active_view_mode().diagnostic()
     }
 
+    fn ambient_occlusion_enabled(&self, mode: ViewMode, grade: &DisplayGrade) -> bool {
+        self.screen_ambient_occlusion && !self.unlit && mode == ViewMode::Lit
+            && grade.ao_intensity > 0. && grade.ao_radius > 0.
+    }
+
     /// The last composited main view, not the selected camera's authored overrides.
     pub(crate) fn post_preview_snapshot(&self) -> Option<(DisplayGrade, bool, bool, bool, bool)> {
         let grade = self.last_grade?;
         let mode = self.active_view_mode();
         let dof = self.last_focus_blur.is_some_and(|focus| focus.normalized_radius > 0.)
             && !self.projection.is_orthographic() && !mode.diagnostic();
-        let ao = self.screen_ambient_occlusion && !self.unlit && mode == ViewMode::Lit && grade.ao_intensity > 0.;
+        let ao = self.ambient_occlusion_enabled(mode, &grade);
         Some((grade, dof, ao, self.previous_msaa4, self.previous_taa))
     }
 
@@ -5267,10 +5272,9 @@ impl Viewport {
         // private shader selector for lossless Z, not the editor's false color.
         let data_pass = movie_jitter && matches!(mode, ViewMode::SceneDepth | ViewMode::WorldNormal | ViewMode::ActorColors);
         self.scene_effects.display[0] = if data_pass && mode == ViewMode::SceneDepth { 19. } else { mode as u8 as f32 };
-        let ao = self.screen_ambient_occlusion && !self.unlit && mode == ViewMode::Lit
-            && grade.ao_intensity > 0.;
+        let ao = self.ambient_occlusion_enabled(mode, &grade);
         self.scene_effects.display[3] = (((self.scene_effects.display[3] as u32) & 127) | (u32::from(ao) << 7)) as f32;
-        self.scene_effects.weather_ground[2] = self.display_grade.ao_radius.max(0.01);
+        self.scene_effects.weather_ground[2] = grade.ao_radius.max(0.);
         self.scene_effects.weather_ground[3] = self.display_grade.ao_intensity.clamp(0.0, 4.0);
         self.scene_effects.display[1] = f32::from(self.outdoor);
         let camera_basis = camera.basis(config);

@@ -968,7 +968,14 @@ fn screen_ambient_visibility(world: vec3<f32>, normal: vec3<f32>) -> f32 {
     let uv = clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5;
     let size = vec2<f32>(textureDimensions(contact_depth_map));
     let ortho = camera.view_settings.x > 0.5;
-    let radius = max(scene.weather_ground.z, 0.01);
+    let radius = max(scene.weather_ground.z, 0.0001);
+    // At macro scales a fixed 12 mm horizon bias exceeds the entire
+    // authored search disk. Scale the tolerances with the radius below
+    // the default 42 cm, retaining the previous response above it.
+    let contact_scale = min(radius / 0.42, 1.0);
+    let bias = 0.012 * contact_scale;
+    let fade_start = 0.06 * contact_scale;
+    let min_distance = 0.001 * contact_scale;
     let ao_strength = clamp(scene.weather_ground.w, 0.0, 4.0);
     let receiver_depth = dot(world - eye, forward);
     let scale = select(max(receiver_depth, 0.01), 1.0, ortho);
@@ -989,10 +996,7 @@ fn screen_ambient_visibility(world: vec3<f32>, normal: vec3<f32>) -> f32 {
             let surface = eye + forward * metres + (camera.ray_x.xyz * q.x + camera.ray_y.xyz * q.y) * select(metres, 1.0, ortho);
             let delta = surface - world;
             let distance = length(delta);
-            let elevation = (dot(delta, normal) - 0.012) / max(distance, 0.001);
-            // The editor allows radii smaller than six centimetres. Keep
-            // smoothstep's edges ordered even at those small settings.
-            let fade_start = min(0.06, radius * 0.5);
+            let elevation = (dot(delta, normal) - bias) / max(distance, min_distance);
             horizon = max(horizon, smoothstep(0.0, 0.65, elevation) * (1.0 - smoothstep(fade_start, radius, distance)));
         }
         total += horizon;

@@ -1254,3 +1254,186 @@ fn native_classroom_motion_capture() -> Result<()> {
     }))?)?;
     Ok(())
 }
+
+/// Exercise the positive-radius limit on both projections without any
+/// external asset or baked lighting. Work in metres, including clip planes.
+#[test]
+#[ignore = "native GPU: millimetre contact AO, flat surfaces and zero radius"]
+fn macro_ambient_contacts() -> Result<()> {
+    use crate::project::SceneActorKind;
+    let state = tests::gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+    let mut v = Viewport::new_capture(&state);
+    v.show_grid = false;
+    v.temporal_aa = false;
+    v.msaa4 = false;
+    v.near_clip = Some(0.001);
+    v.far_clip = Some(1.);
+    let sky = SceneActorKind::SkyLight.settings();
+    v.set_scene_effects([(&sky, Mat4::IDENTITY)]);
+    let panel = |r: f32| {
+        v.upload(&Mesh {
+            vertices: [
+                [-r, -r, 0.],
+                [r, -r, 0.],
+                [r, r, 0.],
+                [-r, -r, 0.],
+                [r, r, 0.],
+                [-r, r, 0.],
+            ]
+            .map(|position| Vertex {
+                position,
+                normal: [0., 0., 1.],
+                color: [0.7; 3],
+            })
+            .to_vec(),
+            ..Default::default()
+        })
+    };
+    let floor = panel(0.05);
+    let small = panel(0.003);
+    let camera = OrbitCamera {
+        target: Vec3::ZERO,
+        distance: 0.075,
+        yaw: 0.,
+        pitch: 0.,
+        roll: 0.,
+    };
+    for projection in [
+        Projection::Perspective,
+        Projection::CameraOrthographic { height_m: 0.062 },
+    ] {
+        v.projection = projection;
+        let capture =
+            |v: &mut Viewport, z: Option<f32>, radius: f32, movie: bool| -> Result<Vec<u8>> {
+                let mut actors = vec![Instance {
+                    mesh: &floor,
+                    transform: Mat4::IDENTITY,
+                    selected: false,
+                }];
+                if let Some(z) = z {
+                    actors.push(Instance {
+                        mesh: &small,
+                        transform: Mat4::from_translation(Vec3::Z * z),
+                        selected: false,
+                    });
+                }
+                v.screen_ambient_occlusion = radius >= 0.;
+                v.display_grade.ao_radius = radius.max(0.);
+                if movie {
+                    v.render_movie_sample([128, 128], &camera, &actors, None);
+                } else {
+                    v.render([128, 128], &camera, &actors);
+                }
+                assert_eq!(v.post_preview_snapshot().unwrap().2, radius > 0.);
+                let mut bytes = Vec::new();
+                v.read_rgba([128, 128], &mut None, &mut bytes)?;
+                Ok(bytes)
+            };
+        for z in [None, Some(0.015)] {
+            assert!(capture(&mut v, z, -1., false)? == capture(&mut v, z, 0.01, false)?);
+        }
+        let near = Some(0.003);
+        let off = capture(&mut v, near, -1., false)?;
+        assert!(off == capture(&mut v, near, 0., false)?);
+        let lit = capture(&mut v, near, 0.01, false)?;
+        assert!(lit == capture(&mut v, near, 0.01, true)?);
+        let changed = off
+            .chunks_exact(4)
+            .zip(lit.chunks_exact(4))
+            .filter(|(a, b)| a[0] > b[0].saturating_add(2))
+            .count();
+        eprintln!("{projection:?} 3 mm gap / 10 mm AO: {changed} pixels");
+        assert!((10..2048).contains(&changed));
+    }
+    Ok(())
+}
+
+/// Compare the AO-only signal in two poses of a GLB to a geometrically
+/// identical miniature. Scaling camera and clip planes with the world
+/// preserves sampling density and avoids confusing zoom with radius.
+#[test]
+#[ignore = "native GPU and external GLB + match JSON; see environment-lighting"]
+fn native_ambient_scale_capture() -> Result<()> {
+    let path = std::env::var_os("RUST3D_CLASSROOM_MATCH").context("set RUST3D_CLASSROOM_MATCH")?;
+    let setup: Match = serde_json::from_slice(&fs::read(path)?)?;
+    ensure!(setup.frames.len() >= 2, "two poses required");
+    let glb = std::env::var_os("RUST3D_CLASSROOM_GLB").context("set RUST3D_CLASSROOM_GLB")?;
+    let model = crate::import::load(&PathBuf::from(glb))?;
+    let state = tests::gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+    eprintln!("AO scale adapter: {:?}", state.adapter.get_info());
+    let sky = crate::project::SceneActorKind::SkyLight.settings();
+    let mut view = Viewport::new_capture(&state);
+    let mut baseline = std::env::var_os("RUST3D_AO_BASELINE_SHADER")
+        .map(fs::read_to_string)
+        .transpose()?
+        .map(|s| Viewport::capture_with_shader(&state, &s));
+    let size = [320, 180];
+    let capture = |v: &mut Viewport| -> Result<Vec<Vec<u8>>> {
+        v.temporal_aa = false;
+        v.show_grid = false;
+        v.msaa4 = true;
+        v.set_scene_effects([(&sky, Mat4::IDENTITY)]);
+        let mesh = v.upload(&model);
+        let mut result = vec![];
+        for frame in &setup.frames[..2] {
+            for factor in [1., 1. / 42.] {
+                v.fov_deg = frame.fov_y_deg;
+                v.near_clip = Some(setup.near_clip * factor);
+                v.far_clip = Some(setup.far_clip * factor);
+                v.display_grade.ao_radius = 0.42 * factor;
+                let mut camera = sample_camera(frame)?;
+                camera.target *= factor;
+                camera.distance *= factor;
+                let instances = [Instance {
+                    mesh: &mesh,
+                    transform: Mat4::from_scale(Vec3::splat(factor)),
+                    selected: false,
+                }];
+                for enabled in [false, true] {
+                    v.screen_ambient_occlusion = enabled;
+                    v.render(size, &camera, &instances);
+                    let mut pixels = vec![];
+                    v.read_rgba(size, &mut None, &mut pixels)?;
+                    result.push(pixels);
+                }
+            }
+        }
+        Ok(result)
+    };
+    let prior = baseline.as_mut().map(&capture).transpose()?;
+    let frames = capture(&mut view)?;
+    for (pose, group) in frames.chunks_exact(4).enumerate() {
+        let signal = |off: &[u8], on: &[u8]| -> Vec<u8> {
+            off.iter()
+                .zip(on)
+                .map(|(a, b)| a.saturating_sub(*b))
+                .collect()
+        };
+        let sum = |a: &[u8]| a.iter().map(|x| u64::from(*x)).sum::<u64>();
+        let full = signal(&group[0], &group[1]);
+        let small = signal(&group[2], &group[3]);
+        let error = full
+            .iter()
+            .zip(&small)
+            .map(|(a, b)| u64::from(a.abs_diff(*b)))
+            .sum::<u64>();
+        eprintln!(
+            "AO pose {pose}: full {} miniature {} absolute difference {error}",
+            sum(&full),
+            sum(&small)
+        );
+        if let Some(old) = &prior {
+            let previous = &old[4 * pose..4 * pose + 4];
+            ensure!(previous[..3] == group[..3], "off or default AO changed");
+            eprintln!(
+                "prior miniature {}",
+                sum(&signal(&previous[2], &previous[3]))
+            );
+        }
+        ensure!(
+            sum(&full) > 1000 && error * 10 < sum(&full),
+            "expected measurable scale-stable shading"
+        );
+    }
+    Ok(())
+}

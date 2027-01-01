@@ -2486,3 +2486,34 @@ TAA resolves, four-sample movie resolve, EV bounds and disabling auto.
 
     RUST3D_METER_AUDIT=1 cargo test --locked native_classroom_motion_capture -- --ignored --nocapture --test-threads=1
     cargo test --locked -- --ignored --test-threads=2 exposure_meter_uses_picture film_curve_and_range_grades aces_sdr_matches_reference filmic_rolloff_preserves_overbright warm_movie_preserves_pixels_and_fresh_histories
+
+### Point/spot lamp calibration and independent reference check
+
+- [x] Details accepts equivalent radiant watts for inverse-square point
+  and spot lights without changing legacy scene intensities. UI input,
+  undo, redo, save and reopen verified on a spotlight.
+- [x] Compare two fixed views of each [benchmark case](../tools/environment-lighting/README.md#fixed-exposure-source-power-comparison)
+  to Cycles 4.3.2, no exposure fitting. [Per-view measurements](../tools/environment-lighting/source-power-results.json).
+  Cloud Mesa llvmpipe Vulkan, 480×270 with 4× MSAA; no P1000, frame-rate
+  or temporal claim. Mean LDR-FLIP, RGB SSIM and PSNR in dB:
+
+| Scene | FLIP ↓ | SSIM ↑ | PSNR ↑ |
+| --- | --- | --- | --- |
+| Classroom, 850 W | 0.536 → 0.260 | 0.456 → 0.561 | 14.06 → 20.31 |
+| Sponza, 5500 W | 0.362 → 0.184 | 0.701 → 0.775 | 17.16 → 25.04 |
+| Playset, 50 W | 0.706 → 0.788 | 0.687 → 0.645 | 9.27 → 8.51 |
+
+These changes are relative to the older benchmark's W/(4π) input,
+not a claim that opening an arbitrary existing scene changes its lighting.
+The bare Sponza floor patch (first view) measured 1.103 → 0.351 median
+linear luminance against 0.386 in Cycles; it was not used to fit the gain.
+The first two scenes improve, but Playset gets worse. Both Playset runs
+exclude embedded punctual lights. The emitter strength is 1500 in the
+asset but capped at 64 on Rust3D import; unlike Cycles the no-bake case
+has no mesh-emission bounce. Visible backgrounds differ too. The brighter
+legacy spotlight obscured some of that discrepancy. These are confounders,
+not isolated causal estimates. Noisy reference shadows also affect scores.
+
+- [ ] Isolate Playset's emissive transport and environment with a shared
+  backdrop and emission-off control. Check HDR headroom throughout import,
+  material editing, probe bakes and export before raising any cap.

@@ -1222,6 +1222,23 @@ impl Editor {
                         changed |= response.changed();
                         changed |= reset_value(ui, label, &mut light.inverse_square_falloff, defaults.inverse_square_falloff);
                     });
+                    if light.inverse_square_falloff {
+                        ui.horizontal_wrapped(|ui| {
+                            let mut watts = light.source_watts();
+                            ui.label("Source Power").on_hover_text(
+                                "Equivalent radiant watts, not electrical watts. Before color and spot masking. Edits the same Intensity used by direct lighting and room bakes.",
+                            );
+                            let control = ui.add(egui::DragValue::new(&mut watts)
+                                .speed(0.5).range(0. ..=crate::project::LightSettings::MAX_SOURCE_WATTS)
+                                .suffix(" W"));
+                            #[cfg(test)]
+                            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test-source-watts"), control.rect));
+                            if control.changed() && watts.is_finite() {
+                                light.intensity = crate::project::LightSettings::intensity_from_watts(watts);
+                                changed = true;
+                            }
+                        });
+                    }
                 }
                 if kind == SceneActorKind::SpotLight {
                     if number(ui, "Outer Cone Angle", &mut light.cone_deg, 1. ..=89., 0.2, defaults.cone_deg) {

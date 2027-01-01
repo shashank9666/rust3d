@@ -2436,6 +2436,20 @@ fn spotlight_details_live_shadow_setting_saves_and_reopens() -> Result<()> {
     assert_eq!(get(&app.project).live_shadows, Some(true));
     app.run_command(&ctx, commands::Action::Redo);
     assert!(get(&app.project).inverse_square_falloff);
+    let before = get(&app.project);
+    draw(&mut app, vec![]);
+    assert_eq!(get(&app.project), before);
+    click(&mut app, "test-source-watts")?;
+    draw(&mut app, vec![egui::Event::Text("850".into()), egui::Event::Key {
+        key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    draw(&mut app, vec![]);
+    assert!((get(&app.project).source_watts() - 850.).abs() < 0.001);
+    app.run_command(&ctx, commands::Action::Undo);
+    assert_eq!(get(&app.project), before);
+    app.run_command(&ctx, commands::Action::Redo);
+    assert!((get(&app.project).source_watts() - 850.).abs() < 0.001);
     draw(&mut app, vec![]);
     assert_eq!(get(&app.project).spot_inner_cone_deg, None);
     click(&mut app, "test-custom-spot-cone")?;

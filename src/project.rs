@@ -1132,6 +1132,20 @@ pub struct LightSettings {
 }
 
 impl LightSettings {
+    // The direct shader and static room bake store pi-scaled BRDF response.
+    // For a point source, irradiance on-axis at 1 m is W / (4 pi).
+    // A spot masks the same sphere without concentrating its full power.
+    const WATTS_PER_UNIT: f32 = 4. * std::f32::consts::PI * std::f32::consts::PI;
+    pub(crate) const MAX_SOURCE_WATTS: f32 = 1000. * Self::WATTS_PER_UNIT;
+
+    pub(crate) fn source_watts(self) -> f32 {
+        self.intensity * Self::WATTS_PER_UNIT
+    }
+
+    pub(crate) fn intensity_from_watts(watts: f32) -> f32 {
+        (watts / Self::WATTS_PER_UNIT).clamp(0., 1000.)
+    }
+
     pub(crate) fn legacy_spot_inner_cone_deg(self) -> f32 {
         let outer = self.cone_deg.to_radians().cos();
         (outer + 0.24 * (1. - outer)).acos().to_degrees()
@@ -3865,6 +3879,27 @@ mod tests {
             .zip(&project.actors)
             .all(|(a, b)| a.scene == b.scene && a.position == b.position));
         assert_eq!(reopened.actors[1].scene, Some(SceneActor::Camera(lens)));
+        Ok(())
+    }
+
+    #[test]
+    fn point_and_spot_source_watts_roundtrip_without_changing_saved_units() -> Result<()> {
+        for kind in [SceneActorKind::SpotLight, SceneActorKind::PointLight] {
+            let (SceneActor::PointLight(mut l) | SceneActor::SpotLight(mut l)) = kind.settings()
+                else { unreachable!() };
+            l.inverse_square_falloff = true;
+            for w in [0., 0.01, 50., 850., 5500., LightSettings::MAX_SOURCE_WATTS] {
+                l.intensity = LightSettings::intensity_from_watts(w);
+                assert!((l.source_watts() - w).abs() <= w * 2e-7);
+                let json = serde_json::to_value(l)?;
+                assert!(json.get("source_watts").is_none());
+                assert_eq!(serde_json::from_value::<LightSettings>(json)?, l);
+            }
+            // Unit-albedo Lambertian normal to a 4π W source at 1 m:
+            // one unit of irradiance, 1/π outgoing radiance, before range fade.
+            let unit = LightSettings::intensity_from_watts(4. * std::f32::consts::PI);
+            assert!((unit - std::f32::consts::FRAC_1_PI).abs() < 1e-6);
+        }
         Ok(())
     }
 

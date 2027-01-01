@@ -24,6 +24,8 @@ struct Spot {
     spot_inner_cone_deg: Option<f32>,
     radius_m: f32,
     watts: f32,
+    #[serde(default)]
+    source_power: bool,
 }
 
 #[derive(Deserialize)]
@@ -158,8 +160,15 @@ fn native_classroom_motion_capture() -> Result<()> {
     viewport.display_grade = DisplayGrade::default();
     viewport.near_clip = Some(setup.near_clip);
     viewport.far_clip = Some(setup.far_clip);
+    let intensity = if setup.light.source_power {
+        ensure!(setup.light.watts <= LightSettings::MAX_SOURCE_WATTS, "Source power exceeds editor limit");
+        LightSettings::intensity_from_watts(setup.light.watts)
+    } else {
+        // Keep legacy relative-intensity captures reproducible.
+        setup.light.watts / (4. * std::f32::consts::PI)
+    };
     let light_settings = LightSettings {
-        intensity: setup.light.watts / (4. * std::f32::consts::PI),
+        intensity,
         range: 30.,
         color: setup.light.color,
         cone_deg: setup.light.cone_deg,
@@ -1058,7 +1067,8 @@ fn native_classroom_motion_capture() -> Result<()> {
         "capture_elapsed_s": start.elapsed().as_secs_f64(), "shadow_tier": "Cinematic",
         "aa": "4x MSAA", "motion_blur": false, "direct_light": "spot inverse square",
         "rust3d_inner_cone_deg": setup.light.spot_inner_cone_deg,
-        "rust3d_relative_power": setup.light.watts / (4. * std::f32::consts::PI),
+        "rust3d_relative_power": intensity,
+        "source_power": setup.light.source_power,
         "rust3d_constant_fill": setup.world_strength.unwrap_or(0.16),
         "isolated_lighting": setup.isolate_lighting,
         "compare_visibility": setup.compare_visibility,
@@ -1076,7 +1086,11 @@ fn native_classroom_motion_capture() -> Result<()> {
         "probe_visibility_disabled": setup.room_bake.as_ref().is_some_and(|r| r.disable_probe_visibility),
         "rust3d_spatial_diffuse": setup.room_bake.as_ref().is_some_and(|r| r.spatial_diffuse),
         "rust3d_baked_room_sky_strength": setup.room_bake.as_ref().map(|r| r.sky_strength),
-        "notes": "Rust3D intensity is relative; division by 4pi is an approximation, not photometric calibration."
+        "notes": if setup.light.source_power {
+            "Equivalent source power: W/(4pi²) in pi-scaled shader units, before cone masking and finite range."
+        } else {
+            "Legacy relative intensity W/(4pi), not photometric calibration."
+        }
     }))?)?;
     Ok(())
 }

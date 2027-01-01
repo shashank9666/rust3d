@@ -2132,8 +2132,11 @@ fn sequencer_camera_button_and_lock_follow_scrub_and_playback() -> Result<()> {
     app.run_command(&ctx, super::commands::Action::Redo);
     assert_eq!(app.project.sequence.cut_at(0), Some(a));
     assert!(app.project.actors[a].is_camera());
+    // Switching from a pilot to cuts must not leave a hidden writable pilot.
+    app.pilot_camera = Some(a);
     click(&mut app, widget("test-seq-cut-lock").center());
     assert_eq!(app.active_camera_index(), Some(a));
+    assert!(app.pilot_camera.is_none(), "cut lock retained a hidden pilot");
 
     let scrub = |app: &mut Editor, frame: u32| {
         let rect = widget("test-seq-ruler");
@@ -2192,12 +2195,71 @@ fn sequencer_camera_button_and_lock_follow_scrub_and_playback() -> Result<()> {
 
     if let Some(file) = std::env::var_os("RE5_CUTS_CAPTURE") {
         let shapes = draw(&mut app, vec![egui::Event::PointerGone]);
-        snapshot(&gpu, &ctx, shapes, textures.into_inner(), size, file)?;
+        snapshot(&gpu, &ctx, shapes, textures.borrow().clone(), size, file)?;
     }
+    let key = |key, pressed| egui::Event::Key {
+        key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE,
+    };
+    let tap = |app: &mut Editor, k| {
+        draw(app, vec![key(k, true)]);
+        draw(app, vec![key(k, false)]);
+    };
+    let tracks = app.project.sequence.tracks.clone();
+    // A picker has priority, then a single Escape restores the original
+    // camera, not the previously piloted actor. This must not edit a cut.
+    app.focus_pick_camera = Some(b);
+    tap(&mut app, egui::Key::Escape);
+    assert_eq!(app.active_camera_index(), Some(b));
+    assert!(app.focus_pick_camera.is_none());
+    tap(&mut app, egui::Key::Escape);
+    assert_eq!(app.active_camera_index(), None);
+    assert_eq!(app.displayed_view().0, free);
+    assert_eq!(app.transport.frame(), 84);
+    assert_eq!(app.selected_actor, Some(b));
+    assert!(app.gpu.sensor_aspect.is_none());
+
+    // Both kinds of locked view expose the same clickable escape hatch.
+    for from_cut in [false, true] {
+        if from_cut {
+            click(&mut app, widget("test-seq-cut-lock").center());
+        } else {
+            app.pilot_camera = Some(a);
+        }
+        draw(&mut app, vec![]);
+        assert!(app.active_camera_index().is_some());
+        click(&mut app, widget("test-camera-free-view").center());
+        assert_eq!(app.active_camera_index(), None);
+        assert_eq!(app.displayed_view().0, free);
+    }
+    app.game_view = true;
+    app.chrome.immersive = true;
+    draw(&mut app, vec![]);
+    tap(&mut app, egui::Key::Escape);
+    assert!(!app.game_view && !app.chrome.immersive);
+    draw(&mut app, vec![]);
+    // Mouse navigation now moves only the free camera.
+    let center = widget("test-viewport-rect").center();
+    draw(&mut app, vec![egui::Event::PointerMoved(center)]);
+    draw(&mut app, vec![egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: Vec2::new(0., 100.),
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    assert_ne!(app.camera, free);
+    assert_eq!(app.project.actors[b].position, pos);
+    app.camera = free;
+    app.pilot_camera = Some(a);
+    tap(&mut app, egui::Key::F);
+    assert_eq!(app.active_camera_index(), None);
+    assert_ne!(app.camera, free);
+    app.camera = free;
     assert!(app.save());
     let reopened = Project::open(&app.project.root)?;
     assert_eq!(reopened.sequence.cut_at(71), Some(a));
     assert_eq!(reopened.sequence.cut_at(72), Some(b));
+    assert_eq!(reopened.sequence.tracks, tracks);
+    app.set_cut_lock(true);
+    assert_eq!(app.active_camera_index(), Some(b));
     app.toggle_sequencer();
     assert_eq!(app.displayed_view().0, free);
     Ok(())

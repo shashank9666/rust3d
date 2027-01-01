@@ -8,6 +8,10 @@
 
 Use **Q/W/E/R** to select, move, rotate and scale. Drag a handle, and press **Esc** to cancel. **F** frames the selection. Orbit with **Alt+left-drag**, pan with middle-drag, and use right mouse plus **W/A/S/D** to fly in Perspective. **Q/E** moves down/up during flight. Configure snapping under **Edit → Editor Preferences**. Show or hide the viewport grid independently.
 
+**Getting back to Free View.** When piloting a camera or actor, or following Camera Cuts, click **Free View** at the top left of the viewport or press **Esc**. This returns to the previous editor camera without moving the actor or editing the sequence. A focus picker or other active tool can take the first Escape. **Lock** on the Camera Cuts row ends any manual pilot; **Unlock** returns to free navigation, not to the old pilot. Use **Frame Selected** (default **F**) instead to leave the camera and center your selection. During right-mouse flight, **F** retains its navigation function.
+
+Game View and immersive mode hide the Free View button. After leaving a camera, press **Esc** again to restore hidden Game View and immersive controls. Play Test has separate pause controls.
+
 | Tool | What it does |
 | --- | --- |
 | Static Mesh Editor | Separate preview, mesh statistics, UV and material-slot inspection |

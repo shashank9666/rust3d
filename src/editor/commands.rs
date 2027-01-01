@@ -345,7 +345,7 @@ struct EditEntry {
 pub(super) struct CommandUi {
     edit_query: String,
     shortcut_query: String,
-    shortcuts_open: bool,
+    pub(super) shortcuts_open: bool,
     capture: Option<Action>,
     shortcut_error: Option<String>,
     history_open: bool,
@@ -736,7 +736,7 @@ impl Editor {
             Action::Drawer => self.toggle_drawer(),
             Action::Frame => {
                 if !ctx.input(|i| i.pointer.secondary_down()) {
-                    self.frame_selected();
+                    self.frame_selection_in_free_view();
                 }
             }
             a @ (Action::SeqToggle | Action::SeqPlay | Action::SeqPause | Action::SeqStart | Action::SeqEnd | Action::SeqPrev | Action::SeqNext | Action::SeqJumpBack | Action::SeqJumpForward | Action::SeqShuttleBack | Action::SeqShuttleForward | Action::SeqPrevEdit | Action::SeqNextEdit | Action::SeqKey | Action::SeqInsertKey | Action::SeqEnterKey | Action::SeqSplit | Action::SeqTrimLeft | Action::SeqTrimRight | Action::SeqSearch) => self.run_sequence_shortcut(a),

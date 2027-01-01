@@ -301,7 +301,7 @@ impl Editor {
             }
             self.project.sequence.tracks.entry(camera).or_default();
             self.transport.pause();
-            self.follow_camera_cuts = true;
+            self.set_cut_lock(true);
             self.record_edit("Create Camera and Cut", before);
             self.status = (true, format!("Camera created and cut set at frame {frame:04}"));
         }
@@ -385,8 +385,12 @@ impl Editor {
             |ui| {
                 ui.horizontal(|ui| {
                     let locked = ui
-                        .selectable_label(self.follow_camera_cuts, "Lock")
-                        .on_hover_text("Lock viewport to Camera Cuts");
+                        .selectable_label(self.follow_camera_cuts, if self.follow_camera_cuts { "Unlock" } else { "Lock" })
+                        .on_hover_text(if self.follow_camera_cuts {
+                            "Return to Free View (Esc). Camera cuts stay in the sequence."
+                        } else {
+                            "Follow Camera Cuts in this viewport and stop piloting."
+                        });
                     toggle_lock = locked.clicked();
                     #[cfg(test)]
                     ui.ctx().data_mut(|d| {
@@ -477,7 +481,7 @@ impl Editor {
             Stroke::new(1_f32, C::from_rgb(214, 59, 53)),
         );
         if toggle_lock {
-            self.follow_camera_cuts = !self.follow_camera_cuts;
+            self.set_cut_lock(!self.follow_camera_cuts);
         }
         if let Some(at) = seek {
             self.seek_sequence(at);

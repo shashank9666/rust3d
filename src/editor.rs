@@ -3839,20 +3839,10 @@ impl Editor {
                         }
                     }
                 }
-                if piloting && !clean_view {
-                    let name = &self.project.actors[self.active_camera_index().unwrap()].name;
-                    let label = if self.sequencer_camera_index().is_some() {
-                        format!("Camera Cuts  ·  {name}  ·  Esc to unlock")
-                    } else {
-                        format!("Piloting {name}  ·  Esc to exit")
-                    };
-                    painter.text(
-                        rect.left_top() + Vec2::new(10., 8.),
-                        egui::Align2::LEFT_TOP,
-                        label,
-                        egui::FontId::proportional(14.),
-                        C::from_rgb(255, 174, 66),
-                    );
+                if piloting && !clean_view && !self.window_ui.hide_viewport_ui
+                    && !modal_blocks_view && self.focus_pick_camera.is_none()
+                {
+                    self.camera_exit_overlay(ui, rect);
                 }
                 if let Some((actor, hit)) = brush_point {
                     self.paint_terrain_cursor(ui, rect, actor, hit);
@@ -3946,13 +3936,18 @@ impl Editor {
                     self.focus_pick_camera = None;
                     self.status = (true, "Focus picker cancelled".into());
                 }
-                if (self.follow_camera_cuts || self.pilot_camera.is_some())
+                if (self.follow_camera_cuts || self.pilot_camera.is_some()
+                    || self.game_view || self.chrome.immersive)
+                    && !self.gizmo_active() && !self.command_ui.shortcuts_open
+                    && !ctx.memory(|m| m.any_popup_open())
                     && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
                 {
-                    if self.follow_camera_cuts {
-                        self.follow_camera_cuts = false;
+                    if self.follow_camera_cuts || self.pilot_camera.is_some() {
+                        self.return_to_free_view();
                     } else {
-                        self.pilot_camera = None;
+                        // Clean views hide the toolbar. Always provide a path back.
+                        self.game_view = false;
+                        self.chrome.immersive = false;
                     }
                 }
                 self.camera_menu_shortcuts(ctx);

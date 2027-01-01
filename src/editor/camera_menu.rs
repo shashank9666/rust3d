@@ -216,9 +216,52 @@ impl Editor {
         }
     }
 
-    pub(super) fn set_projection(&mut self, projection: Projection) {
-        self.follow_camera_cuts = false;
+    // Cuts and a writable pilot must never own the viewport at once. In
+    // particular, a cut gap or unlock must not silently resume piloting.
+    pub(super) fn set_cut_lock(&mut self, locked: bool) {
         self.pilot_camera = None;
+        self.follow_camera_cuts = locked;
+        self.clear_flight_fov();
+    }
+
+    pub(super) fn return_to_free_view(&mut self) {
+        self.set_cut_lock(false);
+    }
+
+    pub(super) fn frame_selection_in_free_view(&mut self) {
+        if self.selected_actor.is_some() || self.selected_landscape_proxy().is_some() {
+            self.return_to_free_view();
+            self.frame_selected();
+        }
+    }
+
+    pub(super) fn camera_exit_overlay(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let Some(index) = self.active_camera_index() else { return };
+        let Some(actor) = self.project.actors.get(index) else { return };
+        let area = rect.shrink(8.);
+        if area.width() < 82. || area.height() < 26. { return; }
+        let mode = if self.follow_camera_cuts { "Camera Cuts" } else { "Piloting" };
+        let label = if area.width() < 200. {
+            "Free View".to_owned()
+        } else {
+            format!("Free View  ·  Esc    |    {mode}: {}", actor.name)
+        };
+        let target = Rect::from_min_size(area.min, egui::vec2(area.width().min(380.), 26.));
+        let button = egui::Button::new(egui::RichText::new(label).color(C::from_rgb(255, 194, 93)))
+            .fill(C::from_black_alpha(205))
+            .truncate();
+        let exit = ui.put(target, button).on_hover_text(
+            "Return to the saved editor view without moving actors or changing camera cuts.",
+        );
+        test_rect(ui, "test-camera-free-view", &exit);
+        if exit.clicked() {
+            self.return_to_free_view();
+            ui.ctx().request_repaint();
+        }
+    }
+
+    pub(super) fn set_projection(&mut self, projection: Projection) {
+        self.return_to_free_view();
         self.camera_menu.config.projection = projection;
     }
 
@@ -407,18 +450,16 @@ impl Editor {
                             if ui
                                 .add_enabled(
                                     self.selected_actor.is_some(),
-                                    egui::Button::new("Frame Selected").shortcut_text("F"),
+                                    egui::Button::new("Frame Selected")
+                                        .shortcut_text(self.shortcut_display(super::commands::Action::Frame)),
                                 )
                                 .clicked()
                             {
-                                self.follow_camera_cuts = false;
-                                self.pilot_camera = None;
-                                self.frame_selected();
+                                self.frame_selection_in_free_view();
                                 ui.close_menu();
                             }
                             if ui.button("Reset View").clicked() {
-                                self.follow_camera_cuts = false;
-                                self.pilot_camera = None;
+                                self.return_to_free_view();
                                 self.camera = if self.project.outdoor {
                                     OrbitCamera::outdoor()
                                 } else {
@@ -565,8 +606,7 @@ impl Editor {
     fn pilot_popup(&mut self, ui: &mut egui::Ui) {
         ui.set_width(245.);
         if self.pilot_camera.is_some() && ui.button("Stop Piloting").clicked() {
-            self.follow_camera_cuts = false;
-            self.pilot_camera = None;
+            self.return_to_free_view();
             self.camera_menu.search.clear();
             ui.close_menu();
             return;

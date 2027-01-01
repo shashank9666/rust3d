@@ -46,7 +46,7 @@ References for workflow decisions: [Epic Sequencer workflow](https://dev.epicgam
 - [ ] UI-03 Display declared, inherited, overridden, disabled, and unsupported render settings distinctly.
 - [ ] UI-04 Audit menu items, hotkeys, panel buttons, and tooltips against their actual commands.
 - [ ] UI-05 Persist dock layout and panel size; recover safely after monitor and DPI changes.
-- [ ] UI-06 Ensure Escape exits camera pilot and restores familiar viewport controls.
+- [x] UI-06 Ensure Escape exits camera pilot and restores familiar viewport controls. Native editor checks cover pilot → cut lock → free view, focus precedence, click release, wheel navigation, Frame Selected, and unchanged tracks after reopen (software Vulkan).
 - [ ] UI-07 Test picking, outlines, gizmo hit targets, and drag updates with panels docked or floating.
 - [ ] UI-08 Add keyboard focus navigation, accessible labels, and visible focus to primary editing flows.
 - [ ] UI-09 Check light/dark contrast, 125–200% scaling, long filenames, and narrow windows.

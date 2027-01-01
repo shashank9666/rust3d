@@ -784,12 +784,12 @@ impl Editor {
                     if icon_action(
                         ui,
                         Icon::Focus,
-                        "Frame Selected (F)",
+                        &format!("Frame Selected ({})", self.shortcut_display(super::commands::Action::Frame)),
                         self.selected_actor.is_some(),
                     )
                     .clicked()
                     {
-                        self.frame_selected();
+                        self.frame_selection_in_free_view();
                     }
                 });
             });
@@ -2528,7 +2528,7 @@ impl Editor {
             }
             OutlinerAction::Frame(i) => {
                 self.select_actor(i);
-                self.frame_selected();
+                self.frame_selection_in_free_view();
             }
             OutlinerAction::Pilot(i) => {
                 if self.project.actors.get(i).is_some_and(crate::project::Actor::is_camera) {
@@ -4116,10 +4116,13 @@ fn outliner_context_actions_target_the_row_not_the_previously_selected_actor() -
         for _ in 0..3 { draw(app, vec![]); }
     };
     for _ in 0..3 { draw(&mut app, vec![]); }
+    app.pilot_camera = Some(first);
+    draw(&mut app, vec![]);
     click(&mut app, rect(egui::Id::new(("test-outliner-actor", second))).center(), egui::PointerButton::Secondary);
     let frame = rect(egui::Id::new("test-outliner-frame-selection"));
     click(&mut app, frame.center(), egui::PointerButton::Primary);
     assert_eq!(app.selected_actor, Some(second));
+    assert!(app.active_camera_index().is_none());
     app.apply_outliner(OutlinerAction::Visibility(second, false));
     assert!(app.project.actors[first].visible && !app.project.actors[second].visible);
     app.project.actors[second].scale_axes = Vec3::new(2., 3., 4.);

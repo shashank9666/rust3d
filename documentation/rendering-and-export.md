@@ -314,6 +314,12 @@ surface boundaries. Background and filmback bars are zero (no hit).
 
 With default, High, Epic, or Cinematic Effects, clouds attenuate sunlight through their own density. Low and Medium use simpler lighting; Cinematic takes more samples toward the sun. The setting does not add moving cloud shadows to terrain.
 
+For an **Orthographic** shot, add a **Volumetric Cloud** actor and aim
+through the layer. The clouds move with their wind settings and the pan
+reveals different parts of the layer. A visible HDRI or Sky Atmosphere alone
+can look uniform because every pixel faces the same direction. The default
+outdoor backdrop without a sky actor or visible HDRI remains perspective-only.
+The six axis-aligned editing views retain a neutral background.
 
 **Last Render Report** shows the most recent attempt in the export dialog.
 An MRQ row's **Last Attempt Report** follows that job and is preserved when
@@ -391,7 +397,7 @@ calls out when the selected volume has no influence in the viewport.
 
 ### Shadowed spotlight fog
 
-In a perspective shot, select an **Exponential Height Fog** actor and open
+In a perspective or orthographic camera shot, select an **Exponential Height Fog** actor and open
 **Volumetric Spotlight** in its details. Raise **Scattering** above zero and
 give the fog some density. Place a Spot Light inside the effect and enable its
 **Live Shadows**. An opaque object or a cutout mesh with an alpha mask can
@@ -402,7 +408,8 @@ first eligible spot with Live Shadows enabled). If there is no live spotlight
 shadow map, the first active spotlight still lights the fog without shadows.
 Set Scattering back to zero for the original height fog. This is a bounded
 single-scattering effect, not a full volumetric lighting system: one spot,
-perspective views only, no point/sun volumetric shadows or multiple scattering.
+no point/sun volumetric shadows or multiple scattering. The six axis-aligned
+editing views do not draw the shaft.
 
 The fog renderer samples only the part of a camera ray inside the active
 light's cone, within range and in front of opaque geometry. This keeps the

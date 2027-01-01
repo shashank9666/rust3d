@@ -5249,16 +5249,21 @@ impl Viewport {
         }
         self.prepare_particles(camera_basis.eye);
         self.prepare_rain(camera_basis.eye, !mode.diagnostic() && !self.unlit);
+        // Cardinal drafting views keep a neutral background. Orthographic
+        // cameras opt in through authored sky actors or a visible panorama;
+        // the implicit outdoor starter backdrop remains perspective-only.
+        let camera_view = config.projection.cardinal().is_none();
+        let ortho = config.projection.is_orthographic();
         let moving_clouds = if self.scene_effects.cloud_motion[3] > 0. {
             self.scene_effects.clouds[0] > 0.
                 && self.scene_effects.clouds[1] > 0.
                 && (self.scene_effects.cloud_motion[0] != 0.
                     || self.scene_effects.cloud_motion[1] != 0.)
         } else {
-            self.outdoor && self.scene_effects.atmosphere[3] <= 0.
+            self.outdoor && !ortho && self.scene_effects.atmosphere[3] <= 0.
         };
         self.scene_effects.cloud_motion[2] =
-            if moving_clouds && !config.projection.is_orthographic() {
+            if moving_clouds && camera_view {
                 self.cloud_time.max(0.)
             } else {
                 0.
@@ -5475,7 +5480,6 @@ impl Viewport {
         let gate = film_gate(size, self.sensor_aspect);
         let aspect = gate[2] / gate[3];
         let basis = camera.basis(config);
-        let ortho = config.projection.is_orthographic();
         let mut view_projection = basis.view_projection(aspect, config);
         // With a stationary camera, an independent moving actor supplies
         // fractional coverage through object motion itself. Jittering the
@@ -5514,9 +5518,9 @@ impl Viewport {
             self.instance_buffer = make_instance_buffer(device, self.instances_allocated);
         }
         queue.write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&payload));
-        let draw_sky = self.outdoor
+        let draw_sky = (self.outdoor && !ortho)
             || self.scene_effects.atmosphere[3] > 0.0
-            || self.scene_effects.cloud_motion[3] > 0.
+            || (self.scene_effects.cloud_motion[3] > 0. && (!ortho || self.scene_effects.clouds[3] > 0.))
             || self.environment.show_background();
         let draw_background_fog = mode == ViewMode::Lit
             && self.scene_effects.fog[3] > 0.
@@ -5544,7 +5548,8 @@ impl Viewport {
             (basis.up * basis.vertical_half).extend(grade.ssr_max_roughness.clamp(0.,1.)).to_array(),
             (-basis.back).extend(camera.distance).to_array(),
             [
-                u32::from(ortho) as f32,
+                // 0 perspective, 1 orthographic camera, 2 cardinal editor.
+                if camera_view { f32::from(ortho) } else { 2. },
                 basis.grid_normal,
                 exposure,
                 f32::from(self.material_quality),
@@ -5790,7 +5795,7 @@ impl Viewport {
                 }
             }
             // Shade only background pixels after opaque geometry has written depth.
-            if !ortho
+            if camera_view
                 && !mode.diagnostic()
                 && !transparent_capture && (draw_sky || draw_background_fog)
             {
@@ -8186,6 +8191,75 @@ mod tests {
                 image::save_buffer(folder.join(format!("after-{i}.png")), &refreshed, size[0], size[1], image::ColorType::Rgba8)?;
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "native GPU: orthographic cloud motion, parallax and movie sample parity"]
+    fn orthographic_clouds_use_per_pixel_origins() -> anyhow::Result<()> {
+        use crate::project::{CloudSettings, SceneActor};
+        let state = gpu_fixture();
+        eprintln!("Cloud adapter: {:?}", state.adapter.get_info());
+        let mut v = Viewport::new_capture(&state);
+        v.show_grid = false;
+        v.temporal_aa = false;
+        v.msaa4 = false;
+        let camera = OrbitCamera {
+            target: Vec3::new(0., 135., -15.),
+            distance: 20.,
+            yaw: 0.,
+            pitch: 0.,
+            roll: 0.,
+        };
+        let sky = SceneActor::VolumetricCloud(CloudSettings {
+            coverage: 0.72,
+            opacity: 0.9,
+            wind_speed: 24.,
+            ..CloudSettings::default()
+        });
+        let sample = |v: &mut Viewport, camera: &OrbitCamera, time: f32, movie: bool| {
+            v.cloud_time = time;
+            if movie {
+                v.render_movie_sample([64, 64], camera, &[], None);
+            } else {
+                v.render([64, 64], camera, &[]);
+            }
+            read64(&state, v)
+        };
+        // Cardinal editing views should retain their plain background.
+        v.projection = Projection::Front;
+        let plain = sample(&mut v, &camera, 0., false);
+        v.set_scene_effects([(&sky, Mat4::IDENTITY)]);
+        assert!(plain == sample(&mut v, &camera, 2., false));
+        v.projection = Projection::CameraOrthographic { height_m: 64. };
+        let start = sample(&mut v, &camera, 0., false);
+        let wind = sample(&mut v, &camera, 2., false);
+        let replay = sample(&mut v, &camera, 0., false);
+        assert!(start == replay);
+        v.last_view = None;
+        assert!(wind == sample(&mut v, &camera, 2., true));
+        // A horizontal pan by eight metres should reveal the next eight
+        // columns of the same cloud field, not slide the entire background.
+        let moved = OrbitCamera {
+            target: camera.target + Vec3::X * 8.,
+            ..camera
+        };
+        let pan = sample(&mut v, &moved, 0., false);
+        let different = |a: &[u8], b: &[u8]| {
+            a.chunks_exact(4)
+                .zip(b.chunks_exact(4))
+                .filter(|(p, q)| p[0].abs_diff(q[0]) > 2)
+                .count()
+        };
+        let aligned: usize = start
+            .chunks_exact(256)
+            .zip(pan.chunks_exact(256))
+            .map(|(a, b)| different(&a[32..], &b[..224]))
+            .sum();
+        let motion = different(&start, &wind);
+        let parallax = different(&start, &pan);
+        eprintln!("Ortho clouds, wind={motion}, pan={parallax}, aligned={aligned}");
+        assert!(motion > 100 && parallax > 100 && aligned < 16);
         Ok(())
     }
 
@@ -12011,6 +12085,25 @@ mod tests {
             "the beam must not show through a nearer opaque receiver");
         assert_eq!(shadowed, capture_shadow);
         assert_eq!(unshadowed, capture_unshadowed);
+
+        // A placed orthographic camera also sees the shaft, but the
+        // volumetric integral must stop at the opaque foreground.
+        for v in [&mut preview, &mut capture] {
+            v.projection = Projection::CameraOrthographic { height_m: 5. };
+        }
+        let off = render(&mut preview, 0., false, 0., false)?;
+        let beam = render(&mut preview, 3., false, 0., false)?;
+        let blocked = render(&mut preview, 3., true, 0., false)?;
+        let foreground = render(&mut preview, 3., false, 0., true)?;
+        let front_off = render(&mut preview, 0., false, 0., true)?;
+        eprintln!("Orthographic red (off/open/blocked/front/front off) = {:?}",
+            [&off, &beam, &blocked, &foreground, &front_off].map(|p| center(p)));
+        assert!(center(&beam) > center(&off) + 25);
+        assert!(center(&beam) > center(&blocked) + 25);
+        assert_eq!(center(&foreground), center(&front_off));
+        assert_eq!(at(&beam, 128, 8), at(&off, 128, 8), "outside cone");
+        assert!(beam == render(&mut capture, 3., false, 0., false)?);
+        assert!(blocked == render(&mut capture, 3., true, 0., false)?);
         Ok(())
     }
 

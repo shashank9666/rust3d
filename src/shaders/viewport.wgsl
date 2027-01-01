@@ -1598,10 +1598,11 @@ fn fog_shadow_interval_average(
 // A capped single-scattering integral from the camera to the visible surface.
 // Reuse the existing live shadow map; there's no extra render pass or volume
 // allocation. Sky rays end at the light's finite influence boundary.
-fn spotlight_fog(ray: vec3<f32>, distance: f32) -> vec3<f32> {
+fn spotlight_fog(eye: vec3f, ray: vec3f, distance: f32) -> vec3<f32> {
     let density = scene.fog.w;
     let gain = scene.fog_lighting.x;
-    if density <= 0.0 || gain <= 0.0 || scene.display.x != 0.0 || camera.view_settings.x > 0.5 {
+    // Only cardinal drafting views skip shafts, not orthographic cameras.
+    if density <= 0.0 || gain <= 0.0 || scene.display.x != 0.0 || camera.view_settings.x > 1.5 {
         return vec3<f32>(0.0);
     }
 
@@ -1619,7 +1620,6 @@ fn spotlight_fog(ray: vec3<f32>, distance: f32) -> vec3<f32> {
 
     let light = scene.lights[slot - 1u];
     let origin = light.position_kind.xyz;
-    let eye = camera.eye.xyz;
     let delta = origin - eye;
     let axial = dot(ray, delta);
     let perpendicular = delta - axial * ray;
@@ -1719,7 +1719,9 @@ fn authored_fog(color: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
     let total_depth=depths.x+depths.y;
     if total_depth<=0. {return color;}
     let fog_color=mix(scene.fog.rgb,atmosphere_color(view_dir),depths.y/total_depth);
-    return mix(fog_color,color,exp(-total_depth))+spotlight_fog(view_dir,ray.w);
+    // Use the same image-plane origin as the sky, stopping at this surface.
+    let eye = select(camera.eye.xyz, world - view_dir * ray.w, camera.view_settings.x > 0.5);
+    return mix(fog_color,color,exp(-total_depth))+spotlight_fog(eye,view_dir,ray.w);
 }
 
 fn viewport_mode() -> u32 { return u32(scene.display.x); }
@@ -2191,7 +2193,7 @@ fn terrain_border(in: Projected, color: vec3<f32>) -> vec3<f32> {
     let direction = ray / d;
     let edge_fade = smoothstep(123. / 148.2, 147.2 / 148.2, local_edge);
     if edge_fade <= 0. { return color; }
-    return mix(color, sky_radiance(direction), edge_fade);
+    return mix(color, sky_radiance(camera.eye.xyz, direction), edge_fade);
 }
 fn mesh_impl(in: Projected, facing: bool) -> vec4<f32> {
     // Use the triangle's geometric plane, not the smoothed lighting normal.
@@ -2579,7 +2581,7 @@ fn cloud_density(world: vec3<f32>, h: f32, wind: vec2<f32>, threshold: f32,
     return smoothstep(edge-0.055,edge+0.13,field)*envelope;
 }
 
-fn sky_radiance(d: vec3<f32>) -> vec3<f32> {
+fn sky_radiance(eye: vec3f, d: vec3f) -> vec3<f32> {
     // A panorama replaces the clear sky, not an explicitly authored cloud layer.
     let panorama = hdri.controls.w > 1.5;
     var air: vec3<f32>;
@@ -2592,7 +2594,6 @@ fn sky_radiance(d: vec3<f32>) -> vec3<f32> {
     if !authored && (panorama || scene.atmosphere.w > 0.) { return air; }
     let cfg = select(vec4<f32>(0.56, 0.9, 110., 55.), scene.clouds, authored);
     if cfg.x <= 0. || cfg.y <= 0. || cfg.w <= 0. { return air; }
-    let eye = camera.eye.xyz;
     let base_radius = CLOUD_PLANET_RADIUS + cfg.z;
     let outer = cloud_sphere_span(eye, d, base_radius + cfg.w);
     let inner = cloud_sphere_span(eye, d, base_radius);
@@ -2700,13 +2701,16 @@ fn sky_radiance(d: vec3<f32>) -> vec3<f32> {
 
 fn sky_impl(in: SkyVarying) -> vec4<f32> {
     let ray = normalize(in.ray);
-    let scatter = spotlight_fog(ray, 1e20);
+    // Parallel rays differ in origin, not direction. The panorama remains
+    // infinitely distant, but clouds and local light cones have parallax.
+    let eye = camera.eye.xyz + in.ray_offset;
+    let scatter = spotlight_fog(eye, ray, 1e20);
     if scene.fog_lighting.y > 0.5 {
         let clear = select(vec3<f32>(0.017, 0.023, 0.034), vec3<f32>(0.0), scene.fog_lighting.y > 1.5);
         return vec4<f32>(clear + exposed(scatter).xyz, 1.0);
     }
     let flash_glow = vec3<f32>(0.33, 0.42, 0.65) * scene.aerial.w * (0.5 + 0.5 * max(ray.y, 0.));
-    return exposed(sky_radiance(ray) + flash_glow + scatter);
+    return exposed(sky_radiance(eye, ray) + flash_glow + scatter);
 }
 
 // Intersect material and raster coverage. The 4x opaque pass and all

@@ -3146,3 +3146,28 @@ dolly as the path length changes. This is a projection invariant, not a
 photorealism score.
 
     cargo test --locked parallel_rays_keep_orthographic_materials_stable -- --ignored --nocapture
+
+### RN-10 / RN-12 · Orthographic camera volumes
+
+- [x] Trace authored clouds and the existing spotlight fog from per-pixel
+  origins for orthographic cameras. Leave cardinal drafting views neutral.
+- [ ] Sun / point volumetric shadows and P1000 timings are still open.
+
+[Cloud rendering reference](https://dev.epicgames.com/documentation/en-us/unreal-engine/volumetric-cloud-component-in-unreal-engine)
+and [volumetric fog reference](https://dev.epicgames.com/documentation/en-us/unreal-engine/volumetric-fog-in-unreal-engine).
+The previous renderer skipped the background, froze the cloud clock and
+disabled shaft scattering for every parallel projection. No new render
+pass, texture or sampling loop. Enabling the existing effects does cost
+shading time on cameras that previously skipped them.
+
+Cloud Vulkan (Mesa llvmpipe) against 483c318. Both new checks failed
+before the change. At 64×64, two seconds of wind changed 1,384 red
+samples by more than 2/255 (previously zero). An 8 m pan changed 600;
+aligning by eight pixels left zero over threshold in the overlap. Seeking
+to zero reproduced the initial frame; preview matched the movie sample.
+At 256×256 with one spot and height fog, centre red off/open/blocked was
+35/35/35 before and 35/154/35 after. An opaque foreground stayed at 33
+with or without the beam. Preview matched offscreen capture. Perspective
+controls, editor grid and parallel material regressions passed too.
+
+    cargo test --locked -- --ignored --nocapture orthographic_clouds_use_per_pixel_origins spotlight_fog_is_occluded_in_preview_and_capture

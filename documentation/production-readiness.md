@@ -3581,3 +3581,30 @@ no incident-medium attenuation or multiple scattering. Up to 96 depth
 reads per shaded fragment when enabled, no extra shadow pass. P1000 cost,
 motion stability and matched offline reference remain unverified.
 [Behavior reference: Epic volumetric fog](https://dev.epicgames.com/documentation/en-us/unreal-engine/volumetric-fog-in-unreal-engine).
+
+### RN-10 · Sun shafts in motion
+
+- [x] Refine up to four shadow boundaries along the local fog ray. Each
+  gets three extra bilinear visibility comparisons, adjusting the two
+  neighboring half-bins with their own extinction weights. Keep a third
+  of the midpoint estimate to avoid popping on thin blockers. Up to 144
+  depth reads instead of 96, no extra shadow pass or frame history.
+- [x] Repeat the preceding test on Mesa 25.0.7 llvmpipe Vulkan, setting
+  RUST3D_SUN_BASELINE_SHADER to the shader from d0e7071. Seven equally
+  spaced perspective frames per scene at 384×216, 4× MSAA, no TAA; the
+  orthographic cut is checked separately. Preview/movie matched and zero
+  gain was unchanged across all 16 views.
+
+Sum absolute RGB differences from the unrefined 192-step march, then
+compare the signed frame changes with those of the same reference.
+Spikes count channel changes wrong by at least four 8-bit levels.
+
+| Scene | Spatial error | Frame-change error | Spikes |
+| --- | ---: | ---: | ---: |
+| Sponza | 255882 → 157017 | 316654 → 209622 | 157 → 95 |
+| Playset | 636977 → 303479 | 108102 → 90330 | 115 → 76 |
+
+Full correction was rejected: despite lower spatial error, Playset spikes
+rose to 118. Both paths can still miss thin casters between samples.
+These are short, tuned camera sweeps against the same light model,
+not an independent reference or a hardware performance result.

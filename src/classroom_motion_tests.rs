@@ -1863,7 +1863,21 @@ fn native_shadowed_sun_fog() -> Result<()> {
     let state = tests::gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
     eprintln!("Sun fog: {:?}", state.adapter.get_info());
     let source = include_str!("shaders/viewport.wgsl");
-    let dense = source.replace("SUN_FOG_STEPS: u32 = 24u", "SUN_FOG_STEPS: u32 = 192u");
+    // Disable refinement in the oracle so the two marches never share
+    // the edge correction under test. Allow a literal old shader as well.
+    let unrefined = source.replace(
+        "SUN_FOG_EDGE_LIMIT: u32 = 4u",
+        "SUN_FOG_EDGE_LIMIT: u32 = 0u",
+    );
+    let baseline = std::env::var_os("RUST3D_SUN_BASELINE_SHADER")
+        .map(fs::read_to_string)
+        .transpose()?;
+    let coarse = baseline
+        .as_deref()
+        .filter(|s| s.contains("SUN_FOG_STEPS"))
+        .unwrap_or(&unrefined);
+    let dense = coarse.replace("SUN_FOG_STEPS: u32 = 24u", "SUN_FOG_STEPS: u32 = 192u");
+    ensure!(source != unrefined && coarse != dense);
     let open = source.replace(
         "let visibility = fog_filtered_visibility(live_shadow_map, p);",
         "let visibility = 1.;",
@@ -1873,10 +1887,11 @@ fn native_shadowed_sun_fog() -> Result<()> {
     let mut movie = Viewport::new_capture(&state);
     let mut reference = Viewport::capture_with_shader(&state, &dense);
     let mut clear = Viewport::capture_with_shader(&state, &open);
-    let mut prior = std::env::var_os("RUST3D_SUN_BASELINE_SHADER")
-        .map(fs::read_to_string)
-        .transpose()?
-        .map(|s| Viewport::capture_with_shader(&state, &s));
+    let mut old = Viewport::capture_with_shader(&state, coarse);
+    let mut legacy = baseline
+        .as_deref()
+        .filter(|s| !s.contains("SUN_FOG_STEPS"))
+        .map(|s| Viewport::capture_with_shader(&state, s));
     let [w, h] = [384, 216];
     for (name, path, density, ortho_height) in [
         ("sponza", "sponza-direct", 0.08, 7.0),
@@ -1895,14 +1910,28 @@ fn native_shadowed_sun_fog() -> Result<()> {
         let toward = Vec3::new(0.55, 1., -0.35).normalize();
         let pose = Mat4::from_quat(glam::Quat::from_rotation_arc(Vec3::Z, toward));
         let sky = SceneActorKind::SkyLight.settings();
-        for (i, frame) in setup
-            .frames
-            .iter()
-            .take(2)
-            .chain(setup.frames.first())
-            .enumerate()
-        {
-            let camera = sample_camera(frame)?;
+        const FRAMES: usize = 7;
+        ensure!(setup.frames.len() >= 2);
+        let [first, last] = [&setup.frames[0], &setup.frames[1]];
+        let mut previous = [Vec::<i16>::new(), Vec::new()];
+        let mut spatial = [0u64; 2];
+        let mut temporal = [0u64; 2];
+        let mut spikes = [0u64; 2];
+        for i in 0..=FRAMES {
+            // The last view is an orthographic cut, not a motion sample.
+            let ortho = i == FRAMES;
+            let t = if ortho {
+                0.
+            } else {
+                i as f32 / (FRAMES - 1) as f32
+            };
+            let frame = Frame {
+                eye: first.eye.lerp(last.eye, t),
+                target: first.target.lerp(last.target, t),
+                up: first.up,
+                fov_y_deg: first.fov_y_deg,
+            };
+            let camera = sample_camera(&frame)?;
             let capture = |v: &mut Viewport,
                            gain: f32,
                            live: bool,
@@ -1911,7 +1940,7 @@ fn native_shadowed_sun_fog() -> Result<()> {
                 v.near_clip = Some(setup.near_clip);
                 v.far_clip = Some(setup.far_clip);
                 v.fov_deg = frame.fov_y_deg;
-                if i == 2 {
+                if ortho {
                     v.projection = Projection::CameraOrthographic {
                         height_m: ortho_height,
                     };
@@ -1950,7 +1979,11 @@ fn native_shadowed_sun_fog() -> Result<()> {
                 Ok(pixels)
             };
             let base = capture(&mut movie, 0., true, true)?;
-            if let Some(old) = &mut prior {
+            ensure!(
+                base == capture(&mut old, 0., true, true)?,
+                "zero gain changed"
+            );
+            if let Some(old) = &mut legacy {
                 ensure!(
                     base == capture(old, 0., true, true)?,
                     "legacy fog changed: {name}/{i}"
@@ -1962,6 +1995,28 @@ fn native_shadowed_sun_fog() -> Result<()> {
                 "preview mismatch: {name}/{i}"
             );
             let dense = capture(&mut reference, 1.5, true, true)?;
+            let before = capture(&mut old, 1.5, true, true)?;
+            if !ortho {
+                // Compare signed frame differences to the dense path: a
+                // stationary or blurred output must not win for changing less.
+                for (k, image) in [&before, &lit].into_iter().enumerate() {
+                    let residual: Vec<_> = image
+                        .chunks_exact(4)
+                        .zip(dense.chunks_exact(4))
+                        .flat_map(|(a, b)| (0..3).map(move |c| i16::from(a[c]) - i16::from(b[c])))
+                        .collect();
+                    for (&a, &b) in residual.iter().zip(&previous[k]) {
+                        let delta = a.abs_diff(b);
+                        temporal[k] += u64::from(delta);
+                        spikes[k] += u64::from(delta >= 4);
+                    }
+                    spatial[k] += residual
+                        .iter()
+                        .map(|x| u64::from(x.unsigned_abs()))
+                        .sum::<u64>();
+                    previous[k] = residual;
+                }
+            }
             let open = capture(&mut clear, 1.5, true, true)?;
             let error = |a: &[u8], b: &[u8]| -> f64 {
                 a.iter()
@@ -1978,6 +2033,7 @@ fn native_shadowed_sun_fog() -> Result<()> {
                 for (label, rgba) in [
                     ("off", &base),
                     ("on", &lit),
+                    ("prior", &before),
                     ("open", &open),
                     ("dense", &dense),
                 ] {
@@ -2001,6 +2057,11 @@ fn native_shadowed_sun_fog() -> Result<()> {
                 );
             }
         }
+        eprintln!("{name} unrefined → refined: absolute RGB error {spatial:?}, temporal error {temporal:?}, changes ≥4 levels off {spikes:?}");
+        ensure!(
+            spatial[1] < spatial[0] && temporal[1] < temporal[0] && spikes[1] < spikes[0],
+            "sun edge correction did not improve {name}"
+        );
     }
     Ok(())
 }

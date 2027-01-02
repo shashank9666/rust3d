@@ -1516,6 +1516,15 @@ fn fog_filtered_visibility(map: texture_depth_2d, p: vec3f) -> f32 {
 // Single scattering from the same directional light and casters as live shadows.
 // Outside the local map, fade back to authored fog rather than assuming open sky.
 const SUN_FOG_STEPS: u32 = 24u;
+const SUN_FOG_EDGE_LIMIT: u32 = 4u;
+
+fn sun_fog_visibility(start: vec3f, slope: vec3f, t: f32) -> f32 {
+    let p = start + slope * t;
+    let edge = max(abs(p.x), abs(p.y));
+    if edge >= 1. || p.z <= 0. || p.z >= 1. { return 0.; }
+    let visibility = fog_filtered_visibility(live_shadow_map, p);
+    return visibility * (1. - smoothstep(0.83, 1., edge)) * (1. - smoothstep(16., 20., t));
+}
 
 fn sun_fog(eye: vec3f, ray: vec3f, distance: f32) -> vec3f {
     let gain = scene.fog_lighting.z;
@@ -1533,6 +1542,10 @@ fn sun_fog(eye: vec3f, ray: vec3f, distance: f32) -> vec3f {
     var transmittance = 1.;
     var lo = 0.;
     var lit = 0.;
+    var previous_mid = 0.;
+    var previous_visibility = 0.;
+    var previous_weight = 0.;
+    var edges = 0u;
     for (var i = 1u; i <= SUN_FOG_STEPS; i++) {
         // Prefer nearby samples; integrate density exactly across each bin so
         // looking up through a thin layer cannot generate or lose fog energy.
@@ -1541,13 +1554,32 @@ fn sun_fog(eye: vec3f, ray: vec3f, distance: f32) -> vec3f {
         let mid = 0.5 * (lo + hi);
         let tau = hi * scene.fog.w * height_fog_mean_density(y0, y0 + ray.y * hi, scene.control.w);
         let next = min(transmittance, exp(-tau));
-        let p = start + slope * mid;
-        let edge = max(abs(p.x), abs(p.y));
-        if edge < 1. && p.z > 0. && p.z < 1. {
-            let visibility = fog_filtered_visibility(live_shadow_map, p);
-            let fade = (1. - smoothstep(0.83, 1., edge)) * (1. - smoothstep(16., 20., mid));
-            lit += (transmittance - next) * visibility * fade;
+        let visibility = sun_fog_visibility(start, slope, mid);
+        let weight = transmittance - next;
+        lit += weight * visibility;
+
+        // A thin occluder can cross a midpoint in a single frame. Integrate
+        // the two adjacent half-bins separately: the quadratic march gives
+        // them different widths and extinction. Each shares at most half
+        // its bin weight with this edge, even when both neighbours differ.
+        let change = abs(visibility - previous_visibility);
+        if i > 1u && change > 0.2 && edges < SUN_FOG_EDGE_LIMIT {
+            let left = sun_fog_visibility(start, slope, 0.5 * (previous_mid + lo));
+            let boundary = sun_fog_visibility(start, slope, lo);
+            let right = sun_fog_visibility(start, slope, 0.5 * (lo + mid));
+            // Trapezoids over two subintervals per half-bin, minus the
+            // midpoint contribution already counted for that half.
+            let a = (2. * left + boundary) - 3. * previous_visibility;
+            let b = (2. * right + boundary) - 3. * visibility;
+            // Retain 1/3 of the original estimate. Thin blockers can be
+            // missed by both midpoints; full replacement would then pop
+            // when the extra samples switch on and off across frames.
+            lit += (1. / 12.) * smoothstep(0.2, 0.6, change) * (previous_weight * a + weight * b);
+            edges += 1u;
         }
+        previous_mid = mid;
+        previous_visibility = visibility;
+        previous_weight = weight;
         lo = hi;
         transmittance = next;
         if next < 0.0001 { break; }

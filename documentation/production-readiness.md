@@ -3473,3 +3473,43 @@ disabled DoF exactly, and the endpoint must produce measurable blur.
 Endpoint differences retained 92.6–98.2% of baseline. This isolates the onset
 of defocus, not large-radius tap stepping, temporal AA, individual pixel
 outliers or gameplay frame time. No Windows/P1000 measurement yet.
+
+### RN-12 · Reduce stepping in larger defocus discs (partial)
+
+On f6d54e7, a ray rounding to the next texel could replace a whole
+highlight in one frame. SDR preview and shutter accumulation now interpolate
+between the footprints at radii 1.5, 2, 3, …, 14 px. Reject nearer surfaces
+at each endpoint separately and interpolate both colour sums and accepted
+weights before dividing. Otherwise the edge of a sharp foreground object
+could tint or darken the background. No extra pass or history. A fractional
+disc can now cost up to 24 colour/depth pairs instead of 12. Identical
+coordinates, integer radii and the small-disc fade skip the second fetch.
+Windows and P1000 cost remain unmeasured.
+
+Use the preceding [pinned scenes](../tools/environment-lighting/README.md),
+cameras, lighting, focus, MSAA and 192×108 settings. For the baseline use
+only the new capture test on f6d54e7.
+
+    RUST3D_LENS_SCENES=/path/to/glbs cargo test --locked --bin rust3d native_large_defocus_ramp -- --ignored --nocapture
+
+Sweep lens factor × gate height over 1.5–2.5, 5.5–6.5 and 11.5–12.5 px
+in 0.125 px increments. As above, actual radii vary by depth. For each
+of the seven interior frames per sweep, count a pixel once if any 8-bit
+RGB channel changes slope by more than four codes:
+`abs(previous - 2 * current + next) > 4`. No comparison spans a sweep
+boundary. This checks temporal spikes, not absolute optical accuracy.
+Each row has 435,456 pixel comparisons. Test limit: <0.5% per row.
+
+| Mesa 25.0.7 llvmpipe Vulkan | Spikes before → after | Sum of RGB differences across the three sweep endpoints, before → after |
+| --- | ---: | ---: |
+| Sponza FXAA | 7,645 → 16 | 192,286 → 162,050 |
+| Sponza two-pose shutter | 2,275 → 0 | 145,209 → 120,975 |
+| Playset FXAA | 3,757 → 372 | 130,877 → 129,536 |
+| Playset two-pose shutter | 1,053 → 422 | 108,556 → 110,614 |
+
+Across all four cases the separate sharp-to-strong-blur RGB difference
+(lens factor × gate height = 32 px, 14 px radius cap) was unchanged.
+That is not a claim of pixel equality throughout the sweep. The synthetic
+edge check also covers the 1.75 px midpoint and near-colour rejection.
+The gather is still sparse; highlights can still break up, especially in
+Playset. No TAA, independently moving subjects or linear EXR tested here.

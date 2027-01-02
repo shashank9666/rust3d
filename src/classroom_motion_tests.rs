@@ -1591,6 +1591,16 @@ fn native_lens_registration_in_motion() -> Result<()> {
 #[test]
 #[ignore = "native GPU; RUST3D_LENS_SCENES points to pinned sponza.glb and playset.glb"]
 fn native_small_defocus_ramp() -> Result<()> {
+    check_defocus_ramp(false)
+}
+
+#[test]
+#[ignore = "native GPU; RUST3D_LENS_SCENES points to pinned sponza.glb and playset.glb"]
+fn native_large_defocus_ramp() -> Result<()> {
+    check_defocus_ramp(true)
+}
+
+fn check_defocus_ramp(large: bool) -> Result<()> {
     let root =
         PathBuf::from(std::env::var_os("RUST3D_LENS_SCENES").context("set RUST3D_LENS_SCENES")?);
     let state = tests::gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
@@ -1624,6 +1634,9 @@ fn native_small_defocus_ramp() -> Result<()> {
         let b = sample_camera(&setup.frames[1])?;
         v.fov_deg = setup.frames[0].fov_y_deg;
         for mode in ["edge", "fxaa", "shutter"] {
+            if large && mode == "edge" {
+                continue;
+            }
             v.display_grade = DisplayGrade {
                 edge_aa: mode == "edge",
                 fxaa: mode == "fxaa",
@@ -1654,6 +1667,43 @@ fn native_small_defocus_ramp() -> Result<()> {
                     .sum()
             };
             let sharp = capture(0.)?;
+            if large {
+                // Probe three independent stretches of the lens sweep. A
+                // smooth change can be large; count changes in *slope*,
+                // not changes in brightness, to detect popping.
+                let mut spikes = 0;
+                let mut span = 0;
+                for start in [1.5, 5.5, 11.5] {
+                    let first = capture(start)?;
+                    let mut prev = first.clone();
+                    let mut mid = capture(start + 0.125)?;
+                    for step in 2..=8 {
+                        let next = capture(start + step as f32 * 0.125)?;
+                        for i in (0..next.len()).step_by(4) {
+                            if (i..i + 3).any(|j| {
+                                (i16::from(prev[j]) + i16::from(next[j]) - 2 * i16::from(mid[j]))
+                                    .abs()
+                                    > 4
+                            }) {
+                                spikes += 1;
+                            }
+                        }
+                        prev = mid;
+                        mid = next;
+                    }
+                    span += delta(&first, &mid);
+                }
+                let full = capture(32.)?;
+                let strength = delta(&sharp, &full);
+                ensure!(
+                    span > 5000 && strength > 5000,
+                    "{name}/{mode}: no blur response"
+                );
+                let fraction = spikes as f64 / f64::from(21 * size[0] * size[1]);
+                eprintln!("{name}/{mode}: spikes={spikes} fraction={fraction:.5} span={span} strength={strength}");
+                worst = worst.max(fraction);
+                continue;
+            }
             let mut prev = capture(0.50)?;
             ensure!(prev == sharp, "{name}/{mode}: subthreshold image changed");
             let mut peak = 0;
@@ -1669,6 +1719,10 @@ fn native_small_defocus_ramp() -> Result<()> {
             worst = worst.max(ratio);
         }
     }
-    ensure!(worst < 0.15, "abrupt small-defocus step: {worst}");
+    if large {
+        ensure!(worst < 0.005, "large-defocus popping: {worst}");
+    } else {
+        ensure!(worst < 0.15, "abrupt small-defocus step: {worst}");
+    }
     Ok(())
 }

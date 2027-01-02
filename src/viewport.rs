@@ -1136,8 +1136,7 @@ fn linear_depth(depth: f32) -> f32 {
     return near / max(1.0 - depth * (1.0 - near / far), near / far);
 }
 
-fn circle_radius(pixel: vec2<i32>) -> f32 {
-    let z = linear_depth(textureLoad(scene_depth, pixel, 0));
+fn circle_radius(z: f32) -> f32 {
     return min(14.0, abs(z - display.lens.z) / max(z, 0.0001) * display.lens.w * display.gate.w);
 }
 
@@ -1158,10 +1157,17 @@ fn distorted_pixel(pixel: vec2<i32>) -> vec2<i32> {
 
 // Below half a pixel there is no resolvable blur. Grow the contribution
 // of one fixed small disc rather than rounding individual rays on/off as
-// focus crosses a pixel. At the far end we rejoin the original gather.
+// focus crosses a pixel. Larger discs interpolate from that same footprint.
 const SMALL_DISC: f32 = 1.5;
 fn defocus_coverage(radius: f32) -> f32 {
     return smoothstep(0.5, SMALL_DISC, radius);
+}
+
+// Treat a rejected texel as zero weight, not black. Both ends of a
+// fractional tap must pass the foreground test independently.
+fn disc_tap(q: vec2i, min_depth: f32) -> vec4f {
+    let valid = linear_depth(textureLoad(scene_depth, q, 0)) >= min_depth;
+    return select(vec4f(0.), vec4f(textureLoad(scene, q, 0).rgb, 1.), valid);
 }
 
 fn scene_with_focus(pixel: vec2<i32>) -> vec3<f32> {
@@ -1182,26 +1188,33 @@ fn scene_with_focus(pixel: vec2<i32>) -> vec3<f32> {
     if display.lens.w <= 0.0 { return color; }
     if any(pixel < gate_min) || any(pixel > gate_max) { return color; }
     let z = linear_depth(textureLoad(scene_depth, pixel, 0));
-    let focus = display.lens.z;
-    let radius = circle_radius(pixel);
+    let radius = circle_radius(z);
     if radius <= 0.5 { return color; }
-    let disc = max(radius, SMALL_DISC);
-    var color_sum = color * 2.0;
-    var weight_sum = 2.0;
+    let min_depth = select(z * 0.80, 0., z <= display.lens.z);
+    // Interpolate between the original 1.5, 2, 3 ... 14 px discs.
+    // The first interval is only half a pixel wide.
+    let lower = max(SMALL_DISC, floor(radius));
+    let upper = ceil(radius);
+    let blend = max(0., radius - lower) * select(1., 2., lower == SMALL_DISC);
+    var sum = vec4f(color * 2., 2.);
     let rays = array<vec2<f32>, 12>(
         vec2<f32>(0.32, 0.0), vec2<f32>(-0.35, 0.08), vec2<f32>(0.02, 0.44),
         vec2<f32>(-0.08, -0.47), vec2<f32>(0.7, 0.22), vec2<f32>(0.5, 0.65),
         vec2<f32>(-0.54, 0.66), vec2<f32>(-0.8, 0.29), vec2<f32>(-0.72, -0.57),
         vec2<f32>(-0.23, -0.88), vec2<f32>(0.62, -0.55), vec2<f32>(0.91, -0.24));
     for (var i = 0u; i < 12u; i += 1u) {
-        let q = clamp(pixel + vec2<i32>(round(rays[i] * disc)), gate_min, gate_max);
-        let sample_z = linear_depth(textureLoad(scene_depth, q, 0));
-        // Reject much nearer surfaces when gathering far-field bokeh.
-        let weight = select(0.0, 1.0, z <= focus || sample_z >= z * 0.80);
-        color_sum += textureLoad(scene, q, 0).rgb * weight;
-        weight_sum += weight;
+        let ray = rays[i];
+        let q = clamp(pixel + vec2i(round(ray * lower)), gate_min, gate_max);
+        var tap = disc_tap(q, min_depth);
+        if blend > 0. {
+            let next = clamp(pixel + vec2i(round(ray * upper)), gate_min, gate_max);
+            if any(q != next) {
+                tap = mix(tap, disc_tap(next, min_depth), blend);
+            }
+        }
+        sum += tap;
     }
-    return mix(color, color_sum / weight_sum, defocus_coverage(radius));
+    return mix(color, sum.rgb / sum.a, defocus_coverage(radius));
 }
 
 fn bloom_band(uv: vec2<f32>, diameter: f32) -> vec3<f32> {
@@ -1300,7 +1313,8 @@ fn detail_visibility(pixel: vec2<i32>, step: i32) -> f32 {
     var widest = 0.;
     for (var y = -1; y <= 1; y += 1) {
         for (var x = -1; x <= 1; x += 1) {
-            widest = max(widest, circle_radius(pixel + vec2<i32>(x,y) * step));
+            let q = pixel + vec2<i32>(x,y) * step;
+            widest = max(widest, circle_radius(linear_depth(textureLoad(scene_depth, q, 0))));
             if widest >= SMALL_DISC { return 0.; }
         }
     }
@@ -9512,6 +9526,35 @@ mod tests {
             blurred < sharp.saturating_sub(5),
             "out-of-focus edge should soften: {sharp} -> {blurred}"
         );
+
+        // At 4 m with an 8 m focus, the disc radius is exactly the lens
+        // factor times the image height. The outer ray reaches the edge
+        // between 1.5 and 2 px; it must not snap at the half-texel crossing.
+        let edge = [1.5, 1.75, 2.0].map(|radius| {
+            sample(
+                &mut v,
+                Some(FocusBlur {
+                    focal_distance: 8.,
+                    normalized_radius: radius / 64.,
+                }),
+            )
+        });
+        assert!(edge[0] > edge[1] && edge[1] > edge[2], "{edge:?}");
+
+        // A fractional gather on the distant background must not pick
+        // up the bright red foreground from either of its footprints.
+        for radius in [1.75, 5.5, 12.25] {
+            sample(
+                &mut v,
+                Some(FocusBlur {
+                    focal_distance: 4.,
+                    normalized_radius: radius / 64.,
+                }),
+            );
+            let frame = read64(&state, &v);
+            let red = |x: usize| frame[(32 * 64 + x) * 4];
+            assert!(red(32).abs_diff(red(48)) <= 1, "foreground bleed at {radius}");
+        }
     }
 
     #[test]

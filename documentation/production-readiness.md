@@ -3638,6 +3638,42 @@ rose to 118. Both paths can still miss thin casters between samples.
 These are short, tuned camera sweeps against the same light model,
 not an independent reference or a hardware performance result.
 
+### RN-12 · Lens dirt after bloom quality changes (partial)
+
+The lens dirt shader samples at 18% of gate height but the renderer
+built only the 3–14% bands used by ordinary bloom. Depending on the
+resolution, wider mip levels were either empty or left over from an
+earlier frame at a higher quality setting. Build through the upper
+neighbour of the widest **active** band, including dirt. This adds up
+to three small downsample passes when needed, with no new texture or
+history. Dirt off keeps the old budget; bloom off still skips extraction.
+See Epic's [bloom dirt mask](https://dev.epicgames.com/documentation/en-us/unreal-engine/bloom-in-unreal-engine)
+for the effect, not the exact filter or pattern.
+
+    RUST3D_LENS_SCENES=/path/to/glbs cargo test --locked --bin rust3d native_bloom_dirt_history -- --ignored --nocapture
+
+Compare 02f7b40 with only the test and test-only full-chain switch
+against the fix. Cloud Mesa 25.0.7 llvmpipe Vulkan, [pinned GLBs](../tools/environment-lighting/README.md),
+skylight, 4× MSAA, no screen AO or TAA. Use the first two poses and
+clip limits from sponza-direct and spot-bounce-playset. The four cases
+in each row are 320×144 with 4, 8 and 16 taps and 320×192 with 24 taps;
+8 and 24 use a moving two-sample shutter, the others use preview.
+The first check compares cold lens dirt (2, bloom 0.8, threshold 0.08,
++2 EV) to building all mip levels. The second primes a fresh pyramid
+with ordinary 24-tap bloom, then cuts to −12 EV, threshold 16 and dirt
+enabled. No light in that exposure should qualify, so compare against
+dirt off. Count pixels with **any** 8-bit RGB difference, not the
+magnitude or perceptual visibility of the difference.
+
+| Scene | Cold mismatches before | Dark-cut mismatches before | Both after |
+| --- | --- | --- | --- |
+| Sponza | 13227, 13076, 12820, 13384 | 14055, 14054, 13953, 0 | All zero |
+| Playset | 11439, 10574, 9594, 9979 | 12939, 12923, 12901, 0 | All zero |
+
+This is a mip-coverage regression, not a physical lens comparison.
+It does not test switching between raw and temporally resolved source
+views. Windows and P1000 cost and correctness remain unverified.
+
 ### RN-12 · Subpixel lens flare in preview and shutter samples (partial)
 
 At f9c2f9a the inverse map for each lens ghost snapped to a whole source

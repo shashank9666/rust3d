@@ -6204,7 +6204,7 @@ impl Viewport {
         }
         let bloom_group = self.bloom_filter.encode(
             device, &mut encoder, size, resolved.unwrap_or(&self.target.hdr_view), &self.grade_buffer,
-            gate[3], work.bloom_taps,
+            gate[3], viewport_bloom::widest_band(work.bloom_taps, grade.lens_dirt > 0.),
         );
         if let Some((i, _)) = temporal {
             let target = self.temporal_target.as_ref().expect("temporal target");

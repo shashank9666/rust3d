@@ -84,6 +84,8 @@ Optional camera and Post Process Volume overrides:
 - **Lens Dirt (uses bloom)** adds subtle warm scattering through a fixed procedural lens
   pattern. It needs positive Bloom Intensity and a highlight brighter than Bloom
   Threshold. It does not use an imported dirt map or add glow to dark areas by itself.
+  With dirt enabled, even lower bloom qualities build the wider scatter
+  band from the current frame. This can cost extra downsampling work.
 - **Pixelation (px at 1080p)** samples the picture in blocks. Size is normalized to
   gate height so framing is consistent across preview and export resolutions; set it
   to zero to disable. The camera gate and letterbox bars are preserved.

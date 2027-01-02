@@ -51,6 +51,8 @@ pub(super) struct Bloom {
     pipelines: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
     off: wgpu::BindGroup,
     target: Option<BloomTarget>,
+    #[cfg(test)]
+    pub(super) force_full_pyramid: bool,
 }
 
 struct BloomTarget {
@@ -118,6 +120,26 @@ fn pyramid_texture(device: &wgpu::Device, size: [u32; 2], mip_level_count: u32) 
     })
 }
 
+// Largest active bloom_band diameter in thousandths of the film gate's
+// height (see bloom_light in viewport.rs). The dirt scatter is independent
+// of the number of regular bands. Zero means no bloom pass at all.
+pub(super) fn widest_band(taps: u8, dirt: bool) -> u8 {
+    match taps {
+        0 => 0,
+        _ if dirt => 180,
+        1..=7 => 30,
+        8..=15 => 48,
+        16..=23 => 65,
+        _ => 140,
+    }
+}
+
+fn required_levels(gate_height: f32, band_per_mille: u8) -> usize {
+    // Start at half resolution. Fractional LOD needs both neighbours.
+    let diameter = gate_height * (f32::from(band_per_mille) / 1000.);
+    (diameter.max(2.) * 0.5).log2().ceil() as usize + 1
+}
+
 impl Bloom {
     pub fn new(device: &wgpu::Device) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -161,6 +183,8 @@ impl Bloom {
             off,
             pipelines: None,
             target: None,
+            #[cfg(test)]
+            force_full_pyramid: false,
         }
     }
 
@@ -174,6 +198,8 @@ impl Bloom {
             pipelines: self.pipelines.clone(),
             off: self.off.clone(),
             target: None,
+            #[cfg(test)]
+            force_full_pyramid: false,
         }
     }
 
@@ -228,9 +254,9 @@ impl Bloom {
         source: &wgpu::TextureView,
         params: &wgpu::Buffer,
         gate_height: f32,
-        quality: u8,
+        band_per_mille: u8,
     ) -> &wgpu::BindGroup {
-        if quality == 0 {
+        if band_per_mille == 0 {
             self.target = None;
             return &self.off;
         }
@@ -288,20 +314,13 @@ impl Bloom {
             });
         }
         let target = self.target.as_ref().unwrap();
-        // Same maximum footprint used by the composite shader. Building a
-        // level past ceil(lod) is unnecessary even with mip interpolation.
-        let radius = if quality >= 24 {
-            0.14
-        } else if quality >= 8 {
-            if quality >= 16 {
-                0.065
-            } else {
-                0.048
-            }
+        let needed = required_levels(gate_height, band_per_mille);
+        #[cfg(test)]
+        let needed = if self.force_full_pyramid {
+            target.levels.len()
         } else {
-            0.030
+            needed
         };
-        let needed = ((gate_height * radius).max(2.) * 0.5).log2().ceil() as usize + 1;
         for (i, (view, group)) in target.levels.iter().take(needed).enumerate() {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("bloom extract / downsample"),
@@ -323,4 +342,18 @@ impl Bloom {
         }
         &target.display
     }
+}
+
+#[test]
+fn bloom_builds_only_the_levels_its_active_bands_sample() {
+    for dirt in [false, true] {
+        assert_eq!(widest_band(0, dirt), 0);
+    }
+    for (taps, levels) in [(4, 3), (8, 3), (16, 4), (24, 5)] {
+        assert_eq!(required_levels(144., widest_band(taps, false)), levels);
+        assert_eq!(required_levels(144., widest_band(taps, true)), 5);
+        assert_eq!(required_levels(192., widest_band(taps, true)), 6);
+    }
+    assert_eq!(required_levels(192., widest_band(24, false)), 5);
+    assert_eq!(required_levels(1., widest_band(24, true)), 1);
 }

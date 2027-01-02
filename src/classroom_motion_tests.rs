@@ -2169,6 +2169,9 @@ fn native_flare_in_motion() -> Result<()> {
             sample_camera(&setup.frames[1])?,
         ];
         v.fov_deg = setup.frames[0].fov_y_deg;
+        if std::env::var_os("RUST3D_PROFILE_FLARE").is_some() {
+            profile_flare(&mut v, &cameras[0], &draw, name);
+        }
         let mut previous = Vec::<i16>::new();
         for mode in 0..=2 {
             let mut expected = vec![glam::DVec3::ZERO; (size[0] * size[1]) as usize];
@@ -2238,4 +2241,65 @@ fn native_flare_in_motion() -> Result<()> {
     }
     ensure!(failed == 0, "{failed} flare cases failed");
     Ok(())
+}
+
+// Optional, not an FPS assertion. Replay the same real display pass in batches
+// with a GPU fence on each side, excluding geometry, compilation and readback.
+fn profile_flare(v: &mut Viewport, camera: &OrbitCamera, draw: &[Instance<'_>], name: &str) {
+    const SIZE: [u32; 2] = [1920, 1080];
+    const BATCH: usize = 8;
+    let mut times = [Vec::new(), Vec::new()];
+    for round in 0..11 {
+        for mode in [round % 2, 1 - round % 2] {
+            v.display_grade = DisplayGrade {
+                lens_flare: mode as f32,
+                lens_flare_threshold: 0.5,
+                ..Default::default()
+            };
+            v.render(SIZE, camera, draw);
+            let device = &v.state.device;
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let bloom = v.bloom_filter.encode(
+                device,
+                &mut encoder,
+                SIZE,
+                &v.target.hdr_view,
+                &v.grade_buffer,
+                SIZE[1] as f32,
+                0,
+            );
+            for _ in 0..BATCH {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("profile SDR lens pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &v.target.color_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                pass.set_pipeline(&v.grade_pipeline);
+                pass.set_bind_group(0, &v.target.grade_group, &[]);
+                pass.set_bind_group(1, &v.aces_lut_group, &[]);
+                pass.set_bind_group(2, bloom, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            let commands = encoder.finish();
+            let _ = device.poll(wgpu::Maintain::Wait);
+            let start = Instant::now();
+            v.state.queue.submit([commands]);
+            let _ = device.poll(wgpu::Maintain::Wait);
+            let ms = start.elapsed().as_secs_f64() * 1000. / BATCH as f64;
+            if round >= 2 {
+                times[mode].push(ms);
+            }
+        }
+    }
+    for (mode, mut ms) in times.into_iter().enumerate() {
+        ms.sort_by(f64::total_cmp);
+        eprintln!("{name} flare={mode} 1080p display pass, ms incl. submit/wait: median {:.3}, sorted {ms:.3?}",ms[ms.len()/2]);
+    }
 }

@@ -1274,13 +1274,29 @@ fn bloom_light(pixel: vec2<i32>, sensor: vec2<i32>) -> vec3<f32> {
 
 // Three small screen-space lens ghosts. Inverse mapping samples the original
 // HDR image around each ghost's source; out-of-gate samples contribute zero.
-fn flare_source(p: vec2<i32>, lo: vec2<i32>, hi: vec2<i32>) -> vec3<f32> {
-    if any(p < lo) || any(p > hi) { return vec3<f32>(0.); }
-    let rgb = max(textureLoad(scene, p, 0).rgb, vec3<f32>(0.));
-    let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let excess = max(luma - display.flare.y, 0.);
-    let knee = smoothstep(0., max(0.15, display.flare.y * 0.4), excess);
-    return rgb * (min(excess, 8.) / max(luma, 0.00001)) * knee;
+fn flare_tap(p: vec2i, w: vec4f, lo: vec2i, hi: vec2i) -> vec3f {
+    // Centre the gather between the four texels, even at odd resolutions.
+    // Gather order: bottom left, bottom right, top right, top left.
+    let uv = vec2f(p + 1) / vec2f(textureDimensions(scene));
+    let r = max(textureGather(0, scene, bloom_sampler, uv), vec4f(0.));
+    let g = max(textureGather(1, scene, bloom_sampler, uv), vec4f(0.));
+    let b = max(textureGather(2, scene, bloom_sampler, uv), vec4f(0.));
+    let luma = 0.2126*r + 0.7152*g + 0.0722*b;
+    if all(luma <= vec4f(display.flare.y)) { return vec3f(0.); }
+
+    // Apply the knee before filtering. A clamping sampler alone would
+    // duplicate bright edge texels, so mask each out-of-gate lane.
+    let excess = max(luma - display.flare.y, vec4f(0.));
+    let knee = smoothstep(vec4f(0.), vec4f(max(0.15, display.flare.y * 0.4)), excess);
+    var gain = w * knee * min(excess, vec4f(8.)) / max(luma, vec4f(0.00001));
+    if any(p < lo) || any(p >= hi) {
+        let x = p.x + vec4i(0, 1, 1, 0);
+        let y = p.y + vec4i(1, 1, 0, 0);
+        let valid = (x >= vec4i(lo.x)) & (x <= vec4i(hi.x)) &
+                    (y >= vec4i(lo.y)) & (y <= vec4i(hi.y));
+        gain = select(vec4f(0.), gain, valid);
+    }
+    return vec3f(dot(r, gain), dot(g, gain), dot(b, gain));
 }
 
 fn lens_ghosts(pixel: vec2<i32>) -> vec3<f32> {
@@ -1311,15 +1327,10 @@ fn lens_ghosts(pixel: vec2<i32>) -> vec3<f32> {
         let f = fract(source);
         let x = vec2i(delta, 0);
         let y = vec2i(0, delta);
-        var rgb = vec3f(0.);
-        for (var j = 0; j < 4; j++) {
-            let corner = vec2i(j % 2, j / 2);
-            let w = select(1. - f, f, corner == vec2i(1));
-            let p = base + corner;
-            rgb += (w.x * w.y) * (0.36 * flare_source(p, lo, hi) + 0.16 * (
-                flare_source(p + x, lo, hi) + flare_source(p - x, lo, hi) +
-                flare_source(p + y, lo, hi) + flare_source(p - y, lo, hi)));
-        }
+        let w = vec4f((1.-f.x)*f.y, f.x*f.y, f.x*(1.-f.y), (1.-f.x)*(1.-f.y));
+        let rgb = 0.36 * flare_tap(base, w, lo, hi) + 0.16 * (
+            flare_tap(base + x, w, lo, hi) + flare_tap(base - x, w, lo, hi) +
+            flare_tap(base + y, w, lo, hi) + flare_tap(base - y, w, lo, hi));
         ghost += rgb * weights[i] * edge * tints[i];
     }
     return ghost * display.flare.x;

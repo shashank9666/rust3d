@@ -3675,5 +3675,34 @@ went from 510 to zero. The isolated lamp test also passed threshold,
 occlusion, edge fade, stationary shutter and cut checks. This validates
 the chosen filter, not a physical lens or long-run temporal stability.
 It does not address undersampling of very thin emitters, the separate
-radial distortion warp, off-screen sources or raw EXR. Windows and
-Quadro P1000 verification pending.
+radial distortion warp, off-screen sources or raw EXR. See the Windows results below.
+
+### RN-12 / PF · Lens flare display cost on the Quadro P1000
+
+The preview and shutter shaders now gather a 2×2 footprint per channel,
+skip the brightness curve on dark footprints and mask individual texels
+outside the gate. All four texels still contribute according to the
+fractional source position. This replaces four separate RGB loads per
+tap with three component gathers; this is not a claim about bandwidth.
+No additional render target or change to saved controls.
+
+Set `RUST3D_PROFILE_FLARE=1` for the `native_flare_in_motion` command above.
+To reproduce the baseline, use 02f7b40 with only the timing harness added.
+Windows, Quadro P1000, driver 582.99, Vulkan, debug test binary. First
+pose of each scene, same gate aspect and settings as the +3 EV test, on
+a 1920×1080 target. Alternate the order of off and on, discard the first
+two pairs, take the median of nine batches of eight display passes. Each
+batch times submission through device completion, divided by eight.
+Geometry, command recording and readback are outside the interval.
+
+| Scene | Flare off, ms before -> after | Flare on, ms before -> after |
+| --- | ---: | ---: |
+| Sponza | 1.600 -> 1.548 | 4.241 -> 3.446 |
+| Playset | 1.626 -> 1.590 | 4.525 -> 3.420 |
+
+These are local display-pass measurements, not whole-frame times, GPU
+timestamp queries or sustained game FPS. Off timings also moved slightly;
+do not infer a speedup with flare disabled. The separate 241×145 accuracy
+test covers an odd-sized gate, both preview poses and the moving shutter.
+On the P1000, both Vulkan and DX12 stayed within one 8-bit code of the
+CPU reference in every case; the bars stayed unchanged. DX12 was not timed.

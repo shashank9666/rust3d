@@ -3386,6 +3386,7 @@ impl Editor {
                 self.gpu.msaa4 = performance.msaa4;
                 self.gpu.occlusion_enabled = performance.occlusion_enabled;
                 self.gpu.set_gpu_instancing(performance.gpu_instancing);
+                self.gpu.set_gpu_indirect(performance.gpu_indirect);
                 self.gpu.draw_distance = performance.draw_distance;
                 if performance.realtime {
                     ctx.request_repaint_after(std::time::Duration::from_secs_f64(
@@ -3586,8 +3587,8 @@ impl Editor {
                     let tex = self.gpu.texture_memory();
                     let mib = |bytes| bytes as f64 / (1024. * 1024.);
                     let info = format!(
-                        "FPS: {fps:.1} | Frame: {frame_ms:.2} ms | {label}\nRender {rw}x{rh} / Display {dw}x{dh}\nDraw calls (geometry): {} | Triangles: {} | Bloom: {bloom}\nMaterial textures (estimate, not VRAM): {:.2} MiB | {} maps\nBase {:.2} + mips {:.2} MiB | Peak {:.2} | Uploaded {:.2} MiB",
-                        work.mesh_draws, work.triangles, mib(tex.live.bytes()), tex.live.textures,
+                        "FPS: {fps:.1} | Frame: {frame_ms:.2} ms | {label}\nRender {rw}x{rh} / Display {dw}x{dh}\nDraw calls: {} ({} indirect) | Triangles: {}{} | Bloom: {bloom}\nMaterial textures (estimate, not VRAM): {:.2} MiB | {} maps\nBase {:.2} + mips {:.2} MiB | Peak {:.2} | Uploaded {:.2} MiB",
+                        work.mesh_draws, work.indirect_draws, if work.indirect_draws > 0 { "<= " } else { "" }, work.triangles, mib(tex.live.bytes()), tex.live.textures,
                         mib(tex.live.base_bytes), mib(tex.live.mip_bytes), mib(tex.peak_bytes), mib(tex.uploaded_bytes)
                     );
                     let pos = rect.min + egui::vec2(8., 8.);

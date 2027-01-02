@@ -139,6 +139,7 @@ pub(super) struct Performance {
     pub(super) msaa4: bool,
     pub(super) occlusion_enabled: bool,
     pub(super) gpu_instancing: bool,
+    pub(super) gpu_indirect: bool,
     pub(super) draw_distance: Option<f32>,
     pub(super) preset: PreviewQuality,
     pub(super) material: MaterialQuality,
@@ -161,6 +162,7 @@ impl Default for Performance {
             msaa4: false,
             occlusion_enabled: false,
             gpu_instancing: false,
+            gpu_indirect: false,
             draw_distance: None,
             preset: PreviewQuality::Epic,
             material: MaterialQuality::Epic,
@@ -1037,6 +1039,10 @@ impl Editor {
                 ui.weak("Skips fully hidden meshes when the editor view and scene are unchanged.");
                 ui.checkbox(&mut settings.gpu_instancing, "GPU Instancing (static meshes)")
                     .on_hover_text("Batch repeated opaque or cutout meshes with shared materials in Lit and Unlit viewport views.");
+                ui.add_enabled(settings.gpu_instancing,
+                    egui::Checkbox::new(&mut settings.gpu_indirect, "GPU Culling + Indirect Draws"))
+                    .on_hover_text("Experimental: frustum and distance tests for 32+ copies. Uses CPU batches with a stationary occlusion grid, reprojected TAA or unsupported hardware. See the performance overlay for active indirect draws.")
+                    .on_disabled_hover_text("Enable GPU Instancing first.");
                 let mut limited = settings.draw_distance.is_some();
                 if ui.checkbox(&mut limited, "Limit Draw Distance").changed() {
                     settings.draw_distance = limited.then_some(150.);

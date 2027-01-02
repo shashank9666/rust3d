@@ -27,6 +27,8 @@ struct Defaults {
     occlusion: bool,
     #[serde(default, skip_serializing_if = "disabled")]
     gpu_instancing: bool,
+    #[serde(default, skip_serializing_if = "disabled")]
+    gpu_indirect: bool,
     screen_percent: Option<u16>,
     draw_distance: Option<f32>,
     fov: f32,
@@ -124,6 +126,7 @@ impl Default for Defaults {
             fxaa: false,
             occlusion: false,
             gpu_instancing: false,
+            gpu_indirect: false,
             screen_percent: None,
             draw_distance: None,
             fov: ViewConfig::default().fov_deg,
@@ -394,6 +397,7 @@ impl Editor {
         performance.fxaa = values.fxaa;
         performance.occlusion_enabled = values.occlusion;
         performance.gpu_instancing = values.gpu_instancing;
+        performance.gpu_indirect = values.gpu_indirect;
         performance.override_percent = values.screen_percent;
         performance.draw_distance = values.draw_distance;
         self.set_free_view_fov(values.fov);
@@ -860,6 +864,17 @@ fn draw_page(ui: &mut egui::Ui, state: &mut ProjectSettingsUi) {
                 |ui: &mut egui::Ui| {
                     ui.checkbox(&mut v.gpu_instancing, "Batch compatible meshes")
                         .on_hover_text("Viewport only. Actors remain individually editable.");
+                }
+            );
+            field!(
+                ui,
+                "Default Viewport",
+                "GPU Culling + Indirect Draws",
+                "gpu_indirect",
+                |ui: &mut egui::Ui| {
+                    ui.add_enabled(v.gpu_instancing, egui::Checkbox::new(&mut v.gpu_indirect, "Experimental"))
+                        .on_hover_text("GPU frustum and distance culling for repeated static meshes.")
+                        .on_disabled_hover_text("Enable GPU Instancing first.");
                 }
             );
             field!(
@@ -1340,9 +1355,12 @@ fn gpu_instancing_viewport_preference_is_opt_in_and_round_trips() -> Result<()> 
     let mut legacy = serde_json::to_value(Defaults::default())?;
     assert!(legacy.get("gpu_instancing").is_none());
     assert!(!serde_json::from_value::<Defaults>(legacy.clone())?.gpu_instancing);
+    assert!(legacy.get("gpu_indirect").is_none());
+    assert!(!serde_json::from_value::<Defaults>(legacy.clone())?.gpu_indirect);
     legacy["gpu_instancing"] = true.into();
+    legacy["gpu_indirect"] = true.into();
     let saved: Defaults = serde_json::from_value(legacy)?;
-    assert!(saved.gpu_instancing);
+    assert!(saved.gpu_instancing && saved.gpu_indirect);
     assert_eq!(serde_json::from_slice::<Defaults>(&serde_json::to_vec(&saved)?)?, saved);
     Ok(())
 }

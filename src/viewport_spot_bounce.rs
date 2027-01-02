@@ -79,17 +79,17 @@ impl SpotBounce {
             if let Some(mesh)=&item.mesh.textured {
                 for (prim,blend) in mesh.primitives.iter().zip(&mesh.blend_centers) {
                     if blend.is_some(){continue;}
-                    draws.push(viewport_surface::Draw{mesh:item.mesh,material:Some(prim.material),vertices:prim.first..prim.first+prim.count,instances:rows.clone(),translucent:false});
+                    draws.push(viewport_surface::Draw{mesh:item.mesh,material:Some(prim.material),vertices:prim.first..prim.first+prim.count,instances:rows.clone(),indirect:None,translucent:false});
                 }
             } else if item.mesh.draw_sections.is_empty() {
-                draws.push(viewport_surface::Draw{mesh:item.mesh,material:None,vertices:0..item.mesh.count,instances:rows,translucent:false});
+                draws.push(viewport_surface::Draw{mesh:item.mesh,material:None,vertices:0..item.mesh.count,instances:rows,indirect:None,translucent:false});
             } else {
                 for (range,bounds) in &item.mesh.draw_sections{
-                    if bounds.visible(&planes){draws.push(viewport_surface::Draw{mesh:item.mesh,material:None,vertices:range.clone(),instances:rows.clone(),translucent:false});}
+                    if bounds.visible(&planes){draws.push(viewport_surface::Draw{mesh:item.mesh,material:None,vertices:range.clone(),instances:rows.clone(),indirect:None,translucent:false});}
                 }
             }
         }
-        pass.encode(encoder,&self.target,[0.,0.,EDGE as f32,EDGE as f32],&group,instance_buffer,&draws);
+        pass.encode(encoder,&self.target,[0.,0.,EDGE as f32,EDGE as f32],&group,instance_buffer,&draws,None);
         self.previous=Some(matrix);self.casters.clear();self.casters.extend(keys());
         dirty
     }

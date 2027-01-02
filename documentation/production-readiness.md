@@ -229,6 +229,35 @@ Verified: 350 standard Linux tests passed, including cancellation of a stalled e
 - Reference: [Epic Movie Render Queue formats and color output](https://dev.epicgames.com/documentation/unreal-engine/cinematic-render-settings-and-formats-in-unreal-engine) and [FFmpeg filters](https://ffmpeg.org/ffmpeg-filters.html).
 - **Verification:** 363 standard Linux tests passed. The software Vulkan/FFmpeg fixture independently decoded EXRs and MP4: peak linear value 4.000 in both frames; background alpha 0, solid alpha 1, and premultiplied edge alpha 0.135 with red 0.540 at 4× MSAA plus 125% scale and four shutter samples. The opaque Half EXR retained its sky and HDR values, the legacy EXR stayed bounded to SDR, and the MP4 recorded limited-range BT.709 plus sRGB transfer. Decoded MP4 mean error against the matching PNG was 3.002/255 per RGB channel (lossy encode, one fixture). P1000/Windows were not exercised.
 
+### PF-05: indirect static batches in motion
+
+- [x] Opt-in GPU frustum, section and distance tests, stable compaction and
+  one indirect draw per material per up-to-2,048 candidates. CPU still
+  groups by mesh and uploads candidates. See [settings and fallbacks](rendering-and-export.md#experimental-gpu-culling-and-indirect-drawing).
+- [ ] Moving-camera depth occlusion, production scene timing and memory profiles.
+- [ ] Investigate Intel P630 Vulkan: during the older direct-instancing test
+  after the 1x comparisons, Windows logged an access violation in igc64.dll
+  31.0.101.2135. This test does not enable indirect draws. It passed on
+  Intel DX12, including 4x MSAA. No driver or project defaults were changed.
+
+Run with WGPU_BACKEND=vulkan and again with dx12 on Windows:
+
+    cargo test --locked --bin rust3d indirect_matches_static_batches_in_motion -- --ignored --nocapture
+
+On Quadro P1000, both backends matched CPU-instanced RGBA and triangle
+counts in 20/20 comparisons each at 256x160. Readback of indirect arguments
+is test-only. Each row below covers the initial view, lateral shift, shift
+with a distance limit, completely offscreen and return. Results repeated
+with 4x MSAA and screen lighting enabled. Actor-ID mode stayed direct.
+
+| Imported fixture | Candidates | Indirect commands | Triangles drawn per pose |
+| --- | ---: | ---: | --- |
+| material-panels.glb | 161 | 2 | 450 / 458 / 292 / 0 / 450 |
+| triangle.glb | 2113 | 2 | 137 / 138 / 88 / 0 / 137 |
+
+These are correctness fixtures, not FPS benchmarks. Reference:
+[Epic visibility and occlusion culling](https://dev.epicgames.com/documentation/en-us/unreal-engine/visibility-and-occlusion-culling-in-unreal-engine).
+
 ### GPU instancing follow-up
 
 - **Repeated static meshes.** Enable the optional GPU Instancing switch from Viewport Performance, or save it as a project default. The viewport groups matching geometry and material revisions, writes compact per-instance transform records, and issues one draw per visible material section. Individual actors and editing remain unchanged. Special views, shadow and movie passes, selected objects, skinned meshes, meshes with blended sections, and chunked terrain are not batched.

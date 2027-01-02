@@ -4,18 +4,22 @@ use super::{clip_planes, GpuMesh, Instance, InstanceData, Mat4, OcclusionGrid};
 use glam::Vec4;
 use std::{collections::HashMap, ops::Range};
 
-const MAX_EXTRA_RECORDS: usize = 16_384;
+use super::viewport_indirect as indirect;
+
+pub(super) const MAX_EXTRA_RECORDS: usize = 16_384;
 
 pub(super) struct Batch<'a> {
     pub(super) mesh: &'a GpuMesh,
     pub(super) material: Option<usize>,
     pub(super) vertices: Range<u32>,
+    pub(super) indirect: Option<u32>,
     pub(super) instances: Range<u32>,
 }
 
 #[derive(Default)]
 pub(super) struct Plan<'a> {
     pub(super) groups: Vec<Batch<'a>>,
+    pub(super) gpu: indirect::Plan,
     handled: Vec<bool>,
     pub(super) original_rows: Vec<u32>,
 }
@@ -27,6 +31,7 @@ impl<'a> Plan<'a> {
         view_projection: Mat4,
         distance: Option<Vec4>,
         occlusion: Option<&OcclusionGrid>,
+        indirect: bool,
     ) -> Self {
         let mut mesh_groups = Vec::<Vec<usize>>::new();
         let mut keys = HashMap::new();
@@ -54,12 +59,47 @@ impl<'a> Plan<'a> {
 
         let mut plan = Self {
             groups: Vec::new(),
+            gpu: indirect::Plan::default(),
             handled: vec![false; instances.len()],
             original_rows: Vec::new(),
         };
         let original_len = payload.len();
         for group in mesh_groups.iter().filter(|g| g.len() > 1) {
             let mesh = instances[group[0]].mesh;
+            let sections = mesh.textured.as_ref().map_or(1, |t| t.primitives.len());
+            if indirect && group.len() >= indirect::MIN_GROUP && sections > 0
+                && mesh.textured.as_ref().is_none_or(|t| t.primitives.iter().all(|p| p.material < t.materials.len()))
+                && group.len().saturating_mul(sections) <= MAX_EXTRA_RECORDS - plan.gpu.capacity
+            {
+                if let Some(bounds) = mesh.draw_bounds {
+                    // One upload per candidate, shared across all its materials.
+                    // Keep the original instance rows intact for picking and shadows.
+                    for chunk in group.chunks(indirect::MAX_GROUP) {
+                        let input = plan.gpu.source.len() as u32;
+                        for &index in chunk {
+                            plan.gpu.source.push(payload[index + 1]);
+                            plan.handled[index] = true;
+                        }
+                        let mut add = |material, vertices: Range<u32>, section| {
+                            let (slot, instances) = plan.gpu.section(
+                                bounds, section, input, chunk.len() as u32, &vertices,
+                            );
+                            plan.groups.push(Batch {
+                                mesh, material, vertices, instances, indirect: Some(slot),
+                            });
+                        };
+                        if let Some(textured) = &mesh.textured {
+                            for (i, p) in textured.primitives.iter().enumerate() {
+                                let section = mesh.opaque_section_bounds.get(i).copied().flatten();
+                                add(Some(p.material), p.first..p.first + p.count, section);
+                            }
+                        } else {
+                            add(None, 0..mesh.count, None);
+                        }
+                    }
+                    continue;
+                }
+            }
             let visible: Vec<_> = group
                 .iter()
                 .filter_map(|&index| {
@@ -80,7 +120,6 @@ impl<'a> Plan<'a> {
             if visible.len() < 2 {
                 continue;
             }
-            let sections = mesh.textured.as_ref().map_or(1, |t| t.primitives.len());
             if payload.len() - original_len + sections.saturating_mul(visible.len())
                 > MAX_EXTRA_RECORDS
             {
@@ -105,6 +144,7 @@ impl<'a> Plan<'a> {
                         material,
                         vertices,
                         instances: start..end,
+                        indirect: None,
                     });
                 }
             };

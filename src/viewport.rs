@@ -1085,6 +1085,8 @@ mod viewport_spot_bounce;
 mod viewport_spot_bvh;
 #[path = "viewport_instancing.rs"]
 mod viewport_instancing;
+#[path = "viewport_indirect.rs"]
+mod viewport_indirect;
 #[path = "viewport_velocity_blur.rs"]
 mod viewport_velocity_blur;
 pub(crate) use viewport_velocity_blur::Motion as VelocityMotion;
@@ -3578,6 +3580,7 @@ impl LiveDepthShadow {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ViewportWork {
     pub(crate) mesh_draws: u32,
+    pub(crate) indirect_draws: u32,
     pub(crate) triangles: u64,
     pub(crate) bloom_taps: u8,
     pub(crate) reused: bool,
@@ -3742,6 +3745,8 @@ pub struct Viewport {
     surface_passes: [Option<viewport_surface::Pass>;3],
     pub(crate) occlusion_enabled: bool,
     gpu_instancing: bool,
+    gpu_indirect: bool,
+    indirect_stream: Option<viewport_indirect::Stream>,
     occlusion: Option<Occlusion>,
     taa_samples: usize,
     previous_taa: bool,
@@ -4493,6 +4498,8 @@ impl Viewport {
             multisampled_target: None,
             occlusion_enabled: false,
             gpu_instancing: false,
+            gpu_indirect: false,
+            indirect_stream: None,
             occlusion: None,
             taa_samples: 0,
             previous_taa: false,
@@ -5157,6 +5164,15 @@ impl Viewport {
         }
     }
 
+    pub(crate) fn set_gpu_indirect(&mut self, requested: bool) {
+        let enabled = requested && self.gpu_instancing && viewport_indirect::Stream::supported(&self.state);
+        if self.gpu_indirect != enabled {
+            self.gpu_indirect = enabled;
+            self.last_view = None;
+            if !enabled { self.indirect_stream = None; }
+        }
+    }
+
     pub(crate) fn set_gpu_instancing(&mut self, enabled: bool) {
         if self.gpu_instancing != enabled {
             self.gpu_instancing = enabled;
@@ -5602,10 +5618,13 @@ impl Viewport {
         }
         // Only the main beauty pass batches. Diagnostic actor IDs, shadows,
         // motion and selection continue to address the original instance rows.
+        let distance = self.draw_distance.map(|limit| basis.back.extend(limit - basis.back.dot(basis.eye)));
         let instance_plan = if self.gpu_instancing && matches!(mode, ViewMode::Lit | ViewMode::Unlit) {
-            let distance = self.draw_distance.map(|limit| basis.back.extend(limit - basis.back.dot(basis.eye)));
             let occlusion = self.occlusion.as_ref().and_then(|o| o.grid.as_ref());
-            viewport_instancing::Plan::build(instances, &mut payload, view_projection, distance, occlusion)
+            // Reprojected motion depends on CPU-addressable history rows.
+            let indirect = self.gpu_indirect && !movie_jitter && !reprojection
+                && occlusion.is_none() && self.texture.is_some();
+            viewport_instancing::Plan::build(instances, &mut payload, view_projection, distance, occlusion, indirect)
         } else {
             viewport_instancing::Plan::default()
         };
@@ -5668,6 +5687,8 @@ impl Viewport {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("viewport passes"),
         });
+        viewport_indirect::Stream::encode(&mut self.indirect_stream, &self.state,
+            &mut encoder, &instance_plan.gpu, view_projection, distance);
         let tier = ((self.scene_effects.display[3] as u32) >> 3) & 7;
         let edge = live_shadow_edge(if sun_slot.is_some() { tier } else { 0 },
             device.limits().max_texture_dimension_2d);
@@ -5810,8 +5831,13 @@ impl Viewport {
                 work.mesh_draw_instanced(batch.vertices.end - batch.vertices.start,
                     batch.instances.end - batch.instances.start);
                 if surface_needed || reprojection {surface_draws.push(viewport_surface::Draw {mesh:batch.mesh,material:batch.material,
-                    vertices:batch.vertices.clone(),instances:batch.instances.clone(),translucent:false});}
-                pass.draw(batch.vertices.clone(), batch.instances.clone());
+                    vertices:batch.vertices.clone(),instances:batch.instances.clone(),translucent:false,indirect:batch.indirect});}
+                if let Some(slot) = batch.indirect {
+                    work.indirect_draws += 1;
+                    self.indirect_stream.as_ref().unwrap().draw(&mut pass, slot, batch.instances.start, &self.instance_buffer);
+                } else {
+                    pass.draw(batch.vertices.clone(), batch.instances.clone());
+                }
             }
 
             for (index, item) in instances.iter().enumerate() {
@@ -5863,7 +5889,7 @@ impl Viewport {
                                 instance_id..instance_id + 1,
                             );
                             if surface_needed || reprojection {surface_draws.push(viewport_surface::Draw {mesh:item.mesh,material:Some(prim.material),
-                                vertices:prim.first..prim.first+prim.count,instances:instance_id..instance_id+1,translucent:false});}
+                                vertices:prim.first..prim.first+prim.count,instances:instance_id..instance_id+1,indirect:None,translucent:false});}
                             work.mesh_draw(prim.count);
                         }
                     }
@@ -5876,14 +5902,14 @@ impl Viewport {
 
                     if item.mesh.draw_sections.is_empty() {
                         if surface_needed || reprojection {surface_draws.push(viewport_surface::Draw {mesh:item.mesh,material:None,
-                            vertices:0..item.mesh.count,instances:instance_id..instance_id+1,translucent:false});}
+                            vertices:0..item.mesh.count,instances:instance_id..instance_id+1,indirect:None,translucent:false});}
                         pass.draw(0..item.mesh.count, instance_id..instance_id + 1);
                         work.mesh_draw(item.mesh.count);
                     } else {
                         for (range, bounds) in &item.mesh.draw_sections {
                             if visible(*bounds) {
                                 if surface_needed || reprojection {surface_draws.push(viewport_surface::Draw {mesh:item.mesh,material:None,
-                                    vertices:range.clone(),instances:instance_id..instance_id+1,translucent:false});}
+                                    vertices:range.clone(),instances:instance_id..instance_id+1,indirect:None,translucent:false});}
                                 pass.draw(range.clone(), instance_id..instance_id + 1);
                                 work.mesh_draw(range.end - range.start);
                             }
@@ -5971,7 +5997,7 @@ impl Viewport {
                         pass.set_vertex_buffer(2, mesh.uv.slice(..));
                         pass.set_bind_group(1, material, &[]);
                         if surface_needed || reprojection {surface_draws.push(viewport_surface::Draw {mesh:item.mesh,material:Some(prim.material),
-                            vertices:prim.first..prim.first+prim.count,instances:id..id+1,translucent:true});}
+                            vertices:prim.first..prim.first+prim.count,instances:id..id+1,indirect:None,translucent:true});}
                         if mode == ViewMode::Lit && !self.unlit && mesh.bindings[prim.material].params.clearcoat[2] > 0. {
                             let layers = self.glass.layers(
                                 device, &self.lake_camera_layout, &self.materials.layout,
@@ -6005,7 +6031,7 @@ impl Viewport {
         }
         if surface_needed {
             self.surface_passes[surface_index-1].as_ref().unwrap().encode(&mut encoder,&self.target.surface,gate,
-                &self.camera_group,&self.instance_buffer,&surface_draws);
+                &self.camera_group,&self.instance_buffer,&surface_draws,self.indirect_stream.as_ref());
         }
         if let Some((scene, target)) = msaa_scene.zip(msaa_target).filter(|_| !early_depth) {
             scene.resolve_depth(&mut encoder, target, &self.target.depth_view);

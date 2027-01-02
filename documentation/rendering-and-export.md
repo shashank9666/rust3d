@@ -189,8 +189,27 @@ counts. Frustum, distance and available occlusion culling still apply.
 Selected objects, meshes with blended sections, skinned meshes, chunked
 terrain, diagnostic views, shadow passes and movie export keep their existing
 draw paths. Leave the option off for coincident surfaces that depend on draw
-order. This is CPU-built batching with GPU instance draws, not GPU-driven
-culling, indirect draws or automatic LOD generation.
+order. On its own this setting batches on the CPU. It does not generate LODs.
+
+### Experimental GPU culling and indirect drawing
+
+Enable **GPU Instancing (static meshes)**, then **GPU Culling + Indirect
+Draws** in Viewport Performance or in the project's Default Viewport
+settings. This is opt-in. In the viewport or Play Test, open the FPS
+overlay: a nonzero indirect count means the path was used. Triangle counts
+marked <= are pre-cull upper bounds; reading exact counts back would stall
+the GPU. An indirect command may draw zero instances.
+
+For 32 or more compatible copies, the CPU still groups meshes by revision.
+A compute pass tests camera planes, the draw-distance limit and material
+section bounds, and writes visible transforms and instance counts directly
+for drawing. The screen-space reflection and GI material pass reuses those
+counts. A group is split every 2,048 copies. There is a 16,384 candidate
+section-row budget. Small or over-budget groups, unsupported adapters,
+reprojected TAA and a valid stationary occlusion grid keep the CPU path.
+This is not moving-camera depth occlusion. Shadow, picking and movie passes
+do not consume the indirect stream. An extra dispatch and candidate upload
+can cost more than CPU batching; compare frame times on the target scene.
 
 
 ## Export

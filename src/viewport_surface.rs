@@ -37,6 +37,7 @@ pub(super) struct Draw<'a> {
     pub vertices: std::ops::Range<u32>,
     pub instances: std::ops::Range<u32>,
     pub translucent: bool,
+    pub indirect: Option<u32>,
 }
 
 pub(super) struct Pass {
@@ -110,7 +111,7 @@ impl Pass {
     }
 
     pub(super) fn encode(&self, encoder:&mut wgpu::CommandEncoder, target:&Target,
-        gate:[f32;4], camera:&wgpu::BindGroup, instances:&wgpu::Buffer, draws:&[Draw<'_>]) {
+        gate:[f32;4], camera:&wgpu::BindGroup, instances:&wgpu::Buffer, draws:&[Draw<'_>], indirect:Option<&viewport_indirect::Stream>) {
         let attachments:Vec<_>=(if self.ssr {vec![&target.info,&target.response,&target.fallback]} else {vec![]})
             .into_iter().chain(self.gi.then_some(&target.diffuse)).map(|view|Some(wgpu::RenderPassColorAttachment{
                 view,resolve_target:None,ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),store:wgpu::StoreOp::Store},
@@ -133,7 +134,11 @@ impl Pass {
                 pass.set_vertex_buffer(2,mesh.uv.slice(..));
                 pass.set_bind_group(1,&mesh.materials[material],&[]);
             } else { pass.set_pipeline(&self.plain); }
-            pass.draw(draw.vertices.clone(),draw.instances.clone());
+            if let Some(slot) = draw.indirect {
+                indirect.unwrap().draw(&mut pass,slot,draw.instances.start,instances);
+            } else {
+                pass.draw(draw.vertices.clone(),draw.instances.clone());
+            }
         }
     }
 }

@@ -349,6 +349,7 @@ impl Editor {
             self.gpu.msaa4 = performance.msaa4;
             self.gpu.occlusion_enabled = false;
             self.gpu.set_gpu_instancing(performance.gpu_instancing);
+            self.gpu.set_gpu_indirect(performance.gpu_indirect);
             self.gpu.draw_distance = performance.draw_distance;
             self.gpu.material_quality = performance.material as u8;
             self.gpu.outdoor = self.project.outdoor;

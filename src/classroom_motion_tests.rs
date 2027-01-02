@@ -1465,6 +1465,100 @@ fn lighting_scale_capture(contact: bool) -> Result<()> {
     Ok(())
 }
 
+// Compare the normal mip budget with a full pyramid from the same HDR samples.
+// A bright shot at high quality also must not contaminate a darker cut.
+#[test]
+#[ignore = "native GPU; RUST3D_LENS_SCENES points to pinned sponza.glb and playset.glb"]
+fn native_bloom_dirt_history() -> Result<()> {
+    let root =
+        PathBuf::from(std::env::var_os("RUST3D_LENS_SCENES").context("set RUST3D_LENS_SCENES")?);
+    let state = tests::gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+    eprintln!("Bloom dirt: {:?}", state.adapter.get_info());
+    let mut v = Viewport::new_capture(&state);
+    v.show_grid = false;
+    v.temporal_aa = false;
+    v.msaa4 = true;
+    v.screen_ambient_occlusion = false;
+    let sky = crate::project::SceneActorKind::SkyLight.settings();
+    v.set_scene_effects([(&sky, Mat4::IDENTITY)]);
+    let mut failed = 0;
+    for (name, path) in [
+        ("sponza", "sponza-direct"),
+        ("playset", "spot-bounce-playset"),
+    ] {
+        let setup: Match = serde_json::from_slice(&fs::read(format!(
+            "tools/environment-lighting/{path}.json"
+        ))?)?;
+        let model = crate::import::load(&root.join(format!("{name}.glb")))?;
+        let mesh = v.upload(&model);
+        let draw = [Instance {
+            mesh: &mesh,
+            transform: Mat4::IDENTITY,
+            selected: false,
+        }];
+        v.near_clip = Some(setup.near_clip);
+        v.far_clip = Some(setup.far_clip);
+        v.fov_deg = setup.frames[0].fov_y_deg;
+        let cameras = [
+            sample_camera(&setup.frames[0])?,
+            sample_camera(&setup.frames[1])?,
+        ];
+        let diff = |a: &[u8], b: &[u8]| {
+            a.chunks_exact(4)
+                .zip(b.chunks_exact(4))
+                .filter(|(l, r)| l[..3] != r[..3])
+                .count()
+        };
+        for (height, taps, movie) in [
+            (144, 4, false),
+            (144, 8, true),
+            (144, 16, false),
+            (192, 24, true),
+        ] {
+            let size = [320, height];
+            let mut capture = |quality: u8, dirt: f32, full: bool, dark: bool| -> Result<Vec<u8>> {
+                v.exposure_ev = if dark { -12. } else { 2. };
+                v.display_grade = DisplayGrade {
+                    bloom: if quality == 0 { 0. } else { 0.8 },
+                    bloom_threshold: if dark { 16. } else { 0.08 },
+                    bloom_taps: quality,
+                    lens_dirt: dirt,
+                    ..Default::default()
+                };
+                v.bloom_filter.force_full_pyramid = full;
+                v.last_grade = None;
+                if movie {
+                    for (i, camera) in cameras.iter().enumerate() {
+                        v.render_movie_sample(size, camera, &draw, Some((i, 2)));
+                    }
+                } else {
+                    v.render(size, &cameras[usize::from(dark)], &draw);
+                }
+                let mut bytes = vec![];
+                v.read_rgba(size, &mut None, &mut bytes)?;
+                Ok(bytes)
+            };
+            // Release prior levels before the first capture of each pair.
+            capture(0, 0., false, false)?;
+            let cold = capture(taps, 2., false, false)?;
+            let reference = capture(taps, 2., true, false)?;
+            let clean = capture(taps, 0., false, false)?;
+            // Reset again: only real quality settings may prime this test.
+            capture(0, 0., false, false)?;
+            capture(24, 0., false, false)?;
+            let cut = capture(taps, 2., false, true)?;
+            let black = capture(taps, 0., true, true)?;
+            let active = diff(&reference, &clean);
+            let missing = diff(&cold, &reference);
+            let stale = diff(&cut, &black);
+            eprintln!("{name} height={height} taps={taps} movie={movie} active={active} mismatched={missing} stale={stale}");
+            failed += usize::from(active < 100 || missing != 0 || stale != 0);
+        }
+    }
+    ensure!(failed == 0, "{failed} bloom dirt cases failed");
+    Ok(())
+}
+
 /// A radial warp must remap completed scene samples, not just the central RGB tap.
 /// Keep the oracle independent of shader code, including pixel centres and gate bars.
 #[test]

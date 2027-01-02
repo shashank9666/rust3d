@@ -3637,3 +3637,43 @@ Full correction was rejected: despite lower spatial error, Playset spikes
 rose to 118. Both paths can still miss thin casters between samples.
 These are short, tuned camera sweeps against the same light model,
 not an independent reference or a hardware performance result.
+
+### RN-12 · Subpixel lens flare in preview and shutter samples (partial)
+
+At f9c2f9a the inverse map for each lens ghost snapped to a whole source
+pixel. Small moving lights could skip samples. Both SDR paths now
+interpolate the five-tap response between source texel centres. Threshold
+and cap each HDR texel **before** interpolation, with zero outside the
+picture gate. No new target, setting or pass. Intensity zero still skips
+the work. When all three ghosts cover a pixel the upper bound increases
+from 15 to 60 source loads. Benchmark enabled cost on hardware before
+making quality or speed recommendations. Design reference: Epic's
+[image-based lens flare controls](https://dev.epicgames.com/documentation/en-us/unreal-engine/post-process-effects-in-unreal-engine#lensflare).
+
+    RUST3D_LENS_SCENES=/path/to/glbs cargo test --locked --bin rust3d native_flare_in_motion -- --ignored --nocapture
+
+Use the [pinned GLBs](../tools/environment-lighting/README.md), applying
+only the test to f9c2f9a for baseline. Mesa 25.0.7 software Vulkan,
+241×145, 4× MSAA, TAA and screen AO off, skylight, flare intensity 1,
++3 EV and threshold 0.5. First two camera poses from sponza-direct
+(aspect 1.5) and spot-bounce-playset (2.0); two previews and a two-sample
+moving exposure per scene. The CPU thresholds the entire linear HDR
+capture per pose, reconstructs three ghost images in double precision,
+then averages samples before sRGB encoding. Count RGB channels over two
+8-bit codes from that reference, including a separate check of the
+change between the two previews.
+
+| Scene | Two previews combined | Movie | Preview change |
+| --- | ---: | ---: | ---: |
+| Sponza | 48 → 0 | 2 → 0 | 50 → 0 |
+| Playset | 1,214 → 0 | 461 → 0 | 739 → 0 |
+
+Peak absolute error after filtering was one code and no bar pixels
+changed. A second run at 0 EV and threshold 0.08 showed no errors over
+two codes in Sponza even before the change; Playset preview-change misses
+went from 510 to zero. The isolated lamp test also passed threshold,
+occlusion, edge fade, stationary shutter and cut checks. This validates
+the chosen filter, not a physical lens or long-run temporal stability.
+It does not address undersampling of very thin emitters, the separate
+radial distortion warp, off-screen sources or raw EXR. Windows and
+Quadro P1000 verification pending.

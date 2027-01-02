@@ -76,6 +76,11 @@ and width of the glow bands, not export settings. Bloom is independent of lens
 flare and does not affect pixels outside the camera gate.
 
 Optional camera and Post Process Volume overrides:
+- **Lens Flare** adds three tinted reflections of bright, visible sources.
+  The preview and SDR movie now filter fractional source positions after
+  the brightness threshold. Thin highlights can look different in existing
+  shots. This costs more when enabled; set intensity to zero to skip it.
+  Off-screen lights do not generate ghosts.
 - **Lens Dirt (uses bloom)** adds subtle warm scattering through a fixed procedural lens
   pattern. It needs positive Bloom Intensity and a highlight brighter than Bloom
   Threshold. It does not use an imported dirt map or add glow to dark areas by itself.

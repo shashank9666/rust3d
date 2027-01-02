@@ -2065,3 +2065,177 @@ fn native_shadowed_sun_fog() -> Result<()> {
     }
     Ok(())
 }
+
+// Independent linear-light oracle: threshold the entire image first, then
+// reconstruct each ghost from that image. Do not average shutter inputs before
+// the nonlinear brightness knee or include the film bars in the footprint.
+fn flare_reference(
+    bytes: &[u8],
+    stride: usize,
+    [ox, oy, w, h]: [f64; 4],
+    grade: DisplayGrade,
+) -> Vec<glam::DVec3> {
+    use glam::{dvec2, dvec3, DVec3};
+    let threshold = f64::from(grade.lens_flare_threshold);
+    let smooth = |v: f64| {
+        let t = v.clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    };
+    let mut image = Vec::new();
+    let mut bright = Vec::new();
+    for p in bytes.chunks_exact(8) {
+        let get =
+            |i: usize| f64::from(crate::exr::f16_to_f32(u16::from_le_bytes([p[i], p[i + 1]])));
+        let c = dvec3(get(0), get(2), get(4)).max(DVec3::ZERO);
+        image.push(c);
+        let l = c.dot(dvec3(0.2126, 0.7152, 0.0722));
+        let excess = (l - threshold).max(0.);
+        bright.push(
+            c * (excess.min(8.) / l.max(1e-5)) * smooth(excess / (threshold * 0.4).max(0.15)),
+        );
+    }
+    let tap = |x: f64, y: f64| {
+        if x >= ox && x < ox + w && y >= oy && y < oy + h {
+            bright[y as usize * stride + x as usize]
+        } else {
+            DVec3::ZERO
+        }
+    };
+    let center = dvec2(ox + (w - 1.) * 0.5, oy + (h - 1.) * 0.5);
+    for (axis, width, tint, weight) in [
+        (-0.75_f64, 0.007, dvec3(0.58, 0.84, 1.), 0.055),
+        (-0.38, 0.015, dvec3(1., 0.52, 0.28), 0.035),
+        (0.54, 0.011, dvec3(0.45, 1., 0.71), 0.018),
+    ] {
+        let d = (h * width).round_ties_even().clamp(1., 20.);
+        let filter = |x, y| {
+            tap(x, y) * 0.36
+                + (tap(x - d, y) + tap(x + d, y) + tap(x, y - d) + tap(x, y + d)) * 0.16
+        };
+        for (i, color) in image.iter_mut().enumerate() {
+            let offset = (dvec2((i % stride) as f64, (i / stride) as f64) - center) / axis;
+            let edge = (offset.abs() / dvec2(w, h)).max_element();
+            if edge >= 0.5 {
+                continue;
+            }
+            let q = center + offset;
+            let row = |y| filter(q.x.floor(), y).lerp(filter(q.x.ceil(), y), q.x - q.x.floor());
+            let rgb = row(q.y.floor()).lerp(row(q.y.ceil()), q.y - q.y.floor());
+            *color +=
+                rgb * tint * weight * smooth((0.5 - edge) / 0.08) * f64::from(grade.lens_flare);
+        }
+    }
+    image
+}
+
+#[test]
+#[ignore = "native GPU; RUST3D_LENS_SCENES points to pinned sponza.glb and playset.glb"]
+fn native_flare_in_motion() -> Result<()> {
+    let root =
+        PathBuf::from(std::env::var_os("RUST3D_LENS_SCENES").context("set RUST3D_LENS_SCENES")?);
+    let state = tests::gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+    eprintln!("Flare: {:?}", state.adapter.get_info());
+    let mut v = Viewport::new_capture(&state);
+    v.show_grid = false;
+    v.exposure_ev = 3.;
+    v.temporal_aa = false;
+    v.msaa4 = true;
+    v.screen_ambient_occlusion = false;
+    let size = [241, 145];
+    let sky = crate::project::SceneActorKind::SkyLight.settings();
+    v.set_scene_effects([(&sky, Mat4::IDENTITY)]);
+    let mut failed = 0;
+    for (name, path, aspect) in [
+        ("sponza", "sponza-direct", 1.5),
+        ("playset", "spot-bounce-playset", 2.),
+    ] {
+        let setup: Match = serde_json::from_slice(&fs::read(format!(
+            "tools/environment-lighting/{path}.json"
+        ))?)?;
+        let model = crate::import::load(&root.join(format!("{name}.glb")))?;
+        let mesh = v.upload(&model);
+        let draw = [Instance {
+            mesh: &mesh,
+            transform: Mat4::IDENTITY,
+            selected: false,
+        }];
+        v.near_clip = Some(setup.near_clip);
+        v.far_clip = Some(setup.far_clip);
+        v.sensor_aspect = Some(aspect);
+        let gate = film_gate(size, v.sensor_aspect).map(f64::from);
+        let [ox, oy, w, h] = gate;
+        let cameras = [
+            sample_camera(&setup.frames[0])?,
+            sample_camera(&setup.frames[1])?,
+        ];
+        v.fov_deg = setup.frames[0].fov_y_deg;
+        let mut previous = Vec::<i16>::new();
+        for mode in 0..=2 {
+            let mut expected = vec![glam::DVec3::ZERO; (size[0] * size[1]) as usize];
+            let mut off = vec![];
+            for strength in [0., 1.] {
+                v.display_grade = DisplayGrade {
+                    lens_flare: strength,
+                    lens_flare_threshold: 0.5,
+                    ..Default::default()
+                };
+                let count = if mode == 2 { 2 } else { 1 };
+                for i in 0..count {
+                    if mode == 2 {
+                        v.render_movie_sample(size, &cameras[i], &draw, Some((i, 2)));
+                    } else {
+                        v.render(size, &cameras[mode], &draw);
+                    }
+                    if strength > 0. {
+                        let mut raw = vec![];
+                        v.read_linear_rgba(size, &mut None, &mut raw)?;
+                        for (p, c) in expected.iter_mut().zip(flare_reference(
+                            &raw,
+                            size[0] as usize,
+                            gate,
+                            v.display_grade,
+                        )) {
+                            *p += c / count as f64;
+                        }
+                    }
+                }
+                let mut out = vec![];
+                v.read_rgba(size, &mut None, &mut out)?;
+                if strength == 0. {
+                    off = out;
+                    continue;
+                }
+                let (mut changed, mut bars, mut errors, mut peak, mut temporal) = (0, 0, 0, 0, 0);
+                for (i, p) in out.chunks_exact(4).enumerate() {
+                    let x = (i % size[0] as usize) as f64;
+                    let y = (i / size[0] as usize) as f64;
+                    if p != &off[i * 4..i * 4 + 4] {
+                        changed += 1;
+                        bars += usize::from(x < ox || y < oy || x >= ox + w || y >= oy + h);
+                    }
+                    for c in 0..3 {
+                        let a = expected[i][c].clamp(0., 1.);
+                        let srgb = if a <= 0.0031308 {
+                            12.92 * a
+                        } else {
+                            1.055 * a.powf(1. / 2.4) - 0.055
+                        };
+                        let diff = i16::from(p[c]) - (255. * srgb).round() as i16;
+                        errors += usize::from(diff.abs() > 2);
+                        peak = peak.max(diff.abs());
+                        if mode == 0 {
+                            previous.push(diff);
+                        }
+                        if mode == 1 {
+                            temporal += usize::from((diff - previous[i * 3 + c]).abs() > 2);
+                        }
+                    }
+                }
+                eprintln!("{name} mode={mode} changed={changed} bars={bars} errors={errors} peak={peak} delta_errors={temporal}");
+                failed += usize::from(changed < 100 || bars != 0 || errors > 10 || temporal > 10);
+            }
+        }
+    }
+    ensure!(failed == 0, "{failed} flare cases failed");
+    Ok(())
+}

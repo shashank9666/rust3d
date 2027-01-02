@@ -1303,12 +1303,23 @@ fn lens_ghosts(pixel: vec2<i32>) -> vec3<f32> {
         let edge = 1. - smoothstep(0.42, 0.5, max(abs(centered.x), abs(centered.y)));
         if edge <= 0. { continue; }
         let delta = i32(clamp(round(gate_size.y * widths[i]), 1., 20.));
-        let p = vec2<i32>(round(source));
-        let x = vec2<i32>(delta, 0);
-        let y = vec2<i32>(0, delta);
-        let rgb = 0.36 * flare_source(p, lo, hi) + 0.16 * (
-            flare_source(p + x, lo, hi) + flare_source(p - x, lo, hi) +
-            flare_source(p + y, lo, hi) + flare_source(p - y, lo, hi));
+        // Keep the subpixel phase of the inverse warp. Apply the brightness
+        // knee to each HDR texel before filtering: averaging first can erase
+        // a small bright light against a dark background. The five kernel
+        // offsets are integral, so they share one set of bilinear weights.
+        let base = vec2i(floor(source));
+        let f = fract(source);
+        let x = vec2i(delta, 0);
+        let y = vec2i(0, delta);
+        var rgb = vec3f(0.);
+        for (var j = 0; j < 4; j++) {
+            let corner = vec2i(j % 2, j / 2);
+            let w = select(1. - f, f, corner == vec2i(1));
+            let p = base + corner;
+            rgb += (w.x * w.y) * (0.36 * flare_source(p, lo, hi) + 0.16 * (
+                flare_source(p + x, lo, hi) + flare_source(p - x, lo, hi) +
+                flare_source(p + y, lo, hi) + flare_source(p - y, lo, hi)));
+        }
         ghost += rgb * weights[i] * edge * tints[i];
     }
     return ghost * display.flare.x;

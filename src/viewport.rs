@@ -1176,14 +1176,25 @@ fn scene_with_focus(pixel: vec2<i32>) -> vec3<f32> {
     let gate_min = vec2<i32>(display.gate.xy);
     let gate_max = gate_min + vec2<i32>(display.gate.zw) - 1;
     if ca > 0.0 && all(pixel >= gate_min) && all(pixel <= gate_max) {
-        let center = vec2<f32>(gate_min) + 0.5 * display.gate.zw;
-        let dir = (vec2<f32>(pixel) - center) / max(display.gate.zw * 0.5, vec2<f32>(1.0));
+        let point = vec2f(pixel) + 0.5;
+        let center = display.gate.xy + 0.5 * display.gate.zw;
+        let dir = (point - center) / max(display.gate.zw * 0.5, vec2f(0.5));
         let start = clamp(display.extra3.x, 0.0, 0.999);
         let fade = smoothstep(start, 1.0, length(dir));
-        let shift = vec2<i32>(round(dir * ca * 4.0 * fade));
-        let pr = clamp(pixel + shift, gate_min, gate_max);
-        let pb = clamp(pixel - shift, gate_min, gate_max);
-        color = max(vec3<f32>(textureLoad(scene, pr, 0).r, color.g, textureLoad(scene, pb, 0).b), vec3<f32>(0.0));
+        if fade > 0. {
+            // Shift the HDR channels by fractional pixels. Clamp to the
+            // outer texel centres so the filter cannot sample film bars.
+            let shift = dir * ca * 4.0 * fade;
+            let lo = vec2f(gate_min) + 0.5;
+            let hi = vec2f(gate_max) + 0.5;
+            let size = vec2f(textureDimensions(scene));
+            let pr = clamp(point + shift, lo, hi) / size;
+            let pb = clamp(point - shift, lo, hi) / size;
+            // The linear sampler stays bound even when bloom is off.
+            let red = textureSampleLevel(scene, bloom_sampler, pr, 0.).r;
+            let blue = textureSampleLevel(scene, bloom_sampler, pb, 0.).b;
+            color = max(vec3f(red, color.g, blue), vec3f(0.));
+        }
     }
     if display.lens.w <= 0.0 { return color; }
     if any(pixel < gate_min) || any(pixel > gate_max) { return color; }
@@ -4170,7 +4181,7 @@ impl Viewport {
                         binding: 0,
                         visibility: wgpu::ShaderStages::FRAGMENT,
                         ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
                             view_dimension: wgpu::TextureViewDimension::D2,
                             multisampled: false,
                         },

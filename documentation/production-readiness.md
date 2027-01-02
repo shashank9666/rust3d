@@ -3513,3 +3513,37 @@ That is not a claim of pixel equality throughout the sweep. The synthetic
 edge check also covers the 1.75 px midpoint and near-colour rejection.
 The gather is still sparse; highlights can still break up, especially in
 Playset. No TAA, independently moving subjects or linear EXR tested here.
+
+### RN-12 · Subpixel chromatic aberration in SDR (partial)
+
+At cfa32a7, intensity 0.10 produced exactly the same output as Off:
+the maximum shift per axis was 0.4 px and rounded away. Larger values
+jumped at half-pixel boundaries. Evaluate direction at pixel centres,
+clamp both red and blue lookups to the film gate's outer texel centres,
+and sample linear HDR with the existing bilinear sampler. This replaces
+two nearest reads with two filtered reads, not an extra render pass.
+The sampler is available independently of the bloom switch. No settings
+schema or default change. Workflow reference: Epic's [Chromatic Aberration
+controls](https://dev.epicgames.com/documentation/en-us/unreal-engine/post-process-effects-in-unreal-engine).
+
+    RUST3D_LENS_SCENES=/path/to/glbs cargo test --locked --bin rust3d native_chromatic_film_gate -- --ignored --nocapture
+
+Apply the capture test alone to cfa32a7 for the baseline. Use the
+[pinned GLBs](../tools/environment-lighting/README.md) named sponza.glb
+and playset.glb, cameras and clip planes from sponza-direct and
+spot-bounce-playset respectively. Mesa 25.0.7 llvmpipe Vulkan, 241×145,
+4× MSAA, sky light, no TAA, screen AO, bloom or tone curve. Two previews
+and a two-pose shutter exposure per scene, start radius 0.45, strengths
+0.10 and 0.60. A separate double-precision CPU calculation filters
+pre-display RGBA16F, averages shutter samples in linear light and encodes
+sRGB. Count each red or blue value differing by more than two 8-bit levels.
+
+| Scene (gate aspect) | Changed pixels vs Off at 0.10 across three images | Channel errors across both strengths |
+| --- | ---: | ---: |
+| Sponza (1.5) | 0 → 17,777 | 16,475 → 0 |
+| Playset (2.0) | 0 → 4,586 | 7,079 → 0 |
+
+Green, alpha, the protected centre and the bars were unchanged in all
+12 cases. This checks the implemented radial filter, not a physical lens
+calibration. It does not change linear EXR or interpolate the separate
+lens-distortion warp. No Windows/P1000 timing or image comparison yet.

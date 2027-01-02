@@ -1726,3 +1726,128 @@ fn check_defocus_ramp(large: bool) -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "native GPU; RUST3D_LENS_SCENES points to pinned sponza.glb and playset.glb"]
+fn native_chromatic_film_gate() -> Result<()> {
+    // Independent CPU bilinear reference from the linear HDR source, not
+    // from the already clipped, gamma-encoded output.
+    let root =
+        PathBuf::from(std::env::var_os("RUST3D_LENS_SCENES").context("set RUST3D_LENS_SCENES")?);
+    let state = tests::gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+    eprintln!("Chromatic aberration: {:?}", state.adapter.get_info());
+    let mut v = Viewport::new_capture(&state);
+    v.show_grid = false;
+    v.temporal_aa = false;
+    v.msaa4 = true;
+    v.screen_ambient_occlusion = false;
+    let size = [241, 145];
+    let sky = crate::project::SceneActorKind::SkyLight.settings();
+    v.set_scene_effects([(&sky, Mat4::IDENTITY)]);
+    let mut failures = 0;
+    for (name, path, aspect) in [
+        ("sponza", "sponza-direct", 1.5),
+        ("playset", "spot-bounce-playset", 2.0),
+    ] {
+        let setup: Match = serde_json::from_slice(&fs::read(format!(
+            "tools/environment-lighting/{path}.json"
+        ))?)?;
+        let model = crate::import::load(&root.join(format!("{name}.glb")))?;
+        let mesh = v.upload(&model);
+        let draw = [Instance {
+            mesh: &mesh,
+            transform: Mat4::IDENTITY,
+            selected: false,
+        }];
+        v.near_clip = Some(setup.near_clip);
+        v.far_clip = Some(setup.far_clip);
+        v.sensor_aspect = Some(aspect);
+        let [ox, oy, w, h] = film_gate(size, v.sensor_aspect).map(f64::from);
+        let cameras = [
+            sample_camera(&setup.frames[0])?,
+            sample_camera(&setup.frames[1])?,
+        ];
+        v.fov_deg = setup.frames[0].fov_y_deg;
+        for mode in 0..=2 {
+            let mut raw = vec![];
+            let mut sharp = vec![];
+            for strength in [0., 0.10, 0.60] {
+                v.display_grade = DisplayGrade {
+                    chromatic_aberration: strength,
+                    chromatic_aberration_start: 0.45,
+                    ..Default::default()
+                };
+                for i in 0..if mode == 2 { 2 } else { 1 } {
+                    if mode == 2 {
+                        v.render_movie_sample(size, &cameras[i], &draw, Some((i, 2)));
+                    } else {
+                        v.render(size, &cameras[mode], &draw);
+                    }
+                    if strength == 0. {
+                        let mut bytes = vec![];
+                        v.read_linear_rgba(size, &mut None, &mut bytes)?;
+                        raw.push(
+                            bytes
+                                .chunks_exact(2)
+                                .map(|p| {
+                                    f64::from(crate::exr::f16_to_f32(u16::from_le_bytes([
+                                        p[0], p[1],
+                                    ])))
+                                })
+                                .collect::<Vec<_>>(),
+                        );
+                    }
+                }
+                let mut out = vec![];
+                v.read_rgba(size, &mut None, &mut out)?;
+                if strength == 0. {
+                    sharp = out;
+                    continue;
+                }
+                let mut changed = 0;
+                let mut errors = 0;
+                let mut protected = 0;
+                for (i, p) in out.chunks_exact(4).enumerate() {
+                    let base = &sharp[i * 4..][..4];
+                    let x = (i % size[0] as usize) as f64;
+                    let y = (i / size[0] as usize) as f64;
+                    let dx = 2. * (x + 0.5 - ox) / w - 1.;
+                    let dy = 2. * (y + 0.5 - oy) / h - 1.;
+                    let t = ((dx.hypot(dy) - 0.45) / 0.55).clamp(0., 1.);
+                    if dx.abs() >= 1. || dy.abs() >= 1. || t == 0. {
+                        protected += usize::from(p != base);
+                        continue;
+                    }
+                    changed += usize::from(p != base);
+                    protected += usize::from(p[1] != base[1] || p[3] != base[3]);
+                    for (c, sign) in [(0, 1.), (2, -1.)] {
+                        let shift = sign * 4. * f64::from(strength) * t * t * (3. - 2. * t);
+                        let u = (x + dx * shift).clamp(ox, ox + w - 1.);
+                        let v = (y + dy * shift).clamp(oy, oy + h - 1.);
+                        let tap = |i: f64, j: f64| {
+                            let k = (j as usize * size[0] as usize + i as usize) * 4 + c;
+                            raw.iter().map(|frame| frame[k]).sum::<f64>() / raw.len() as f64
+                        };
+                        let row =
+                            |j| tap(u.floor(), j) * (1. - u.fract()) + tap(u.ceil(), j) * u.fract();
+                        let a = (row(v.floor()) * (1. - v.fract()) + row(v.ceil()) * v.fract())
+                            .clamp(0., 1.);
+                        let srgb = if a <= 0.0031308 {
+                            12.92 * a
+                        } else {
+                            1.055 * a.powf(1. / 2.4) - 0.055
+                        };
+                        errors += usize::from(p[c].abs_diff((255. * srgb).round() as u8) > 2);
+                    }
+                }
+                eprintln!("{name} mode={mode} strength={strength} changed={changed} errors={errors} protected={protected}");
+                failures += usize::from(changed < 100 || protected != 0 || errors > 10);
+            }
+        }
+    }
+    ensure!(
+        failures == 0,
+        "{failures} chromatic aberration cases failed"
+    );
+    Ok(())
+}

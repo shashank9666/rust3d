@@ -20,6 +20,11 @@ a camera or higher-priority volume can still change the result.
   chromatic aberration and its start radius, and lens distortion. Older
   projects keep the neutral settings. Non-default values use new keys;
   older strict readers may reject those files.
+- **Chromatic Aberration** offsets red and blue in opposite directions.
+  Try 0.10 for a subtle fringe and **Chromatic Aberration Start** at 0.45
+  to leave the middle of the frame alone. The SDR preview and movie
+  samples now resolve fractional offsets, so existing nonzero settings
+  may look different. Zero still disables the effect.
 - **Lens Distortion** bends the scene inside the camera gate. The SDR
   preview and each movie shutter sample use the same source position for
   colour, depth of field, spatial AA, screen-space lighting, outlines and

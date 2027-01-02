@@ -1492,7 +1492,11 @@ fn fog_spot_visibility(world: vec3<f32>, toward: vec3<f32>) -> f32 {
     if clip.w <= 0.0 { return 1.0; }
     let p = clip.xyz / clip.w;
     if max(abs(p.x), abs(p.y)) >= 1.0 || p.z <= 0.0 || p.z >= 1.0 { return 1.0; }
-    let dims = vec2<i32>(textureDimensions(spot_shadow_map));
+    return fog_filtered_visibility(spot_shadow_map, p);
+}
+
+fn fog_filtered_visibility(map: texture_depth_2d, p: vec3f) -> f32 {
+    let dims = vec2<i32>(textureDimensions(map));
     let uv = p.xy * vec2<f32>(0.5, -0.5) + 0.5;
     let texel = uv * vec2<f32>(dims) - 0.5;
     let origin = vec2<i32>(floor(texel));
@@ -1503,10 +1507,52 @@ fn fog_spot_visibility(world: vec3<f32>, toward: vec3<f32>) -> f32 {
             let pos = clamp(origin + vec2<i32>(x, y), vec2<i32>(0), dims - 1);
             let weight = select(1.0 - blend.x, blend.x, x != 0)
                        * select(1.0 - blend.y, blend.y, y != 0);
-            visible += select(0.0, weight, p.z <= textureLoad(spot_shadow_map, pos, 0));
+            visible += select(0.0, weight, p.z <= textureLoad(map, pos, 0));
         }
     }
     return visible;
+}
+
+// Single scattering from the same directional light and casters as live shadows.
+// Outside the local map, fade back to authored fog rather than assuming open sky.
+const SUN_FOG_STEPS: u32 = 24u;
+
+fn sun_fog(eye: vec3f, ray: vec3f, distance: f32) -> vec3f {
+    let gain = scene.fog_lighting.z;
+    let slot = u32(live_shadow.params.x);
+    if gain <= 0. || scene.fog.w <= 0. || slot == 0u || distance <= 0.
+        || scene.display.x != 0. || camera.view_settings.x > 1.5 {
+        return vec3f(0.);
+    }
+    let light = sample_light(scene.lights[slot - 1u], eye);
+    let m = live_shadow.world_to_atlas;
+    let start = (m * vec4f(eye + light.toward * 0.003, 1.)).xyz;
+    let slope = (m * vec4f(ray, 0.)).xyz;
+    let y0 = eye.y - scene.control.z;
+    let end = min(distance, 20.);
+    var transmittance = 1.;
+    var lo = 0.;
+    var lit = 0.;
+    for (var i = 1u; i <= SUN_FOG_STEPS; i++) {
+        // Prefer nearby samples; integrate density exactly across each bin so
+        // looking up through a thin layer cannot generate or lose fog energy.
+        let u = f32(i) / f32(SUN_FOG_STEPS);
+        let hi = end * u * u;
+        let mid = 0.5 * (lo + hi);
+        let tau = hi * scene.fog.w * height_fog_mean_density(y0, y0 + ray.y * hi, scene.control.w);
+        let next = min(transmittance, exp(-tau));
+        let p = start + slope * mid;
+        let edge = max(abs(p.x), abs(p.y));
+        if edge < 1. && p.z > 0. && p.z < 1. {
+            let visibility = fog_filtered_visibility(live_shadow_map, p);
+            let fade = (1. - smoothstep(0.83, 1., edge)) * (1. - smoothstep(16., 20., mid));
+            lit += (transmittance - next) * visibility * fade;
+        }
+        lo = hi;
+        transmittance = next;
+        if next < 0.0001 { break; }
+    }
+    return light.radiance * (lit * gain * 0.07957747);
 }
 
 // Clip a ray to the forward nappe of the light cone before integrating.
@@ -1732,7 +1778,8 @@ fn authored_fog(color: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
     let fog_color=mix(scene.fog.rgb,atmosphere_color(view_dir),depths.y/total_depth);
     // Use the same image-plane origin as the sky, stopping at this surface.
     let eye = select(camera.eye.xyz, world - view_dir * ray.w, camera.view_settings.x > 0.5);
-    return mix(fog_color,color,exp(-total_depth))+spotlight_fog(eye,view_dir,ray.w);
+    return mix(fog_color,color,exp(-total_depth))+spotlight_fog(eye,view_dir,ray.w)
+        + sun_fog(eye, view_dir, ray.w);
 }
 
 fn viewport_mode() -> u32 { return u32(scene.display.x); }
@@ -2715,7 +2762,7 @@ fn sky_impl(in: SkyVarying) -> vec4<f32> {
     // Parallel rays differ in origin, not direction. The panorama remains
     // infinitely distant, but clouds and local light cones have parallax.
     let eye = camera.eye.xyz + in.ray_offset;
-    let scatter = spotlight_fog(eye, ray, 1e20);
+    let scatter = spotlight_fog(eye, ray, 1e20) + sun_fog(eye, ray, 1e20);
     if scene.fog_lighting.y > 0.5 {
         let clear = select(vec3<f32>(0.017, 0.023, 0.034), vec3<f32>(0.0), scene.fog_lighting.y > 1.5);
         return vec4<f32>(clear + exposed(scatter).xyz, 1.0);

@@ -1851,3 +1851,156 @@ fn native_chromatic_film_gate() -> Result<()> {
     );
     Ok(())
 }
+
+/// Compare the local directional volume with identical surface shadows and
+/// either no volume occlusion or a denser march of the same shadow map.
+#[test]
+#[ignore = "native GPU; RUST3D_LENS_SCENES points to pinned sponza.glb and playset.glb"]
+fn native_shadowed_sun_fog() -> Result<()> {
+    use crate::project::{FogSettings, SceneActorKind};
+    let root =
+        PathBuf::from(std::env::var_os("RUST3D_LENS_SCENES").context("set RUST3D_LENS_SCENES")?);
+    let state = tests::gpu_fixture_with_preference(wgpu::PowerPreference::HighPerformance);
+    eprintln!("Sun fog: {:?}", state.adapter.get_info());
+    let source = include_str!("shaders/viewport.wgsl");
+    let dense = source.replace("SUN_FOG_STEPS: u32 = 24u", "SUN_FOG_STEPS: u32 = 192u");
+    let open = source.replace(
+        "let visibility = fog_filtered_visibility(live_shadow_map, p);",
+        "let visibility = 1.;",
+    );
+    ensure!(source != dense && source != open);
+    let mut preview = Viewport::new(&state);
+    let mut movie = Viewport::new_capture(&state);
+    let mut reference = Viewport::capture_with_shader(&state, &dense);
+    let mut clear = Viewport::capture_with_shader(&state, &open);
+    let mut prior = std::env::var_os("RUST3D_SUN_BASELINE_SHADER")
+        .map(fs::read_to_string)
+        .transpose()?
+        .map(|s| Viewport::capture_with_shader(&state, &s));
+    let [w, h] = [384, 216];
+    for (name, path, density, ortho_height) in [
+        ("sponza", "sponza-direct", 0.08, 7.0),
+        ("playset", "spot-bounce-playset", 0.35, 1.2),
+    ] {
+        let setup: Match = serde_json::from_slice(&fs::read(format!(
+            "tools/environment-lighting/{path}.json"
+        ))?)?;
+        let model = crate::import::load(&root.join(format!("{name}.glb")))?;
+        let mesh = movie.upload(&model);
+        let draw = [Instance {
+            mesh: &mesh,
+            transform: Mat4::IDENTITY,
+            selected: false,
+        }];
+        let toward = Vec3::new(0.55, 1., -0.35).normalize();
+        let pose = Mat4::from_quat(glam::Quat::from_rotation_arc(Vec3::Z, toward));
+        let sky = SceneActorKind::SkyLight.settings();
+        for (i, frame) in setup
+            .frames
+            .iter()
+            .take(2)
+            .chain(setup.frames.first())
+            .enumerate()
+        {
+            let camera = sample_camera(frame)?;
+            let capture = |v: &mut Viewport,
+                           gain: f32,
+                           live: bool,
+                           export: bool|
+             -> Result<Vec<u8>> {
+                v.near_clip = Some(setup.near_clip);
+                v.far_clip = Some(setup.far_clip);
+                v.fov_deg = frame.fov_y_deg;
+                if i == 2 {
+                    v.projection = Projection::CameraOrthographic {
+                        height_m: ortho_height,
+                    };
+                } else {
+                    v.projection = Projection::Perspective;
+                }
+                v.show_grid = false;
+                v.msaa4 = true;
+                v.temporal_aa = false;
+                v.screen_ambient_occlusion = false;
+                let SceneActor::DirectionalLight(mut settings) =
+                    SceneActorKind::DirectionalLight.settings()
+                else {
+                    unreachable!()
+                };
+                settings.live_shadows = Some(live);
+                settings.atmosphere_sun = false;
+                settings.intensity = 3.;
+                settings.color = [1., 0.75, 0.48];
+                let sun = SceneActor::DirectionalLight(settings);
+                let fog = SceneActor::HeightFog(FogSettings {
+                    density,
+                    falloff: 0.16,
+                    color: [0.055, 0.065, 0.095],
+                    sun_scattering: gain,
+                    spotlight_scattering: 0.,
+                });
+                v.set_scene_effects([(&sun, pose), (&fog, Mat4::IDENTITY), (&sky, Mat4::IDENTITY)]);
+                if export {
+                    v.render_movie_sample([w, h], &camera, &draw, None);
+                } else {
+                    v.render([w, h], &camera, &draw);
+                }
+                let mut pixels = vec![];
+                v.read_rgba([w, h], &mut None, &mut pixels)?;
+                Ok(pixels)
+            };
+            let base = capture(&mut movie, 0., true, true)?;
+            if let Some(old) = &mut prior {
+                ensure!(
+                    base == capture(old, 0., true, true)?,
+                    "legacy fog changed: {name}/{i}"
+                );
+            }
+            let lit = capture(&mut movie, 1.5, true, true)?;
+            ensure!(
+                lit == capture(&mut preview, 1.5, true, false)?,
+                "preview mismatch: {name}/{i}"
+            );
+            let dense = capture(&mut reference, 1.5, true, true)?;
+            let open = capture(&mut clear, 1.5, true, true)?;
+            let error = |a: &[u8], b: &[u8]| -> f64 {
+                a.iter()
+                    .zip(b)
+                    .map(|(x, y)| u64::from(x.abs_diff(*y)))
+                    .sum::<u64>() as f64
+                    / f64::from(w * h * 3)
+            };
+            let added = error(&lit, &base);
+            let blocked = error(&open, &lit);
+            let mae = error(&dense, &lit);
+            eprintln!("{name}/{i} mean RGB codes: added {added:.4}, blocked {blocked:.4}, 192-step MAE {mae:.4}");
+            if let Some(dir) = std::env::var_os("RUST3D_SUN_PROOF") {
+                for (label, rgba) in [
+                    ("off", &base),
+                    ("on", &lit),
+                    ("open", &open),
+                    ("dense", &dense),
+                ] {
+                    image::save_buffer(
+                        PathBuf::from(&dir).join(format!("{name}-{i}-{label}.png")),
+                        rgba,
+                        w,
+                        h,
+                        image::ColorType::Rgba8,
+                    )?;
+                }
+            }
+            ensure!(
+                added > 0.5 && blocked > 0.01 && mae < 1.0,
+                "missing or inaccurate sun fog"
+            );
+            if i == 0 {
+                ensure!(
+                    capture(&mut movie, 0., false, true)? == capture(&mut movie, 1.5, false, true)?,
+                    "residual shaft without live map"
+                );
+            }
+        }
+    }
+    Ok(())
+}

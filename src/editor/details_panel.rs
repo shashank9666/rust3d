@@ -1266,7 +1266,7 @@ fn directional_reference(ui: &mut egui::Ui, root: &std::path::Path, filter: &str
                 ("Affects World", Check(true)),
                 ("Cast Shadows", Check(true)),
                 ("Indirect Lighting Intensity", Text("1.0")),
-                ("Volumetric Scattering Intensity", Text("1.0")),
+                ("Volumetric Scattering", Text("Height Fog > Volumetric Sun")),
                 ("Editor Billboard Scale", Text("1.0")),
             ],
         ),

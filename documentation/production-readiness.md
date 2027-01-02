@@ -3151,7 +3151,7 @@ photorealism score.
 
 - [x] Trace authored clouds and the existing spotlight fog from per-pixel
   origins for orthographic cameras. Leave cardinal drafting views neutral.
-- [ ] Sun / point volumetric shadows and P1000 timings are still open.
+- [ ] Point volumetric shadows and P1000 timings remain open; see the RN-10 local sun check below.
 
 [Cloud rendering reference](https://dev.epicgames.com/documentation/en-us/unreal-engine/volumetric-cloud-component-in-unreal-engine)
 and [volumetric fog reference](https://dev.epicgames.com/documentation/en-us/unreal-engine/volumetric-fog-in-unreal-engine).
@@ -3547,3 +3547,37 @@ Green, alpha, the protected centre and the bars were unchanged in all
 12 cases. This checks the implemented radial filter, not a physical lens
 calibration. It does not change linear EXR or interpolate the separate
 lens-distortion warp. No Windows/P1000 timing or image comparison yet.
+
+### RN-10 · Local directional volume shadow check
+
+- [x] Height Fog → Volumetric Sun, independent of the spotlight gain.
+  Reuses one live directional map. Default zero; old settings load unchanged,
+  and both gains survive outdoor project save/reopen. Point/rect unsupported.
+- [x] Cloud Vulkan, Mesa 25.0.7 llvmpipe, 384×216, 4× MSAA, TAA and SSAO
+  off. Two perspective views then one orthographic view of each pinned
+  [environment](../tools/environment-lighting/README.md). All six movie
+  samples matched preview exactly. Zero gain matched the pre-change shader
+  (0830296) byte for byte. Disabling the live map removed the contribution
+  in each scene's first view.
+
+Mean absolute RGB differences in 8-bit levels. The open control disables
+only volume shadow comparisons, leaving surface shadows intact. The dense
+reference uses 192 steps of the **same** model vs 24 in the product.
+
+| Scene | Open vs shadowed volume | 24 vs 192 steps |
+| --- | --- | --- |
+| Sponza | 16.6594 / 14.9625 / 26.6926 | 0.1023 / 0.1853 / 0.0659 |
+| Playset | 1.4920 / 1.5214 / 2.3432 | 0.3800 / 0.3581 / 0.5828 |
+
+Reproduce with the two GLBs named sponza.glb and playset.glb:
+
+    git show 0830296:src/shaders/viewport.wgsl > /tmp/prior-sun.wgsl
+    RUST3D_SUN_BASELINE_SHADER=/tmp/prior-sun.wgsl RUST3D_LENS_SCENES=/path/to/glbs cargo test --locked --bin rust3d -- --ignored --nocapture native_shadowed_sun_fog
+
+This bounds sampling error on these views only. Playset uses deliberately
+dense fog against a blank background, not a calibrated outdoor sky. Thin
+casters may step in motion. Isotropic single scattering, 16–20 m fade,
+no incident-medium attenuation or multiple scattering. Up to 96 depth
+reads per shaded fragment when enabled, no extra shadow pass. P1000 cost,
+motion stability and matched offline reference remain unverified.
+[Behavior reference: Epic volumetric fog](https://dev.epicgames.com/documentation/en-us/unreal-engine/volumetric-fog-in-unreal-engine).

@@ -134,6 +134,7 @@ impl SceneActorKind {
                 color: [0.53, 0.63, 0.71],
                 falloff: 0.1,
                 spotlight_scattering: 0.,
+                sun_scattering: 0.,
             }),
             K::SkyAtmosphere => SceneActor::SkyAtmosphere(AtmosphereSettings {
                 color: [0.41, 0.60, 0.83],
@@ -1232,11 +1233,13 @@ pub struct FogSettings {
     pub color: [f32; 3],
     pub falloff: f32,
     // Off for existing projects; the legacy height fog is unchanged.
-    #[serde(default, skip_serializing_if = "spotlight_scattering_is_off")]
+    #[serde(default, skip_serializing_if = "scattering_is_off")]
     pub spotlight_scattering: f32,
+    #[serde(default, skip_serializing_if = "scattering_is_off")]
+    pub sun_scattering: f32,
 }
 
-fn spotlight_scattering_is_off(value: &f32) -> bool { *value == 0. }
+fn scattering_is_off(value: &f32) -> bool { *value == 0. }
 
 #[cfg(test)]
 #[test]
@@ -1246,6 +1249,9 @@ fn legacy_height_fog_loads_with_spotlight_scattering_off() -> Result<()> {
     )?;
     assert_eq!(fog.spotlight_scattering, 0.);
     assert!(!serde_json::to_string(&fog)?.contains("spotlight_scattering"));
+    assert_eq!(fog.sun_scattering, 0.);
+    assert!(!serde_json::to_string(&fog)?.contains("sun_scattering"));
+    fog.sun_scattering = 1.25;
     fog.spotlight_scattering = 1.5;
     assert_eq!(serde_json::from_str::<FogSettings>(&serde_json::to_string(&fog)?)?, fog);
     Ok(())
@@ -1479,6 +1485,7 @@ impl SceneActor {
                 color(f.color)
                     && (0.0..=2.).contains(&f.density)
                     && (0.0..=10.).contains(&f.falloff)
+                    && (0.0..=4.).contains(&f.sun_scattering)
             }
             Self::SkyAtmosphere(s) => color(s.color) && (0.0..=4.).contains(&s.strength),
             Self::VolumetricCloud(c) => {
@@ -4108,6 +4115,8 @@ mod tests {
             Some(SceneActor::HeightFog(fog)) if fog.density == 0.0015));
         if let Some(SceneActor::HeightFog(fog)) = &mut project.actors[fog_index].scene {
             fog.density = 0.02;
+            fog.sun_scattering = 0.85;
+            fog.spotlight_scattering = 0.25;
         }
         project.add_outdoor_lighting()?;
         assert!(matches!(project.actors[fog_index].scene,
@@ -4123,6 +4132,8 @@ mod tests {
         project.save()?;
         let reopened = Project::open_existing(&project.root)?;
         assert!(reopened.outdoor);
+        assert!(matches!(reopened.actors[fog_index].scene,
+            Some(SceneActor::HeightFog(fog)) if fog.sun_scattering == 0.85 && fog.spotlight_scattering == 0.25));
         assert!(reopened.terrain_record().unwrap().reference_grid);
         assert!(reopened.assets[0].mesh.reference_grid);
         assert!(!landscape::TerrainRecord::default().reference_grid);

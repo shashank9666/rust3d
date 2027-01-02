@@ -418,6 +418,26 @@ calls out when the selected volume has no influence in the viewport.
   rectangle lights have no live shadow map here. A request for **On**
   does not add a second map of the same type.
 
+### Shadowed sun fog
+
+1. Select a **Directional Light** and turn **Live Shadows** on. In a scene
+   with several eligible lights, the atmosphere sun takes priority, then
+   the first eligible directional light. Keep viewport shadows enabled.
+2. Select **Exponential Height Fog**, give it nonzero **Fog Density**, then
+   raise **Volumetric Sun → Sun Scattering** from zero. Try 0.5 under a
+   roof with openings. Aim sunlight across the openings and look along
+   the shadow boundary in Lit mode.
+3. Set the gain to zero to restore the original fog. Unlike the spotlight,
+   this contribution also switches off without a live directional shadow
+   map. Neither switch removes the base fog.
+
+This adds single-scattered light between the camera and the first opaque
+surface, including rays into the sky. It follows fog density and height
+falloff, fades from 16 to 20 metres and fades out near the live map edges.
+It does not change the sun's direct surface intensity. One directional and
+one spot volume can coexist. Point and rect lights have no volume shadows.
+The effect skips drafting views and transparent-background foreground plates.
+
 ### Shadowed spotlight fog
 
 In a perspective or orthographic camera shot, select an **Exponential Height Fog** actor and open
@@ -429,9 +449,8 @@ then block the light in the fog, not just on surfaces.
 Rust3D uses the spotlight selected by the existing live spot shadow pass (the
 first eligible spot with Live Shadows enabled). If there is no live spotlight
 shadow map, the first active spotlight still lights the fog without shadows.
-Set Scattering back to zero for the original height fog. This is a bounded
-single-scattering effect, not a full volumetric lighting system: one spot,
-no point/sun volumetric shadows or multiple scattering. The six axis-aligned
+Set Scattering back to zero to switch off the spotlight contribution. This is a bounded
+single-scattering effect: one spot, no multiple scattering. The six axis-aligned
 editing views do not draw the shaft.
 
 The fog renderer samples only the part of a camera ray inside the active

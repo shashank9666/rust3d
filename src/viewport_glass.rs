@@ -721,6 +721,7 @@ mod tests {
                 color: [0.2, 0.7, 0.8],
                 falloff: 0.8,
                 spotlight_scattering: 0.,
+                sun_scattering: 0.,
             });
             view.set_scene_effects([(&fog, Mat4::IDENTITY)]);
             let pan = OrbitCamera {

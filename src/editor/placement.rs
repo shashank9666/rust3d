@@ -1284,6 +1284,13 @@ impl Editor {
                 changed |= number(ui, "Fog Density", &mut fog.density, 0. ..=2., 0.005, defaults.density);
                 changed |= number(ui, "Height Falloff", &mut fog.falloff, 0. ..=4., 0.01, defaults.falloff);
                 changed |= color(ui, "Fog Color", &mut fog.color, defaults.color);
+                if ui.collapsing("Volumetric Sun", |ui| {
+                    let edited = number(ui, "Sun Scattering", &mut fog.sun_scattering, 0. ..=4., 0.05, defaults.sun_scattering);
+                    ui.weak("Needs fog density and a Directional Light with Live Shadows. Uses the nearest 20 m of fog. Point and Rect Lights do not cast volumetric shadows.");
+                    edited
+                }).body_returned == Some(true) {
+                    changed = true;
+                }
                 if ui.collapsing("Volumetric Spotlight", |ui| {
                     let edited = number(ui, "Scattering", &mut fog.spotlight_scattering, 0. ..=4., 0.05, defaults.spotlight_scattering);
                     ui.weak("Uses one spotlight. Turn on Live Shadows on that light to block fog behind objects. Zero keeps the original height fog.");

@@ -3041,7 +3041,7 @@ struct SceneEffects {
     // Leaf palette in linear RGB and enabled flag; ground tint and snow coverage.
     season_leaf: [f32; 4],
     season_ground: [f32; 4],
-    // Spotlight scattering gain, background mode (sky/default clear/black), reserved.
+    // Spotlight scattering gain, background mode (sky/default clear/black), sun gain, reserved.
     fog_lighting: [f32; 4],
 }
 
@@ -3173,6 +3173,7 @@ impl SceneEffects {
                     fog_seen = true;
                     result.aerial[2] = 1.;
                     result.fog_lighting[0] = fog.spotlight_scattering.clamp(0., 4.);
+                    result.fog_lighting[2] = fog.sun_scattering.clamp(0., 4.);
                     continue;
                 }
                 SceneActor::SkyAtmosphere(atmosphere) if !atmosphere_seen => {
@@ -5314,6 +5315,7 @@ impl Viewport {
             self.scene_effects.fog[3] = 0.;
             self.scene_effects.aerial[0] = 0.;
             self.scene_effects.fog_lighting[0] = 0.;
+            self.scene_effects.fog_lighting[2] = 0.;
         }
         // EXR data passes read the half-float target directly. Reserve a
         // private shader selector for lossless Z, not the editor's false color.
@@ -5616,12 +5618,17 @@ impl Viewport {
             || self.scene_effects.atmosphere[3] > 0.0
             || (self.scene_effects.cloud_motion[3] > 0. && (!ortho || self.scene_effects.clouds[3] > 0.))
             || self.environment.show_background();
+        let live_enabled = !self.unlit
+            && !mode.diagnostic()
+            && (((self.scene_effects.display[3] as u32) >> 3) & 7) != 1;
+        let sun_slot = live_enabled.then(|| self.scene_effects.live_shadow_slot(1.)).flatten();
         let draw_background_fog = mode == ViewMode::Lit
             && self.scene_effects.fog[3] > 0.
-            && self.scene_effects.fog_lighting[0] > 0.
-            && self.scene_effects.lights.iter().any(|light| {
-                light.position_kind[3] == 3. && light.color_power[3] > 0.
-            });
+            && ((self.scene_effects.fog_lighting[2] > 0. && sun_slot.is_some())
+                || (self.scene_effects.fog_lighting[0] > 0.
+                    && self.scene_effects.lights.iter().any(|light| {
+                        light.position_kind[3] == 3. && light.color_power[3] > 0.
+                    })));
         self.scene_effects.fog_lighting[1] = if draw_sky || !draw_background_fog {
             0.
         } else if self.sensor_aspect.is_some() {
@@ -5661,10 +5668,6 @@ impl Viewport {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("viewport passes"),
         });
-        let live_enabled = !self.unlit
-            && !mode.diagnostic()
-            && (((self.scene_effects.display[3] as u32) >> 3) & 7) != 1;
-        let sun_slot = live_enabled.then(|| self.scene_effects.live_shadow_slot(1.)).flatten();
         let tier = ((self.scene_effects.display[3] as u32) >> 3) & 7;
         let edge = live_shadow_edge(if sun_slot.is_some() { tier } else { 0 },
             device.limits().max_texture_dimension_2d);
@@ -8250,6 +8253,7 @@ mod tests {
         let dense = SceneActor::HeightFog(FogSettings {
             density: 0.04, color: [0.60, 0.65, 0.73], falloff: 0.02,
             spotlight_scattering: 0.,
+            sun_scattering: 0.,
         });
         let size = [960, 540];
         let out = std::env::var_os("RUST3D_STARTER_QA").map(std::path::PathBuf::from);
@@ -11996,7 +12000,7 @@ mod tests {
             Viewport::capture_with_shader(&state, &reference_shader),
         ];
         let fog = SceneActor::HeightFog(FogSettings {
-            density: 0.12, color: [0.03; 3], falloff: 0., spotlight_scattering: 3.,
+            density: 0.12, color: [0.03; 3], falloff: 0., sun_scattering: 0., spotlight_scattering: 3.,
         });
         let pose = Mat4::from_rotation_translation(
             glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2), Vec3::new(2., 0., 0.),
@@ -12067,7 +12071,7 @@ mod tests {
             Viewport::capture_with_shader(&state, &reference),
         ];
         let fog = SceneActor::HeightFog(FogSettings {
-            density: 0.12, color: [0.03; 3], falloff: 0., spotlight_scattering: 3.,
+            density: 0.12, color: [0.03; 3], falloff: 0., sun_scattering: 0., spotlight_scattering: 3.,
         });
         let spot = SceneActor::SpotLight(LightSettings {
             color: [1., 0.46, 0.13], intensity: 32., range: 5., cone_deg: 23.,
@@ -12159,7 +12163,7 @@ mod tests {
         });
         let render = |v: &mut Viewport, strength, shadows, caster_y, foreground| -> anyhow::Result<Vec<u8>> {
             let fog = SceneActor::HeightFog(FogSettings {
-                density: 0.12, color: [0.03; 3], falloff: 0., spotlight_scattering: strength,
+                density: 0.12, color: [0.03; 3], falloff: 0., sun_scattering: 0., spotlight_scattering: strength,
             });
             let spot = SceneActor::SpotLight(LightSettings { live_shadows: Some(shadows), ..light });
             v.set_scene_effects([(&fog, Mat4::IDENTITY), (&spot, light_pose)]);
@@ -12940,6 +12944,7 @@ mod tests {
             color: [0., 1., 0.],
             falloff: 0.1,
             spotlight_scattering: 0.,
+            sun_scattering: 0.,
         });
         viewport.set_scene_effects([(&fog, Mat4::IDENTITY)]);
         let fogged = center(frame(&mut viewport));
@@ -12999,7 +13004,7 @@ mod tests {
         });
         let render = |v: &mut Viewport, distance, height, density, haze, falloff| {
             let camera = OrbitCamera { distance, target: Vec3::Y * height, ..camera };
-            let fog = SceneActor::HeightFog(FogSettings { density, color: [0., 0.8, 0.], falloff, spotlight_scattering: 0. });
+            let fog = SceneActor::HeightFog(FogSettings { density, color: [0., 0.8, 0.], falloff, sun_scattering: 0., spotlight_scattering: 0. });
             let sky = SceneActor::SkyAtmosphere(AtmosphereSettings {
                 color: [0.15, 0.28, 0.85], strength: 1., aerial_haze: haze, aerial_start_m: 12.,
             });
